@@ -16,9 +16,9 @@ permissions:
 
 jobs:
   build-release-artifacts:
-    name: Build Release Package (${{ matrix.os }})
+    name: Build & Verify Release Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: true
       matrix:
@@ -48,15 +48,20 @@ jobs:
             libcublas-dev-12-6
           sudo ln -sf /usr/local/cuda-12.6/lib64/stubs/libcuda.so /usr/local/cuda-12.6/lib64/stubs/libcuda.so.1
 
-      - name: Build & Package Linux Artifacts
+      - name: Build, Audit & Package Linux Artifacts
         if: runner.os == 'Linux'
         run: |
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static
+          make mnist_idx_static cifar10_bin_static
           test -f tkm
           test -f libtkm.a
+          test -f tkm_audit
+          ./tkm verify-registry
+          ./tkm numcheck
+          ./tkm_audit
+          ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
           mkdir -p dist-sdk/include dist-sdk/lib
           cp tkm dist/
@@ -92,13 +97,23 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Package Windows Artifacts
+      - name: Build, Audit & Package Windows Artifacts
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           call build.bat
+          if %ERRORLEVEL% neq 0 exit /b 1
           if not exist tkm.exe exit /b 1
           if not exist tkm_static.lib exit /b 1
+          if not exist tkm_audit.exe exit /b 1
+          tkm.exe verify-registry
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe numcheck
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm_audit.exe
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm_audit.exe --strict-ieee
+          if %ERRORLEVEL% neq 0 exit /b 1
           mkdir dist
           copy tkm.exe dist\
           copy tkm.dll dist\
