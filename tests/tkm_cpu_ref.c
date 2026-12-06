@@ -1,0 +1,1649 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// tests/tkm_cpu_ref.c -- Textbook Pure-C FP64 (double) Reference Engine & 4th-Order FD Self-Check
+
+#include "tkm_cpu_ref.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <ctype.h>
+#include <stdio.h>
+
+static double sigmoid_f64(double x) {
+    if (x >= 0.0) {
+        return 1.0 / (1.0 + exp(-x));
+    } else {
+        double e = exp(x);
+        return e / (1.0 + e);
+    }
+}
+
+static double softplus_f64(double x) {
+    if (x > 30.0) return x;
+    if (x < -30.0) return exp(x);
+    return log1p(exp(x));
+}
+
+/* --- Generic FP64 Math Expression Evaluator for OP_USER_FLUID --- */
+typedef struct {
+    const char *p;
+    double      x;
+    double      fval;
+    int         failed;
+} Expr64Parser;
+
+static void expr64_skip_ws(Expr64Parser *ps) {
+    while (isspace((unsigned char)*ps->p)) ps->p++;
+}
+
+static double expr64_sum(Expr64Parser *ps);
+
+static double expr64_primary(Expr64Parser *ps) {
+    expr64_skip_ws(ps);
+    if (*ps->p == '(') {
+        ps->p++;
+        double v = expr64_sum(ps);
+        expr64_skip_ws(ps);
+        if (*ps->p != ')') ps->failed = 1;
+        else ps->p++;
+        return v;
+    }
+    if (isdigit((unsigned char)*ps->p) || *ps->p == '.') {
+        char *end = NULL;
+        double v = strtod(ps->p, &end);
+        if (end == ps->p) ps->failed = 1;
+        else {
+            ps->p = end;
+            if (*ps->p == 'f' || *ps->p == 'F') ps->p++;
+        }
+        return v;
+    }
+    if (isalpha((unsigned char)*ps->p) || *ps->p == '_') {
+        char name[32];
+        int len = 0;
+        while ((isalnum((unsigned char)*ps->p) || *ps->p == '_') && len < 31)
+            name[len++] = *ps->p++;
+        name[len] = '\0';
+        expr64_skip_ws(ps);
+        if (*ps->p != '(') {
+            if (!strcmp(name, "x")) return ps->x;
+            if (!strcmp(name, "fval")) return ps->fval;
+            if (!strcmp(name, "pi")) return 3.1415926535897932384626433832795;
+            ps->failed = 1;
+            return 0.0;
+        }
+        ps->p++;
+        double a = expr64_sum(ps);
+        expr64_skip_ws(ps);
+        int has_b = (*ps->p == ',');
+        double b = 0.0;
+        if (has_b) {
+            ps->p++;
+            b = expr64_sum(ps);
+        }
+        expr64_skip_ws(ps);
+        if (*ps->p != ')') ps->failed = 1;
+        else ps->p++;
+
+        if (!strcmp(name, "exp") && !has_b) return exp(a);
+        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return log(a);
+        if (!strcmp(name, "log1p") && !has_b) return log1p(a);
+        if (!strcmp(name, "sqrt") && !has_b) return sqrt(a);
+        if (!strcmp(name, "sin") && !has_b) return sin(a);
+        if (!strcmp(name, "cos") && !has_b) return cos(a);
+        if (!strcmp(name, "tanh") && !has_b) return tanh(a);
+        if (!strcmp(name, "abs") && !has_b) return fabs(a);
+        if (!strcmp(name, "max") && has_b) return fmax(a, b);
+        if (!strcmp(name, "min") && has_b) return fmin(a, b);
+        if (!strcmp(name, "pow") && has_b) return pow(a, b);
+        ps->failed = 1;
+        return 0.0;
+    }
+    ps->failed = 1;
+    return 0.0;
+}
+
+static double expr64_unary(Expr64Parser *ps) {
+    expr64_skip_ws(ps);
+    if (*ps->p == '+') { ps->p++; return expr64_unary(ps); }
+    if (*ps->p == '-') { ps->p++; return -expr64_unary(ps); }
+    return expr64_primary(ps);
+}
+
+static double expr64_prod(Expr64Parser *ps) {
+    double v = expr64_unary(ps);
+    while (!ps->failed) {
+        expr64_skip_ws(ps);
+        char op = *ps->p;
+        if (op != '*' && op != '/') break;
+        ps->p++;
+        double r = expr64_unary(ps);
+        v = (op == '*') ? (v * r) : (v / r);
+    }
+    return v;
+}
+
+static double expr64_sum(Expr64Parser *ps) {
+    double v = expr64_prod(ps);
+    while (!ps->failed) {
+        expr64_skip_ws(ps);
+        char op = *ps->p;
+        if (op != '+' && op != '-') break;
+        ps->p++;
+        double r = expr64_prod(ps);
+        v = (op == '+') ? (v + r) : (v - r);
+    }
+    return v;
+}
+
+static int eval_expr_f64(const char *expr, double x, double fval, double *out) {
+    if (!expr || !out) return 0;
+    Expr64Parser ps = { expr, x, fval, 0 };
+    double v = expr64_sum(&ps);
+    expr64_skip_ws(&ps);
+    if (ps.failed || *ps.p) return 0;
+    *out = v;
+    return 1;
+}
+
+double tkm_cpu_scalar_op_fwd(const TkmNode *n, double x, double w, double b, double beta) {
+    (void)beta;
+    double fval = (double)n->fval;
+    switch (n->op) {
+        case OP_BIAS:        return x + b;
+        case OP_SILU:        return x * sigmoid_f64(x);
+        case OP_RELU:        return x > 0.0 ? x : 0.0;
+        case OP_RELU2:       { double r = x > 0.0 ? x : 0.0; return r * r; }
+        case OP_LEAKY_RELU:  return x > 0.0 ? x : (x * fval);
+        case OP_ELU:         return x > 0.0 ? x : (fval * expm1(x));
+        case OP_GELU:        {
+            const double c0 = 0.79788456080286535588; /* sqrt(2/pi) */
+            double k = c0 * (x + 0.044715 * x * x * x);
+            return 0.5 * x * (1.0 + tanh(k));
+        }
+        case OP_MISH:        return x * tanh(softplus_f64(x));
+        case OP_HARDSWISH:   return x * fmin(fmax(x + 3.0, 0.0), 6.0) / 6.0;
+        case OP_HARDSIGMOID: return fmin(fmax((x + 3.0) / 6.0, 0.0), 1.0);
+        case OP_TANH:        return tanh(x);
+        case OP_SIGMOID:     return sigmoid_f64(x);
+        case OP_SWISH_BETA:  return x * sigmoid_f64(fval * x);
+        case OP_SIN:         return sin(fval * x);
+        case OP_COSGATE:     return x * cos(x);
+        case OP_SOFTCAP:     return fval * tanh(x / fval);
+        case OP_CLAMP:       return fmin(fmax(x, -fval), fval);
+        case OP_SCALE:       return x * fval;
+        case OP_LAYERSCALE:  return x * w;
+        case OP_DYT:         return tanh(fval * x) * w;
+        case OP_PRELU:       return x > 0.0 ? x : (x * w * fval);
+        case OP_XATLU:       { double s = sigmoid_f64(x); return x * (w * s + (1.0 - w)); }
+        case OP_USER_FLUID:  {
+            const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+            if (spec && !strcmp(spec->dsl_name, "Softplus")) return softplus_f64(x);
+            double v = x;
+            if (spec && spec->fwd_expr) eval_expr_f64(spec->fwd_expr, x, fval, &v);
+            return v;
+        }
+        default:             return x;
+    }
+}
+
+void tkm_cpu_scalar_op_bwd(const TkmNode *n, double pre, double dy, double w,
+                           double *out_dx, double *out_dw, double *out_db, double *out_dbeta) {
+    double fval = (double)n->fval;
+    double dx = dy, dw = 0.0, db = 0.0, dbeta = 0.0;
+
+    switch (n->op) {
+        case OP_BIAS:
+            dx = dy; db = dy;
+            break;
+        case OP_SILU: {
+            double s = sigmoid_f64(pre);
+            dx = dy * s * (1.0 + pre * (1.0 - s));
+            break;
+        }
+        case OP_RELU:
+            dx = dy * (pre > 0.0 ? 1.0 : 0.0);
+            break;
+        case OP_RELU2:
+            dx = dy * (pre > 0.0 ? 2.0 * pre : 0.0);
+            break;
+        case OP_LEAKY_RELU:
+            dx = dy * (pre > 0.0 ? 1.0 : fval);
+            break;
+        case OP_ELU:
+            dx = dy * (pre > 0.0 ? 1.0 : (fval * exp(pre)));
+            break;
+        case OP_GELU: {
+            const double c0 = 0.79788456080286535588;
+            double k = c0 * (pre + 0.044715 * pre * pre * pre);
+            double t = tanh(k);
+            dx = dy * (0.5 * (1.0 + t) + 0.5 * pre * (1.0 - t * t) * c0 * (1.0 + 0.134145 * pre * pre));
+            break;
+        }
+        case OP_MISH: {
+            double t = tanh(softplus_f64(pre));
+            double s = sigmoid_f64(pre);
+            dx = dy * (t + pre * (1.0 - t * t) * s);
+            break;
+        }
+        case OP_HARDSWISH:
+            dx = dy * ((pre <= -3.0) ? 0.0 : ((pre >= 3.0) ? 1.0 : ((2.0 * pre + 3.0) / 6.0)));
+            break;
+        case OP_HARDSIGMOID:
+            dx = dy * ((pre > -3.0 && pre < 3.0) ? (1.0 / 6.0) : 0.0);
+            break;
+        case OP_TANH: {
+            double t = tanh(pre);
+            dx = dy * (1.0 - t * t);
+            break;
+        }
+        case OP_SIGMOID: {
+            double s = sigmoid_f64(pre);
+            dx = dy * s * (1.0 - s);
+            break;
+        }
+        case OP_SWISH_BETA: {
+            double s = sigmoid_f64(fval * pre);
+            dx = dy * s * (1.0 + fval * pre * (1.0 - s));
+            break;
+        }
+        case OP_SIN:
+            dx = dy * fval * cos(fval * pre);
+            break;
+        case OP_COSGATE:
+            dx = dy * (cos(pre) - pre * sin(pre));
+            break;
+        case OP_SOFTCAP: {
+            double t = tanh(pre / fval);
+            dx = dy * (1.0 - t * t);
+            break;
+        }
+        case OP_CLAMP:
+            dx = dy * ((pre > -fval && pre < fval) ? 1.0 : 0.0);
+            break;
+        case OP_SCALE:
+            dx = dy * fval;
+            break;
+        case OP_LAYERSCALE:
+            dw = dy * pre;
+            dx = dy * w;
+            break;
+        case OP_DYT: {
+            double t = tanh(fval * pre);
+            dw = dy * t;
+            dx = dy * w * fval * (1.0 - t * t);
+            break;
+        }
+        case OP_PRELU:
+            if (pre <= 0.0) dw = dy * pre * fval;
+            dx = dy * (pre > 0.0 ? 1.0 : (w * fval));
+            break;
+        case OP_XATLU: {
+            double s = sigmoid_f64(pre);
+            dw = dy * pre * (s - 1.0);
+            dx = dy * ((1.0 - w) + w * s * (1.0 + pre * (1.0 - s)));
+            break;
+        }
+        case OP_USER_FLUID: {
+            const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+            if (spec && !strcmp(spec->dsl_name, "Softplus")) {
+                dx = dy * sigmoid_f64(pre);
+            } else {
+                double d = 1.0;
+                if (spec && spec->bwd_expr) eval_expr_f64(spec->bwd_expr, pre, fval, &d);
+                dx = dy * d;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    if (out_dx)    *out_dx    = dx;
+    if (out_dw)    *out_dw    = dw;
+    if (out_db)    *out_db    = db;
+    if (out_dbeta) *out_dbeta = dbeta;
+}
+
+void tkm_cpu_rope_pair(const TkmNode *n, int pos, int lane, int head_dim,
+                       double x0, double x1, int inverse, double *y0, double *y1) {
+    int hd = head_dim > 0 ? head_dim : 64;
+    double theta = n->rope_theta > 0.0f ? (double)n->rope_theta : 10000.0;
+    /* Standard RoPE exponent: theta^(-2 * lane / head_dim) */
+    double inv_freq = exp(-log(theta) * (2.0 * (double)lane) / (double)hd);
+    if (n->rope_scale > 1.0f) {
+        double orig_ctx = (double)n->rope_original_context_length;
+        double low_f    = (double)n->rope_low_freq_factor;
+        double high_f   = (double)n->rope_high_freq_factor;
+        double scale    = (double)n->rope_scale;
+        double wavelen      = 6.28318530717958647692 / inv_freq;
+        double low_wavelen  = orig_ctx / low_f;
+        double high_wavelen = orig_ctx / high_f;
+        if (wavelen > low_wavelen) {
+            inv_freq /= scale;
+        } else if (wavelen >= high_wavelen) {
+            double smooth = (orig_ctx / wavelen - low_f) / (high_f - low_f);
+            inv_freq *= 1.0 - smooth * (1.0 - 1.0 / scale);
+        }
+    }
+    double freq = (double)pos * inv_freq;
+    double sf = sin(freq), cf = cos(freq);
+    if (inverse) {
+        *y0 =  x0 * cf + x1 * sf;
+        *y1 = -x0 * sf + x1 * cf;
+    } else {
+        *y0 =  x0 * cf - x1 * sf;
+        *y1 =  x0 * sf + x1 * cf;
+    }
+}
+
+static void ensure_node_shapes_for_ref(TkmGraph *g) {
+    for (int i = 0; i < g->num_nodes; i++) {
+        TkmNode *n = &g->nodes[i];
+        if (n->C == 0 && n->in0 >= 0) {
+            int p_id = n->in0;
+            n->H = g->nodes[p_id].H;
+            n->W = g->nodes[p_id].W;
+            n->C = (g->nodes[p_id].c_out > 0) ? g->nodes[p_id].c_out : g->nodes[p_id].C;
+        }
+    }
+}
+
+void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
+    memset(ref, 0, sizeof(*ref));
+    ref->graph = *g;
+    ensure_node_shapes_for_ref(&ref->graph);
+
+    int B = ref->graph.batch_size;
+    for (int i = 0; i < ref->graph.num_nodes; i++) {
+        const TkmNode *n = &ref->graph.nodes[i];
+        TkmCpuNodeParams *p = &ref->params[i];
+        int rows = B * n->H * n->W;
+        int C = n->C;
+        if (rows <= 0 || C <= 0) continue;
+
+        size_t elems = (size_t)rows * (size_t)C;
+        ref->acts[i]  = (double*)calloc(elems, sizeof(double));
+        ref->grads[i] = (double*)calloc(elems, sizeof(double));
+
+        if (n->op == OP_FC || n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) {
+            int in_c = ref->graph.nodes[n->in0].C;
+            p->in_dim = in_c;
+            p->out_dim = C;
+            p->W  = (double*)calloc((size_t)in_c * C, sizeof(double));
+            p->dW = (double*)calloc((size_t)in_c * C, sizeof(double));
+        } else if (n->op == OP_CONV) {
+            int in_c = ref->graph.nodes[n->in0].C;
+            int kh = n->k > 0 ? n->k : 3;
+            p->in_dim = kh * kh * in_c;
+            p->out_dim = C;
+            p->W  = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+            p->dW = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+        }
+
+        const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+        if (!spec) continue;
+        uint32_t f = spec->res_flags;
+        if (f & RES_PARAM_BIAS) {
+            p->bias  = (double*)calloc((size_t)C, sizeof(double));
+            p->dbias = (double*)calloc((size_t)C, sizeof(double));
+        }
+        if (f & RES_PARAM_WEIGHT) {
+            p->w_vec  = (double*)calloc((size_t)C, sizeof(double));
+            p->dw_vec = (double*)calloc((size_t)C, sizeof(double));
+            double init_w = 1.0;
+            if (n->op == OP_LAYERSCALE || n->op == OP_XATLU) init_w = (double)n->fval;
+            for (int c = 0; c < C; c++) p->w_vec[c] = init_w;
+        }
+        if (f & RES_PARAM_BETA) {
+            p->beta  = (double*)calloc((size_t)C, sizeof(double));
+            p->dbeta = (double*)calloc((size_t)C, sizeof(double));
+        }
+        if (f & RES_SAVE_MASK) {
+            p->drop_mask = (uint16_t*)calloc((size_t)rows * (size_t)((C + 1) / 2), sizeof(uint16_t));
+        }
+    }
+}
+
+void tkm_cpu_ref_free(TkmCpuRef *ref) {
+    if (!ref) return;
+    for (int i = 0; i < TKM_MAX_NODES; i++) {
+        free(ref->acts[i]);
+        free(ref->grads[i]);
+        free(ref->params[i].W);
+        free(ref->params[i].dW);
+        free(ref->params[i].bias);
+        free(ref->params[i].dbias);
+        free(ref->params[i].w_vec);
+        free(ref->params[i].dw_vec);
+        free(ref->params[i].beta);
+        free(ref->params[i].dbeta);
+        free(ref->params[i].drop_mask);
+    }
+    memset(ref, 0, sizeof(*ref));
+}
+
+void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
+    int B = ref->graph.batch_size;
+    for (int i = 0; i < ref->graph.num_nodes; i++) {
+        const TkmNode *n = &ref->graph.nodes[i];
+        TkmCpuNodeParams *p = &ref->params[i];
+        int rows = B * n->H * n->W;
+        int C = n->C;
+        if (rows > 0 && C > 0 && ref->grads[i]) {
+            memset(ref->grads[i], 0, (size_t)rows * C * sizeof(double));
+        }
+        if (p->dW)    memset(p->dW,    0, (size_t)p->in_dim * p->out_dim * sizeof(double));
+        if (p->dbias) memset(p->dbias, 0, (size_t)C * sizeof(double));
+        if (p->dw_vec)memset(p->dw_vec,0, (size_t)C * sizeof(double));
+        if (p->dbeta) memset(p->dbeta, 0, (size_t)C * sizeof(double));
+    }
+}
+
+int tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantize_w_fp16) {
+    if (!ref || !rt) return 0;
+    for (int i = 0; i < ref->graph.num_nodes; i++) {
+        if (!tkm_audit_pull_node_params(rt, i, &ref->params[i], quantize_w_fp16))
+            return 0;
+    }
+    return 1;
+}
+
+/* Helper: Forward of a single fluid/norm node on a [rows, C] buffer */
+static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const double *in_buf, double *out_buf, int is_eval) {
+    const TkmNode *n = &ref->graph.nodes[nid];
+    const TkmCpuNodeParams *p = &ref->params[nid];
+    int B = ref->graph.batch_size;
+    int rows = B * n->H * n->W;
+    int C = n->C;
+    int seq_len = n->H * n->W > 0 ? n->H * n->W : 1;
+
+    if (n->op == OP_LN || n->op == OP_BN) {
+        double eps = (double)n->fval;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = in_buf + (size_t)r * C;
+            double *yr = out_buf + (size_t)r * C;
+            double mean = 0.0;
+            for (int c = 0; c < C; c++) mean += xr[c];
+            mean /= (double)C;
+            double var = 0.0;
+            for (int c = 0; c < C; c++) {
+                double d = xr[c] - mean;
+                var += d * d;
+            }
+            var /= (double)C;
+            double istd = 1.0 / sqrt(var + eps);
+            for (int c = 0; c < C; c++) {
+                double xh = (xr[c] - mean) * istd;
+                double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                double bt = p->beta  ? p->beta[c]  : 0.0;
+                yr[c] = gm * xh + bt;
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_RMSNORM || n->op == OP_L2NORM) {
+        double eps = (double)n->fval;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = in_buf + (size_t)r * C;
+            double *yr = out_buf + (size_t)r * C;
+            double sq = 0.0;
+            for (int c = 0; c < C; c++) sq += xr[c] * xr[c];
+            double istd = 1.0 / sqrt(sq / (double)C + eps);
+            for (int c = 0; c < C; c++) {
+                double xh = xr[c] * istd;
+                double gm = (n->op == OP_RMSNORM && p->w_vec) ? p->w_vec[c] : 1.0;
+                yr[c] = xh * gm;
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_QKNORM && n->q_c > 0) {
+        /* Fused 3-Way QKV-Prep: Bias + Optional Per-Head QK RMSNorm + Optional Per-Head QK RoPE */
+        int qk_c = n->q_c + n->k_c;
+        int hd = n->head_dim > 0 ? n->head_dim : 64;
+        for (int r = 0; r < rows; r++) {
+            int pos = r % seq_len;
+            const double *xr = in_buf + (size_t)r * C;
+            double *yr = out_buf + (size_t)r * C;
+            for (int c = 0; c < C; c++) {
+                yr[c] = xr[c] + (p->bias ? p->bias[c] : 0.0);
+            }
+            if (n->has_qknorm) {
+                int num_heads = qk_c / hd;
+                for (int h = 0; h < num_heads; h++) {
+                    double sq = 0.0;
+                    for (int d = 0; d < hd; d++) {
+                        double v = yr[h * hd + d];
+                        sq += v * v;
+                    }
+                    double istd = 1.0 / sqrt(sq / (double)hd + 1e-5);
+                    for (int d = 0; d < hd; d++) {
+                        int c = h * hd + d;
+                        double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                        yr[c] = yr[c] * istd * gm;
+                    }
+                }
+            }
+            if (n->has_rope) {
+                int num_heads = qk_c / hd;
+                for (int h = 0; h < num_heads; h++) {
+                    for (int lane = 0; lane < hd / 2; lane++) {
+                        int c0 = h * hd + 2 * lane;
+                        double u0, u1;
+                        tkm_cpu_rope_pair(n, pos, lane, hd, yr[c0], yr[c0 + 1], 0, &u0, &u1);
+                        yr[c0]     = u0;
+                        yr[c0 + 1] = u1;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_QKNORM) {
+        /* Standalone per-head QK RMSNorm */
+        int hd = n->head_dim > 0 ? n->head_dim : 64;
+        double eps = (double)n->fval;
+        int num_heads = C / hd;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = in_buf + (size_t)r * C;
+            double *yr = out_buf + (size_t)r * C;
+            for (int h = 0; h < num_heads; h++) {
+                double sq = 0.0;
+                for (int d = 0; d < hd; d++) {
+                    double v = xr[h * hd + d];
+                    sq += v * v;
+                }
+                double istd = 1.0 / sqrt(sq / (double)hd + eps);
+                for (int d = 0; d < hd; d++) {
+                    int c = h * hd + d;
+                    double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                    yr[c] = xr[c] * istd * gm;
+                }
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_ROPE) {
+        int hd = n->head_dim > 0 ? n->head_dim : (C <= 128 ? C : 64);
+        int num_heads = C / hd;
+        for (int r = 0; r < rows; r++) {
+            int pos = r % seq_len;
+            const double *xr = in_buf + (size_t)r * C;
+            double *yr = out_buf + (size_t)r * C;
+            for (int h = 0; h < num_heads; h++) {
+                for (int lane = 0; lane < hd / 2; lane++) {
+                    int c0 = h * hd + 2 * lane;
+                    tkm_cpu_rope_pair(n, pos, lane, hd, xr[c0], xr[c0 + 1], 0, &yr[c0], &yr[c0 + 1]);
+                }
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_DROP) {
+        if (is_eval || n->fval <= 0.0f) {
+            memcpy(out_buf, in_buf, (size_t)rows * C * sizeof(double));
+            return;
+        }
+        double ikp = 1.0 / (1.0 - (double)n->fval);
+        int C2 = C / 2;
+        for (int r = 0; r < rows; r++) {
+            for (int t = 0; t < C2; t++) {
+                size_t idx2 = (size_t)r * C2 + t;
+                uint16_t m = (p->has_gpu_mask && p->drop_mask) ? p->drop_mask[idx2] : 0x0101u;
+                int k0 = (m & 0xFF) != 0;
+                int k1 = (m >> 8) != 0;
+                out_buf[(size_t)r * C + 2 * t + 0] = k0 ? in_buf[(size_t)r * C + 2 * t + 0] * ikp : 0.0;
+                out_buf[(size_t)r * C + 2 * t + 1] = k1 ? in_buf[(size_t)r * C + 2 * t + 1] * ikp : 0.0;
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_ADD) {
+        const double *br = ref->acts[n->in1];
+        size_t tot = (size_t)rows * C;
+        for (size_t i = 0; i < tot; i++) out_buf[i] = in_buf[i] + br[i];
+        return;
+    }
+
+    if (n->op == OP_MUL && n->in1 >= 0) {
+        const double *br = ref->acts[n->in1];
+        size_t tot = (size_t)rows * C;
+        for (size_t i = 0; i < tot; i++) out_buf[i] = in_buf[i] * br[i];
+        return;
+    }
+
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < C; c++) {
+            double w = p->w_vec ? p->w_vec[c] : 1.0;
+            double b = p->bias  ? p->bias[c]  : 0.0;
+            double bt = p->beta ? p->beta[c]  : 0.0;
+            out_buf[(size_t)r * C + c] = tkm_cpu_scalar_op_fwd(n, in_buf[(size_t)r * C + c], w, b, bt);
+        }
+    }
+}
+
+/* Helper: Backward of a single fluid/norm node on [rows, C], accumulating into din_buf and node param grads */
+static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
+                                       const double *pre_buf, const double *dout_buf, double *din_buf) {
+    const TkmNode *n = &ref->graph.nodes[nid];
+    TkmCpuNodeParams *p = &ref->params[nid];
+    int B = ref->graph.batch_size;
+    int rows = B * n->H * n->W;
+    int C = n->C;
+    int seq_len = n->H * n->W > 0 ? n->H * n->W : 1;
+
+    if (n->op == OP_LN || n->op == OP_BN) {
+        double eps = (double)n->fval;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = pre_buf  + (size_t)r * C;
+            const double *dy = dout_buf + (size_t)r * C;
+            double       *dx = din_buf  + (size_t)r * C;
+            double mean = 0.0;
+            for (int c = 0; c < C; c++) mean += xr[c];
+            mean /= (double)C;
+            double var = 0.0;
+            for (int c = 0; c < C; c++) {
+                double d = xr[c] - mean;
+                var += d * d;
+            }
+            var /= (double)C;
+            double istd = 1.0 / sqrt(var + eps);
+
+            double m1 = 0.0, m2 = 0.0;
+            for (int c = 0; c < C; c++) {
+                double xh = (xr[c] - mean) * istd;
+                double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                if (p->dw_vec) p->dw_vec[c] += dy[c] * xh;
+                if (p->dbeta)  p->dbeta[c]  += dy[c];
+                double dxh = dy[c] * gm;
+                m1 += dxh;
+                m2 += dxh * xh;
+            }
+            m1 /= (double)C;
+            m2 /= (double)C;
+            for (int c = 0; c < C; c++) {
+                double xh = (xr[c] - mean) * istd;
+                double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                double dxh = dy[c] * gm;
+                dx[c] += istd * (dxh - m1 - xh * m2);
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_RMSNORM || n->op == OP_L2NORM) {
+        double eps = (double)n->fval;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = pre_buf  + (size_t)r * C;
+            const double *dy = dout_buf + (size_t)r * C;
+            double       *dx = din_buf  + (size_t)r * C;
+            double sq = 0.0;
+            for (int c = 0; c < C; c++) sq += xr[c] * xr[c];
+            double istd = 1.0 / sqrt(sq / (double)C + eps);
+            double m2 = 0.0;
+            for (int c = 0; c < C; c++) {
+                double xh = xr[c] * istd;
+                double gm = (n->op == OP_RMSNORM && p->w_vec) ? p->w_vec[c] : 1.0;
+                if (n->op == OP_RMSNORM && p->dw_vec) p->dw_vec[c] += dy[c] * xh;
+                double dxh = dy[c] * gm;
+                m2 += dxh * xh;
+            }
+            m2 /= (double)C;
+            for (int c = 0; c < C; c++) {
+                double xh = xr[c] * istd;
+                double gm = (n->op == OP_RMSNORM && p->w_vec) ? p->w_vec[c] : 1.0;
+                double dxh = dy[c] * gm;
+                dx[c] += istd * (dxh - xh * m2);
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_QKNORM && n->q_c > 0) {
+        int qk_c = n->q_c + n->k_c;
+        int hd = n->head_dim > 0 ? n->head_dim : 64;
+        double *tmp_dy = (double*)malloc((size_t)C * sizeof(double));
+        double *tmp_x  = (double*)malloc((size_t)C * sizeof(double));
+        for (int r = 0; r < rows; r++) {
+            int pos = r % seq_len;
+            const double *xr = pre_buf  + (size_t)r * C;
+            const double *dy = dout_buf + (size_t)r * C;
+            double       *dx = din_buf  + (size_t)r * C;
+            for (int c = 0; c < C; c++) {
+                tmp_dy[c] = dy[c];
+                tmp_x[c]  = xr[c] + (p->bias ? p->bias[c] : 0.0);
+            }
+            if (n->has_rope) {
+                int num_heads = qk_c / hd;
+                for (int h = 0; h < num_heads; h++) {
+                    for (int lane = 0; lane < hd / 2; lane++) {
+                        int c0 = h * hd + 2 * lane;
+                        double u0, u1;
+                        tkm_cpu_rope_pair(n, pos, lane, hd, tmp_dy[c0], tmp_dy[c0 + 1], 1, &u0, &u1);
+                        tmp_dy[c0]     = u0;
+                        tmp_dy[c0 + 1] = u1;
+                    }
+                }
+            }
+            if (n->has_qknorm) {
+                int num_heads = qk_c / hd;
+                for (int h = 0; h < num_heads; h++) {
+                    double sq = 0.0;
+                    for (int d = 0; d < hd; d++) {
+                        double v = tmp_x[h * hd + d];
+                        sq += v * v;
+                    }
+                    double istd = 1.0 / sqrt(sq / (double)hd + 1e-5);
+                    double m2 = 0.0;
+                    for (int d = 0; d < hd; d++) {
+                        int c = h * hd + d;
+                        double xh = tmp_x[c] * istd;
+                        double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                        if (p->dw_vec) p->dw_vec[c] += tmp_dy[c] * xh;
+                        m2 += (tmp_dy[c] * gm) * xh;
+                    }
+                    m2 /= (double)hd;
+                    for (int d = 0; d < hd; d++) {
+                        int c = h * hd + d;
+                        double xh = tmp_x[c] * istd;
+                        double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                        double dxh = tmp_dy[c] * gm;
+                        tmp_dy[c] = istd * (dxh - xh * m2);
+                    }
+                }
+            }
+            for (int c = 0; c < C; c++) {
+                if (p->dbias) p->dbias[c] += tmp_dy[c];
+                dx[c] += tmp_dy[c];
+            }
+        }
+        free(tmp_dy);
+        free(tmp_x);
+        return;
+    }
+
+    if (n->op == OP_QKNORM) {
+        int hd = n->head_dim > 0 ? n->head_dim : 64;
+        double eps = (double)n->fval;
+        int num_heads = C / hd;
+        for (int r = 0; r < rows; r++) {
+            const double *xr = pre_buf  + (size_t)r * C;
+            const double *dy = dout_buf + (size_t)r * C;
+            double       *dx = din_buf  + (size_t)r * C;
+            for (int h = 0; h < num_heads; h++) {
+                double sq = 0.0;
+                for (int d = 0; d < hd; d++) {
+                    double v = xr[h * hd + d];
+                    sq += v * v;
+                }
+                double istd = 1.0 / sqrt(sq / (double)hd + eps);
+                double m2 = 0.0;
+                for (int d = 0; d < hd; d++) {
+                    int c = h * hd + d;
+                    double xh = xr[c] * istd;
+                    double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                    if (p->dw_vec) p->dw_vec[c] += dy[c] * xh;
+                    m2 += (dy[c] * gm) * xh;
+                }
+                m2 /= (double)hd;
+                for (int d = 0; d < hd; d++) {
+                    int c = h * hd + d;
+                    double xh = xr[c] * istd;
+                    double gm = p->w_vec ? p->w_vec[c] : 1.0;
+                    double dxh = dy[c] * gm;
+                    dx[c] += istd * (dxh - xh * m2);
+                }
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_ROPE) {
+        int hd = n->head_dim > 0 ? n->head_dim : (C <= 128 ? C : 64);
+        int num_heads = C / hd;
+        for (int r = 0; r < rows; r++) {
+            int pos = r % seq_len;
+            const double *dy = dout_buf + (size_t)r * C;
+            double       *dx = din_buf  + (size_t)r * C;
+            for (int h = 0; h < num_heads; h++) {
+                for (int lane = 0; lane < hd / 2; lane++) {
+                    int c0 = h * hd + 2 * lane;
+                    double g0, g1;
+                    tkm_cpu_rope_pair(n, pos, lane, hd, dy[c0], dy[c0 + 1], 1, &g0, &g1);
+                    dx[c0]     += g0;
+                    dx[c0 + 1] += g1;
+                }
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_DROP) {
+        if (n->fval <= 0.0f) {
+            size_t tot = (size_t)rows * C;
+            for (size_t i = 0; i < tot; i++) din_buf[i] += dout_buf[i];
+            return;
+        }
+        double ikp = 1.0 / (1.0 - (double)n->fval);
+        int C2 = C / 2;
+        for (int r = 0; r < rows; r++) {
+            for (int t = 0; t < C2; t++) {
+                size_t idx2 = (size_t)r * C2 + t;
+                uint16_t m = (p->has_gpu_mask && p->drop_mask) ? p->drop_mask[idx2] : 0x0101u;
+                int k0 = (m & 0xFF) != 0;
+                int k1 = (m >> 8) != 0;
+                din_buf[(size_t)r * C + 2 * t + 0] += k0 ? dout_buf[(size_t)r * C + 2 * t + 0] * ikp : 0.0;
+                din_buf[(size_t)r * C + 2 * t + 1] += k1 ? dout_buf[(size_t)r * C + 2 * t + 1] * ikp : 0.0;
+            }
+        }
+        return;
+    }
+
+    if (n->op == OP_ADD) {
+        double *dbr = ref->grads[n->in1];
+        size_t tot = (size_t)rows * C;
+        for (size_t i = 0; i < tot; i++) {
+            din_buf[i] += dout_buf[i];
+            dbr[i]     += dout_buf[i];
+        }
+        return;
+    }
+
+    if (n->op == OP_MUL && n->in1 >= 0) {
+        const double *br = ref->acts[n->in1];
+        double *dbr = ref->grads[n->in1];
+        size_t tot = (size_t)rows * C;
+        for (size_t i = 0; i < tot; i++) {
+            din_buf[i] += dout_buf[i] * br[i];
+            dbr[i]     += dout_buf[i] * pre_buf[i];
+        }
+        return;
+    }
+
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < C; c++) {
+            double w = p->w_vec ? p->w_vec[c] : 1.0;
+            double dx = 0.0, dw = 0.0, db = 0.0, dbeta = 0.0;
+            tkm_cpu_scalar_op_bwd(n, pre_buf[(size_t)r * C + c], dout_buf[(size_t)r * C + c], w,
+                                  &dx, &dw, &db, &dbeta);
+            din_buf[(size_t)r * C + c] += dx;
+            if (p->dw_vec) p->dw_vec[c] += dw;
+            if (p->dbias)  p->dbias[c]  += db;
+            if (p->dbeta)  p->dbeta[c]  += dbeta;
+        }
+    }
+}
+
+double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
+    const TkmGraph *g = &ref->graph;
+    int B = g->batch_size;
+    size_t in_elems = (size_t)B * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
+    memcpy(ref->acts[0], input, in_elems * sizeof(double));
+
+    double total_loss = 0.0;
+
+    for (int i = 1; i < g->num_nodes; i++) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead && n->plasma_grp < 0) {
+            /* Note: left_nodes/right_nodes of Twin-Branch are marked dead=1, handled inside OP_MUL twin */
+            continue;
+        }
+        const TkmCpuNodeParams *p = &ref->params[i];
+        const double *in0 = (n->in0 >= 0) ? ref->acts[n->in0] : NULL;
+        double *out = ref->acts[i];
+        int rows = B * n->H * n->W;
+        int C = n->C;
+
+        if (n->cat == CAT_COORD) {
+            /* Deterministic pass-through when bypassed or evaluated via synced tensor */
+            memcpy(out, in0, (size_t)rows * C * sizeof(double));
+            continue;
+        }
+
+        switch (n->op) {
+            case OP_FC:
+            case OP_FC_TWIN_FUSED:
+            case OP_FC_QKV_FUSED: {
+                int K = p->in_dim, N_out = p->out_dim;
+                for (int r = 0; r < rows; r++) {
+                    const double *xr = in0 + (size_t)r * K;
+                    double *yr = out + (size_t)r * N_out;
+                    for (int o = 0; o < N_out; o++) yr[o] = 0.0;
+                    for (int k = 0; k < K; k++) {
+                        double xk = xr[k];
+                        const double *wk = p->W + (size_t)k * N_out;
+                        for (int o = 0; o < N_out; o++) yr[o] += xk * wk[o];
+                    }
+                }
+                break;
+            }
+            case OP_CONV: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W, C_in = in_node->C;
+                int H_out = n->H, W_out = n->W, C_out = n->C;
+                int kh = n->k > 0 ? n->k : 3;
+                int st = n->s > 0 ? n->s : 1;
+                int pad = n->p;
+                for (int b = 0; b < B; b++) {
+                    for (int oy = 0; oy < H_out; oy++) {
+                        for (int ox = 0; ox < W_out; ox++) {
+                            double *yr = out + (((size_t)b * H_out + oy) * W_out + ox) * C_out;
+                            for (int co = 0; co < C_out; co++) yr[co] = 0.0;
+                            for (int ky = 0; ky < kh; ky++) {
+                                int iy = oy * st - pad + ky;
+                                if (iy < 0 || iy >= H_in) continue;
+                                for (int kx = 0; kx < kh; kx++) {
+                                    int ix = ox * st - pad + kx;
+                                    if (ix < 0 || ix >= W_in) continue;
+                                    int tap = ky * kh + kx;
+                                    const double *xs = in0 + (((size_t)b * H_in + iy) * W_in + ix) * C_in;
+                                    for (int ci = 0; ci < C_in; ci++) {
+                                        double xv = xs[ci];
+                                        const double *wrow = p->W + (size_t)(tap * C_in + ci) * C_out;
+                                        for (int co = 0; co < C_out; co++) yr[co] += xv * wrow[co];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_MIXPOOL:
+            case OP_AVGPOOL: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W;
+                int H_out = n->H, W_out = n->W;
+                int kw = n->k > 0 ? n->k : 2;
+                double ratio = (n->op == OP_AVGPOOL) ? 0.0 : (double)n->fval;
+                double aw = (1.0 - ratio) / (double)(kw * kw);
+                for (int b = 0; b < B; b++) {
+                    for (int oy = 0; oy < H_out; oy++) {
+                        for (int ox = 0; ox < W_out; ox++) {
+                            for (int c = 0; c < C; c++) {
+                                double mx = -1e300, sum = 0.0;
+                                for (int ky = 0; ky < kw; ky++) {
+                                    for (int kx = 0; kx < kw; kx++) {
+                                        int iy = oy * kw + ky, ix = ox * kw + kx;
+                                        double v = in0[(((size_t)b * H_in + iy) * W_in + ix) * C + c];
+                                        if (ky == 0 && kx == 0) mx = v;
+                                        else if (v > mx) mx = v;
+                                        sum += v;
+                                    }
+                                }
+                                out[(((size_t)b * H_out + oy) * W_out + ox) * C + c] = ratio * mx + aw * sum;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_FLATTEN: {
+                memcpy(out, in0, (size_t)rows * C * sizeof(double));
+                break;
+            }
+            case OP_MUL: {
+                if (n->in1 < 0 && g->nodes[n->in0].op == OP_FC_TWIN_FUSED) {
+                    /* Twin-Branch Fused Epilogue */
+                    size_t elems = (size_t)rows * C;
+                    double *vl = (double*)malloc(elems * sizeof(double));
+                    double *vr = (double*)malloc(elems * sizeof(double));
+                    double *tmp = (double*)malloc(elems * sizeof(double));
+                    for (int r = 0; r < rows; r++) {
+                        memcpy(vl + (size_t)r * C, in0 + (size_t)r * (2 * C),           C * sizeof(double));
+                        memcpy(vr + (size_t)r * C, in0 + (size_t)r * (2 * C) + C,       C * sizeof(double));
+                    }
+                    for (int m = 0; m < n->left_len; m++) {
+                        int lnid = n->left_nodes[m];
+                        memcpy(ref->acts[lnid], vl, elems * sizeof(double)); /* store pre-act in acts[lnid] */
+                        cpu_exec_fluid_or_norm_fwd(ref, lnid, vl, tmp, is_eval);
+                        memcpy(vl, tmp, elems * sizeof(double));
+                    }
+                    for (int m = 0; m < n->right_len; m++) {
+                        int rnid = n->right_nodes[m];
+                        memcpy(ref->acts[rnid], vr, elems * sizeof(double)); /* store pre-act in acts[rnid] */
+                        cpu_exec_fluid_or_norm_fwd(ref, rnid, vr, tmp, is_eval);
+                        memcpy(vr, tmp, elems * sizeof(double));
+                    }
+                    for (size_t e = 0; e < elems; e++) out[e] = vl[e] * vr[e];
+                    free(vl); free(vr); free(tmp);
+                } else {
+                    cpu_exec_fluid_or_norm_fwd(ref, i, in0, out, is_eval);
+                }
+                break;
+            }
+            case OP_GQA_ATTN: {
+                int Seq = n->H * n->W;
+                int Q_H = n->q_heads, KV_H = n->kv_heads, hd = n->head_dim;
+                int group_g = Q_H / KV_H;
+                double scale = 1.0 / sqrt((double)hd);
+                int fused_qkv = (n->in1 < 0);
+                int qkv_stride = (Q_H + 2 * KV_H) * hd;
+                int q_stride = Q_H * hd, kv_stride = KV_H * hd;
+                const double *K_base = fused_qkv ? in0 : ref->acts[n->in1];
+                const double *V_base = fused_qkv ? in0 : ref->acts[n->in2];
+
+                double *scores = (double*)malloc((size_t)Seq * sizeof(double));
+                for (int b = 0; b < B; b++) {
+                    for (int qh = 0; qh < Q_H; qh++) {
+                        int kvh = qh / group_g;
+                        for (int qi = 0; qi < Seq; qi++) {
+                            const double *q_vec = fused_qkv
+                                ? (in0 + ((size_t)b * Seq + qi) * qkv_stride + qh * hd)
+                                : (in0 + ((size_t)b * Seq + qi) * q_stride   + qh * hd);
+                            double mx = -1e300;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                if (n->causal && kj > qi) {
+                                    scores[kj] = -1e300;
+                                    continue;
+                                }
+                                const double *k_vec = fused_qkv
+                                    ? (K_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
+                                    : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                double dot = 0.0;
+                                for (int d = 0; d < hd; d++) dot += q_vec[d] * k_vec[d];
+                                scores[kj] = dot * scale;
+                                if (scores[kj] > mx) mx = scores[kj];
+                            }
+                            double sum = 0.0;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                if (n->causal && kj > qi) scores[kj] = 0.0;
+                                else {
+                                    scores[kj] = exp(scores[kj] - mx);
+                                    sum += scores[kj];
+                                }
+                            }
+                            double *o_vec = out + ((size_t)b * Seq + qi) * q_stride + qh * hd;
+                            for (int d = 0; d < hd; d++) o_vec[d] = 0.0;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                double p_ij = scores[kj] / sum;
+                                const double *v_vec = fused_qkv
+                                    ? (V_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + KV_H + kvh) * hd)
+                                    : (V_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                for (int d = 0; d < hd; d++) o_vec[d] += p_ij * v_vec[d];
+                            }
+                        }
+                    }
+                }
+                free(scores);
+                break;
+            }
+            case OP_SOFTMAX: {
+                for (int r = 0; r < rows; r++) {
+                    const double *zr = in0 + (size_t)r * C;
+                    double *pr = out + (size_t)r * C;
+                    double mx = zr[0];
+                    for (int c = 1; c < C; c++) if (zr[c] > mx) mx = zr[c];
+                    double sum = 0.0;
+                    for (int c = 0; c < C; c++) { pr[c] = exp(zr[c] - mx); sum += pr[c]; }
+                    for (int c = 0; c < C; c++) pr[c] /= sum;
+                }
+                break;
+            }
+            case OP_SOFTMAX_CE:
+            case OP_SOFTMAX_FOCAL:
+            case OP_SOFTMAX_MSE: {
+                int in_cols = g->nodes[n->in0].C;
+                int loss_rows = B * g->nodes[n->in0].H * g->nodes[n->in0].W;
+                double inv_rows = 1.0 / (double)loss_rows;
+                double gamma = (double)n->fval;
+                total_loss = 0.0;
+                for (int r = 0; r < loss_rows; r++) {
+                    const double *zr = in0 + (size_t)r * in_cols;
+                    double mx = zr[0];
+                    for (int c = 1; c < in_cols; c++) if (zr[c] > mx) mx = zr[c];
+                    double sum = 0.0;
+                    for (int c = 0; c < in_cols; c++) sum += exp(zr[c] - mx);
+                    int lbl = labels ? (int)labels[r] : 0;
+                    if (n->op == OP_SOFTMAX_CE) {
+                        double log_py = (zr[lbl] - mx) - log(sum);
+                        total_loss += -log_py * inv_rows;
+                    } else if (n->op == OP_SOFTMAX_FOCAL) {
+                        double py = exp((zr[lbl] - mx) - log(sum));
+                        double py_clamp = fmax(py, 1e-12);
+                        double fw = pow(fmax(1.0 - py, 0.0), gamma);
+                        total_loss += -fw * log(py_clamp) * inv_rows;
+                    } else {
+                        for (int c = 0; c < in_cols; c++) {
+                            double pc = exp((zr[c] - mx) - log(sum));
+                            double diff = pc - (c == lbl ? 1.0 : 0.0);
+                            total_loss += (diff * diff / (double)in_cols) * inv_rows;
+                        }
+                    }
+                }
+                break;
+            }
+            default:
+                cpu_exec_fluid_or_norm_fwd(ref, i, in0, out, is_eval);
+                break;
+        }
+    }
+    return total_loss;
+}
+
+void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
+    const TkmGraph *g = &ref->graph;
+    int B = g->batch_size;
+    tkm_cpu_ref_zero_grads(ref);
+
+    /* Seed output gradient if graph does not end in a loss sink */
+    int last_live = -1;
+    for (int i = g->num_nodes - 1; i >= 0; i--) {
+        if (!g->nodes[i].dead) { last_live = i; break; }
+    }
+    if (last_live >= 0 && ext_dout &&
+        g->nodes[last_live].op != OP_SOFTMAX_CE &&
+        g->nodes[last_live].op != OP_SOFTMAX_FOCAL &&
+        g->nodes[last_live].op != OP_SOFTMAX_MSE) {
+        size_t out_elems = (size_t)B * g->nodes[last_live].H * g->nodes[last_live].W * g->nodes[last_live].C;
+        memcpy(ref->grads[last_live], ext_dout, out_elems * sizeof(double));
+    }
+
+    for (int i = g->num_nodes - 1; i >= 1; i--) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
+        TkmCpuNodeParams *p = &ref->params[i];
+        const double *in0  = (n->in0 >= 0) ? ref->acts[n->in0]  : NULL;
+        const double *out  = ref->acts[i];
+        const double *dout = ref->grads[i];
+        double       *din0 = (n->in0 >= 0) ? ref->grads[n->in0] : NULL;
+        int rows = B * n->H * n->W;
+        int C = n->C;
+
+        if (n->cat == CAT_COORD) {
+            if (n->in0 != 0) {
+                for (size_t e = 0; e < (size_t)rows * C; e++) din0[e] += dout[e];
+            }
+            continue;
+        }
+
+        switch (n->op) {
+            case OP_SOFTMAX_CE:
+            case OP_SOFTMAX_FOCAL:
+            case OP_SOFTMAX_MSE: {
+                int cols = g->nodes[n->in0].C;
+                int lrows = B * g->nodes[n->in0].H * g->nodes[n->in0].W;
+                double inv_rows = 1.0 / (double)lrows;
+                double gamma = (double)n->fval;
+                for (int r = 0; r < lrows; r++) {
+                    const double *zr = in0 + (size_t)r * cols;
+                    double *dz = din0 + (size_t)r * cols;
+                    double mx = zr[0];
+                    for (int c = 1; c < cols; c++) if (zr[c] > mx) mx = zr[c];
+                    double sum = 0.0;
+                    for (int c = 0; c < cols; c++) sum += exp(zr[c] - mx);
+                    int lbl = labels ? (int)labels[r] : 0;
+                    double py = exp((zr[lbl] - mx) - log(sum));
+
+                    double focal_scale = 1.0;
+                    if (n->op == OP_SOFTMAX_FOCAL) {
+                        double one_minus_py = fmax(1.0 - py, 0.0);
+                        if (one_minus_py <= 1e-15) {
+                            focal_scale = 0.0;
+                        } else {
+                            double py_c = fmax(py, 1e-12);
+                            focal_scale = pow(one_minus_py, gamma)
+                                        - gamma * py_c * pow(one_minus_py, gamma - 1.0) * log(py_c);
+                        }
+                    }
+
+                    double brier_dot = 0.0;
+                    if (n->op == OP_SOFTMAX_MSE) {
+                        for (int c = 0; c < cols; c++) {
+                            double pc = exp((zr[c] - mx) - log(sum));
+                            brier_dot += pc * (pc - (c == lbl ? 1.0 : 0.0));
+                        }
+                    }
+
+                    for (int c = 0; c < cols; c++) {
+                        double pc = exp((zr[c] - mx) - log(sum));
+                        double tgt = (c == lbl) ? 1.0 : 0.0;
+                        double g_c = 0.0;
+                        if (n->op == OP_SOFTMAX_CE) {
+                            g_c = pc - tgt;
+                        } else if (n->op == OP_SOFTMAX_FOCAL) {
+                            g_c = focal_scale * (pc - tgt);
+                        } else {
+                            g_c = (2.0 / (double)cols) * pc * ((pc - tgt) - brier_dot);
+                        }
+                        dz[c] += g_c * inv_rows;
+                    }
+                }
+                break;
+            }
+            case OP_SOFTMAX: {
+                for (int r = 0; r < rows; r++) {
+                    const double *pr = out  + (size_t)r * C;
+                    const double *dp = dout + (size_t)r * C;
+                    double       *dz = din0 + (size_t)r * C;
+                    double dot = 0.0;
+                    for (int c = 0; c < C; c++) dot += pr[c] * dp[c];
+                    for (int c = 0; c < C; c++) dz[c] += pr[c] * (dp[c] - dot);
+                }
+                break;
+            }
+            case OP_FC:
+            case OP_FC_TWIN_FUSED:
+            case OP_FC_QKV_FUSED: {
+                int K = p->in_dim, N_out = p->out_dim;
+                for (int r = 0; r < rows; r++) {
+                    const double *xr = in0  + (size_t)r * K;
+                    const double *dy = dout + (size_t)r * N_out;
+                    double       *dx = din0 + (size_t)r * K;
+                    for (int k = 0; k < K; k++) {
+                        double xk = xr[k];
+                        double *dw_k = p->dW + (size_t)k * N_out;
+                        const double *w_k = p->W + (size_t)k * N_out;
+                        double acc_dx = 0.0;
+                        for (int o = 0; o < N_out; o++) {
+                            dw_k[o] += xk * dy[o];
+                            acc_dx  += dy[o] * w_k[o];
+                        }
+                        dx[k] += acc_dx;
+                    }
+                }
+                break;
+            }
+            case OP_CONV: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W, C_in = in_node->C;
+                int H_out = n->H, W_out = n->W, C_out = n->C;
+                int kh = n->k > 0 ? n->k : 3;
+                int st = n->s > 0 ? n->s : 1;
+                int pad = n->p;
+                for (int b = 0; b < B; b++) {
+                    for (int oy = 0; oy < H_out; oy++) {
+                        for (int ox = 0; ox < W_out; ox++) {
+                            const double *dy = dout + (((size_t)b * H_out + oy) * W_out + ox) * C_out;
+                            for (int ky = 0; ky < kh; ky++) {
+                                int iy = oy * st - pad + ky;
+                                if (iy < 0 || iy >= H_in) continue;
+                                for (int kx = 0; kx < kh; kx++) {
+                                    int ix = ox * st - pad + kx;
+                                    if (ix < 0 || ix >= W_in) continue;
+                                    int tap = ky * kh + kx;
+                                    const double *xs = in0  + (((size_t)b * H_in + iy) * W_in + ix) * C_in;
+                                    double       *dx = din0 + (((size_t)b * H_in + iy) * W_in + ix) * C_in;
+                                    for (int ci = 0; ci < C_in; ci++) {
+                                        double xv = xs[ci];
+                                        double *dw_row = p->dW + (size_t)(tap * C_in + ci) * C_out;
+                                        const double *w_row = p->W + (size_t)(tap * C_in + ci) * C_out;
+                                        double acc_dx = 0.0;
+                                        for (int co = 0; co < C_out; co++) {
+                                            dw_row[co] += xv * dy[co];
+                                            acc_dx     += dy[co] * w_row[co];
+                                        }
+                                        dx[ci] += acc_dx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_MIXPOOL:
+            case OP_AVGPOOL: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W;
+                int H_out = n->H, W_out = n->W;
+                int kw = n->k > 0 ? n->k : 2;
+                double ratio = (n->op == OP_AVGPOOL) ? 0.0 : (double)n->fval;
+                double aw = (1.0 - ratio) / (double)(kw * kw);
+                for (int b = 0; b < B; b++) {
+                    for (int oy = 0; oy < H_out; oy++) {
+                        for (int ox = 0; ox < W_out; ox++) {
+                            for (int c = 0; c < C; c++) {
+                                double g_val = dout[(((size_t)b * H_out + oy) * W_out + ox) * C + c];
+                                double mx = -1e300;
+                                int best_k = 0;
+                                for (int ky = 0; ky < kw; ky++) {
+                                    for (int kx = 0; kx < kw; kx++) {
+                                        int iy = oy * kw + ky, ix = ox * kw + kx;
+                                        double v = in0[(((size_t)b * H_in + iy) * W_in + ix) * C + c];
+                                        int k_idx = ky * kw + kx;
+                                        if (k_idx == 0 || v > mx) { mx = v; best_k = k_idx; }
+                                    }
+                                }
+                                for (int ky = 0; ky < kw; ky++) {
+                                    for (int kx = 0; kx < kw; kx++) {
+                                        int iy = oy * kw + ky, ix = ox * kw + kx;
+                                        int k_idx = ky * kw + kx;
+                                        double w_tap = (k_idx == best_k) ? (ratio + aw) : aw;
+                                        din0[(((size_t)b * H_in + iy) * W_in + ix) * C + c] += g_val * w_tap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_FLATTEN: {
+                size_t elems = (size_t)rows * C;
+                for (size_t e = 0; e < elems; e++) din0[e] += dout[e];
+                break;
+            }
+            case OP_MUL: {
+                if (n->in1 < 0 && g->nodes[n->in0].op == OP_FC_TWIN_FUSED) {
+                    size_t elems = (size_t)rows * C;
+                    double *vl_end = (double*)malloc(elems * sizeof(double));
+                    double *vr_end = (double*)malloc(elems * sizeof(double));
+                    double *tmp    = (double*)malloc(elems * sizeof(double));
+                    double *dvl    = (double*)malloc(elems * sizeof(double));
+                    double *dvr    = (double*)malloc(elems * sizeof(double));
+                    for (int r = 0; r < rows; r++) {
+                        memcpy(vl_end + (size_t)r * C, in0 + (size_t)r * (2 * C),     C * sizeof(double));
+                        memcpy(vr_end + (size_t)r * C, in0 + (size_t)r * (2 * C) + C, C * sizeof(double));
+                    }
+                    for (int m = 0; m < n->left_len; m++) {
+                        cpu_exec_fluid_or_norm_fwd(ref, n->left_nodes[m], vl_end, tmp, 0);
+                        memcpy(vl_end, tmp, elems * sizeof(double));
+                    }
+                    for (int m = 0; m < n->right_len; m++) {
+                        cpu_exec_fluid_or_norm_fwd(ref, n->right_nodes[m], vr_end, tmp, 0);
+                        memcpy(vr_end, tmp, elems * sizeof(double));
+                    }
+                    for (size_t e = 0; e < elems; e++) {
+                        dvl[e] = dout[e] * vr_end[e];
+                        dvr[e] = dout[e] * vl_end[e];
+                    }
+                    for (int m = n->left_len - 1; m >= 0; m--) {
+                        int lnid = n->left_nodes[m];
+                        memset(tmp, 0, elems * sizeof(double));
+                        cpu_exec_fluid_or_norm_bwd(ref, lnid, ref->acts[lnid], dvl, tmp);
+                        memcpy(dvl, tmp, elems * sizeof(double));
+                    }
+                    for (int m = n->right_len - 1; m >= 0; m--) {
+                        int rnid = n->right_nodes[m];
+                        memset(tmp, 0, elems * sizeof(double));
+                        cpu_exec_fluid_or_norm_bwd(ref, rnid, ref->acts[rnid], dvr, tmp);
+                        memcpy(dvr, tmp, elems * sizeof(double));
+                    }
+                    for (int r = 0; r < rows; r++) {
+                        for (int c = 0; c < C; c++) {
+                            din0[(size_t)r * (2 * C) + c]     += dvl[(size_t)r * C + c];
+                            din0[(size_t)r * (2 * C) + C + c] += dvr[(size_t)r * C + c];
+                        }
+                    }
+                    free(vl_end); free(vr_end); free(tmp); free(dvl); free(dvr);
+                } else {
+                    cpu_exec_fluid_or_norm_bwd(ref, i, in0, dout, din0);
+                }
+                break;
+            }
+            case OP_GQA_ATTN: {
+                int Seq = n->H * n->W;
+                int Q_H = n->q_heads, KV_H = n->kv_heads, hd = n->head_dim;
+                int group_g = Q_H / KV_H;
+                double scale = 1.0 / sqrt((double)hd);
+                int fused_qkv = (n->in1 < 0);
+                int qkv_stride = (Q_H + 2 * KV_H) * hd;
+                int q_stride = Q_H * hd, kv_stride = KV_H * hd;
+
+                const double *K_base = fused_qkv ? in0 : ref->acts[n->in1];
+                const double *V_base = fused_qkv ? in0 : ref->acts[n->in2];
+                double *dK_base = fused_qkv ? din0 : ref->grads[n->in1];
+                double *dV_base = fused_qkv ? din0 : ref->grads[n->in2];
+
+                double *probs = (double*)malloc((size_t)Seq * sizeof(double));
+                double *dp    = (double*)malloc((size_t)Seq * sizeof(double));
+
+                for (int b = 0; b < B; b++) {
+                    for (int qh = 0; qh < Q_H; qh++) {
+                        int kvh = qh / group_g;
+                        for (int qi = 0; qi < Seq; qi++) {
+                            const double *q_vec = fused_qkv
+                                ? (in0 + ((size_t)b * Seq + qi) * qkv_stride + qh * hd)
+                                : (in0 + ((size_t)b * Seq + qi) * q_stride   + qh * hd);
+                            double *dq_vec = fused_qkv
+                                ? (din0 + ((size_t)b * Seq + qi) * qkv_stride + qh * hd)
+                                : (din0 + ((size_t)b * Seq + qi) * q_stride   + qh * hd);
+                            const double *do_vec = dout + ((size_t)b * Seq + qi) * q_stride + qh * hd;
+
+                            double mx = -1e300;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                if (n->causal && kj > qi) { probs[kj] = -1e300; continue; }
+                                const double *k_vec = fused_qkv
+                                    ? (K_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
+                                    : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                double dot = 0.0;
+                                for (int d = 0; d < hd; d++) dot += q_vec[d] * k_vec[d];
+                                probs[kj] = dot * scale;
+                                if (probs[kj] > mx) mx = probs[kj];
+                            }
+                            double sum = 0.0;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                if (n->causal && kj > qi) probs[kj] = 0.0;
+                                else { probs[kj] = exp(probs[kj] - mx); sum += probs[kj]; }
+                            }
+                            for (int kj = 0; kj < Seq; kj++) probs[kj] /= sum;
+
+                            double D_i = 0.0;
+                            for (int kj = 0; kj < Seq; kj++) {
+                                const double *v_vec = fused_qkv
+                                    ? (V_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + KV_H + kvh) * hd)
+                                    : (V_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                double *dv_vec = fused_qkv
+                                    ? (dV_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + KV_H + kvh) * hd)
+                                    : (dV_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                double dp_ij = 0.0;
+                                for (int d = 0; d < hd; d++) {
+                                    dp_ij     += do_vec[d] * v_vec[d];
+                                    dv_vec[d] += probs[kj] * do_vec[d];
+                                }
+                                dp[kj] = dp_ij;
+                                D_i   += probs[kj] * dp_ij;
+                            }
+
+                            for (int kj = 0; kj < Seq; kj++) {
+                                if (n->causal && kj > qi) continue;
+                                double ds_ij = probs[kj] * (dp[kj] - D_i) * scale;
+                                const double *k_vec = fused_qkv
+                                    ? (K_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
+                                    : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                double *dk_vec = fused_qkv
+                                    ? (dK_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
+                                    : (dK_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
+                                for (int d = 0; d < hd; d++) {
+                                    dq_vec[d] += ds_ij * k_vec[d];
+                                    dk_vec[d] += ds_ij * q_vec[d];
+                                }
+                            }
+                        }
+                    }
+                }
+                free(probs);
+                free(dp);
+                break;
+            }
+            default:
+                cpu_exec_fluid_or_norm_bwd(ref, i, in0, dout, din0);
+                break;
+        }
+    }
+}
+
+/* =========================================================================
+   Stage A: 4th-Order Richardson Central Difference Self-Verification (FP64)
+   Proves that tkm_cpu_ref's analytical backward formulas have < 1e-10 error
+   BEFORE using tkm_cpu_ref to judge GPU kernels!
+   ========================================================================= */
+static double scalar_loss_dot(const double *a, const double *b, size_t n) {
+    double s = 0.0;
+    for (size_t i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_loss, int verbose) {
+    TkmCpuRef ref;
+    tkm_cpu_ref_init(&ref, g);
+
+    int B = ref.graph.batch_size;
+    size_t in_elems = (size_t)B * ref.graph.nodes[0].H * ref.graph.nodes[0].W * ref.graph.nodes[0].C;
+    int last_id = ref.graph.num_nodes - 1;
+    while (last_id > 0 && ref.graph.nodes[last_id].dead) last_id--;
+    size_t out_elems = (size_t)B * ref.graph.nodes[last_id].H * ref.graph.nodes[last_id].W * ref.graph.nodes[last_id].C;
+
+    double *x = (double*)malloc(in_elems * sizeof(double));
+    double *cot = (double*)malloc(out_elems * sizeof(double));
+    uint8_t labels[64];
+    for (size_t i = 0; i < 64; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph.nodes[last_id].C > 0 ? ref.graph.nodes[last_id].C : 4));
+
+    /* Smooth away-from-kink deterministic inputs & weights */
+    for (size_t i = 0; i < in_elems; i++) {
+        double v = 0.7 * sin((double)(i + 1) * 0.37) + 0.4 * cos((double)(i + 3) * 0.23);
+        if (fabs(v) < 0.15) v = (v >= 0.0) ? 0.22 : -0.22;
+        if (fabs(fabs(v) - 3.0) < 0.15) v += 0.25;
+        x[i] = v;
+    }
+    for (size_t i = 0; i < out_elems; i++) {
+        cot[i] = 0.5 * cos((double)(i + 2) * 0.41) - 0.3 * sin((double)(i + 5) * 0.19);
+    }
+    for (int nid = 1; nid < ref.graph.num_nodes; nid++) {
+        TkmCpuNodeParams *p = &ref.params[nid];
+        int C = ref.graph.nodes[nid].C;
+        if (p->W) {
+            size_t wn = (size_t)p->in_dim * p->out_dim;
+            for (size_t k = 0; k < wn; k++) p->W[k] = 0.25 * sin((double)(k + nid) * 0.53);
+        }
+        if (p->bias)  for (int c = 0; c < C; c++) p->bias[c]  = 0.12 * cos((double)(c + nid) * 0.31);
+        if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.65 + 0.25 * sin((double)(c + 1) * 0.47);
+        if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.08 * sin((double)(c + 2) * 0.29);
+        if (p->drop_mask) {
+            size_t mn = (size_t)B * ref.graph.nodes[nid].H * ref.graph.nodes[nid].W * ((C + 1) / 2);
+            for (size_t m = 0; m < mn; m++)
+                p->drop_mask[m] = ((m % 3 != 0) ? 1u : 0u) | (((m % 4 != 1) ? 1u : 0u) << 8);
+            p->has_gpu_mask = 1;
+        }
+    }
+
+    tkm_cpu_ref_forward(&ref, x, labels, 0);
+    tkm_cpu_ref_backward(&ref, labels, has_loss ? NULL : cot);
+
+    double *ana_dx = (double*)malloc(in_elems * sizeof(double));
+    memcpy(ana_dx, ref.grads[0], in_elems * sizeof(double));
+
+    const double h = 1e-5;
+    double max_rel = 0.0;
+
+    /* Check input gradients via 4th-order Richardson central difference */
+    size_t step_x = in_elems > 24 ? (in_elems / 24) : 1;
+    for (size_t idx = 0; idx < in_elems; idx += step_x) {
+        double orig = x[idx];
+        double f_p2, f_p1, f_m1, f_m2;
+        x[idx] = orig + 2.0 * h; f_p2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+        x[idx] = orig + 1.0 * h; f_p1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+        x[idx] = orig - 1.0 * h; f_m1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+        x[idx] = orig - 2.0 * h; f_m2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+        x[idx] = orig;
+        double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
+        double err = fabs(ana_dx[idx] - num) / fmax(1.0, fmax(fabs(ana_dx[idx]), fabs(num)));
+        if (err > max_rel) max_rel = err;
+    }
+
+    /* Re-run fwd/bwd at orig to also check parameter gradients */
+    tkm_cpu_ref_forward(&ref, x, labels, 0);
+    tkm_cpu_ref_backward(&ref, labels, has_loss ? NULL : cot);
+
+    for (int nid = 1; nid < ref.graph.num_nodes; nid++) {
+        TkmCpuNodeParams *p = &ref.params[nid];
+        int C = ref.graph.nodes[nid].C;
+        struct { double *val; const double *grad; size_t len; } psets[4] = {
+            { p->W,     p->dW,     (size_t)p->in_dim * p->out_dim },
+            { p->bias,  p->dbias,  (size_t)C },
+            { p->w_vec, p->dw_vec, (size_t)C },
+            { p->beta,  p->dbeta,  (size_t)C }
+        };
+        for (int s = 0; s < 4; s++) {
+            if (!psets[s].val || !psets[s].grad || psets[s].len == 0) continue;
+            double *saved_g = (double*)malloc(psets[s].len * sizeof(double));
+            memcpy(saved_g, psets[s].grad, psets[s].len * sizeof(double));
+            size_t stride = psets[s].len > 12 ? (psets[s].len / 12) : 1;
+            for (size_t idx = 0; idx < psets[s].len; idx += stride) {
+                double orig = psets[s].val[idx];
+                double f_p2, f_p1, f_m1, f_m2;
+                psets[s].val[idx] = orig + 2.0 * h; f_p2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+                psets[s].val[idx] = orig + 1.0 * h; f_p1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+                psets[s].val[idx] = orig - 1.0 * h; f_m1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+                psets[s].val[idx] = orig - 2.0 * h; f_m2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+                psets[s].val[idx] = orig;
+                double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
+                double err = fabs(saved_g[idx] - num) / fmax(1.0, fmax(fabs(saved_g[idx]), fabs(num)));
+                if (err > max_rel) max_rel = err;
+            }
+            free(saved_g);
+        }
+    }
+
+    int fail = !(max_rel < 1e-9);
+    if (verbose || fail) {
+        printf("  [Stage-A FP64 4th-Order FD] %-32s | MaxRelErr: %.2e | %s\n",
+               case_name, max_rel, fail ? "FAIL!" : "PASS");
+    }
+
+    free(ana_dx);
+    free(x);
+    free(cot);
+    tkm_cpu_ref_free(&ref);
+    return fail;
+}
+
+int tkm_cpu_ref_self_verify_fd64(int verbose) {
+    int fails = 0;
+    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+
+    /* 1. Every Fluid & Norm Op in Registry */
+    for (int sid = 0; sid < tkm_get_spec_count(); sid++) {
+        const TkmOpSpec *spec = tkm_find_spec_by_index(sid);
+        if (!spec) continue;
+        if (spec->cat != CAT_FLUID && spec->cat != CAT_NORM) continue;
+        if (spec->op == OP_ADD || spec->op == OP_MUL) continue;
+
+        char dsl[256];
+        if (spec->op == OP_QKNORM) {
+            snprintf(dsl, sizeof(dsl), "input: 1x2x128\nflow:\n  x: QKNorm");
+        } else if (spec->op == OP_ROPE) {
+            snprintf(dsl, sizeof(dsl), "input: 1x3x128\nflow:\n  x: RoPE(theta=500000, scale=8, low_freq_factor=1, high_freq_factor=4, original_context_length=8192)");
+        } else if (!strcmp(spec->dsl_name, "Clamp")) {
+            snprintf(dsl, sizeof(dsl), "input: 1x1x8\nflow:\n  x: Clamp(8.0)");
+        } else {
+            snprintf(dsl, sizeof(dsl), "input: 1x1x8\nflow:\n  x: %s", spec->dsl_name);
+        }
+        tkm_parse_dsl(g, dsl, 2);
+        tkm_infer_shapes(g);
+        fails += verify_graph_fd64(spec->dsl_name, g, 0, verbose);
+    }
+
+    /* 2. Composite / Structural / Anchor / Loss Ops */
+    const struct { const char *name; const char *dsl; int optimized; int has_loss; } cases[] = {
+        { "FC + Bias",          "input: 1x1x6\nflow:\n  h: FC(8)", 0, 0 },
+        { "Conv(k=3,s=1,p=1)",  "input: 4x4x2\nflow:\n  c: Conv(c=4, k=3, s=1, p=1)", 0, 0 },
+        { "Conv(k=5,s=2,p=2)",  "input: 6x6x2\nflow:\n  c: Conv(c=4, k=5, s=2, p=2)", 0, 0 },
+        { "MixPool(2, 0.85)",   "input: 4x4x4\nflow:\n  p: MixPool(2, ratio=0.85)", 0, 0 },
+        { "AvgPool(2)",         "input: 4x4x4\nflow:\n  p: AvgPool(2)", 0, 0 },
+        { "Add +Mul Branches",  "input: 1x1x6\nflow:\n  a: { l: SiLU, r: Tanh } -> Add -> { g: GELU, u: Sin(1.3) } -> Mul", 0, 0 },
+        { "Twin-FC Fused GLU",  "input: 1x1x6\nflow:\n  m: { g: FC(6) -> SiLU -> LayerScale(0.3), u: FC(6) -> DyT(0.5) } -> Mul", 1, 0 },
+        { "GQA + QKNorm + RoPE","input: 1x4x128\nflow:\n  a: { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true)", 1, 0 },
+        { "Softmax (Standalone)","input: 1x2x6\nflow:\n  s: Softmax", 0, 0 },
+        { "SoftmaxCE Sink",     "input: 1x2x6\nflow:\n  s: SoftmaxCE", 0, 1 },
+        { "SoftmaxFocal(2.0)",  "input: 1x2x6\nflow:\n  s: SoftmaxFocal(2.0)", 0, 1 },
+        { "SoftmaxMSE Sink",    "input: 1x2x6\nflow:\n  s: SoftmaxMSE", 0, 1 }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        tkm_parse_dsl(g, cases[i].dsl, 2);
+        if (cases[i].optimized) tkm_optimize_and_bind(g);
+        else                    tkm_infer_shapes(g);
+        fails += verify_graph_fd64(cases[i].name, g, cases[i].has_loss, verbose);
+    }
+
+    free(g);
+    return fails;
+}

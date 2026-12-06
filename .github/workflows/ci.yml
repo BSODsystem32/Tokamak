@@ -5,12 +5,19 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      run_gpu_sanitizer:
+        description: Run full hardware GPU & compute-sanitizer suite on a self-hosted GPU runner
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-and-verify:
-    name: Build & Verify (${{ matrix.os }})
+    name: Build & Multi-Tier Verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -37,13 +44,14 @@ jobs:
             libcublas-dev-12-6
           sudo ln -sf /usr/local/cuda-12.6/lib64/stubs/libcuda.so /usr/local/cuda-12.6/lib64/stubs/libcuda.so.1
 
-      - name: Build & Test on Linux
+      - name: Build, SDK Link & Multi-Tier Audit on Linux
         if: runner.os == 'Linux'
         run: |
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static
+          make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static
+
           mkdir -p dist-sdk/include dist-sdk/lib
           cp include/tkm.h dist-sdk/include/
           cp libtkm.a dist-sdk/lib/
@@ -52,12 +60,31 @@ jobs:
           gcc -O2 -I dist-sdk/include examples/mnist_idx.c dist-sdk/lib/libtkm.a \
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/mnist_idx_static_sdk
+          gcc -O2 -I dist-sdk/include examples/cifar10_bin.c dist-sdk/lib/libtkm.a \
+            -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
+            -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/cifar10_bin_static_sdk
+
           ./tkm verify-registry
           ./tkm numcheck
-          ./tkm inspect models/resnet_mnist.tkm --emit generated_resnet.cu
-          ./tkm inspect models/exotic_llama.tkm --emit generated_llama.cu
-          test -f generated_resnet.cu
-          test -f generated_llama.cu
+          ./tkm_audit --verbose
+          ./tkm_audit --strict-ieee
+
+          ./tkm inspect models/resnet_mnist.tkm --emit generated_resnet_mnist.cu
+          ./tkm inspect models/resnet_cifar10.tkm --emit generated_resnet_cifar10.cu
+          ./tkm inspect models/exotic_llama.tkm --emit generated_exotic_llama.cu
+          ./tkm inspect models/llama3_style.tkm --batch 1 --emit generated_llama3.cu
+          test -s generated_resnet_mnist.cu
+          test -s generated_resnet_cifar10.cu
+          test -s generated_exotic_llama.cu
+          test -s generated_llama3.cu
+
+          printf "input: 1x1x15\nflow:\n  x: SiLU\n" > bad_odd.tkm
+          printf "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" > bad_conv.tkm
+          printf "input: 8x8x4\nflow:\n  a: FC(8) -> RandShift(2)\n" > bad_aug.tkm
+          ! ./tkm inspect bad_odd.tkm
+          ! ./tkm inspect bad_conv.tkm
+          ! ./tkm inspect bad_aug.tkm
+          rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm
 
       # ================= Windows Workflow =================
       - name: Install CUDA 12.6 on Windows
@@ -76,14 +103,72 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build & Test on Windows
+      - name: Build & Multi-Tier Audit on Windows
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           call build.bat
+          if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe verify-registry
+          if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
-          tkm.exe inspect models\resnet_mnist.tkm --emit generated_resnet.cu
-          tkm.exe inspect models\exotic_llama.tkm --emit generated_llama.cu
-          if not exist generated_resnet.cu exit /b 1
-          if not exist generated_llama.cu exit /b 1
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm_audit.exe --verbose
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm_audit.exe --strict-ieee
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\resnet_mnist.tkm --emit generated_resnet_mnist.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\resnet_cifar10.tkm --emit generated_resnet_cifar10.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\exotic_llama.tkm --emit generated_exotic_llama.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\llama3_style.tkm --batch 1 --emit generated_llama3.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
+          if not exist generated_resnet_mnist.cu exit /b 1
+          if not exist generated_resnet_cifar10.cu exit /b 1
+          if not exist generated_exotic_llama.cu exit /b 1
+          if not exist generated_llama3.cu exit /b 1
+
+      - name: Verify Shape-Error Fail-Fast Guards on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          "input: 1x1x15`nflow:`n  x: SiLU" | Set-Content -Encoding ascii bad_odd.tkm
+          "input: 8x8x4`nflow:`n  c: Conv(c=8, k=0)" | Set-Content -Encoding ascii bad_conv.tkm
+          "input: 8x8x4`nflow:`n  a: FC(8) -> RandShift(2)" | Set-Content -Encoding ascii bad_aug.tkm
+          foreach ($f in @("bad_odd.tkm", "bad_conv.tkm", "bad_aug.tkm")) {
+            .\tkm.exe inspect $f
+            if ($LASTEXITCODE -eq 0) {
+              Write-Error "Expected non-zero exit code for invalid DSL $f"
+              exit 1
+            }
+          }
+          Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm
+          $global:LASTEXITCODE = 0
+          exit 0
+
+  gpu-sanitizer-audit:
+    name: Hardware GPU & Compute-Sanitizer Audit
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_sanitizer == true
+    runs-on: [ self-hosted, gpu ]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Build & Execute Full GPU + Sanitizer Suite
+        shell: bash
+        run: |
+          make -j
+          ./tkm verify-registry
+          ./tkm numcheck
+          ./tkm demo
+          rm -f demo_checkpoint.bin
+          ./tkm_audit --verbose
+          ./tkm_audit --strict-ieee --verbose
+          compute-sanitizer --tool memcheck --error-exitcode 1 ./tkm_audit
+          compute-sanitizer --tool initcheck --error-exitcode 1 ./tkm_audit
+          compute-sanitizer --tool synccheck --error-exitcode 1 ./tkm_audit --layer1
+          compute-sanitizer --tool racecheck --error-exitcode 1 ./tkm_audit --layer1

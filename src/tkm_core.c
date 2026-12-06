@@ -287,6 +287,10 @@ void tkm_infer_shapes(TkmGraph *g) {
 }
 
 static void add_karg(TkmKernelSig *sig, TkmArgKind kind, int nid, int append_nid, const char *ctype, const char *prefix) {
+    if (sig->num_args >= TKM_MAX_KARGS) {
+        fprintf(stderr, "[TKM Shape Error] Kernel '%s' exceeded TKM_MAX_KARGS (%d).\n", sig->func_name, TKM_MAX_KARGS);
+        exit(1);
+    }
     TkmKernelArg *a = &sig->args[sig->num_args++];
     a->kind = kind; a->node_id = nid;
     snprintf(a->c_type, sizeof(a->c_type), "%s", ctype);
@@ -298,21 +302,26 @@ static void bind_node_fwd_resources(TkmKernelSig *fs, const TkmNode *n) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
-    if (f & RES_PARAM_BIAS)   add_karg(fs, KARG_BIAS,        n->id,  1, "const float2* __restrict__", "b_vec");
+    if ((f & RES_PARAM_BIAS) && (n->op != OP_QKNORM || n->q_c > 0))
+        add_karg(fs, KARG_BIAS, n->id, 1, "const float2* __restrict__", "b_vec");
     if (f & RES_PARAM_WEIGHT) add_karg(fs, KARG_WEIGHT_VEC,  n->id,  1, "const float2* __restrict__", "w_vec");
     if (f & RES_PARAM_BETA)   add_karg(fs, KARG_BETA,        n->id,  1, "const float2* __restrict__", "beta_vec");
     if (f & RES_SAVE_ISTD)    add_karg(fs, KARG_SAVE_ISTD,   n->id,  1, "float* __restrict__",        "save_istd");
     if (f & RES_SAVE_XHAT)    add_karg(fs, KARG_SAVE_XHAT,   n->id,  1, "__half2* __restrict__",      "save_xhat");
     if (f & RES_SAVE_MASK)    add_karg(fs, KARG_SAVE_MASK,   n->id,  1, "uint16_t* __restrict__",     "save_mask");
     if (f & RES_RNG_SEED)     add_karg(fs, KARG_STEP_SEED,   n->id,  1, "const uint32_t* __restrict__","d_seed");
-    if (f & RES_BRANCH_IN)    add_karg(fs, KARG_BRANCH_IN,   n->in1, 1, "const __half2* __restrict__", "branch_in");
+    if ((f & RES_BRANCH_IN) && n->in1 >= 0)
+        add_karg(fs, KARG_BRANCH_IN, n->in1, 1, "const __half2* __restrict__", "branch_in");
 }
 
 static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
-    if (f & RES_BRANCH_IN)    add_karg(bs, KARG_DBRANCH_OUT, n->in1, 1, "__half2* __restrict__",       "dbranch_out");
+    if ((f & RES_BRANCH_IN) && n->in1 >= 0) {
+        add_karg(bs, KARG_BRANCH_IN,   n->in1, 1, "const __half2* __restrict__", "branch_in");
+        add_karg(bs, KARG_DBRANCH_OUT, n->in1, 1, "__half2* __restrict__",       "dbranch_out");
+    }
     if (f & RES_SAVE_MASK)    add_karg(bs, KARG_SAVE_MASK,   n->id,  1, "const uint16_t* __restrict__", "save_mask");
     if (f & RES_SAVE_XHAT)    add_karg(bs, KARG_SAVE_XHAT,   n->id,  1, "const __half2* __restrict__",  "save_xhat");
     if (f & RES_SAVE_ISTD)    add_karg(bs, KARG_SAVE_ISTD,   n->id,  1, "const float* __restrict__",    "save_istd");
@@ -324,7 +333,7 @@ static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
         add_karg(bs, KARG_BETA,  n->id, 1, "const float2* __restrict__", "beta_vec");
         add_karg(bs, KARG_DBETA, n->id, 1, "float* __restrict__",        "dbeta_vec");
     }
-    if (f & RES_PARAM_BIAS) {
+    if ((f & RES_PARAM_BIAS) && (n->op != OP_QKNORM || n->q_c > 0)) {
         add_karg(bs, KARG_BIAS,  n->id, 1, "const float2* __restrict__", "b_vec");
         add_karg(bs, KARG_DBIAS, n->id, 1, "float* __restrict__",        "db_vec");
     }
@@ -356,11 +365,18 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
 
     int rows = g->batch_size * pg->H * pg->W;
     int C2 = pg->C / 2;
-    int rows_per_blk = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0)) ? (256 / C2) : TKM_ROWS_PER_CTA;
-    fs->grid_x  = (rows + rows_per_blk - 1) / rows_per_blk;
-    bs->grid_x  = (rows + rows_per_blk - 1) / rows_per_blk;
-    if (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0) && bs->grid_x > 256)
-        bs->grid_x = 256;
+    int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
+    int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
+    if (cta_norm_mode) {
+        fs->grid_x = rows;
+        bs->grid_x = (rows > 512) ? 512 : rows;
+    } else {
+        int rows_per_blk = subwarp_mode ? (256 / C2) : TKM_ROWS_PER_CTA;
+        fs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
+        bs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
+        if (subwarp_mode && bs->grid_x > 256)
+            bs->grid_x = 256;
+    }
     fs->block_x = bs->block_x = 256;
 
     add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   0, "const __half2* __restrict__", "in_0");
@@ -381,7 +397,7 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     for (int i = pg->count - 1; i >= 0; i--) bind_node_bwd_resources(bs, &g->nodes[pg->node_ids[i]]);
 }
 
-void tkm_optimize_and_bind(TkmGraph *g) {
+void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion) {
     int num_rules = 0;
     const TkmFusionRule *rules = tkm_get_fusion_rules(&num_rules);
 
@@ -422,6 +438,30 @@ void tkm_optimize_and_bind(TkmGraph *g) {
                     i, n->tag, n->C);
             exit(1);
         }
+        if (!n->dead && n->op == OP_CONV) {
+            if (n->k <= 0 || n->s <= 0 || n->p < 0 || n->H <= 0 || n->W <= 0 || n->C <= 0) {
+                fprintf(stderr, "[TKM Shape Error] Conv node #%d (%s) has invalid kernel/stride/padding/output shape.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->cat == CAT_COORD) {
+            int p = n->in0;
+            while (p >= 0 && g->nodes[p].cat == CAT_COORD) p = g->nodes[p].in0;
+            if (p != 0 || g->nodes[0].op != OP_INPUT) {
+                fprintf(stderr, "[TKM Shape Error] Augmentation node #%d (%s) must directly follow Input.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_MUL && n->in1 >= 0) {
+            const TkmNode *in0 = &g->nodes[n->in0], *in1 = &g->nodes[n->in1];
+            if (in0->H != in1->H || in0->W != in1->W || in0->C != in1->C) {
+                fprintf(stderr, "[TKM Shape Error] Mul node #%d (%s) branch mismatch: [%dx%dx%d] vs [%dx%dx%d]\n",
+                        i, n->tag, in0->H, in0->W, in0->C, in1->H, in1->W, in1->C);
+                exit(1);
+            }
+        }
         if (!n->dead) {
             const TkmOpSpec *spec = tkm_find_spec_by_node(n);
             if (spec && (spec->res_flags & RES_AUG_COLOR) && n->C != 3) {
@@ -432,12 +472,14 @@ void tkm_optimize_and_bind(TkmGraph *g) {
         }
     }
 
-    for (int i = 0; i < g->num_nodes; i++) {
-        if (g->nodes[i].dead) continue;
-        for (int r = 0; r < num_rules; r++) {
-            if (rules[r].match(g, i)) {
-                rules[r].apply(g, i);
-                break;
+    if (enable_peephole) {
+        for (int i = 0; i < g->num_nodes; i++) {
+            if (g->nodes[i].dead) continue;
+            for (int r = 0; r < num_rules; r++) {
+                if (rules[r].match(g, i)) {
+                    rules[r].apply(g, i);
+                    break;
+                }
             }
         }
     }
@@ -466,7 +508,7 @@ void tkm_optimize_and_bind(TkmGraph *g) {
             pg->is_coord_group = 1;
 
             int cur = i, seen_pixel_op = 0;
-            while (cur >= 0 && cur < g->num_nodes) {
+            while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0 || cn->cat != CAT_COORD) break;
                 const TkmOpSpec *spec = tkm_find_spec_by_node(cn);
@@ -478,7 +520,7 @@ void tkm_optimize_and_bind(TkmGraph *g) {
                 pg->node_ids[pg->count++] = cur;
                 pg->out_node_id = cur;
                 cn->plasma_grp = gid;
-                if (cn->users > 1) break;
+                if (!enable_vertical_fusion || cn->users > 1) break;
                 int next_id = -1;
                 for (int k = cur + 1; k < g->num_nodes; k++) {
                     if (!g->nodes[k].dead && g->nodes[k].in0 == cur) { next_id = k; break; }
@@ -491,7 +533,7 @@ void tkm_optimize_and_bind(TkmGraph *g) {
             continue;
         }
 
-        if (n->op == OP_QKNORM && n->q_c > 0) {
+        if (n->op == OP_QKNORM) {
             int gid = g->num_groups++;
             PlasmaGroup *pg = &g->groups[gid];
             memset(pg, 0, sizeof(*pg));
@@ -514,7 +556,7 @@ void tkm_optimize_and_bind(TkmGraph *g) {
             if (n->op == OP_MUL && n->left_len > 0) pg->is_twin_epilogue = 1;
 
             int cur = i;
-            while (cur >= 0 && cur < g->num_nodes) {
+            while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0) break;
                 if (cn->cat != CAT_NORM && cn->cat != CAT_FLUID) break;
@@ -524,7 +566,7 @@ void tkm_optimize_and_bind(TkmGraph *g) {
                 pg->out_node_id = cur;
                 cn->plasma_grp = gid;
                 if (cn->cat == CAT_NORM) pg->has_norm = 1;
-                if (cn->users > 1) break;
+                if (!enable_vertical_fusion || cn->users > 1) break;
 
                 int next_id = -1;
                 for (int k = cur + 1; k < g->num_nodes; k++) {
@@ -535,6 +577,10 @@ void tkm_optimize_and_bind(TkmGraph *g) {
             build_group_abi(g, pg);
         }
     }
+}
+
+void tkm_optimize_and_bind(TkmGraph *g) {
+    tkm_optimize_and_bind_ex(g, 1, 1);
 }
 
 void tkm_plan_memory(TkmGraph *g) {

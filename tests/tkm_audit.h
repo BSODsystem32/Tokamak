@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// tests/tkm_audit.h -- Decoupled Layer-1 (Engine/Kernel/Graph) & Layer-2 (Math/Grad) Audit API
+
+#ifndef TKM_AUDIT_H
+#define TKM_AUDIT_H
+
+#include "tkm.h"
+#include "tkm_cpu_ref.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    double max_abs_err;
+    double max_rel_err;
+    double cosine_sim;
+    int    has_nan_or_inf;
+    size_t worst_idx;
+    double worst_got;
+    double worst_ref;
+} TkmDiffStats;
+
+void tkm_compute_diff_stats(const double *got, const double *ref, size_t n, TkmDiffStats *out);
+int  tkm_stats_pass(const TkmDiffStats *s, double atol, double rtol, double min_cos);
+
+/* Compiler & Runtime Audit Hooks (implemented in tkm_core.c / tkm_gpu.cu) */
+const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt);
+void        tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion);
+TkmRuntime *tkm_runtime_ignite_ex(const TkmGraph *g, const char *cuda_src, int training_enabled, int strict_ieee);
+TkmRuntime *tkm_audit_compile_dsl(const char *dsl_text, int batch_size,
+                                  int enable_peephole, int enable_vertical_fusion,
+                                  int training_enabled, int strict_ieee);
+
+int   tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
+int   tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bias,
+                                  float *h_w_vec, float *h_beta, int from_fp16_w);
+int   tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, const float *h_bias,
+                                   const float *h_w_vec, const float *h_beta);
+int   tkm_audit_read_node_grads(TkmRuntime *rt, int nid, float *h_dW, float *h_dbias,
+                                float *h_dw_vec, float *h_dbeta);
+int   tkm_audit_read_node_mask(TkmRuntime *rt, int nid, uint16_t *h_mask, size_t count);
+int   tkm_audit_read_arena_f32(TkmRuntime *rt, int nid, int is_grad, float *dst, size_t elems);
+
+int   tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels,
+                                  const float *h_ext_dout, int freeze_seed, uint32_t seed_val,
+                                  float *out_loss);
+float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, float lr);
+int   tkm_audit_inspect_step_graph(TkmRuntime *rt, int verbose);
+
+int   tkm_audit_push_node_params(TkmRuntime *rt, int nid, const TkmCpuNodeParams *src);
+int   tkm_audit_pull_save_istd(TkmRuntime *rt, int nid, float *dst, size_t max_elems, size_t *out_elems);
+int   tkm_audit_fill_grad_arena(TkmRuntime *rt, float fill_val);
+int   tkm_audit_snapshot_weights(TkmRuntime *rt, float **out_master, uint16_t **out_fp16,
+                                 float **out_vel, size_t *out_total, uint32_t *out_seed);
+int   tkm_audit_has_gpu(void);
+int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);
+
+/* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
+int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
+int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);
+
+/* Layer 2: Multi-Tier Mathematical, Analytical Ground-Truth & Boundary Stress Suite */
+int tkm_run_layer2_math_audit(int strict_ieee, int verbose);
+int tkm_run_headless_math_audit(int strict_ieee, int verbose);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TKM_AUDIT_H */
