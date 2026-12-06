@@ -134,6 +134,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
           "input: 1x1x15`nflow:`n  x: SiLU" | Set-Content -Encoding ascii bad_odd.tkm
           "input: 8x8x4`nflow:`n  c: Conv(c=8, k=0)" | Set-Content -Encoding ascii bad_conv.tkm
           "input: 8x8x4`nflow:`n  a: FC(8) -> RandShift(2)" | Set-Content -Encoding ascii bad_aug.tkm
@@ -145,6 +146,8 @@ jobs:
             }
           }
           Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm
+          $global:LASTEXITCODE = 0
+          exit 0
 
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
