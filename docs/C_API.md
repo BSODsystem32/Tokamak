@@ -23,8 +23,10 @@ private to `TkmRuntime`.
 
 The ABI is currently a synchronous, single-runtime interface. Calls that
 transfer data to or from the GPU return after the required CUDA work has
-completed. A runtime must not be used concurrently from multiple host threads;
-create one runtime per independently synchronized execution stream.
+completed. A single `TkmRuntime` must not be used concurrently from multiple
+host threads; however, multiple independent `TkmRuntime` instances may coexist
+in the same process (each owns isolated device streams, workspaces, and `d_sgd`
+optimizer state).
 
 ## 2. Deployment and linking
 
@@ -121,9 +123,10 @@ Input samples are contiguous host `float` values in NHWC order:
 input[((sample * H + y) * W + x) * C + channel]
 ```
 
-Labels are one `uint8_t` per sample. Their interpretation is determined by the
-graph's loss operator; for the standard classification models they are class
-indices.
+Labels are `uint8_t` class indices: one `uint8_t` per loss row
+(`B * H_loss * W_loss`). For standard flattened classifiers (`H_loss = W_loss = 1`),
+pass `B` labels; for unflattened sequence classifiers (`1 x Seq x C`), pass
+`B * Seq` labels.
 
 ### Fixed runtime batch size
 
@@ -557,6 +560,8 @@ int   tkm_verify_registry(void);
 void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
 void  tkm_infer_shapes(TkmGraph *g);
 void  tkm_optimize_and_bind(TkmGraph *g);
+void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole,
+                               int enable_vertical_fusion);
 void  tkm_plan_memory(TkmGraph *g);
 void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
@@ -573,6 +578,9 @@ zero-initialize TkmGraph
 -> tkm_runtime_ignite or tkm_runtime_ignite_inference
 ```
 
+`tkm_optimize_and_bind(g)` is equivalent to `tkm_optimize_and_bind_ex(g, 1, 1)`;
+tooling and differential tests can disable horizontal peephole rules or vertical
+`PlasmaGroup` fusion selectively via `tkm_optimize_and_bind_ex`.
 `tkm_codegen_cuda_string` returns heap-allocated CUDA source; release it with
 the C runtime's `free`. Both runtime constructors copy the graph and compile
 the provided generated source, so the caller may release the source and graph
@@ -595,9 +603,10 @@ float tkm_eval_current_loss(TkmRuntime *rt);
 ```
 
 These functions support Tokamak's finite-difference checks. `node_id` and
-`elem_idx` refer to internal graph tensor storage, not stable model parameter
-names. They are diagnostic APIs and should not be used as a model-serving
-contract.
+`elem_idx` refer to materialized internal graph tensor storage (`out_buf_id >= 0`),
+not stable model parameter names; calling them on an unmaterialized
+`Register-Only` node returns `0.0f` / no-ops safely. They are diagnostic APIs
+and should not be used as a model-serving contract.
 
 ## 9. Complete minimal example
 
@@ -917,7 +926,7 @@ Use them as templates for how a host loader should shape its buffers:
 | Model | Input graph shape | End of graph | Inference API | Training/backward API |
 |---|---:|---|---|---|
 | `resnet_mnist.tkm` | `28x28x1` | `FC(10) -> SoftmaxCE` | not a tensor-output graph; use `tkm_runtime_eval` | `tkm_runtime_step` with `B` images + `B` labels |
-| `exotic_llama.tkm` | `1x256x512` | `FC(10) -> SoftmaxCE` | not a tensor-output graph; use `tkm_runtime_eval` | `tkm_runtime_step` with `B` embedding sequences + `B` labels |
+| `exotic_llama.tkm` | `1x256x512` | `FC(10) -> SoftmaxCE` | not a tensor-output graph; use `tkm_runtime_eval` | `tkm_runtime_step` with `B` embedding sequences + `B * 256` token labels |
 | `llama3_style.tkm` | `1x128x4096` | `FC(128256)` logits | `tkm_runtime_forward` | no loss sink; add a host loss or a training graph before using `tkm_runtime_step` |
 
 `tkm_runtime_step` is the public backward path: it executes the generated
@@ -1004,11 +1013,10 @@ NHWC [B,1,256,512]
   -> RMSNorm -> FC10 -> SoftmaxCE
 ```
 
-It is a classification/training graph, not a decoder that emits token logits.
-The host supplies precomputed `1x256x512` embeddings for each sample; the
-tokenizer and embedding table remain outside Tokamak. Use the same
-`tkm_runtime_step`/`tkm_runtime_eval` pattern as the CNN, but allocate
-`B*1*256*512` floats per batch.
+It is a sequence-level classification/training graph whose terminal `FC(10) -> SoftmaxCE`
+operates over `[B, 1, 256, 10]`. The host supplies precomputed `1x256x512`
+embeddings (`B*1*256*512` floats) and `B*256` `uint8_t` labels per batch; the
+tokenizer and embedding table remain outside Tokamak.
 
 ### 13.3 `llama3_style.tkm`: pure decoder inference
 

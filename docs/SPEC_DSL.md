@@ -74,13 +74,13 @@ layer x 12: {
 
 ## 3. Built-In Operator Reference
 
-Plasma operators, MixPool, and AvgPool use CUDA half2 kernels and require an even channel count. Graphs that violate this constraint are rejected during optimization with a shape error.
+Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require an even channel count. Coordinate and pixel augmentation operators (`Rand*`, `BorderReflect`) must appear at the input stem directly following `Input`. Convolution kernels require `k > 0`, `s > 0`, and positive output spatial dimensions. Graphs that violate any of these constraints fail fast during `tkm_optimize_and_bind` with a `[TKM Shape Error]` diagnostic.
 
 | Category | Operator | Arguments & Defaults | Description |
 | :--- | :--- | :--- | :--- |
-| **Compute Anchors** | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution (Direct Conv1 for $C_{in}=1$; Im2Col+GEMM for general) |
+| **Compute Anchors** | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
 | | `FC` | `c` / positional (out features) | Fully Connected Linear Layer (Tensor Core GEMM) |
-| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false` | WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`; set `causal=true` for decoder attention) |
+| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`; supports both horizontally fused QKV and unfused 3-branch `{ q, k, v } -> GQA`) |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
@@ -101,11 +101,11 @@ Plasma operators, MixPool, and AvgPool use CUDA half2 kernels and require an eve
 | | `RandChannelScale` | `fval=0.15` (delta) | Independent RGB channel gain jitter; requires `C=3` |
 | | `RandSolarize` | `fval=0.50` (threshold) | Random image solarization |
 | | `RandErasing` | `fval=8.0` (box size) | Random rectangular erasing filled with uniform noise |
-| **Normalization** | `RMSNorm` | `eps=1e-5` | In-Register RMSNorm: $\frac{x}{\text{RMS}(x)} \cdot \gamma$ |
-| | `LN` | `eps=1e-5` | In-Register LayerNorm: $\frac{x - \mu}{\sigma} \cdot \gamma + \beta$ |
-| | `BN` | `eps=1e-2` | Fast Channel-wise Group Normalization |
-| | `L2Norm` | `eps=1e-5` | Parameter-free unit hypersphere projection: $x / \|x\|_2$ |
-| | `QKNorm` | `eps=1e-5` | Sub-Warp per-head RMSNorm executed before RoPE |
+| **Normalization** | `RMSNorm` | `eps=1e-5` | In-Register / CTA / Chunked RMSNorm: $\frac{x}{\text{RMS}(x)} \cdot \gamma$ (supports arbitrary even $C$, including $C > 512$) |
+| | `LN` | `eps=1e-5` | Two-Pass Centered LayerNorm: $\frac{x - \mu}{\sqrt{\mathbb{E}[(x-\mu)^2] + \epsilon}} \cdot \gamma + \beta$ |
+| | `BN` | `eps=1e-2` | Fast Two-Pass Centered Channel-wise Group Normalization |
+| | `L2Norm` | `eps=1e-5` | Parameter-free unit hypersphere projection: $x / \sqrt{\frac{1}{C}\|x\|_2^2 + \epsilon}$ |
+| | `QKNorm` | `eps=1e-5` | Sub-Warp per-head RMSNorm with isolated per-head `save_istd` (fused or standalone, $d_{\text{head}}=64$) |
 | **Probability & Loss** | `Softmax` | None | Stable row-wise softmax activation; differentiable and usable as an intermediate operator |
 | | `SoftmaxCE` | None | Softmax cross-entropy loss sink for integer class labels |
 | | `SoftmaxFocal` | `gamma=2.0` | Softmax focal loss for class-imbalanced classification |
@@ -129,13 +129,13 @@ Plasma operators, MixPool, and AvgPool use CUDA half2 kernels and require an eve
 | | `SoftCap` | `cap=30.0` | Logit/Activation Soft-Capping: $\text{cap} \cdot \tanh(x / \text{cap})$ |
 | | `Clamp` | `limit=6.0` | Symmetric value bounding: $\text{clip}(x, -L, L)$ |
 | | `Scale` | `fval` (multiplier) | Constant scalar multiply |
-| | `LayerScale`| `fval=1e-4` (init scale) | Learnable per-channel diagonal scaling vector |
+| | `LayerScale`| `fval=1e-4` (init scale) | Learnable per-channel diagonal scaling vector initialized to `fval` |
 | | `DyT` | `alpha=0.5` | Dynamic Tanh Modulation: $\tanh(\alpha x) \cdot \gamma$ |
 | | `PReLU` | `init=0.25` | Learnable per-channel parametric negative slope |
-| | `xATLU` | `init=0.5` | Learnable gated interpolation between Linear and SiLU |
+| | `xATLU` | `init=0.5` | Learnable gated interpolation between Linear and SiLU initialized to `fval` |
 | | `Drop` | `p=0.1` | In-Register Dropout with bitmask storage |
-| | `RoPE` | `theta=10000`, `scale=1` | Rotary Position Embedding; `scale>1` enables LLaMA 3 frequency interpolation, with optional `low_freq_factor`, `high_freq_factor`, and `original_context_length` (defaults `1`, `4`, and `8192`) |
-```
+| | `RoPE` | `theta=10000`, `scale=1` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation (`low_freq_factor=1`, `high_freq_factor=4`, `original_context_length=8192`) |
+| | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); works both inside fused Twin-GLU / Plasma groups and standalone |
 
 `SoftmaxCE`, `SoftmaxFocal`, and `SoftmaxMSE` are terminal training-loss operators
 that consume logits and integer class labels. Each computes its own stable

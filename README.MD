@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v4.1.0</b></p>
+  <p><b>Current release: v5.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,45 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v5.0.0 highlights
+
+Tokamak 5.0.0 is a major release that completes mathematical and engine parity
+across all 64 operators, compiler fusion paths, and CUDA Graph executions, backed
+by a new decoupled two-tier verification suite (`tkm_audit`):
+
+* **Exact 2-Pass Tensor Core GQA FlashAttention-2 Backward & Unfused GQA**:
+  Replaces the incomplete single-pass backward stub with a two-pass WMMA
+  `16x16x16` pipeline (`k_gqa_flash_attn_tc_bwd_dq` + cross-group reduced
+  `k_gqa_flash_attn_tc_bwd_dkv`) with bank-conflict-free `SMEM_PAD_16` strides,
+  plus native support for unfused 3-input `GQA`, standalone `Mul`, `RoPE`, and
+  `QKNorm`.
+* **Breaking Mathematical & ABI Fixes**:
+  * Corrects `RoPE` frequency exponents to standard $\theta^{-2i/d}$ (including
+    LLaMA-3 wavelength interpolation thresholds).
+  * Extends `PlasmaGroup` normalizations (`LN`, `BN`, `RMSNorm`, `L2Norm`) to
+    arbitrary channel widths ($C > 64$ CTA shared-memory reduction and $C > 512$
+    register chunking) with two-pass centered variance $\mathbb{E}[(x-\mu)^2]$
+    and isolated per-head `QKNorm` `save_istd` storage.
+  * Unifies `Conv` direct and general `(k, s, p)` weight layouts on `[K, C_out]`
+    with full input-gradient (`din`) propagation, honors `fval` initialization on
+    `LayerScale` and `xATLU`, hardens `Softplus` and `SoftmaxFocal` against
+    overflow/saturation, fixes Register Micro-Replay across `Add`/`Mul`/`Drop`
+    and SSA launch ordering, and isolates `d_sgd` per `TkmRuntime` instance.
+  * Exposes `tkm_optimize_and_bind_ex` in `include/tkm.h` (updating public
+    `TkmNode` IR layout) and enforces fail-fast compile-time guards on invalid
+    `Conv` shapes and mid-network coordinate augmentations.
+* **Decoupled Two-Tier Audit Suite (`tkm_audit`) & Sanitizer Cleanliness**:
+  Separates zero-calculus `.cu`/NVRTC/Arena/CUDA Graph node-binding audits
+  (Layer 1) from a 4th-order Richardson self-verified CPU `double` reference,
+  algebraic invariants, and extreme numerical stress tests (Layer 2), passing
+  CUDA `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`)
+  with zero errors.
+
+### v4.2.0 highlights
+
+Tokamak 4.2.0 refines direct, `1x1` GEMM, WMMA, and general `im2col` convolution
+backends with automatic alignment-aware dispatch.
 
 ### v4.1.0 highlights
 
@@ -132,23 +171,35 @@ flow:
 ```text
 tkm/
 ├── include/
-│   └── tkm.h             # Core IR, Unified ABI Signature table & Public C APIs
+│   └── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
 ├── examples/
-│   └── mnist_idx.c       # External C ABI caller using raw MNIST IDX files
+│   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
+│   └── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
 ├── docs/
-│   └── C_API.md          # Host-side C ABI and MNIST IDX walkthrough
+│   ├── ARCHITECTURE.md     # Compiler passes, Micro-Replay, WMMA GQA & Two-Tier Audit
+│   ├── C_API.md            # Host-side C ABI, dataset epochs & FFI integration guide
+│   ├── CONTRIBUTING_OP.md  # Formula-only & parameterized operator authoring guide
+│   ├── SPEC_DSL.md         # Complete .tkm language & 64-operator specification
+│   └── TRADEMARK.md        # Branding and redistribution policy
 ├── src/
-│   ├── tkm_registry.c    # [Contributor Hub] Operator Specs & Fusion Rules
-│   ├── tkm_core.c        # DSL Parser, Loop Macro Expander, Shape Inference & Arena Planner
-│   ├── tkm_codegen.c     # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
-│   ├── tkm_gpu.cu        # WMMA FlashAttention, In-Memory NVRTC, CUDA Graph Engine
-│   └── main.c            # Standalone CLI Entry (tkm.exe / tkm)
+│   ├── tkm_registry.c      # [Contributor Hub] Operator Specs & Fusion Rules
+│   ├── tkm_core.c          # DSL Parser, Loop Macro Expander, Shape Guards & Arena Planner
+│   ├── tkm_codegen.c       # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
+│   ├── tkm_gpu.cu          # 2-Pass WMMA FlashAttention-2, NVRTC JIT & CUDA Graph Engine
+│   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
+├── tests/
+│   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
+│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, Arena & Graph Audit
+│   ├── tkm_cpu_ref.c       # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
+│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Adjoint/Euler Invariants & Stress Tests
+│   └── audit_main.c        # Unified CLI runner (tkm_audit.exe / tkm_audit)
 ├── models/
-│   ├── resnet_mnist.tkm  # ResNet-CNN markup
-│   ├── exotic_llama.tkm  # 4-Layer experimental GQA + SwiGLU transformer
-│   └── llama3_style.tkm  # LLaMA 3 8B-shaped decoder graph
-├── build.bat             # Windows MSVC Build Script (CLI, DLL, and MNIST ABI example)
-├── Makefile              # Linux GCC Build Script (Outputs tkm & libtkm.so)
+│   ├── resnet_mnist.tkm    # ResNet-CNN markup for MNIST
+│   ├── resnet_cifar10.tkm  # ResNet-CNN with 17-op RGB augmentation for CIFAR-10
+│   ├── exotic_llama.tkm    # 4-Layer experimental GQA + SwiGLU transformer
+│   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
+├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
+├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
 └── README.MD
 ```
 
@@ -161,34 +212,42 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), and C ABI examples linked against both library types.
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds the CLI, `libtkm.so`, and `libtkm.a`. Build the dynamic and static MNIST IDX callers with `make mnist_idx` and `make mnist_idx_static`, respectively.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static MNIST / CIFAR-10 callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static`.
 
 ---
 
-## 🖥️ Command-Line Usage
+## 🖥️ Command-Line Usage & Verification
 
-### 1. Verify Operators via Fundamental Theorem of Calculus (`numcheck`)
-Mathematically audits analytical CUDA gradients against numerical secant limits in GPU registers:
+### 1. Decoupled Two-Tier Engine & Mathematical Audit (`tkm_audit`)
+Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, and `cuGraphKernelNodeGetParams` bindings independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
+```bash
+tkm_audit.exe --verbose
+tkm_audit.exe --strict-ieee
+```
+On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
+
+### 2. Verify Operators via Fundamental Theorem of Calculus (`numcheck`)
+Mathematically audits analytical CUDA gradients against coherent directional finite-difference secant limits on exact FP16 steps:
 ```bash
 tkm.exe numcheck
 ```
 ```text
-  [Calc-Check] SiLU           | Analytical:  +0.0052 | Numerical:  +0.0051 | RelErr: 7.72e-05 | PASS
-  [Calc-Check] ReLU2          | Analytical:  +0.0009 | Numerical:  +0.0008 | RelErr: 4.63e-05 | PASS
-  [Calc-Check] GELU           | Analytical:  +0.0048 | Numerical:  +0.0050 | RelErr: 1.58e-04 | PASS
-  [Calc-Check] SoftCap        | Analytical:  +0.0086 | Numerical:  +0.0086 | RelErr: 7.63e-06 | PASS
-  [Calc-Check] DyT            | Analytical:  +0.0068 | Numerical:  +0.0069 | RelErr: 1.39e-04 | PASS
-  [Calc-Check] xATLU          | Analytical:  +0.0052 | Numerical:  +0.0051 | RelErr: 7.72e-05 | PASS
+  [GPU-Check]  SiLU           | Analytical: +1.59076 | Numerical: +1.59503 | RelErr: 2.68e-03 | PASS
+  [GPU-Check]  ReLU2          | Analytical: +4.24853 | Numerical: +4.27768 | RelErr: 6.81e-03 | PASS
+  [GPU-Check]  GELU           | Analytical: +1.75267 | Numerical: +1.75326 | RelErr: 3.37e-04 | PASS
+  [GPU-Check]  SoftCap        | Analytical: +1.89952 | Numerical: +1.88510 | RelErr: 7.59e-03 | PASS
+  [GPU-Check]  DyT            | Analytical: +0.72650 | Numerical: +0.72682 | RelErr: 4.43e-04 | PASS
+  [GPU-Check]  xATLU          | Analytical: +1.77174 | Numerical: +1.77378 | RelErr: 1.15e-03 | PASS
   >>> ALL OPERATORS MATHEMATICALLY VERIFIED AGAINST FINITE-DIFFERENCE CALCULUS! <<<
 ```
 
-### 2. Multi-Architecture Hardware Benchmark Leaderboard (`bench`)
+### 3. Multi-Architecture Hardware Benchmark Leaderboard (`bench`)
 Runs built-in benchmark suite across 4 major architectures (ResNet, ConvNeXt, SIREN, LLaMA):
 ```bash
 tkm.exe bench
@@ -240,13 +299,13 @@ tkm.exe run models/resnet_mnist.tkm --batch 64 --steps 100 --train
 `--infer` is an alias for `--inference`. Explicit mode selection takes precedence
 over loss-sink detection.
 
-### 3. End-to-End Training & Checkpointing Working Demo (`demo`)
+### 4. End-to-End Training & Checkpointing Working Demo (`demo`)
 Trains a custom hybrid CNN+Twin-Branch network on synthetic pattern data, converges loss, evaluates test accuracy, and verifies weight save/load:
 ```bash
 tkm.exe demo
 ```
 
-### 4. Inspect Custom Architecture & Export CUDA Source (`inspect`)
+### 5. Inspect Custom Architecture & Export CUDA Source (`inspect`)
 ```bash
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu
 ```
@@ -293,16 +352,16 @@ Supported pointwise `CAT_FLUID` activations and gating functions can be added by
 Simply add one entry to `TKM_OP_REGISTRY[]`:
 
 ```c
-/* Example: Adding Softplus from math formulas (no CUDA source) */
+/* Example: Adding overflow-safe Softplus from math formulas (no CUDA source) */
 {
     OP_USER_FLUID,
-    "Softplus",                    // Keyword used in .tkm markup
+    "Softplus",                                // Keyword used in .tkm markup
     CAT_FLUID,
     RES_NONE,
     0.0f,
-    NULL, NULL,                    // No handwritten CUDA
-    "log(1 + exp(x))",             // Forward scalar formula
-    "1 / (1 + exp(-x))"            // Derivative with respect to x
+    NULL, NULL,                                // No handwritten CUDA
+    "max(x, 0.0) + log(1.0 + exp(-abs(x)))",   // Forward scalar formula
+    "exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))"  // Derivative with respect to x
 }
 ```
 Expressions support `x`, `fval`, `pi`, arithmetic, parentheses, and the functions `exp`, `log`/`ln`, `sqrt`, `sin`, `cos`, `tanh`, `abs`, `max`, `min`, and `pow`. The derivative expression is multiplied by the incoming gradient automatically. Advanced operators that need parameters, reductions, or special memory behavior still require dedicated engine support; existing low-level CUDA snippets remain available for those cases. See [docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md) for the full authoring contract.
