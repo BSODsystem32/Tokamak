@@ -437,15 +437,15 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "float2 sk = __half22float2(__ldg(&branch_in[idx2])); v.x += sk.x; v.y += sk.y;",
         "dbranch_out[idx2] = __float22half2_rn(dy);"
     },
-    { OP_MUL,            "Mul",         CAT_FLUID,  RES_NONE, 0.0f, NULL, NULL },
+    { OP_MUL,            "Mul",         CAT_FLUID,  RES_BRANCH_IN, 0.0f, NULL, NULL },
     { OP_SOFTMAX,         "Softmax",     CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     { OP_SOFTMAX_CE,      "SoftmaxCE",   CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     { OP_SOFTMAX_FOCAL,   "SoftmaxFocal",CAT_ANCHOR, RES_NONE, 2.0f, NULL, NULL },
     { OP_SOFTMAX_MSE,     "SoftmaxMSE",  CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     {
         OP_USER_FLUID, "Softplus", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
-        "log(1.0 + exp(x))",
-        "1.0 / (1.0 + exp(-x))"
+        "max(x, 0.0) + log(1.0 + exp(-abs(x)))",
+        "exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))"
     },
     /* Snake activation as used in BigVGAN (Lee et al., ICLR 2023; arXiv:2206.04658). */
     {

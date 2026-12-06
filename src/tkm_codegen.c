@@ -2,7 +2,9 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * src/tkm_codegen.c -- 100% Table-Driven NVRTC Codegen (Zero Operator Special-Cases!)
+ * src/tkm_codegen.c -- 100% Table-Driven NVRTC Codegen
+ *   Supports Sub-Warp, Multi-Warp & Multi-Chunk Block Reductions, Centered Variance,
+ *   Per-Head QKNorm State, Register Micro-Replay (incl. Add/Mul/Drop), and Standalone RoPE/Mul.
  */
 #include "tkm.h"
 #include <stdlib.h>
@@ -40,10 +42,12 @@ static void sb_printf(StrBuf *sb, const char *fmt, ...) {
     sb->len += (size_t)need;
 }
 
-static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int inverse) {
-    int hd = n->head_dim > 0 ? n->head_dim : 64;
-    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ff) * (float)lane / %d.0f);\n",
-              n->rope_theta, hd);
+static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int hd_override,
+                               const char *dst_var, const char *src_var, int inverse) {
+    int hd = hd_override > 0 ? hd_override : (n->head_dim > 0 ? n->head_dim : 64);
+    float theta = n->rope_theta > 0.0f ? n->rope_theta : 10000.0f;
+    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ff) * (2.0f * (float)lane) / %d.0f);\n",
+              theta, hd);
     if (n->rope_scale > 1.0f) {
         sb_printf(sb,
                   "                float wavelen = 6.283185307179586f / inv_freq;\n"
@@ -63,9 +67,11 @@ static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int inverse) {
     sb_printf(sb, "                float freq = (float)pos * inv_freq;\n");
     sb_printf(sb, "                float sf, cf; __sincosf(freq, &sf, &cf);\n");
     if (inverse) {
-        sb_printf(sb, "                dy = make_float2(dy.x * cf + dy.y * sf, -dy.x * sf + dy.y * cf);\n");
+        sb_printf(sb, "                %s = make_float2(%s.x * cf + %s.y * sf, -%s.x * sf + %s.y * cf);\n",
+                  dst_var, src_var, src_var, src_var, src_var);
     } else {
-        sb_printf(sb, "                v = make_float2(v.x * cf - v.y * sf, v.x * sf + v.y * cf);\n");
+        sb_printf(sb, "                %s = make_float2(%s.x * cf - %s.y * sf, %s.x * sf + %s.y * cf);\n",
+                  dst_var, src_var, src_var, src_var, src_var);
     }
 }
 
@@ -93,9 +99,28 @@ static void emit_math_expr(StrBuf *sb, const char *expr, const char *x_name) {
                 name[len++] = *p++;
             }
             name[len] = '\0';
-            if (!strcmp(name, "x")) sb_printf(sb, "%s", x_name);
+            if (!strcmp(name, "x")) sb_printf(sb, "(%s)", x_name);
             else if (!strcmp(name, "pi")) sb_printf(sb, "3.14159265358979323846f");
             else sb_printf(sb, "%s", cuda_math_name(name));
+        } else if (isdigit((unsigned char)*p) || (*p == '.' && isdigit((unsigned char)p[1]))) {
+            const char *start = p;
+            int is_flt = 0;
+            while (isdigit((unsigned char)*p) || *p == '.') {
+                if (*p == '.') is_flt = 1;
+                p++;
+            }
+            if (*p == 'e' || *p == 'E') {
+                is_flt = 1;
+                p++;
+                if (*p == '+' || *p == '-') p++;
+                while (isdigit((unsigned char)*p)) p++;
+            }
+            sb_printf(sb, "%.*s", (int)(p - start), start);
+            if (*p == 'f' || *p == 'F') {
+                sb_printf(sb, "%c", *p++);
+            } else if (is_flt) {
+                sb_printf(sb, "f");
+            }
         } else {
             sb_printf(sb, "%c", *p++);
         }
@@ -205,7 +230,8 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
     emit_sig(sb, &pg->bwd_sig);
     sb_printf(sb, "    int img_id = blockIdx.x;\n");
     sb_printf(sb, "    for (int idx = threadIdx.x; idx < %d; idx += blockDim.x) {\n", HWC);
-    sb_printf(sb, "        din_img[(size_t)img_id * %d + idx] = dout_img[(size_t)img_id * %d + idx];\n    }\n}\n\n", HWC, HWC);
+    sb_printf(sb, "        size_t off = (size_t)img_id * %d + idx;\n", HWC);
+    sb_printf(sb, "        din_img[off] = __float2half(__half2float(din_img[off]) + __half2float(dout_img[off]));\n    }\n}\n\n");
 }
 
 static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb) {
@@ -213,9 +239,15 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     int rows = g->batch_size * pg->H * pg->W;
     int seq_len = pg->H * pg->W;
     int C2 = pg->C / 2;
-    int qk_c2 = (n->q_c + n->k_c) / 2;
+    int is_fused_qkv = (n->q_c > 0);
+    int qk_c2 = is_fused_qkv ? ((n->q_c + n->k_c) / 2) : C2;
+    int has_qkn = is_fused_qkv ? n->has_qknorm : 1;
+    int has_rp  = is_fused_qkv ? n->has_rope   : 0;
+    float eps_val = is_fused_qkv ? 1e-5f : n->fval;
     int hd = (n->head_dim > 0) ? n->head_dim : 64;
     int hd2 = hd / 2;
+    int num_qk_heads = (qk_c2 > 0 && hd2 > 0) ? (qk_c2 / hd2) : 1;
+    if (num_qk_heads < 1) num_qk_heads = 1;
     int shfl_span = (hd2 <= 32) ? (hd2 / 2) : 16;
     int aligned_c2 = ((C2 + 255) / 256) * 256;
 
@@ -223,80 +255,92 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "    int base_row = blockIdx.x * %d;\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
     sb_printf(sb, "        int active_c = (tid < %d);\n", C2);
-    sb_printf(sb, "        float2 b = active_c ? b_vec_%d[tid] : make_float2(0.f, 0.f);\n", n->id);
-    if (n->has_qknorm) {
+    if (is_fused_qkv) {
+        sb_printf(sb, "        float2 b = active_c ? b_vec_%d[tid] : make_float2(0.f, 0.f);\n", n->id);
+    }
+    if (has_qkn) {
         sb_printf(sb, "        float2 gm = (active_c && tid < %d) ? w_vec_%d[tid] : make_float2(1.f, 1.f);\n", qk_c2, n->id);
     }
     sb_printf(sb, "        for (int r = 0; r < %d; r++) {\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "            int row = base_row + r;\n");
     sb_printf(sb, "            int active = active_c && (row < %d);\n", rows);
-    sb_printf(sb, "            int pos = row %% %d;\n", seq_len > 0 ? seq_len : 1);
+    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len > 0 ? seq_len : 1);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 v = active ? __half22float2(__ldg(&in_0[idx2])) : make_float2(0.f, 0.f);\n");
-    sb_printf(sb, "            v.x += b.x; v.y += b.y;\n");
-    if (n->has_qknorm) {
+    if (is_fused_qkv) {
+        sb_printf(sb, "            v.x += b.x; v.y += b.y;\n");
+    }
+    if (has_qkn) {
         sb_printf(sb, "            float sq = subwarp_reduce_sum(v.x * v.x + v.y * v.y, %d);\n", shfl_span);
-        sb_printf(sb, "            float istd = rsqrtf(sq * %.8ff + 1e-5f);\n", 1.0f / (float)hd);
+        sb_printf(sb, "            float istd = rsqrtf(sq * %.8ff + %.8ff);\n", 1.0f / (float)hd, eps_val);
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float2 xh = make_float2(v.x * istd, v.y * istd);\n");
         sb_printf(sb, "                save_xhat_%d[idx2] = __float22half2_rn(xh);\n", n->id);
-        sb_printf(sb, "                if ((tid & %d) == 0) save_istd_%d[row] = istd;\n", hd2 - 1, n->id);
+        sb_printf(sb, "                if ((tid & %d) == 0) save_istd_%d[row * %d + (tid / %d)] = istd;\n",
+                  hd2 - 1, n->id, num_qk_heads, hd2);
         sb_printf(sb, "                v = make_float2(xh.x * gm.x, xh.y * gm.y);\n            }\n");
     }
-    if (n->has_rope) {
+    if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
-        emit_rope_rotation(sb, n, 0);
+        emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "            }\n");
     }
     sb_printf(sb, "            if (active) out_0[idx2] = __float22half2_rn(v);\n        }\n    }\n}\n\n");
 
     emit_sig(sb, &pg->bwd_sig);
-    sb_printf(sb, "    int base_row = blockIdx.x * %d; (void)replay_in_0; (void)b_vec_%d;\n", TKM_ROWS_PER_CTA, n->id);
+    sb_printf(sb, "    int base_row = blockIdx.x * %d; (void)replay_in_0;\n", TKM_ROWS_PER_CTA);
+    if (is_fused_qkv) sb_printf(sb, "    (void)b_vec_%d;\n", n->id);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
     sb_printf(sb, "        int active_c = (tid < %d);\n", C2);
-    sb_printf(sb, "        float2 acc_dw = make_float2(0.f, 0.f), acc_db = make_float2(0.f, 0.f);\n");
-    if (n->has_qknorm) {
+    sb_printf(sb, "        float2 acc_dw = make_float2(0.f, 0.f), acc_db = make_float2(0.f, 0.f); (void)acc_dw; (void)acc_db;\n");
+    if (has_qkn) {
         sb_printf(sb, "        float2 gm = (active_c && tid < %d) ? w_vec_%d[tid] : make_float2(1.f, 1.f);\n", qk_c2, n->id);
     }
     sb_printf(sb, "        for (int r = 0; r < %d; r++) {\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "            int row = base_row + r;\n");
     sb_printf(sb, "            int active = active_c && (row < %d);\n", rows);
-    sb_printf(sb, "            int pos = row %% %d;\n", seq_len > 0 ? seq_len : 1);
+    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len > 0 ? seq_len : 1);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
-    if (n->has_rope) {
+    if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
-        emit_rope_rotation(sb, n, 1);
+        emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "            }\n");
     }
-    if (n->has_qknorm) {
+    if (has_qkn) {
         sb_printf(sb, "            float2 xh = (active && tid < %d) ? __half22float2(__ldg(&save_xhat_%d[idx2])) : make_float2(0.f, 0.f);\n", qk_c2, n->id);
-        sb_printf(sb, "            if (active && tid < %d) { acc_dw.x += dy.x * xh.x; acc_dw.y += dy.y * xh.y; }\n");
+        sb_printf(sb, "            if (active && tid < %d) { acc_dw.x += dy.x * xh.x; acc_dw.y += dy.y * xh.y; }\n", qk_c2);
         sb_printf(sb, "            float2 dxh = make_float2(dy.x * gm.x, dy.y * gm.y);\n");
         sb_printf(sb, "            float m2 = subwarp_reduce_sum(dxh.x * xh.x + dxh.y * xh.y, %d) * %.8ff;\n", shfl_span, 1.0f / (float)hd);
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
-        sb_printf(sb, "                float istd = save_istd_%d[row];\n", n->id);
+        sb_printf(sb, "                float istd = save_istd_%d[row * %d + (tid / %d)];\n", n->id, num_qk_heads, hd2);
         sb_printf(sb, "                dy = make_float2(istd * (dxh.x - xh.x * m2), istd * (dxh.y - xh.y * m2));\n            }\n");
     }
-    sb_printf(sb, "            if (active) {\n"
-                  "                acc_db.x += dy.x; acc_db.y += dy.y;\n"
-                  "                float2 prev = __half22float2(din_0[idx2]);\n"
+    sb_printf(sb, "            if (active) {\n");
+    if (is_fused_qkv) {
+        sb_printf(sb, "                acc_db.x += dy.x; acc_db.y += dy.y;\n");
+    }
+    sb_printf(sb, "                float2 prev = __half22float2(din_0[idx2]);\n"
                   "                din_0[idx2] = __floats2half2_rn(prev.x + dy.x, prev.y + dy.y);\n            }\n        }\n");
-    if (n->has_qknorm) {
+    if (has_qkn) {
         sb_printf(sb, "        if (active_c && tid < %d) {\n"
                       "            atomicAdd(&dw_vec_%d[tid*2+0], acc_dw.x); atomicAdd(&dw_vec_%d[tid*2+1], acc_dw.y);\n        }\n",
                   qk_c2, n->id, n->id);
     }
-    sb_printf(sb, "        if (active_c) {\n"
-                  "            atomicAdd(&db_vec_%d[tid*2+0], acc_db.x); atomicAdd(&db_vec_%d[tid*2+1], acc_db.y);\n        }\n    }\n}\n\n",
-              n->id, n->id);
+    if (is_fused_qkv) {
+        sb_printf(sb, "        if (active_c) {\n"
+                      "            atomicAdd(&db_vec_%d[tid*2+0], acc_db.x); atomicAdd(&db_vec_%d[tid*2+1], acc_db.y);\n        }\n",
+                  n->id, n->id);
+    }
+    sb_printf(sb, "    }\n}\n\n");
 }
 
-static void emit_node_fwd(StrBuf *sb, const TkmNode *n, const char *var_name) {
+static void emit_node_fwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int pg_C, const char *var_name) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
-    if (!spec || (!spec->fwd_cuda && !spec->fwd_expr)) return;
+    if (!spec) return;
+    if (n->op != OP_ROPE && !(n->op == OP_MUL && n->in1 >= 0) && !spec->fwd_cuda && !spec->fwd_expr) return;
     uint32_t f = spec->res_flags;
 
     sb_printf(sb, "            { // [Op #%d: %s]\n", n->id, spec->dsl_name);
@@ -312,9 +356,11 @@ static void emit_node_fwd(StrBuf *sb, const TkmNode *n, const char *var_name) {
         sb_printf(sb, "              %s rng; rng_init(&rng, (*d_seed_%d) ^ %du, (uint32_t)idx2);\n",
                   rng_s, n->id, n->id * 19937 + 1);
     }
-    if (f & RES_BRANCH_IN)    sb_printf(sb, "              const __half2* branch_in = branch_in_%d;\n", n->in1);
+    if ((f & RES_BRANCH_IN) && n->in1 >= 0)
+        sb_printf(sb, "              const __half2* branch_in = branch_in_%d;\n", n->in1);
 
     if (n->cat == CAT_NORM) {
+        /* Only called in subwarp_mode where all C2 threads of a row are active in lockstep */
         if (n->op == OP_RMSNORM || n->op == OP_L2NORM) {
             sb_printf(sb, "              float sq = row_reduce_sum(v.x * v.x + v.y * v.y);\n"
                           "              float istd = rsqrtf(sq * inv_C + fval);\n"
@@ -328,10 +374,12 @@ static void emit_node_fwd(StrBuf *sb, const TkmNode *n, const char *var_name) {
                 sb_printf(sb, "                  v = xh;\n");
             sb_printf(sb, "              }\n");
         } else {
+            /* Two-pass centered variance eliminates catastrophic cancellation */
             sb_printf(sb, "              float m = row_reduce_sum(v.x + v.y) * inv_C;\n"
-                          "              float vr = fmaxf(0.f, row_reduce_sum(v.x*v.x + v.y*v.y) * inv_C - m * m);\n"
+                          "              float dx0 = v.x - m, dx1 = v.y - m;\n"
+                          "              float vr = row_reduce_sum(dx0 * dx0 + dx1 * dx1) * inv_C;\n"
                           "              float istd = rsqrtf(vr + fval);\n"
-                          "              float2 xh = make_float2((v.x - m) * istd, (v.y - m) * istd);\n"
+                          "              float2 xh = make_float2(dx0 * istd, dx1 * istd);\n"
                           "              if (active) {\n"
                           "                  if (tid == 0) save_istd[row] = istd;\n"
                           "                  save_xhat[idx2] = __float22half2_rn(xh);\n"
@@ -339,6 +387,17 @@ static void emit_node_fwd(StrBuf *sb, const TkmNode *n, const char *var_name) {
                           "                  v = make_float2(fmaf(gm.x, xh.x, bt.x), fmaf(gm.y, xh.y, bt.y));\n"
                           "              }\n");
         }
+    } else if (n->op == OP_ROPE) {
+        int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
+        int hd2 = hd / 2 > 0 ? hd / 2 : 1;
+        sb_printf(sb, "              if (active) {\n"
+                      "                int lane = tid %% %d;\n", hd2);
+        emit_rope_rotation(sb, n, hd, "v", "v", 0);
+        sb_printf(sb, "              }\n");
+    } else if (n->op == OP_MUL && n->in1 >= 0) {
+        sb_printf(sb, "              if (active) {\n"
+                      "                float2 sk = __half22float2(__ldg(&branch_in[idx2]));\n"
+                      "                v.x *= sk.x; v.y *= sk.y;\n              }\n");
     } else if (spec->fwd_expr) {
         sb_printf(sb, "              if (active) {\n                ");
         emit_math_pair(sb, spec->fwd_expr, "v", "v.x", "v.y", "=");
@@ -349,16 +408,28 @@ static void emit_node_fwd(StrBuf *sb, const TkmNode *n, const char *var_name) {
     sb_printf(sb, "              %s = v;\n            }\n", var_name);
 }
 
-static void emit_node_bwd_acc_decl(StrBuf *sb, const TkmNode *n) {
+static void emit_node_bwd_acc_decl(StrBuf *sb, const TkmNode *n, int k_vec) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
-    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "        float2 acc_dw_%d = make_float2(0.f, 0.f);\n", n->id);
-    if (f & RES_PARAM_BETA)   sb_printf(sb, "        float2 acc_dbeta_%d = make_float2(0.f, 0.f);\n", n->id);
-    if (f & RES_PARAM_BIAS)   sb_printf(sb, "        float2 acc_db_%d = make_float2(0.f, 0.f);\n", n->id);
+    if (k_vec > 1) {
+        if (f & RES_PARAM_WEIGHT) {
+            sb_printf(sb, "        float2 acc_dw_%d[%d]; for (int k=0;k<%d;k++) acc_dw_%d[k]=make_float2(0.f,0.f);\n", n->id, k_vec, k_vec, n->id);
+        }
+        if (f & RES_PARAM_BETA) {
+            sb_printf(sb, "        float2 acc_dbeta_%d[%d]; for (int k=0;k<%d;k++) acc_dbeta_%d[k]=make_float2(0.f,0.f);\n", n->id, k_vec, k_vec, n->id);
+        }
+        if (f & RES_PARAM_BIAS) {
+            sb_printf(sb, "        float2 acc_db_%d[%d]; for (int k=0;k<%d;k++) acc_db_%d[k]=make_float2(0.f,0.f);\n", n->id, k_vec, k_vec, n->id);
+        }
+    } else {
+        if (f & RES_PARAM_WEIGHT) sb_printf(sb, "        float2 acc_dw_%d = make_float2(0.f, 0.f);\n", n->id);
+        if (f & RES_PARAM_BETA)   sb_printf(sb, "        float2 acc_dbeta_%d = make_float2(0.f, 0.f);\n", n->id);
+        if (f & RES_PARAM_BIAS)   sb_printf(sb, "        float2 acc_db_%d = make_float2(0.f, 0.f);\n", n->id);
+    }
 }
 
-static void emit_node_bwd_acc_flush(StrBuf *sb, const TkmNode *n, int subwarp_mode, int C2) {
+static void emit_node_bwd_acc_flush(StrBuf *sb, const TkmNode *n, int subwarp_mode, int cta_norm_mode, int C2, int k_vec) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
@@ -390,6 +461,28 @@ static void emit_node_bwd_acc_flush(StrBuf *sb, const TkmNode *n, int subwarp_mo
                           "              atomicAdd(&db_vec_%d[threadIdx.x*2+0], s.x); atomicAdd(&db_vec_%d[threadIdx.x*2+1], s.y);\n"
                           "          } __syncthreads(); }\n", n->id, C2, rows_per_blk, C2, C2, n->id, n->id);
         }
+    } else if (cta_norm_mode) {
+        if (k_vec > 1) {
+            sb_printf(sb, "        for (int k = 0; k < %d; k++) {\n"
+                          "            int tid = k * 256 + threadIdx.x;\n"
+                          "            if (tid < %d) {\n", k_vec, C2);
+            if (f & RES_PARAM_WEIGHT)
+                sb_printf(sb, "                atomicAdd(&dw_vec_%d[tid*2+0], acc_dw_%d[k].x); atomicAdd(&dw_vec_%d[tid*2+1], acc_dw_%d[k].y);\n", n->id, n->id, n->id, n->id);
+            if (f & RES_PARAM_BETA)
+                sb_printf(sb, "                atomicAdd(&dbeta_vec_%d[tid*2+0], acc_dbeta_%d[k].x); atomicAdd(&dbeta_vec_%d[tid*2+1], acc_dbeta_%d[k].y);\n", n->id, n->id, n->id, n->id);
+            if (f & RES_PARAM_BIAS)
+                sb_printf(sb, "                atomicAdd(&db_vec_%d[tid*2+0], acc_db_%d[k].x); atomicAdd(&db_vec_%d[tid*2+1], acc_db_%d[k].y);\n", n->id, n->id, n->id, n->id);
+            sb_printf(sb, "            }\n        }\n");
+        } else {
+            sb_printf(sb, "        if (threadIdx.x < %d) {\n", C2);
+            if (f & RES_PARAM_WEIGHT)
+                sb_printf(sb, "            atomicAdd(&dw_vec_%d[threadIdx.x*2+0], acc_dw_%d.x); atomicAdd(&dw_vec_%d[threadIdx.x*2+1], acc_dw_%d.y);\n", n->id, n->id, n->id, n->id);
+            if (f & RES_PARAM_BETA)
+                sb_printf(sb, "            atomicAdd(&dbeta_vec_%d[threadIdx.x*2+0], acc_dbeta_%d.x); atomicAdd(&dbeta_vec_%d[threadIdx.x*2+1], acc_dbeta_%d.y);\n", n->id, n->id, n->id, n->id);
+            if (f & RES_PARAM_BIAS)
+                sb_printf(sb, "            atomicAdd(&db_vec_%d[threadIdx.x*2+0], acc_db_%d.x); atomicAdd(&db_vec_%d[threadIdx.x*2+1], acc_db_%d.y);\n", n->id, n->id, n->id, n->id);
+            sb_printf(sb, "        }\n");
+        }
     } else {
         sb_printf(sb, "        if (tid < %d) {\n", C2);
         if (f & RES_PARAM_WEIGHT)
@@ -402,20 +495,25 @@ static void emit_node_bwd_acc_flush(StrBuf *sb, const TkmNode *n, int subwarp_mo
     }
 }
 
-static void emit_node_bwd_step(StrBuf *sb, const TkmNode *n, const char *grad_var, const char *pre_var) {
+static void emit_node_bwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int pg_C,
+                                               const char *grad_var, const char *pre_var, const char *acc_suffix) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
-    if (!spec || (!spec->bwd_cuda && !spec->bwd_expr)) return;
+    if (!spec) return;
+    if (n->op != OP_ROPE && !(n->op == OP_MUL && n->in1 >= 0) && !spec->bwd_cuda && !spec->bwd_expr) return;
     uint32_t f = spec->res_flags;
 
     sb_printf(sb, "            { // [Bwd Op #%d: %s]\n", n->id, spec->dsl_name);
     sb_printf(sb, "              float2 dy = %s, pre = %s; const float fval = %.6ff; (void)pre; (void)fval;\n", grad_var, pre_var, n->fval);
-    if (f & RES_PARAM_BIAS)   sb_printf(sb, "              float2 acc_db = acc_db_%d;\n", n->id);
-    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              const float2* w_vec = w_vec_%d; float2 acc_dw = acc_dw_%d;\n", n->id, n->id);
-    if (f & RES_PARAM_BETA)   sb_printf(sb, "              const float2* beta_vec = beta_vec_%d; float2 acc_dbeta = acc_dbeta_%d; (void)beta_vec;\n", n->id, n->id);
+    if (f & RES_PARAM_BIAS)   sb_printf(sb, "              float2 acc_db = acc_db_%d%s;\n", n->id, acc_suffix);
+    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              const float2* w_vec = w_vec_%d; float2 acc_dw = acc_dw_%d%s;\n", n->id, n->id, acc_suffix);
+    if (f & RES_PARAM_BETA)   sb_printf(sb, "              const float2* beta_vec = beta_vec_%d; float2 acc_dbeta = acc_dbeta_%d%s; (void)beta_vec;\n", n->id, n->id, acc_suffix);
     if (f & RES_SAVE_ISTD)    sb_printf(sb, "              const float* save_istd = save_istd_%d;\n", n->id);
     if (f & RES_SAVE_XHAT)    sb_printf(sb, "              const __half2* save_xhat = save_xhat_%d;\n", n->id);
     if (f & RES_SAVE_MASK)    sb_printf(sb, "              const uint16_t* save_mask = save_mask_%d;\n", n->id);
-    if (f & RES_BRANCH_IN)    sb_printf(sb, "              __half2* dbranch_out = dbranch_out_%d;\n", n->in1);
+    if ((f & RES_BRANCH_IN) && n->in1 >= 0) {
+        sb_printf(sb, "              const __half2* branch_in = branch_in_%d; (void)branch_in;\n", n->in1);
+        sb_printf(sb, "              __half2* dbranch_out = dbranch_out_%d;\n", n->in1);
+    }
 
     if (n->cat == CAT_NORM) {
         sb_printf(sb, "              float2 xh = active ? __half22float2(__ldg(&save_xhat[idx2])) : make_float2(0.f, 0.f);\n");
@@ -447,6 +545,19 @@ static void emit_node_bwd_step(StrBuf *sb, const TkmNode *n, const char *grad_va
         sb_printf(sb, "              if (active) {\n"
                       "                  float2 p_br = __half22float2(dbranch_out[idx2]);\n"
                       "                  dbranch_out[idx2] = __floats2half2_rn(p_br.x + dy.x, p_br.y + dy.y);\n              }\n");
+    } else if (n->op == OP_MUL && n->in1 >= 0) {
+        sb_printf(sb, "              if (active) {\n"
+                      "                  float2 sk = __half22float2(__ldg(&branch_in[idx2]));\n"
+                      "                  float2 p_br = __half22float2(dbranch_out[idx2]);\n"
+                      "                  dbranch_out[idx2] = __floats2half2_rn(p_br.x + dy.x * pre.x, p_br.y + dy.y * pre.y);\n"
+                      "                  dy.x *= sk.x; dy.y *= sk.y;\n              }\n");
+    } else if (n->op == OP_ROPE) {
+        int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
+        int hd2 = hd / 2 > 0 ? hd / 2 : 1;
+        sb_printf(sb, "              if (active) {\n"
+                      "                int lane = tid %% %d;\n", hd2);
+        emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
+        sb_printf(sb, "              }\n");
     } else if (spec->bwd_expr) {
         sb_printf(sb, "              if (active) {\n                ");
         emit_math_pair(sb, spec->bwd_expr, "dy", "pre.x", "pre.y", "*=");
@@ -455,13 +566,13 @@ static void emit_node_bwd_step(StrBuf *sb, const TkmNode *n, const char *grad_va
         sb_printf(sb, "              if (active) {\n                %s\n              }\n", spec->bwd_cuda);
     }
 
-    if (f & RES_PARAM_BIAS)   sb_printf(sb, "              acc_db_%d = acc_db;\n", n->id);
-    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              acc_dw_%d = acc_dw;\n", n->id);
-    if (f & RES_PARAM_BETA)   sb_printf(sb, "              acc_dbeta_%d = acc_dbeta;\n", n->id);
+    if (f & RES_PARAM_BIAS)   sb_printf(sb, "              acc_db_%d%s = acc_db;\n", n->id, acc_suffix);
+    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              acc_dw_%d%s = acc_dw;\n", n->id, acc_suffix);
+    if (f & RES_PARAM_BETA)   sb_printf(sb, "              acc_dbeta_%d%s = acc_dbeta;\n", n->id, acc_suffix);
     sb_printf(sb, "              %s = dy;\n            }\n", grad_var);
 }
 
-static void emit_replay_step(StrBuf *sb, const TkmNode *n, const char *vn) {
+static void emit_replay_step(StrBuf *sb, const TkmNode *n, int pg_C, const char *vn) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     if (spec->res_flags & RES_SAVE_XHAT) {
@@ -476,9 +587,339 @@ static void emit_replay_step(StrBuf *sb, const TkmNode *n, const char *vn) {
         } else {
             sb_printf(sb, "              %s = xh; }\n", vn);
         }
-    } else if (!(spec->res_flags & (RES_SAVE_MASK | RES_BRANCH_IN))) {
-        emit_node_fwd(sb, n, vn);
+    } else if (n->op == OP_DROP) {
+        sb_printf(sb, "            if (active) {\n"
+                      "              uint16_t m = save_mask_%d[idx2]; float ikp = 1.0f / (1.0f - %.6ff);\n"
+                      "              %s.x = (m & 0xFF) ? (%s.x * ikp) : 0.0f;\n"
+                      "              %s.y = (m >> 8)   ? (%s.y * ikp) : 0.0f;\n            }\n",
+                  n->id, n->fval, vn, vn, vn, vn);
+    } else if (n->op == OP_ADD && n->in1 >= 0) {
+        sb_printf(sb, "            if (active) {\n"
+                      "              float2 sk = __half22float2(__ldg(&branch_in_%d[idx2]));\n"
+                      "              %s.x += sk.x; %s.y += sk.y;\n            }\n",
+                  n->in1, vn, vn);
+    } else if (n->op == OP_MUL && n->in1 >= 0) {
+        sb_printf(sb, "            if (active) {\n"
+                      "              float2 sk = __half22float2(__ldg(&branch_in_%d[idx2]));\n"
+                      "              %s.x *= sk.x; %s.y *= sk.y;\n            }\n",
+                  n->in1, vn, vn);
+    } else {
+        emit_node_fwd_pointwise_or_subwarp(sb, n, pg_C, vn);
     }
+}
+
+static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb) {
+    int rows = g->batch_size * pg->H * pg->W;
+    int seq_len = pg->H * pg->W > 0 ? pg->H * pg->W : 1;
+    int C = pg->C, C2 = C / 2;
+    int k_vec = (C2 + 255) / 256;
+    if (k_vec < 1) k_vec = 1;
+    const char *idx_suf = (k_vec > 1) ? "[k]" : "";
+
+    /* --- Forward Kernel (1 CTA = 1 Row, Full Cross-Warp & Cross-Chunk Reduction) --- */
+    emit_sig(sb, &pg->fwd_sig);
+    sb_printf(sb, "    __shared__ float s_red[8];\n");
+    sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
+    sb_printf(sb, "    int row = blockIdx.x;\n");
+    sb_printf(sb, "    if (row >= %d) return;\n", rows);
+    sb_printf(sb, "    int pos = row %% %d; (void)pos;\n", seq_len);
+    if (k_vec > 1) sb_printf(sb, "    float2 cur_v[%d];\n", k_vec);
+    else           sb_printf(sb, "    float2 cur_v;\n");
+
+    sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n", k_vec);
+    sb_printf(sb, "        int tid = k * 256 + threadIdx.x;\n");
+    sb_printf(sb, "        int active = (tid < %d);\n", C2);
+    sb_printf(sb, "        int idx2 = row * %d + tid; (void)idx2;\n", C2);
+    if (pg->is_twin_epilogue) {
+        const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        sb_printf(sb, "        float2 vl = active ? __half22float2(__ldg(&in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n", C);
+        sb_printf(sb, "        float2 vr = active ? __half22float2(__ldg(&in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n", C, C2);
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->left_nodes[i]],  C, "vl");
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->right_nodes[i]], C, "vr");
+        sb_printf(sb, "        cur_v%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n", idx_suf);
+    } else {
+        sb_printf(sb, "        cur_v%s = active ? __half22float2(__ldg(&in_0[idx2])) : make_float2(0.f, 0.f);\n", idx_suf);
+    }
+    sb_printf(sb, "    }\n");
+
+    int start_op = pg->is_twin_epilogue ? 1 : 0;
+    for (int i = start_op; i < pg->count; i++) {
+        const TkmNode *n = &g->nodes[pg->node_ids[i]];
+        const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+        if (n->cat == CAT_NORM) {
+            uint32_t f = spec ? spec->res_flags : 0;
+            if (n->op == OP_RMSNORM || n->op == OP_L2NORM) {
+                sb_printf(sb, "    { // [CTA Norm #%d: %s]\n"
+                              "        float loc_sq = 0.0f;\n"
+                              "        #pragma unroll\n"
+                              "        for (int k = 0; k < %d; k++) {\n"
+                              "            int tid = k * 256 + threadIdx.x;\n"
+                              "            if (tid < %d) loc_sq += cur_v%s.x * cur_v%s.x + cur_v%s.y * cur_v%s.y;\n"
+                              "        }\n"
+                              "        float sq = block_reduce_sum_256(loc_sq, s_red);\n"
+                              "        float istd = rsqrtf(sq * inv_C + %.8ff);\n"
+                              "        if (threadIdx.x == 0) save_istd_%d[row] = istd;\n"
+                              "        #pragma unroll\n"
+                              "        for (int k = 0; k < %d; k++) {\n"
+                              "            int tid = k * 256 + threadIdx.x;\n"
+                              "            if (tid < %d) {\n"
+                              "                int idx2 = row * %d + tid;\n"
+                              "                float2 xh = make_float2(cur_v%s.x * istd, cur_v%s.y * istd);\n"
+                              "                save_xhat_%d[idx2] = __float22half2_rn(xh);\n",
+                          n->id, spec->dsl_name, k_vec, C2, idx_suf, idx_suf, idx_suf, idx_suf,
+                          n->fval, n->id, k_vec, C2, C2, idx_suf, idx_suf, n->id);
+                if (f & RES_PARAM_WEIGHT)
+                    sb_printf(sb, "                float2 gm = w_vec_%d[tid]; cur_v%s = make_float2(xh.x * gm.x, xh.y * gm.y);\n", n->id, idx_suf);
+                else
+                    sb_printf(sb, "                cur_v%s = xh;\n", idx_suf);
+                sb_printf(sb, "            }\n        }\n    }\n");
+            } else {
+                sb_printf(sb, "    { // [CTA Norm #%d: %s (Centered 2-Pass)]\n"
+                              "        float loc_s = 0.0f;\n"
+                              "        #pragma unroll\n"
+                              "        for (int k = 0; k < %d; k++) {\n"
+                              "            int tid = k * 256 + threadIdx.x;\n"
+                              "            if (tid < %d) loc_s += cur_v%s.x + cur_v%s.y;\n"
+                              "        }\n"
+                              "        float m = block_reduce_sum_256(loc_s, s_red) * inv_C;\n"
+                              "        float loc_vr = 0.0f;\n"
+                              "        #pragma unroll\n"
+                              "        for (int k = 0; k < %d; k++) {\n"
+                              "            int tid = k * 256 + threadIdx.x;\n"
+                              "            if (tid < %d) {\n"
+                              "                float d0 = cur_v%s.x - m, d1 = cur_v%s.y - m;\n"
+                              "                loc_vr += d0 * d0 + d1 * d1;\n"
+                              "            }\n"
+                              "        }\n"
+                              "        float vr = block_reduce_sum_256(loc_vr, s_red) * inv_C;\n"
+                              "        float istd = rsqrtf(vr + %.8ff);\n"
+                              "        if (threadIdx.x == 0) save_istd_%d[row] = istd;\n"
+                              "        #pragma unroll\n"
+                              "        for (int k = 0; k < %d; k++) {\n"
+                              "            int tid = k * 256 + threadIdx.x;\n"
+                              "            if (tid < %d) {\n"
+                              "                int idx2 = row * %d + tid;\n"
+                              "                float2 xh = make_float2((cur_v%s.x - m) * istd, (cur_v%s.y - m) * istd);\n"
+                              "                save_xhat_%d[idx2] = __float22half2_rn(xh);\n"
+                              "                float2 gm = w_vec_%d[tid], bt = beta_vec_%d[tid];\n"
+                              "                cur_v%s = make_float2(fmaf(gm.x, xh.x, bt.x), fmaf(gm.y, xh.y, bt.y));\n"
+                              "            }\n        }\n    }\n",
+                          n->id, spec->dsl_name, k_vec, C2, idx_suf, idx_suf,
+                          k_vec, C2, idx_suf, idx_suf, n->fval, n->id,
+                          k_vec, C2, C2, idx_suf, idx_suf, n->id, n->id, n->id, idx_suf);
+            }
+        } else {
+            char vname[16];
+            snprintf(vname, sizeof(vname), "cur_v%s", idx_suf);
+            sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                          "        int tid = k * 256 + threadIdx.x;\n"
+                          "        int active = (tid < %d);\n"
+                          "        int idx2 = row * %d + tid; (void)idx2;\n",
+                      k_vec, C2, C2);
+            emit_node_fwd_pointwise_or_subwarp(sb, n, C, vname);
+            sb_printf(sb, "    }\n");
+        }
+    }
+
+    sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                  "        int tid = k * 256 + threadIdx.x;\n"
+                  "        if (tid < %d) out_0[row * %d + tid] = __float22half2_rn(cur_v%s);\n"
+                  "    }\n}\n\n", k_vec, C2, C2, idx_suf);
+
+    /* --- Backward Kernel (Grid-Stride Over Rows, 1 CTA = 1 Row per Iteration) --- */
+    emit_sig(sb, &pg->bwd_sig);
+    sb_printf(sb, "    __shared__ float s_red[8];\n");
+    sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
+    for (int i = 0; i < pg->bwd_sig.num_args; i++) {
+        if (pg->bwd_sig.args[i].kind == KARG_BIAS) sb_printf(sb, "    (void)%s;\n", pg->bwd_sig.args[i].c_name);
+    }
+    sb_printf(sb, "    {\n");
+    if (pg->is_twin_epilogue) {
+        const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->left_nodes[i]],  k_vec);
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->right_nodes[i]], k_vec);
+    }
+    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_decl(sb, &g->nodes[pg->node_ids[i]], k_vec);
+
+    sb_printf(sb, "        for (int row = blockIdx.x; row < %d; row += gridDim.x) {\n", rows);
+    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
+    if (k_vec > 1) sb_printf(sb, "            float2 cur_dy[%d];\n", k_vec);
+    else           sb_printf(sb, "            float2 cur_dy;\n");
+    sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                  "                int tid = k * 256 + threadIdx.x;\n"
+                  "                cur_dy%s = (tid < %d) ? __half22float2(__ldg(&dout_0[row * %d + tid])) : make_float2(0.f, 0.f);\n"
+                  "            }\n", k_vec, idx_suf, C2, C2);
+
+    if (pg->is_twin_epilogue) {
+        const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        if (k_vec > 1) {
+            sb_printf(sb, "            float2 vl_end[%d], vr_end[%d], vp_0[%d]; (void)vp_0;\n", k_vec, k_vec, k_vec);
+        } else {
+            sb_printf(sb, "            float2 vl_end, vr_end, vp_0; (void)vp_0;\n");
+        }
+        sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                      "                int tid = k * 256 + threadIdx.x; int active = (tid < %d); int idx2 = row * %d + tid; (void)idx2;\n"
+                      "                float2 vl = active ? __half22float2(__ldg(&replay_in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n"
+                      "                float2 vr = active ? __half22float2(__ldg(&replay_in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n",
+                  k_vec, C2, C2, C, C, C2);
+        for (int i = 0; i < mul_n->left_len; i++)  emit_replay_step(sb, &g->nodes[mul_n->left_nodes[i]],  C, "vl");
+        for (int i = 0; i < mul_n->right_len; i++) emit_replay_step(sb, &g->nodes[mul_n->right_nodes[i]], C, "vr");
+        sb_printf(sb, "                vl_end%s = vl; vr_end%s = vr;\n"
+                      "                vp_0%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n            }\n",
+                  idx_suf, idx_suf, idx_suf);
+
+        for (int i = 1; i < pg->count; i++) {
+            if (k_vec > 1) {
+                sb_printf(sb, "            float2 vp_%d[%d]; (void)vp_%d;\n", i, k_vec, i);
+            } else {
+                sb_printf(sb, "            float2 vp_%d; (void)vp_%d;\n", i, i);
+            }
+            char vn[24]; snprintf(vn, sizeof(vn), "vp_%d%s", i, idx_suf);
+            sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                          "                int tid = k * 256 + threadIdx.x; int active = (tid < %d); int idx2 = row * %d + tid; (void)idx2;\n"
+                          "                vp_%d%s = vp_%d%s;\n",
+                      k_vec, C2, C2, i, idx_suf, i - 1, idx_suf);
+            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], C, vn);
+            sb_printf(sb, "            }\n");
+        }
+    } else {
+        if (k_vec > 1) sb_printf(sb, "            float2 v_0[%d]; (void)v_0;\n", k_vec);
+        else           sb_printf(sb, "            float2 v_0; (void)v_0;\n");
+        sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                      "                int tid = k * 256 + threadIdx.x;\n"
+                      "                v_0%s = (tid < %d) ? __half22float2(__ldg(&replay_in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n"
+                      "            }\n", k_vec, idx_suf, C2, C2);
+        for (int i = 0; i < pg->count; i++) {
+            if (k_vec > 1) sb_printf(sb, "            float2 v_%d[%d]; (void)v_%d;\n", i + 1, k_vec, i + 1);
+            else           sb_printf(sb, "            float2 v_%d; (void)v_%d;\n", i + 1, i + 1);
+            char vn[24]; snprintf(vn, sizeof(vn), "v_%d%s", i + 1, idx_suf);
+            sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                          "                int tid = k * 256 + threadIdx.x; int active = (tid < %d); int idx2 = row * %d + tid; (void)idx2;\n"
+                          "                v_%d%s = v_%d%s;\n",
+                      k_vec, C2, C2, i + 1, idx_suf, i, idx_suf);
+            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], C, vn);
+            sb_printf(sb, "            }\n");
+        }
+    }
+
+    for (int i = pg->count - 1; i >= start_op; i--) {
+        const TkmNode *n = &g->nodes[pg->node_ids[i]];
+        const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+        if (n->cat == CAT_NORM) {
+            uint32_t f = spec ? spec->res_flags : 0;
+            sb_printf(sb, "            { // [Bwd CTA Norm #%d: %s]\n", n->id, spec->dsl_name);
+            if (k_vec > 1) sb_printf(sb, "                float2 xh[%d], dxh[%d];\n", k_vec, k_vec);
+            else           sb_printf(sb, "                float2 xh, dxh;\n");
+            sb_printf(sb, "                float loc_m1 = 0.0f, loc_m2 = 0.0f; (void)loc_m1;\n"
+                          "                #pragma unroll\n"
+                          "                for (int k = 0; k < %d; k++) {\n"
+                          "                    int tid = k * 256 + threadIdx.x;\n"
+                          "                    if (tid < %d) {\n"
+                          "                        int idx2 = row * %d + tid;\n"
+                          "                        xh%s = __half22float2(__ldg(&save_xhat_%d[idx2]));\n",
+                      k_vec, C2, C2, idx_suf, n->id);
+            if (f & RES_PARAM_WEIGHT) {
+                sb_printf(sb, "                        float2 gm = w_vec_%d[tid];\n"
+                              "                        acc_dw_%d%s.x += cur_dy%s.x * xh%s.x; acc_dw_%d%s.y += cur_dy%s.y * xh%s.y;\n"
+                              "                        dxh%s = make_float2(cur_dy%s.x * gm.x, cur_dy%s.y * gm.y);\n",
+                          n->id, n->id, idx_suf, idx_suf, idx_suf, n->id, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+            } else {
+                sb_printf(sb, "                        dxh%s = cur_dy%s;\n", idx_suf, idx_suf);
+            }
+            if (f & RES_PARAM_BETA) {
+                sb_printf(sb, "                        acc_dbeta_%d%s.x += cur_dy%s.x; acc_dbeta_%d%s.y += cur_dy%s.y;\n",
+                          n->id, idx_suf, idx_suf, n->id, idx_suf, idx_suf);
+            }
+            sb_printf(sb, "                        loc_m1 += dxh%s.x + dxh%s.y;\n"
+                          "                        loc_m2 += dxh%s.x * xh%s.x + dxh%s.y * xh%s.y;\n"
+                          "                    }\n                }\n",
+                      idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+            if (n->op == OP_RMSNORM || n->op == OP_L2NORM) {
+                sb_printf(sb, "                float m2 = block_reduce_sum_256(loc_m2, s_red) * inv_C;\n"
+                              "                float istd = save_istd_%d[row];\n"
+                              "                #pragma unroll\n"
+                              "                for (int k = 0; k < %d; k++) {\n"
+                              "                    int tid = k * 256 + threadIdx.x;\n"
+                              "                    if (tid < %d) cur_dy%s = make_float2(istd * (dxh%s.x - xh%s.x * m2), istd * (dxh%s.y - xh%s.y * m2));\n"
+                              "                }\n            }\n",
+                          n->id, k_vec, C2, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+            } else {
+                sb_printf(sb, "                float m1 = block_reduce_sum_256(loc_m1, s_red) * inv_C;\n"
+                              "                float m2 = block_reduce_sum_256(loc_m2, s_red) * inv_C;\n"
+                              "                float istd = save_istd_%d[row];\n"
+                              "                #pragma unroll\n"
+                              "                for (int k = 0; k < %d; k++) {\n"
+                              "                    int tid = k * 256 + threadIdx.x;\n"
+                              "                    if (tid < %d) cur_dy%s = make_float2(istd * (dxh%s.x - m1 - xh%s.x * m2), istd * (dxh%s.y - m1 - xh%s.y * m2));\n"
+                              "                }\n            }\n",
+                          n->id, k_vec, C2, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+            }
+        } else {
+            char pv[24], gv[24];
+            if (pg->is_twin_epilogue) snprintf(pv, sizeof(pv), "vp_%d%s", i - 1, idx_suf);
+            else                      snprintf(pv, sizeof(pv), "v_%d%s",  i,     idx_suf);
+            snprintf(gv, sizeof(gv), "cur_dy%s", idx_suf);
+            sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                          "                int tid = k * 256 + threadIdx.x; int active = (tid < %d); int idx2 = row * %d + tid; (void)idx2;\n",
+                      k_vec, C2, C2);
+            emit_node_bwd_pointwise_or_subwarp(sb, n, C, gv, pv, idx_suf);
+            sb_printf(sb, "            }\n");
+        }
+    }
+
+    if (pg->is_twin_epilogue) {
+        const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                      "                int tid = k * 256 + threadIdx.x; int active = (tid < %d); int idx2 = row * %d + tid; (void)idx2;\n"
+                      "                float2 vl_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n",
+                  k_vec, C2, C2, C);
+        for (int i = 0; i < mul_n->left_len; i++) {
+            sb_printf(sb, "                float2 vl_%d = vl_%d; (void)vl_%d;\n", i + 1, i, i + 1);
+            char vn[16]; snprintf(vn, sizeof(vn), "vl_%d", i + 1);
+            emit_replay_step(sb, &g->nodes[mul_n->left_nodes[i]], C, vn);
+        }
+        sb_printf(sb, "                float2 vr_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n", C, C2);
+        for (int i = 0; i < mul_n->right_len; i++) {
+            sb_printf(sb, "                float2 vr_%d = vr_%d; (void)vr_%d;\n", i + 1, i, i + 1);
+            char vn[16]; snprintf(vn, sizeof(vn), "vr_%d", i + 1);
+            emit_replay_step(sb, &g->nodes[mul_n->right_nodes[i]], C, vn);
+        }
+        sb_printf(sb, "                float2 dvl = make_float2(cur_dy%s.x * vr_end%s.x, cur_dy%s.y * vr_end%s.y);\n"
+                      "                float2 dvr = make_float2(cur_dy%s.x * vl_end%s.x, cur_dy%s.y * vl_end%s.y);\n",
+                  idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+        for (int i = mul_n->left_len - 1; i >= 0; i--) {
+            char pv[16]; snprintf(pv, sizeof(pv), "vl_%d", i);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->left_nodes[i]], C, "dvl", pv, idx_suf);
+        }
+        for (int i = mul_n->right_len - 1; i >= 0; i--) {
+            char pv[16]; snprintf(pv, sizeof(pv), "vr_%d", i);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->right_nodes[i]], C, "dvr", pv, idx_suf);
+        }
+        sb_printf(sb, "                if (active) {\n"
+                      "                    float2 pl = __half22float2(din_0[row * %d + tid]);\n"
+                      "                    float2 pr = __half22float2(din_0[row * %d + %d + tid]);\n"
+                      "                    din_0[row * %d + tid]       = __floats2half2_rn(pl.x + dvl.x, pl.y + dvl.y);\n"
+                      "                    din_0[row * %d + %d + tid]  = __floats2half2_rn(pr.x + dvr.x, pr.y + dvr.y);\n"
+                      "                }\n            }\n", C, C, C2, C, C, C2);
+    } else {
+        sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
+                      "                int tid = k * 256 + threadIdx.x;\n"
+                      "                if (tid < %d) {\n"
+                      "                    int idx2 = row * %d + tid;\n"
+                      "                    float2 prev_d = __half22float2(din_0[idx2]);\n"
+                      "                    din_0[idx2] = __floats2half2_rn(prev_d.x + cur_dy%s.x, prev_d.y + cur_dy%s.y);\n"
+                      "                }\n            }\n",
+                  k_vec, C2, C2, idx_suf, idx_suf);
+    }
+    sb_printf(sb, "        }\n");
+
+    if (pg->is_twin_epilogue) {
+        const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->left_nodes[i]],  0, 1, C2, k_vec);
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->right_nodes[i]], 0, 1, C2, k_vec);
+    }
+    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_flush(sb, &g->nodes[pg->node_ids[i]], 0, 1, C2, k_vec);
+    sb_printf(sb, "    }\n}\n\n");
 }
 
 static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb) {
@@ -486,8 +927,14 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
     if (pg->is_qkv_prep)    { emit_qkv_prep_plasma_group(g, pg, sb); return; }
 
     int rows = g->batch_size * pg->H * pg->W;
+    int seq_len = pg->H * pg->W > 0 ? pg->H * pg->W : 1;
     int C = pg->C, C2 = C / 2;
     int subwarp_mode = (C2 > 0 && C2 <= 32 && (256 % C2 == 0));
+    if (!subwarp_mode && pg->has_norm) {
+        emit_cta_norm_plasma_group(g, pg, sb);
+        return;
+    }
+
     int shfl_span = subwarp_mode ? (C2 / 2) : 16;
     int aligned_c2 = ((C2 + 255) / 256) * 256;
 
@@ -506,19 +953,20 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
         sb_printf(sb, "            int row = base_row + r;\n");
         sb_printf(sb, "            int active = (row < %d) && (tid < %d);\n", rows, C2);
     }
+    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
         sb_printf(sb, "            float2 vl = active ? __half22float2(__ldg(&in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n", C);
         sb_printf(sb, "            float2 vr = active ? __half22float2(__ldg(&in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n", C, C2);
-        for (int i = 0; i < mul_n->left_len; i++)  emit_node_fwd(sb, &g->nodes[mul_n->left_nodes[i]],  "vl");
-        for (int i = 0; i < mul_n->right_len; i++) emit_node_fwd(sb, &g->nodes[mul_n->right_nodes[i]], "vr");
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->left_nodes[i]],  C, "vl");
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->right_nodes[i]], C, "vr");
         sb_printf(sb, "            float2 cur_v = make_float2(vl.x * vr.x, vl.y * vr.y);\n");
-        for (int i = 1; i < pg->count; i++) emit_node_fwd(sb, &g->nodes[pg->node_ids[i]], "cur_v");
+        for (int i = 1; i < pg->count; i++) emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[pg->node_ids[i]], C, "cur_v");
     } else {
         sb_printf(sb, "            float2 cur_v = active ? __half22float2(__ldg(&in_0[idx2])) : make_float2(0.f, 0.f);\n");
-        for (int i = 0; i < pg->count; i++) emit_node_fwd(sb, &g->nodes[pg->node_ids[i]], "cur_v");
+        for (int i = 0; i < pg->count; i++) emit_node_fwd_pointwise_or_subwarp(sb, &g->nodes[pg->node_ids[i]], C, "cur_v");
     }
     sb_printf(sb, "            if (active) out_0[idx2] = __float22half2_rn(cur_v);\n        }\n    }\n    #undef row_reduce_sum\n}\n\n");
 
@@ -539,10 +987,10 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
-        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->left_nodes[i]]);
-        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->right_nodes[i]]);
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->left_nodes[i]],  1);
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_decl(sb, &g->nodes[mul_n->right_nodes[i]], 1);
     }
-    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_decl(sb, &g->nodes[pg->node_ids[i]]);
+    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_decl(sb, &g->nodes[pg->node_ids[i]], 1);
 
     if (subwarp_mode) {
         int rows_per_blk = 256 / C2;
@@ -554,58 +1002,61 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
         sb_printf(sb, "            int row = base_row + r;\n");
         sb_printf(sb, "            int active = (row < %d) && (tid < %d);\n", rows, C2);
     }
+    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 cur_dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
-        sb_printf(sb, "            float2 vl_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n", C);
+        sb_printf(sb, "            float2 vl_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + tid])) : make_float2(0.f, 0.f); (void)vl_0;\n", C);
         for (int i = 0; i < mul_n->left_len; i++) {
-            sb_printf(sb, "            float2 vl_%d = vl_%d;\n", i + 1, i);
+            sb_printf(sb, "            float2 vl_%d = vl_%d; (void)vl_%d;\n", i + 1, i, i + 1);
             char vn[16]; snprintf(vn, sizeof(vn), "vl_%d", i + 1);
-            emit_replay_step(sb, &g->nodes[mul_n->left_nodes[i]], vn);
+            emit_replay_step(sb, &g->nodes[mul_n->left_nodes[i]], C, vn);
         }
-        sb_printf(sb, "            float2 vr_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n", C, C2);
+        sb_printf(sb, "            float2 vr_0 = active ? __half22float2(__ldg(&replay_in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f); (void)vr_0;\n", C, C2);
         for (int i = 0; i < mul_n->right_len; i++) {
-            sb_printf(sb, "            float2 vr_%d = vr_%d;\n", i + 1, i);
+            sb_printf(sb, "            float2 vr_%d = vr_%d; (void)vr_%d;\n", i + 1, i, i + 1);
             char vn[16]; snprintf(vn, sizeof(vn), "vr_%d", i + 1);
-            emit_replay_step(sb, &g->nodes[mul_n->right_nodes[i]], vn);
+            emit_replay_step(sb, &g->nodes[mul_n->right_nodes[i]], C, vn);
         }
         sb_printf(sb, "            float2 vp_0 = make_float2(vl_%d.x * vr_%d.x, vl_%d.y * vr_%d.y); (void)vp_0;\n",
                   mul_n->left_len, mul_n->right_len, mul_n->left_len, mul_n->right_len);
         for (int i = 1; i < pg->count; i++) {
             sb_printf(sb, "            float2 vp_%d = vp_%d; (void)vp_%d;\n", i, i - 1, i);
             char vn[16]; snprintf(vn, sizeof(vn), "vp_%d", i);
-            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], vn);
+            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], C, vn);
         }
         for (int i = pg->count - 1; i >= 1; i--) {
             char pv[16]; snprintf(pv, sizeof(pv), "vp_%d", i - 1);
-            emit_node_bwd_step(sb, &g->nodes[pg->node_ids[i]], "cur_dy", pv);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[pg->node_ids[i]], C, "cur_dy", pv, "");
         }
         sb_printf(sb, "            float2 dvl = make_float2(cur_dy.x * vr_%d.x, cur_dy.y * vr_%d.y);\n", mul_n->right_len, mul_n->right_len);
         sb_printf(sb, "            float2 dvr = make_float2(cur_dy.x * vl_%d.x, cur_dy.y * vl_%d.y);\n", mul_n->left_len, mul_n->left_len);
         for (int i = mul_n->left_len - 1; i >= 0; i--) {
             char pv[16]; snprintf(pv, sizeof(pv), "vl_%d", i);
-            emit_node_bwd_step(sb, &g->nodes[mul_n->left_nodes[i]], "dvl", pv);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->left_nodes[i]], C, "dvl", pv, "");
         }
         for (int i = mul_n->right_len - 1; i >= 0; i--) {
             char pv[16]; snprintf(pv, sizeof(pv), "vr_%d", i);
-            emit_node_bwd_step(sb, &g->nodes[mul_n->right_nodes[i]], "dvr", pv);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[mul_n->right_nodes[i]], C, "dvr", pv, "");
         }
         sb_printf(sb, "            if (active) {\n"
-                      "                din_0[row * %d + tid]       = __float22half2_rn(dvl);\n"
-                      "                din_0[row * %d + %d + tid] = __float22half2_rn(dvr);\n"
-                      "            }\n", C, C, C2);
+                      "                float2 pl = __half22float2(din_0[row * %d + tid]);\n"
+                      "                float2 pr = __half22float2(din_0[row * %d + %d + tid]);\n"
+                      "                din_0[row * %d + tid]      = __floats2half2_rn(pl.x + dvl.x, pl.y + dvl.y);\n"
+                      "                din_0[row * %d + %d + tid] = __floats2half2_rn(pr.x + dvr.x, pr.y + dvr.y);\n"
+                      "            }\n", C, C, C2, C, C, C2);
     } else {
         sb_printf(sb, "            float2 v_0 = active ? __half22float2(__ldg(&replay_in_0[idx2])) : make_float2(0.f, 0.f); (void)v_0;\n");
         for (int i = 0; i < pg->count; i++) {
             sb_printf(sb, "            float2 v_%d = v_%d; (void)v_%d;\n", i + 1, i, i + 1);
             char vn[16]; snprintf(vn, sizeof(vn), "v_%d", i + 1);
-            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], vn);
+            emit_replay_step(sb, &g->nodes[pg->node_ids[i]], C, vn);
         }
         for (int i = pg->count - 1; i >= 0; i--) {
             char pv[16]; snprintf(pv, sizeof(pv), "v_%d", i);
-            emit_node_bwd_step(sb, &g->nodes[pg->node_ids[i]], "cur_dy", pv);
+            emit_node_bwd_pointwise_or_subwarp(sb, &g->nodes[pg->node_ids[i]], C, "cur_dy", pv, "");
         }
         sb_printf(sb, "            if (active) {\n"
                       "                float2 prev_d = __half22float2(din_0[idx2]);\n"
@@ -616,10 +1067,10 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
-        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->left_nodes[i]],  subwarp_mode, C2);
-        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->right_nodes[i]], subwarp_mode, C2);
+        for (int i = 0; i < mul_n->left_len; i++)  emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->left_nodes[i]],  subwarp_mode, 0, C2, 1);
+        for (int i = 0; i < mul_n->right_len; i++) emit_node_bwd_acc_flush(sb, &g->nodes[mul_n->right_nodes[i]], subwarp_mode, 0, C2, 1);
     }
-    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_flush(sb, &g->nodes[pg->node_ids[i]], subwarp_mode, C2);
+    for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_flush(sb, &g->nodes[pg->node_ids[i]], subwarp_mode, 0, C2, 1);
 
     sb_printf(sb, "    }\n    #undef row_reduce_sum\n}\n\n");
 }

@@ -31,9 +31,10 @@ extern "C" {
 #define TKM_MAX_NODES   1024
 #define TKM_MAX_GROUPS  256
 #define TKM_MAX_BUFFERS 512
-#define TKM_MAX_CHAIN   8
-#define TKM_MAX_KARGS   28
-#define TKM_MAX_TENSORS 512
+#define TKM_MAX_CHAIN     8
+#define TKM_MAX_GROUP_OPS 32
+#define TKM_MAX_KARGS     48
+#define TKM_MAX_TENSORS   512
 
 typedef enum {
     RNG_DEFAULT = 0,
@@ -161,7 +162,7 @@ typedef struct {
 typedef struct {
     int          id;
     int          anchor_id;
-    int          node_ids[16];
+    int          node_ids[TKM_MAX_GROUP_OPS];
     int          count;
     int          has_norm;
     int          is_twin_epilogue;
@@ -207,6 +208,7 @@ TKM_API int   tkm_verify_registry(void);
 TKM_API void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
 TKM_API void  tkm_infer_shapes(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind(TkmGraph *g);
+TKM_API void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion);
 TKM_API void  tkm_plan_memory(TkmGraph *g);
 TKM_API void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 TKM_API char *tkm_codegen_cuda_string(const TkmGraph *g);

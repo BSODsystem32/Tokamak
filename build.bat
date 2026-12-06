@@ -134,5 +134,23 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
+echo [Tokamak] 5/5 Building decoupled two-tier audit suite tkm_audit.exe...
+nvcc %FLAGS% -Itests %ARCH% ^
+    src\tkm_registry.c ^
+    src\tkm_core.c ^
+    src\tkm_codegen.c ^
+    src\tkm_gpu.cu ^
+    tests\tkm_cpu_ref.c ^
+    tests\tkm_audit_engine.cu ^
+    tests\tkm_audit_math.c ^
+    tests\audit_main.c ^
+    -lnvrtc -lcuda -lcublas ^
+    -o tkm_audit.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] tkm_audit.exe build failed!
+    exit /b 1
+)
+
 echo.
-echo [Success] Built tkm.exe, tkm.dll (+ import library), tkm_static.lib, and all C ABI examples!
+echo [Success] Built tkm.exe, tkm.dll (+ import library), tkm_static.lib, C ABI examples, and tkm_audit.exe!

@@ -220,6 +220,8 @@ static int run_numerical_calculus_check(void) {
             if (!is_numcheck_testable_spec(spec)) continue;
 
             float fval = (spec->default_fval != 0.0f) ? spec->default_fval : 1.2f;
+            if (spec->op == OP_SCALE) fval = 1.75f;
+            else if (spec->op == OP_LAYERSCALE) fval = 0.5f;
             float max_err = 0.0f;
             for (int p = 0; p < 4; p++) {
                 float x = test_pts[p], w = 0.8f, dy = 1.3f;
@@ -239,7 +241,8 @@ static int run_numerical_calculus_check(void) {
                     num_dx = dy * (eval_scalar_fwd(spec->op, x + eps, w, fval) -
                                    eval_scalar_fwd(spec->op, x - eps, w, fval)) / (2.0f * eps);
                 }
-                float err = fabsf(ana_dx - num_dx) / fmaxf(1.0f, fabsf(num_dx));
+                float denom = fmaxf(1e-4f, fmaxf(fabsf(ana_dx), fabsf(num_dx)));
+                float err = fabsf(ana_dx - num_dx) / denom;
                 if (err > max_err) max_err = err;
             }
             int pass = (max_err < tol);
@@ -252,11 +255,16 @@ static int run_numerical_calculus_check(void) {
 
     /* Mode B: Full NVRTC GPU Kernel Calculus Audit */
     const int B = 2;
+    const float gpu_eps = 0.015625f; /* 2^-6: exact power-of-2 step in FP16 */
+    const float gpu_tol = 3e-2f;     /* True relative tolerance (no 1.0f denominator masking!) */
     float   test_x[64];
     uint8_t test_y[2] = { 3, 7 };
     for (int i = 0; i < 64; i++) {
         test_x[i] = sinf((float)i * 0.4f) * 1.5f + 0.2f;
-        if (fabsf(test_x[i]) < 0.1f) test_x[i] = 0.5f;
+        if (fabsf(test_x[i]) < 0.15f) test_x[i] = 0.5f;
+        /* Snap to a 2^-10 grid: for |x| < 2 both x and x +/- 2^-6 are then EXACT in FP16, so the
+           input perturbation itself carries zero quantization error. */
+        test_x[i] = roundf(test_x[i] * 1024.0f) / 1024.0f;
     }
 
     for (int spec_id = 0; spec_id < tkm_get_spec_count(); spec_id++) {
@@ -267,6 +275,12 @@ static int run_numerical_calculus_check(void) {
         if (strcmp(spec->dsl_name, "Snake") == 0) {
             snprintf(mini_dsl, sizeof(mini_dsl),
                      "input: 1x1x32\ntest: Snake(1.7) -> SoftmaxCE");
+        } else if (strcmp(spec->dsl_name, "Scale") == 0) {
+            snprintf(mini_dsl, sizeof(mini_dsl),
+                     "input: 1x1x32\ntest: Scale(1.75) -> SoftmaxCE");
+        } else if (strcmp(spec->dsl_name, "LayerScale") == 0) {
+            snprintf(mini_dsl, sizeof(mini_dsl),
+                     "input: 1x1x32\ntest: LayerScale(0.5) -> SoftmaxCE");
         } else {
             snprintf(mini_dsl, sizeof(mini_dsl),
                      "input: 1x1x32\ntest: %s -> SoftmaxCE", spec->dsl_name);
@@ -279,24 +293,36 @@ static int run_numerical_calculus_check(void) {
             continue;
         }
 
+        /* Directional derivative along d_i = sign(dL/dx_i) over ALL B*32 inputs: the loss signal adds
+           coherently (~N) while FP16 activation-rounding noise adds incoherently (~sqrt(N)), so a
+           single-element FD can no longer be swamped by FP16 storage quantization of the output. */
+        float x_base[64], dir[64];
+        memcpy(x_base, test_x, sizeof(x_base));
         tkm_runtime_step(rt, test_x, test_y, 0.0f);
-        float ana_dx = tkm_get_grad_sample(rt, 0, 8);
+        double ana_acc = 0.0;
+        for (int i = 0; i < 64; i++) {
+            float g = tkm_get_grad_sample(rt, 0, i);
+            dir[i] = (g >= 0.0f) ? 1.0f : -1.0f;
+            ana_acc += (double)g * dir[i];
+        }
+        float ana_dx = (float)ana_acc;
 
-        test_x[8] += eps;
+        for (int i = 0; i < 64; i++) test_x[i] = x_base[i] + gpu_eps * dir[i];
         tkm_runtime_step(rt, test_x, test_y, 0.0f);
         float loss_p = tkm_eval_current_loss(rt);
 
-        test_x[8] -= 2.0f * eps;
+        for (int i = 0; i < 64; i++) test_x[i] = x_base[i] - gpu_eps * dir[i];
         tkm_runtime_step(rt, test_x, test_y, 0.0f);
         float loss_m = tkm_eval_current_loss(rt);
 
-        test_x[8] += eps;
+        memcpy(test_x, x_base, sizeof(x_base));
 
-        float num_dx  = (loss_p - loss_m) / (2.0f * eps);
-        float rel_err = fabsf(ana_dx - num_dx) / fmaxf(1.0f, fmaxf(fabsf(ana_dx), fabsf(num_dx)));
+        float num_dx  = (loss_p - loss_m) / (2.0f * gpu_eps);
+        float denom   = fmaxf(5e-4f, fmaxf(fabsf(ana_dx), fabsf(num_dx)));
+        float rel_err = fabsf(ana_dx - num_dx) / denom;
 
-        int pass = (rel_err < tol);
-        printf("  [GPU-Check]  %-14s | Analytical: %+8.4f | Numerical: %+8.4f | RelErr: %.2e | %s\n",
+        int pass = isfinite(ana_dx) && isfinite(num_dx) && (rel_err < gpu_tol);
+        printf("  [GPU-Check]  %-14s | Analytical: %+8.5f | Numerical: %+8.5f | RelErr: %.2e | %s\n",
                spec->dsl_name, ana_dx, num_dx, rel_err, pass ? "PASS" : "FAIL!");
 
         if (!pass) failed_ops++;
