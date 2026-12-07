@@ -357,12 +357,16 @@ static void ensure_node_shapes_for_ref(TkmGraph *g) {
 
 void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
     memset(ref, 0, sizeof(*ref));
-    ref->graph = *g;
-    ensure_node_shapes_for_ref(&ref->graph);
+    ref->graph  = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    ref->params = (TkmCpuNodeParams*)calloc(TKM_MAX_NODES, sizeof(TkmCpuNodeParams));
+    ref->acts   = (double**)calloc(TKM_MAX_NODES, sizeof(double*));
+    ref->grads  = (double**)calloc(TKM_MAX_NODES, sizeof(double*));
+    *ref->graph = *g;
+    ensure_node_shapes_for_ref(ref->graph);
 
-    int B = ref->graph.batch_size;
-    for (int i = 0; i < ref->graph.num_nodes; i++) {
-        const TkmNode *n = &ref->graph.nodes[i];
+    int B = ref->graph->batch_size;
+    for (int i = 0; i < ref->graph->num_nodes; i++) {
+        const TkmNode *n = &ref->graph->nodes[i];
         TkmCpuNodeParams *p = &ref->params[i];
         int rows = B * n->H * n->W;
         int C = n->C;
@@ -373,7 +377,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
         ref->grads[i] = (double*)calloc(elems, sizeof(double));
 
         if (n->op == OP_FC || n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) {
-            int in_c = ref->graph.nodes[n->in0].C;
+            int in_c = ref->graph->nodes[n->in0].C;
             p->in_dim = in_c;
             p->out_dim = C;
             if (n->op != OP_FC || n->tie_nid < 0) {
@@ -386,7 +390,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             p->W  = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
             p->dW = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
         } else if (n->op == OP_CONV) {
-            int in_c = ref->graph.nodes[n->in0].C;
+            int in_c = ref->graph->nodes[n->in0].C;
             int kh = n->k > 0 ? n->k : 3;
             p->in_dim = kh * kh * in_c;
             p->out_dim = C;
@@ -421,26 +425,32 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
 
 void tkm_cpu_ref_free(TkmCpuRef *ref) {
     if (!ref) return;
-    for (int i = 0; i < TKM_MAX_NODES; i++) {
-        free(ref->acts[i]);
-        free(ref->grads[i]);
-        free(ref->params[i].W);
-        free(ref->params[i].dW);
-        free(ref->params[i].bias);
-        free(ref->params[i].dbias);
-        free(ref->params[i].w_vec);
-        free(ref->params[i].dw_vec);
-        free(ref->params[i].beta);
-        free(ref->params[i].dbeta);
-        free(ref->params[i].drop_mask);
+    if (ref->params && ref->acts && ref->grads) {
+        for (int i = 0; i < TKM_MAX_NODES; i++) {
+            free(ref->acts[i]);
+            free(ref->grads[i]);
+            free(ref->params[i].W);
+            free(ref->params[i].dW);
+            free(ref->params[i].bias);
+            free(ref->params[i].dbias);
+            free(ref->params[i].w_vec);
+            free(ref->params[i].dw_vec);
+            free(ref->params[i].beta);
+            free(ref->params[i].dbeta);
+            free(ref->params[i].drop_mask);
+        }
     }
+    free(ref->graph);
+    free(ref->params);
+    free(ref->acts);
+    free(ref->grads);
     memset(ref, 0, sizeof(*ref));
 }
 
 void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
-    int B = ref->graph.batch_size;
-    for (int i = 0; i < ref->graph.num_nodes; i++) {
-        const TkmNode *n = &ref->graph.nodes[i];
+    int B = ref->graph->batch_size;
+    for (int i = 0; i < ref->graph->num_nodes; i++) {
+        const TkmNode *n = &ref->graph->nodes[i];
         TkmCpuNodeParams *p = &ref->params[i];
         int rows = B * n->H * n->W;
         int C = n->C;
@@ -456,7 +466,7 @@ void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
 
 int tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantize_w_fp16) {
     if (!ref || !rt) return 0;
-    for (int i = 0; i < ref->graph.num_nodes; i++) {
+    for (int i = 0; i < ref->graph->num_nodes; i++) {
         if (!tkm_audit_pull_node_params(rt, i, &ref->params[i], quantize_w_fp16))
             return 0;
     }
@@ -465,9 +475,9 @@ int tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantiz
 
 /* Helper: Forward of a single fluid/norm node on a [rows, C] buffer */
 static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const double *in_buf, double *out_buf, int is_eval) {
-    const TkmNode *n = &ref->graph.nodes[nid];
+    const TkmNode *n = &ref->graph->nodes[nid];
     const TkmCpuNodeParams *p = &ref->params[nid];
-    int B = ref->graph.batch_size;
+    int B = ref->graph->batch_size;
     int rows = B * n->H * n->W;
     int C = n->C;
     int seq_len = n->H * n->W > 0 ? n->H * n->W : 1;
@@ -646,9 +656,9 @@ static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const doub
 /* Helper: Backward of a single fluid/norm node on [rows, C], accumulating into din_buf and node param grads */
 static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
                                        const double *pre_buf, const double *dout_buf, double *din_buf) {
-    const TkmNode *n = &ref->graph.nodes[nid];
+    const TkmNode *n = &ref->graph->nodes[nid];
     TkmCpuNodeParams *p = &ref->params[nid];
-    int B = ref->graph.batch_size;
+    int B = ref->graph->batch_size;
     int rows = B * n->H * n->W;
     int C = n->C;
     int seq_len = n->H * n->W > 0 ? n->H * n->W : 1;
@@ -896,7 +906,7 @@ static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
 }
 
 double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_t *labels, int is_eval) {
-    const TkmGraph *g = &ref->graph;
+    const TkmGraph *g = ref->graph;
     int B = g->batch_size;
     size_t in_elems = (size_t)B * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
     memcpy(ref->acts[0], input, in_elems * sizeof(double));
@@ -1174,7 +1184,7 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
 double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
     int32_t *lbl32 = NULL;
     if (labels) {
-        const TkmGraph *g = &ref->graph;
+        const TkmGraph *g = ref->graph;
         size_t cap = (size_t)g->batch_size * g->nodes[0].H * g->nodes[0].W;
         for (int i = 1; i < g->num_nodes; i++) {
             if (!g->nodes[i].dead && (g->nodes[i].op == OP_SOFTMAX_CE || g->nodes[i].op == OP_SOFTMAX_FOCAL || g->nodes[i].op == OP_SOFTMAX_MSE)) {
@@ -1191,7 +1201,7 @@ double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *l
 }
 
 void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const double *ext_dout) {
-    const TkmGraph *g = &ref->graph;
+    const TkmGraph *g = ref->graph;
     int B = g->batch_size;
     tkm_cpu_ref_zero_grads(ref);
 
@@ -1574,7 +1584,7 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
 void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
     int32_t *lbl32 = NULL;
     if (labels) {
-        const TkmGraph *g = &ref->graph;
+        const TkmGraph *g = ref->graph;
         size_t cap = (size_t)g->batch_size * g->nodes[0].H * g->nodes[0].W;
         for (int i = 1; i < g->num_nodes; i++) {
             if (!g->nodes[i].dead && (g->nodes[i].op == OP_SOFTMAX_CE || g->nodes[i].op == OP_SOFTMAX_FOCAL || g->nodes[i].op == OP_SOFTMAX_MSE)) {
@@ -1604,22 +1614,22 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     TkmCpuRef ref;
     tkm_cpu_ref_init(&ref, g);
 
-    int B = ref.graph.batch_size;
-    size_t in_elems = (size_t)B * ref.graph.nodes[0].H * ref.graph.nodes[0].W * ref.graph.nodes[0].C;
-    int last_id = ref.graph.num_nodes - 1;
-    while (last_id > 0 && ref.graph.nodes[last_id].dead) last_id--;
-    size_t out_elems = (size_t)B * ref.graph.nodes[last_id].H * ref.graph.nodes[last_id].W * ref.graph.nodes[last_id].C;
+    int B = ref.graph->batch_size;
+    size_t in_elems = (size_t)B * ref.graph->nodes[0].H * ref.graph->nodes[0].W * ref.graph->nodes[0].C;
+    int last_id = ref.graph->num_nodes - 1;
+    while (last_id > 0 && ref.graph->nodes[last_id].dead) last_id--;
+    size_t out_elems = (size_t)B * ref.graph->nodes[last_id].H * ref.graph->nodes[last_id].W * ref.graph->nodes[last_id].C;
 
     double *x = (double*)malloc(in_elems * sizeof(double));
     double *cot = (double*)malloc(out_elems * sizeof(double));
     uint8_t labels[64];
-    for (size_t i = 0; i < 64; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph.nodes[last_id].C > 0 ? ref.graph.nodes[last_id].C : 4));
+    for (size_t i = 0; i < 64; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph->nodes[last_id].C > 0 ? ref.graph->nodes[last_id].C : 4));
 
     /* Smooth away-from-kink deterministic inputs & weights */
-    if (ref.graph.nodes[0].is_token_input) {
+    if (ref.graph->nodes[0].is_token_input) {
         int vocab = 8;
-        for (int nid = 1; nid < ref.graph.num_nodes; nid++)
-            if (ref.graph.nodes[nid].op == OP_EMBEDDING) { vocab = ref.graph.nodes[nid].vocab_size; break; }
+        for (int nid = 1; nid < ref.graph->num_nodes; nid++)
+            if (ref.graph->nodes[nid].op == OP_EMBEDDING) { vocab = ref.graph->nodes[nid].vocab_size; break; }
         for (size_t i = 0; i < in_elems; i++) x[i] = (double)((i * 3 + 1) % (size_t)vocab);
     } else {
         for (size_t i = 0; i < in_elems; i++) {
@@ -1632,9 +1642,9 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     for (size_t i = 0; i < out_elems; i++) {
         cot[i] = 0.5 * cos((double)(i + 2) * 0.41) - 0.3 * sin((double)(i + 5) * 0.19);
     }
-    for (int nid = 1; nid < ref.graph.num_nodes; nid++) {
+    for (int nid = 1; nid < ref.graph->num_nodes; nid++) {
         TkmCpuNodeParams *p = &ref.params[nid];
-        int C = ref.graph.nodes[nid].C;
+        int C = ref.graph->nodes[nid].C;
         if (p->W) {
             size_t wn = (size_t)p->in_dim * p->out_dim;
             for (size_t k = 0; k < wn; k++) p->W[k] = 0.25 * sin((double)(k + nid) * 0.53);
@@ -1643,7 +1653,7 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
         if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.65 + 0.25 * sin((double)(c + 1) * 0.47);
         if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.08 * sin((double)(c + 2) * 0.29);
         if (p->drop_mask) {
-            size_t mn = (size_t)B * ref.graph.nodes[nid].H * ref.graph.nodes[nid].W * ((C + 1) / 2);
+            size_t mn = (size_t)B * ref.graph->nodes[nid].H * ref.graph->nodes[nid].W * ((C + 1) / 2);
             for (size_t m = 0; m < mn; m++)
                 p->drop_mask[m] = ((m % 3 != 0) ? 1u : 0u) | (((m % 4 != 1) ? 1u : 0u) << 8);
             p->has_gpu_mask = 1;
@@ -1660,7 +1670,7 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     double max_rel = 0.0;
 
     /* Check input gradients via 4th-order Richardson central difference (skip discrete token IDs) */
-    if (!ref.graph.nodes[0].is_token_input) {
+    if (!ref.graph->nodes[0].is_token_input) {
         size_t step_x = in_elems > 24 ? (in_elems / 24) : 1;
         for (size_t idx = 0; idx < in_elems; idx += step_x) {
             double orig = x[idx];
@@ -1680,9 +1690,9 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     tkm_cpu_ref_forward(&ref, x, labels, 0);
     tkm_cpu_ref_backward(&ref, labels, has_loss ? NULL : cot);
 
-    for (int nid = 1; nid < ref.graph.num_nodes; nid++) {
+    for (int nid = 1; nid < ref.graph->num_nodes; nid++) {
         TkmCpuNodeParams *p = &ref.params[nid];
-        int C = ref.graph.nodes[nid].C;
+        int C = ref.graph->nodes[nid].C;
         struct { double *val; const double *grad; size_t len; } psets[4] = {
             { p->W,     p->dW,     (size_t)p->in_dim * p->out_dim },
             { p->bias,  p->dbias,  (size_t)C },

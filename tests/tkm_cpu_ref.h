@@ -28,10 +28,10 @@ typedef struct {
 } TkmCpuNodeParams;
 
 typedef struct {
-    TkmGraph         graph;
-    TkmCpuNodeParams params[TKM_MAX_NODES];
-    double          *acts[TKM_MAX_NODES];   /* [B * H * W * C] per node */
-    double          *grads[TKM_MAX_NODES];  /* [B * H * W * C] per node */
+    TkmGraph         *graph;
+    TkmCpuNodeParams *params;
+    double          **acts;    /* [B * H * W * C] per node */
+    double          **grads;   /* [B * H * W * C] per node */
 } TkmCpuRef;
 
 /* Lifecycle */

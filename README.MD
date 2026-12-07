@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v6.0.0</b></p>
+  <p><b>Current release: v6.1.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,21 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v6.1.0 highlights
+
+Tokamak 6.1.0 delivers an **End-to-End Zero-Python Pure-C LLM Suite**, keeping `libtkm` strictly focused as a pure tensor & CUDA Graph JIT compiler while adding in-graph GPU sampling, an optional standalone ByteLevel BPE tokenizer module, a generic HuggingFace `.safetensors` chat runner, and a Tiny-Llama pre-training & live generation showcase:
+
+* **In-Graph Zero-Logits-Copy GPU Sampling (`TkmSampleCfg` in `include/tkm.h`)**:
+  * Captures a fused device-side sampling kernel (`k_sample_logits_f32`) directly at the tail of the static `Seq = 1` `decode_exec` CUDA Graph (`tkm_runtime_set_sample_cfg`, `tkm_runtime_prefill_sample_tokens`, `tkm_runtime_decode_sample_token`), transferring only **4 bytes (`int32_t`)** D2H per token instead of `vocab_size * 4` bytes (~600 KB on 152K-vocab models).
+  * Supports deterministic greedy `argmax`, `temperature`, exact IEEE-754 order-preserving binary-search `top_k` & `top_p` nucleus filtering across arbitrary vocabulary sizes, and non-mutating `repetition_penalty` (preserving exact raw logits for `tkm_runtime_decode_step_token`), with runtime-updatable device-resident `TkmSampleCfg` requiring zero CUDA Graph rebuilds.
+* **Standalone Zero-Dependency Pure-C ByteLevel BPE Tokenizer (`include/tkm_tokenizer.h`, `src/tkm_tokenizer.c`)**:
+  * Optional companion module (not linked into `libtkm.so` / `tkm.dll`) that directly parses HuggingFace `tokenizer.json` (`vocab`, string & array `merges`, `added_tokens`, and `pre_tokenizer` traits), supports lossless UTF-8 / CJK ByteLevel BPE, stateful token-by-token UTF-8 streaming decode (`TkmUtf8Stream`), and ChatML / Llama-3 prompt formatting.
+* **Generic HuggingFace Pure-C Chat & Benchmark Runner (`examples/hf_llm_chat.c`)**:
+  * Reads `<model-dir>/{config.json, tokenizer.json, model.safetensors}`, inspects the `.safetensors` header to ground-truth QKV/O/MLP biases and tied embeddings, synthesizes the exact `.tkm` DSL (`--emit-tkm`), and runs streaming multi-turn chat (`/reset`, `/quit`) or single-shot `--prompt` benchmarks.
+  * Verified live on an **RTX 3060 Laptop GPU (6 GB VRAM)**: **SmolLM2-135M-Instruct** (`6.07 MB` arena, `6,717.8 tok/s` prefill, **`279.1 tok/s` decode**) and **Qwen2.5-0.5B-Instruct** in Traditional Chinese (`20.81 MB` arena, `2,318.5 tok/s` prefill, **`121.5 tok/s` decode**).
+* **End-to-End Pure-C Tiny-Llama Trainer & Generator (`examples/tiny_llm_train.c`, `models/tiny_llama_lm.tkm`)**:
+  * Pre-trains a 4-layer Tiny-Llama in Byte-level (`vocab=256`) or HuggingFace BPE (`--tokenizer`) mode on any `.txt` file (with an embedded fallback corpus), exports/resumes `.safetensors` checkpoints (`--save` / `--resume`), and switches directly into stateful KV-Cache + in-graph GPU sampling for live text generation, plus expanded `30–32+` layer graph capacities (`TKM_MAX_NODES=2048`, `TKM_MAX_GROUPS=512`, `TKM_MAX_TENSORS=1024`).
 
 ### v6.0.0 highlights
 
@@ -186,13 +201,16 @@ flow:
 ```text
 tkm/
 ├── include/
-│   └── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
+│   ├── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
+│   └── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel BPE Tokenizer API
 ├── examples/
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
-│   └── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
+│   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
+│   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace .safetensors chat runner
+│   └── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
 ├── docs/
 │   ├── ARCHITECTURE.md     # Compiler passes, Liveness Arena, KV-Cache & Two-Tier Audit
-│   ├── C_API.md            # Host-side C ABI, Token LM, KV-Cache, Safetensors & FFI guide
+│   ├── C_API.md            # Host-side C ABI, Token LM, KV-Cache, Sampler & Safetensors
 │   ├── CONTRIBUTING_OP.md  # Formula-only & learnable w operator authoring guide
 │   ├── SPEC_DSL.md         # Complete .tkm language & 66-operator specification
 │   └── TRADEMARK.md        # Branding and redistribution policy
@@ -201,18 +219,20 @@ tkm/
 │   ├── tkm_core.c          # DSL Parser, Hierarchical Scopes & Liveness Arena Planner
 │   ├── tkm_codegen.c       # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
 │   ├── tkm_safetensors.c   # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
-│   ├── tkm_gpu.cu          # WMMA FlashAttention-2, AdamW, KV-Cache & CUDA Graph Engine
+│   ├── tkm_tokenizer.c     # Standalone Pure-C HuggingFace tokenizer.json BPE Engine
+│   ├── tkm_gpu.cu          # WMMA FlashAttention-2, AdamW, KV-Cache, Sampler & Graph Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
 │   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, Arena & Graph Audit
 │   ├── tkm_cpu_ref.c       # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
-│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Adjoint/Euler Invariants & Stress Tests
+│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Invariants, Stress & Tokenizer Audit
 │   └── audit_main.c        # Unified CLI runner (tkm_audit.exe / tkm_audit)
 ├── models/
 │   ├── resnet_mnist.tkm    # ResNet-CNN markup for MNIST
 │   ├── resnet_cifar10.tkm  # ResNet-CNN with 17-op RGB augmentation for CIFAR-10
 │   ├── exotic_llama.tkm    # 4-Layer experimental GQA + SwiGLU transformer
+│   ├── tiny_llama_lm.tkm   # 4-Layer Token-LM with AdamW, Tied Embeddings & SoftmaxCE
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
@@ -228,13 +248,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tiny_llm_train`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static MNIST / CIFAR-10 callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static`.
 
 ---
 
@@ -317,6 +337,18 @@ tkm.exe demo
 ### 5. Inspect Custom Architecture & Export CUDA Source (`inspect`)
 ```bash
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu
+```
+
+### 6. End-to-End Pure-C HuggingFace Chat & Tiny-Llama Pre-Training (`v6.1.0`)
+Run any downloaded single-shard HuggingFace Llama / Qwen2.5 / SmolLM2 directory (`config.json`, `tokenizer.json`, `model.safetensors`) directly in pure C with zero Python:
+```bash
+# Single-shot benchmark or omit --prompt for interactive multi-turn REPL (/reset, /quit)
+hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --prompt "Explain CUDA Graphs briefly." --max-tokens 200
+```
+Or pre-train, checkpoint (`.safetensors`), and live-generate from a 4-layer Tiny-Llama in pure C:
+```bash
+tiny_llm_train.exe --steps 100 --batch 8 --save tiny_ckpt.safetensors --prompt "TOKAMAK "
+tiny_llm_train.exe --resume tiny_ckpt.safetensors --eval-only --batch 1 --prompt "TOKAMAK "
 ```
 
 ---

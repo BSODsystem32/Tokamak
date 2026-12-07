@@ -465,6 +465,7 @@ static float bf16_bits_to_f32(uint16_t b) {
 static int infer_rope_head_dim(const TkmGraph *g, int nid, int out_dim) {
     for (int i = nid; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
         if ((n->op == OP_GQA_ATTN || n->op == OP_QKNORM || n->op == OP_ROPE) && n->head_dim > 0) {
             if (out_dim % n->head_dim == 0) return n->head_dim;
         }
@@ -913,14 +914,20 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                 int widths[3] = { n->q_c, n->k_c, n->v_c };
                 int off = 0;
                 for (int s = 0; ok && s < 3; s++) {
+                    int fc_id = n->orig_fc_ids[s];
+                    if (fc_id >= 0 && g->nodes[fc_id].no_bias && n->orig_bias_ids[s] < 0) {
+                        memset(h_bias + off, 0, (size_t)widths[s] * sizeof(float));
+                        off += widths[s];
+                        continue;
+                    }
                     uint32_t sflags = TKM_ST_NONE;
                     const StTensorEntry *se = NULL;
                     if (n->orig_bias_ids[s] >= 0) {
                         snprintf(key, sizeof(key), "%s.bias", node_effective_scope(g, n->orig_bias_ids[s]));
                         se = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &sflags);
                     }
-                    if (!se) {
-                        snprintf(alt_key, sizeof(alt_key), "%s.bias", node_effective_scope(g, n->orig_fc_ids[s]));
+                    if (!se && fc_id >= 0) {
+                        snprintf(alt_key, sizeof(alt_key), "%s.bias", node_effective_scope(g, fc_id));
                         se = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, alt_key, &sflags);
                     }
                     int r_hd = infer_rope_head_dim(g, nid, widths[s]);

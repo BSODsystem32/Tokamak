@@ -2,12 +2,12 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v6.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v6.1.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
- *   5. Stateful KV-Cache Prefill & Zero-Host-Update Decode CUDA Graph
+ *   5. Stateful KV-Cache Prefill, Zero-Host-Update Decode Graph & In-Graph GPU Sampling
  *   6. Two-Phase Liveness Arena Reuse, Parameterized Formula Ops & Pure-C .safetensors I/O
  */
 #ifndef TKM_H
@@ -29,13 +29,13 @@
 extern "C" {
 #endif
 
-#define TKM_MAX_NODES     1024
-#define TKM_MAX_GROUPS    256
-#define TKM_MAX_BUFFERS   512
+#define TKM_MAX_NODES     2048
+#define TKM_MAX_GROUPS    512
+#define TKM_MAX_BUFFERS   1024
 #define TKM_MAX_CHAIN     8
 #define TKM_MAX_GROUP_OPS 32
 #define TKM_MAX_KARGS     48
-#define TKM_MAX_TENSORS   512
+#define TKM_MAX_TENSORS   1024
 
 typedef enum {
     RNG_DEFAULT = 0,
@@ -286,6 +286,23 @@ TKM_API size_t      tkm_runtime_decode_step(TkmRuntime *rt, const float *h_step_
                                             float *h_logits, size_t output_capacity);
 TKM_API size_t      tkm_runtime_decode_step_token(TkmRuntime *rt, const int32_t *h_step_tokens,
                                                   float *h_logits, size_t output_capacity);
+
+/* In-Graph Zero-Logits-Copy GPU Sampling (Temperature / Top-K / Top-P / Repetition Penalty) */
+typedef struct {
+    float    temperature;        /* <= 0.0f selects deterministic greedy argmax */
+    int      top_k;              /* <= 0 disables top-k truncation */
+    float    top_p;              /* (0, 1) nucleus cutoff; >= 1.0f disables top-p */
+    float    repetition_penalty; /* 1.0f disables; > 1.0f penalizes recent tokens */
+    int      repeat_last_n;      /* History window for repetition_penalty (default 64, max 256) */
+    uint64_t seed;               /* Base RNG seed applied on set_sample_cfg */
+} TkmSampleCfg;
+
+TKM_API TkmSampleCfg tkm_sample_cfg_default(void);
+TKM_API int          tkm_runtime_set_sample_cfg(TkmRuntime *rt, const TkmSampleCfg *cfg);
+TKM_API int          tkm_runtime_prefill_sample_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                                                       int prompt_len, int32_t *h_next_tokens);
+TKM_API int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_step_tokens,
+                                                     int32_t *h_next_tokens);
 
 TKM_API size_t      tkm_runtime_input_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_output_elements(const TkmRuntime *rt);

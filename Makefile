@@ -16,8 +16,8 @@ all: tkm libtkm.so libtkm.a tkm_audit
 tkm: $(SRCS) include/tkm.h
 	$(NVCC) $(CFLAGS) $(ARCH) $(SRCS) $(LDFLAGS) -o tkm
 
-tkm_audit: $(LIB_SRCS) tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/audit_main.c include/tkm.h tests/tkm_audit.h tests/tkm_cpu_ref.h
-	$(NVCC) $(CFLAGS) -Itests $(ARCH) $(LIB_SRCS) tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/audit_main.c $(LDFLAGS) -o tkm_audit
+tkm_audit: $(LIB_SRCS) src/tkm_tokenizer.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/audit_main.c include/tkm.h include/tkm_tokenizer.h tests/tkm_audit.h tests/tkm_cpu_ref.h
+	$(NVCC) $(CFLAGS) -Itests $(ARCH) $(LIB_SRCS) src/tkm_tokenizer.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/audit_main.c $(LDFLAGS) -o tkm_audit
 
 libtkm.so: $(LIB_SRCS) include/tkm.h
 	$(NVCC) $(CFLAGS) -Xcompiler -fPIC -shared $(ARCH) $(LIB_SRCS) $(LDFLAGS) -o libtkm.so
@@ -37,7 +37,19 @@ cifar10_bin: examples/cifar10_bin.c include/tkm.h libtkm.so
 cifar10_bin_static: examples/cifar10_bin.c include/tkm.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/cifar10_bin.c libtkm.a $(LDFLAGS) -o cifar10_bin_static
 
-clean:
-	rm -f tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static *.so *.a *.cu.out *.ptx
+hf_llm_chat: examples/hf_llm_chat.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.so
+	$(CC) -O2 -Iinclude examples/hf_llm_chat.c src/tkm_tokenizer.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o hf_llm_chat
 
-.PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static
+hf_llm_chat_static: examples/hf_llm_chat.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.a
+	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_llm_chat.c src/tkm_tokenizer.c libtkm.a $(LDFLAGS) -o hf_llm_chat_static
+
+tiny_llm_train: examples/tiny_llm_train.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.so
+	$(CC) -O2 -Iinclude examples/tiny_llm_train.c src/tkm_tokenizer.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o tiny_llm_train
+
+tiny_llm_train_static: examples/tiny_llm_train.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.a
+	$(NVCC) $(CFLAGS) $(ARCH) examples/tiny_llm_train.c src/tkm_tokenizer.c libtkm.a $(LDFLAGS) -o tiny_llm_train_static
+
+clean:
+	rm -f tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static *.so *.a *.cu.out *.ptx
+
+.PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static

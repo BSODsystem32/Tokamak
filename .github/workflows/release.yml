@@ -54,7 +54,7 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static cifar10_bin_static
+          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static
           test -f tkm
           test -f libtkm.a
           test -f tkm_audit
@@ -63,13 +63,14 @@ jobs:
           ./tkm_audit
           ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
-          mkdir -p dist-sdk/include dist-sdk/lib
-          cp tkm dist/
+          mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src
+          cp tkm libtkm.so hf_llm_chat tiny_llm_train dist/
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
           cp README* dist/
           tar -czvf tkm-linux-x64.tar.gz -C dist .
-          cp include/tkm.h dist-sdk/include/
+          cp include/tkm.h include/tkm_tokenizer.h dist-sdk/include/
+          cp src/tkm_tokenizer.c dist-sdk/src/
           cp libtkm.a dist-sdk/lib/
           cp -a /usr/local/cuda-12.6/lib64/lib{cudart,nvrtc,nvrtc-builtins,cublas,cublasLt}.so* dist-sdk/lib/
           cp -L /usr/local/cuda-12.6/lib64/stubs/libcuda.so dist-sdk/lib/
@@ -118,6 +119,8 @@ jobs:
           copy tkm.exe dist\
           copy tkm.dll dist\
           copy tkm.lib dist\
+          copy hf_llm_chat.exe dist\
+          copy tiny_llm_train.exe dist\
           copy "%CUDA_PATH%\bin\cudart64_*.dll" dist\
           copy "%CUDA_PATH%\bin\nvrtc64_*.dll" dist\
           copy "%CUDA_PATH%\bin\nvrtc-builtins64_*.dll" dist\
@@ -132,9 +135,12 @@ jobs:
           tar -a -c -f tkm-windows-x64.zip -C dist *
           mkdir dist-sdk
           mkdir dist-sdk\include
+          mkdir dist-sdk\src
           mkdir dist-sdk\lib
           mkdir dist-sdk\bin
           copy include\tkm.h dist-sdk\include\
+          copy include\tkm_tokenizer.h dist-sdk\include\
+          copy src\tkm_tokenizer.c dist-sdk\src\
           copy tkm_static.lib dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\cudart.lib" dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\nvrtc.lib" dist-sdk\lib\
