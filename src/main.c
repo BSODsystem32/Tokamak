@@ -143,63 +143,64 @@ static int run_fused_user_fluid_check(void) {
 }
 
 /* Fallback mathematical scalar evaluation for headless CI runners without physical GPUs */
-static float eval_scalar_fwd(TkmOpType op, float x, float w, float fval) {
+static double eval_scalar_fwd(TkmOpType op, double x, double w, double fval) {
     switch (op) {
-        case OP_SILU:        return x / (1.0f + expf(-x));
-        case OP_RELU:        return fmaxf(x, 0.0f);
-        case OP_RELU2:       { float r = fmaxf(x, 0.0f); return r * r; }
-        case OP_LEAKY_RELU:  return (x > 0.0f) ? x : (x * fval);
-        case OP_ELU:         return (x > 0.0f) ? x : (fval * (expf(x) - 1.0f));
-        case OP_GELU:        { float k = 0.79788456f * (x + 0.044715f * x * x * x); return 0.5f * x * (1.0f + tanhf(k)); }
-        case OP_MISH:        { float sp = (x > 20.f) ? x : logf(1.f + expf(x)); return x * tanhf(sp); }
-        case OP_HARDSWISH:   return x * fminf(fmaxf(x + 3.0f, 0.0f), 6.0f) / 6.0f;
-        case OP_HARDSIGMOID: return fminf(fmaxf((x + 3.0f) / 6.0f, 0.0f), 1.0f);
-        case OP_TANH:        return tanhf(x);
-        case OP_SIGMOID:     return 1.0f / (1.0f + expf(-x));
-        case OP_SWISH_BETA:  return x / (1.0f + expf(-fval * x));
-        case OP_SIN:         return sinf(fval * x);
-        case OP_COSGATE:     return x * cosf(x);
-        case OP_SOFTCAP:     return fval * tanhf(x / fval);
-        case OP_CLAMP:       return fminf(fmaxf(x, -fval), fval);
+        case OP_SILU:        return x / (1.0 + exp(-x));
+        case OP_RELU:        return fmax(x, 0.0);
+        case OP_RELU2:       { double r = fmax(x, 0.0); return r * r; }
+        case OP_LEAKY_RELU:  return (x > 0.0) ? x : (x * fval);
+        case OP_ELU:         return (x > 0.0) ? x : (fval * (exp(x) - 1.0));
+        case OP_GELU:        { double k = 0.79788456080286535588 * (x + 0.044715 * x * x * x); return 0.5 * x * (1.0 + tanh(k)); }
+        case OP_MISH:        { double sp = (x > 20.0) ? x : log(1.0 + exp(x)); return x * tanh(sp); }
+        case OP_HARDSWISH:   return x * fmin(fmax(x + 3.0, 0.0), 6.0) / 6.0;
+        case OP_HARDSIGMOID: return fmin(fmax((x + 3.0) / 6.0, 0.0), 1.0);
+        case OP_TANH:        return tanh(x);
+        case OP_SIGMOID:     return 1.0 / (1.0 + exp(-x));
+        case OP_SWISH_BETA:  return x / (1.0 + exp(-fval * x));
+        case OP_SIN:         return sin(fval * x);
+        case OP_COSGATE:     return x * cos(x);
+        case OP_SOFTCAP:     return fval * tanh(x / fval);
+        case OP_CLAMP:       return fmin(fmax(x, -fval), fval);
         case OP_SCALE:       return x * fval;
         case OP_LAYERSCALE:  return x * w;
-        case OP_DYT:         return tanhf(fval * x) * w;
-        case OP_PRELU:       return (x > 0.0f) ? x : (x * w * fval);
-        case OP_XATLU:       { float s = 1.0f / (1.0f + expf(-x)); return x * (w * s + (1.0f - w)); }
+        case OP_DYT:         return tanh(fval * x) * w;
+        case OP_PRELU:       return (x > 0.0) ? x : (x * w * fval);
+        case OP_XATLU:       { double s = 1.0 / (1.0 + exp(-x)); return x * (w * s + (1.0 - w)); }
         default:             return x;
     }
 }
 
-static float eval_scalar_bwd(TkmOpType op, float x, float w, float fval, float dy) {
+static double eval_scalar_bwd(TkmOpType op, double x, double w, double fval, double dy) {
     switch (op) {
-        case OP_SILU:        { float s = 1.0f / (1.0f + expf(-x)); return dy * s * (1.0f + x * (1.0f - s)); }
-        case OP_RELU:        return dy * (x > 0.0f ? 1.0f : 0.0f);
-        case OP_RELU2:       return dy * (x > 0.0f ? 2.0f * x : 0.0f);
-        case OP_LEAKY_RELU:  return dy * (x > 0.0f ? 1.0f : fval);
-        case OP_ELU:         return dy * (x > 0.0f ? 1.0f : (fval * expf(x)));
-        case OP_GELU:        { float k = 0.79788456f * (x + 0.044715f * x * x * x), t = tanhf(k);
-                               return dy * (0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) * 0.79788456f * (1.0f + 0.134145f * x * x)); }
-        case OP_MISH:        { float sp = (x > 20.f) ? x : logf(1.f + expf(x)), t = tanhf(sp), s = 1.f / (1.f + expf(-x));
-                               return dy * (t + x * (1.f - t * t) * s); }
-        case OP_HARDSWISH:   return dy * ((x <= -3.0f) ? 0.0f : ((x >= 3.0f) ? 1.0f : ((2.0f * x + 3.0f) / 6.0f)));
-        case OP_HARDSIGMOID: return dy * ((x > -3.0f && x < 3.0f) ? (1.0f / 6.0f) : 0.0f);
-        case OP_TANH:        { float t = tanhf(x); return dy * (1.0f - t * t); }
-        case OP_SIGMOID:     { float s = 1.0f / (1.0f + expf(-x)); return dy * s * (1.0f - s); }
-        case OP_SWISH_BETA:  { float s = 1.0f / (1.0f + expf(-fval * x)); return dy * s * (1.0f + fval * x * (1.0f - s)); }
-        case OP_SIN:         return dy * fval * cosf(fval * x);
-        case OP_COSGATE:     return dy * (cosf(x) - x * sinf(x));
-        case OP_SOFTCAP:     { float t = tanhf(x / fval); return dy * (1.0f - t * t); }
-        case OP_CLAMP:       return dy * ((x > -fval && x < fval) ? 1.0f : 0.0f);
+        case OP_SILU:        { double s = 1.0 / (1.0 + exp(-x)); return dy * s * (1.0 + x * (1.0 - s)); }
+        case OP_RELU:        return dy * (x > 0.0 ? 1.0 : 0.0);
+        case OP_RELU2:       return dy * (x > 0.0 ? 2.0 * x : 0.0);
+        case OP_LEAKY_RELU:  return dy * (x > 0.0 ? 1.0 : fval);
+        case OP_ELU:         return dy * (x > 0.0 ? 1.0 : (fval * exp(x)));
+        case OP_GELU:        { double c0 = 0.79788456080286535588;
+                               double k = c0 * (x + 0.044715 * x * x * x), t = tanh(k);
+                               return dy * (0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * c0 * (1.0 + 0.134145 * x * x)); }
+        case OP_MISH:        { double sp = (x > 20.0) ? x : log(1.0 + exp(x)), t = tanh(sp), s = 1.0 / (1.0 + exp(-x));
+                               return dy * (t + x * (1.0 - t * t) * s); }
+        case OP_HARDSWISH:   return dy * ((x <= -3.0) ? 0.0 : ((x >= 3.0) ? 1.0 : ((2.0 * x + 3.0) / 6.0)));
+        case OP_HARDSIGMOID: return dy * ((x > -3.0 && x < 3.0) ? (1.0 / 6.0) : 0.0);
+        case OP_TANH:        { double t = tanh(x); return dy * (1.0 - t * t); }
+        case OP_SIGMOID:     { double s = 1.0 / (1.0 + exp(-x)); return dy * s * (1.0 - s); }
+        case OP_SWISH_BETA:  { double s = 1.0 / (1.0 + exp(-fval * x)); return dy * s * (1.0 + fval * x * (1.0 - s)); }
+        case OP_SIN:         return dy * fval * cos(fval * x);
+        case OP_COSGATE:     return dy * (cos(x) - x * sin(x));
+        case OP_SOFTCAP:     { double t = tanh(x / fval); return dy * (1.0 - t * t); }
+        case OP_CLAMP:       return dy * ((x > -fval && x < fval) ? 1.0 : 0.0);
         case OP_SCALE:       return dy * fval;
         case OP_LAYERSCALE:  return dy * w;
-        case OP_DYT:         { float t = tanhf(fval * x); return dy * w * fval * (1.0f - t * t); }
-        case OP_PRELU:       return dy * ((x > 0.0f) ? 1.0f : (w * fval));
-        case OP_XATLU:       { float s = 1.0f / (1.0f + expf(-x)); return dy * ((1.0f - w) + w * s * (1.0f + x * (1.0f - s))); }
+        case OP_DYT:         { double t = tanh(fval * x); return dy * w * fval * (1.0 - t * t); }
+        case OP_PRELU:       return dy * ((x > 0.0) ? 1.0 : (w * fval));
+        case OP_XATLU:       { double s = 1.0 / (1.0 + exp(-x)); return dy * ((1.0 - w) + w * s * (1.0 + x * (1.0 - s))); }
         default:             return dy;
     }
 }
 
-static int run_numerical_calculus_check(void) {
+static int run_numerical_calculus_check(int force_headless) {
     printf("=========================================================================================\n");
     printf("     TOKAMAK FINITE-DIFFERENCE NUMERICAL GRADIENT VERIFICATION (FIRST PRINCIPLES)        \n");
     printf("=========================================================================================\n");
@@ -207,45 +208,61 @@ static int run_numerical_calculus_check(void) {
     int dev_cnt = 0;
     cudaGetDeviceCount(&dev_cnt);
 
-    const float eps = 1e-3f;
-    const float tol = 5e-3f;
+    const double eps_d = 1e-5;
+    const double tol_d = 5e-3;
     int failed_ops = 0;
 
-    /* Mode A: Headless / No-GPU Fallback for GitHub Free CI Runner */
-    if (dev_cnt <= 0) {
-        printf("  [Hardware Notice] No physical CUDA device detected. Running Host Calculus Audit...\n");
-        const float test_pts[4] = { -1.6f, -0.4f, 0.5f, 1.4f };
+    /* Mode A: Headless / No-GPU Fallback for GitHub Free CI Runner (FP64 Secant Audit) */
+    if (force_headless || dev_cnt <= 0) {
+        printf("  [Hardware Notice] %s Running Host FP64 Calculus Audit...\n",
+               force_headless ? "Forced headless mode." : "No physical CUDA device detected.");
+        const double test_pts[4] = { -1.6, -0.4, 0.5, 1.4 };
         for (int spec_id = 0; spec_id < tkm_get_spec_count(); spec_id++) {
             const TkmOpSpec *spec = tkm_find_spec_by_index(spec_id);
             if (!is_numcheck_testable_spec(spec)) continue;
 
-            float fval = (spec->default_fval != 0.0f) ? spec->default_fval : 1.2f;
-            if (spec->op == OP_SCALE) fval = 1.75f;
-            else if (spec->op == OP_LAYERSCALE) fval = 0.5f;
-            float max_err = 0.0f;
+            double fval = (spec->default_fval != 0.0f) ? (double)spec->default_fval : 1.2;
+            if (spec->op == OP_SCALE) fval = 1.75;
+            else if (spec->op == OP_LAYERSCALE) fval = 0.5;
+            double max_err = 0.0;
             for (int p = 0; p < 4; p++) {
-                float x = test_pts[p], w = 0.8f, dy = 1.3f;
-                float ana_dx, num_dx;
+                double x = test_pts[p], w = 0.8, dy = 1.3;
+                double ana_dx = 0.0, num_dx = 0.0;
                 if (spec->op == OP_USER_FLUID) {
-                    float deriv, y_plus, y_minus;
-                    if (!tkm_eval_math_expr(spec->bwd_expr, x, fval, &deriv) ||
-                        !tkm_eval_math_expr(spec->fwd_expr, x + eps, fval, &y_plus) ||
-                        !tkm_eval_math_expr(spec->fwd_expr, x - eps, fval, &y_minus)) {
+                    double deriv = 0.0, y_plus = 0.0, y_minus = 0.0;
+                    double w_eff = (spec->res_flags & RES_PARAM_WEIGHT) ? w : 1.0;
+                    if (!tkm_eval_math_expr_w_f64(spec->bwd_expr, x, w_eff, fval, &deriv) ||
+                        !tkm_eval_math_expr_w_f64(spec->fwd_expr, x + eps_d, w_eff, fval, &y_plus) ||
+                        !tkm_eval_math_expr_w_f64(spec->fwd_expr, x - eps_d, w_eff, fval, &y_minus)) {
                         max_err = INFINITY;
                         break;
                     }
                     ana_dx = dy * deriv;
-                    num_dx = dy * (y_plus - y_minus) / (2.0f * eps);
+                    num_dx = dy * (y_plus - y_minus) / (2.0 * eps_d);
+                    if ((spec->res_flags & RES_PARAM_WEIGHT) && spec->bwd_w_expr) {
+                        double dw_ana = 0.0, yw_plus = 0.0, yw_minus = 0.0;
+                        if (!tkm_eval_math_expr_w_f64(spec->bwd_w_expr, x, w_eff, fval, &dw_ana) ||
+                            !tkm_eval_math_expr_w_f64(spec->fwd_expr, x, w_eff + eps_d, fval, &yw_plus) ||
+                            !tkm_eval_math_expr_w_f64(spec->fwd_expr, x, w_eff - eps_d, fval, &yw_minus)) {
+                            max_err = INFINITY;
+                            break;
+                        }
+                        double ana_dw = dy * dw_ana;
+                        double num_dw = dy * (yw_plus - yw_minus) / (2.0 * eps_d);
+                        double w_denom = fmax(1e-4, fmax(fabs(ana_dw), fabs(num_dw)));
+                        double w_err = fabs(ana_dw - num_dw) / w_denom;
+                        if (w_err > max_err) max_err = w_err;
+                    }
                 } else {
                     ana_dx = eval_scalar_bwd(spec->op, x, w, fval, dy);
-                    num_dx = dy * (eval_scalar_fwd(spec->op, x + eps, w, fval) -
-                                   eval_scalar_fwd(spec->op, x - eps, w, fval)) / (2.0f * eps);
+                    num_dx = dy * (eval_scalar_fwd(spec->op, x + eps_d, w, fval) -
+                                   eval_scalar_fwd(spec->op, x - eps_d, w, fval)) / (2.0 * eps_d);
                 }
-                float denom = fmaxf(1e-4f, fmaxf(fabsf(ana_dx), fabsf(num_dx)));
-                float err = fabsf(ana_dx - num_dx) / denom;
+                double denom = fmax(1e-4, fmax(fabs(ana_dx), fabs(num_dx)));
+                double err = fabs(ana_dx - num_dx) / denom;
                 if (err > max_err) max_err = err;
             }
-            int pass = (max_err < tol);
+            int pass = (max_err < tol_d);
             printf("  [Host-Check] %-14s | Max RelErr: %.2e | %s\n", spec->dsl_name, max_err, pass ? "PASS" : "FAIL!");
             if (!pass) failed_ops++;
         }
@@ -570,7 +587,8 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && !strcmp(argv[1], "numcheck")) {
-        return run_numerical_calculus_check();
+        int headless = (argc >= 3 && !strcmp(argv[2], "--headless"));
+        return run_numerical_calculus_check(headless);
     }
 
     if (argc >= 2 && (!strcmp(argv[1], "bench") || !strcmp(argv[1], "bench-all"))) {
@@ -593,6 +611,8 @@ int main(int argc, char **argv) {
     const char *emit_cu  = NULL;
     const char *save_bin = NULL;
     const char *load_bin = NULL;
+    const char *save_st  = NULL;
+    const char *load_st  = NULL;
     int         batch_sz = 64;
     int         steps    = 100;
     int         requested_mode = -1; /* -1=auto, 0=train, 1=inference */
@@ -607,6 +627,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--emit") && i + 1 < argc) emit_cu = argv[++i];
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_bin = argv[++i];
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load_bin = argv[++i];
+        else if (!strcmp(argv[i], "--save-st") && i + 1 < argc) save_st = argv[++i];
+        else if (!strcmp(argv[i], "--load-st") && i + 1 < argc) load_st = argv[++i];
     }
 
     char *dsl_text = load_text_file(tkm_path);
@@ -614,7 +636,8 @@ int main(int argc, char **argv) {
     printf("=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
     tkm_parse_dsl(&g_shared_graph, dsl_text, batch_sz);
     tkm_optimize_and_bind(&g_shared_graph);
-    tkm_plan_memory(&g_shared_graph);
+    int train_plan = (requested_mode == 1) ? 0 : ((requested_mode == 0) ? 1 : graph_has_loss_sink(&g_shared_graph));
+    tkm_plan_memory_ex(&g_shared_graph, train_plan);
     tkm_dump_summary(&g_shared_graph, stdout);
 
     char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
@@ -637,12 +660,10 @@ int main(int argc, char **argv) {
         TkmRuntime *rt = inference_only
             ? tkm_runtime_ignite_inference(&g_shared_graph, cuda_src)
             : tkm_runtime_ignite(&g_shared_graph, cuda_src);
-        if (load_bin && !inference_only) {
-            if (!tkm_load_weights(rt, load_bin))
-                fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
-        } else if (load_bin) {
-            fprintf(stderr, "  [Warning] --load is only supported for training runtimes; using initialized inference weights.\n");
-        }
+        if (load_bin && !tkm_load_weights(rt, load_bin))
+            fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
+        if (load_st && !tkm_load_safetensors(rt, load_st, NULL, 0))
+            fprintf(stderr, "  [Warning] Failed to load safetensors from '%s'\n", load_st);
 
         double t0 = tkm_time_ms();
         if (inference_only) {
@@ -670,8 +691,10 @@ int main(int argc, char **argv) {
                 tkm_runtime_step(rt, NULL, NULL, lr);
         }
 
-        if (save_bin && !inference_only && !tkm_save_weights(rt, save_bin))
+        if (save_bin && !tkm_save_weights(rt, save_bin))
             fprintf(stderr, "  [Warning] Failed to save weights to '%s'\n", save_bin);
+        if (save_st && !tkm_save_safetensors(rt, save_st))
+            fprintf(stderr, "  [Warning] Failed to save safetensors to '%s'\n", save_st);
         tkm_runtime_free(rt);
 
         double ms = tkm_time_ms() - t0;

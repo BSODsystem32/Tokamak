@@ -45,6 +45,8 @@ int   tkm_audit_read_arena_f32(TkmRuntime *rt, int nid, int is_grad, float *dst,
 int   tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels,
                                   const float *h_ext_dout, int freeze_seed, uint32_t seed_val,
                                   float *out_loss);
+int   tkm_audit_exec_fwd_bwd_i32(TkmRuntime *rt, const float *h_input, const int32_t *h_tokens,
+                                 const int32_t *h_labels_i32, float *out_loss);
 float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, float lr);
 int   tkm_audit_inspect_step_graph(TkmRuntime *rt, int verbose);
 
@@ -53,6 +55,8 @@ int   tkm_audit_pull_save_istd(TkmRuntime *rt, int nid, float *dst, size_t max_e
 int   tkm_audit_fill_grad_arena(TkmRuntime *rt, float fill_val);
 int   tkm_audit_snapshot_weights(TkmRuntime *rt, float **out_master, uint16_t **out_fp16,
                                  float **out_vel, size_t *out_total, uint32_t *out_seed);
+int   tkm_audit_inject_inf_on_next_step(TkmRuntime *rt, int enable);
+int   tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_has_gpu(void);
 int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);
 

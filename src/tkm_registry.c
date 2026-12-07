@@ -48,6 +48,7 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     /* --- Anchors & Spatial --- */
     { OP_CONV,          "Conv",       CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC,            "FC",         CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_EMBEDDING,     "Embedding",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC_TWIN_FUSED, "FC_Twin2x",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC_QKV_FUSED,  "FC_QKV3x",   CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_GQA_ATTN,      "GQA",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
@@ -451,7 +452,15 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     {
         OP_USER_FLUID, "Snake", CAT_FLUID, RES_NONE, 1.0f, NULL, NULL,
         "x + sin(fval * x) * sin(fval * x) / fval",
-        "1.0 + sin(2.0 * fval * x)"
+        "1.0 + sin(2.0 * fval * x)",
+        NULL
+    },
+    /* Learnable per-channel Beta-Swish (Ramachandran et al., arXiv:1710.05941): formula-only with learnable w! */
+    {
+        OP_USER_FLUID, "SwishW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "x * exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))",
+        "(exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))) + (w * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)",
+        "(x * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)"
     }
 };
 
@@ -489,8 +498,9 @@ int tkm_get_spec_count(void) {
 
 typedef struct {
     const char *p;
-    float x;
-    float fval;
+    double x;
+    double w;
+    double fval;
     int failed;
 } MathExprParser;
 
@@ -498,13 +508,13 @@ static void math_expr_skip_ws(MathExprParser *parser) {
     while (isspace((unsigned char)*parser->p)) parser->p++;
 }
 
-static float math_expr_parse_sum(MathExprParser *parser);
+static double math_expr_parse_sum(MathExprParser *parser);
 
-static float math_expr_parse_primary(MathExprParser *parser) {
+static double math_expr_parse_primary(MathExprParser *parser) {
     math_expr_skip_ws(parser);
     if (*parser->p == '(') {
         parser->p++;
-        float value = math_expr_parse_sum(parser);
+        double value = math_expr_parse_sum(parser);
         math_expr_skip_ws(parser);
         if (*parser->p != ')') parser->failed = 1;
         else parser->p++;
@@ -513,7 +523,7 @@ static float math_expr_parse_primary(MathExprParser *parser) {
 
     if (isdigit((unsigned char)*parser->p) || *parser->p == '.') {
         char *end = NULL;
-        float value = strtof(parser->p, &end);
+        double value = strtod(parser->p, &end);
         if (end == parser->p) parser->failed = 1;
         else parser->p = end;
         return value;
@@ -529,17 +539,18 @@ static float math_expr_parse_primary(MathExprParser *parser) {
         math_expr_skip_ws(parser);
         if (*parser->p != '(') {
             if (!strcmp(name, "x")) return parser->x;
+            if (!strcmp(name, "w")) return parser->w;
             if (!strcmp(name, "fval")) return parser->fval;
-            if (!strcmp(name, "pi")) return 3.14159265358979323846f;
+            if (!strcmp(name, "pi")) return 3.14159265358979323846;
             parser->failed = 1;
-            return 0.0f;
+            return 0.0;
         }
 
         parser->p++;
-        float a = math_expr_parse_sum(parser);
+        double a = math_expr_parse_sum(parser);
         math_expr_skip_ws(parser);
         int has_b = (*parser->p == ',');
-        float b = 0.0f;
+        double b = 0.0;
         if (has_b) {
             parser->p++;
             b = math_expr_parse_sum(parser);
@@ -548,25 +559,25 @@ static float math_expr_parse_primary(MathExprParser *parser) {
         if (*parser->p != ')') parser->failed = 1;
         else parser->p++;
 
-        if (!strcmp(name, "exp") && !has_b) return expf(a);
-        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return logf(a);
-        if (!strcmp(name, "sqrt") && !has_b) return sqrtf(a);
-        if (!strcmp(name, "sin") && !has_b) return sinf(a);
-        if (!strcmp(name, "cos") && !has_b) return cosf(a);
-        if (!strcmp(name, "tanh") && !has_b) return tanhf(a);
-        if (!strcmp(name, "abs") && !has_b) return fabsf(a);
-        if (!strcmp(name, "max") && has_b) return fmaxf(a, b);
-        if (!strcmp(name, "min") && has_b) return fminf(a, b);
-        if (!strcmp(name, "pow") && has_b) return powf(a, b);
+        if (!strcmp(name, "exp") && !has_b) return exp(a);
+        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return log(a);
+        if (!strcmp(name, "sqrt") && !has_b) return sqrt(a);
+        if (!strcmp(name, "sin") && !has_b) return sin(a);
+        if (!strcmp(name, "cos") && !has_b) return cos(a);
+        if (!strcmp(name, "tanh") && !has_b) return tanh(a);
+        if (!strcmp(name, "abs") && !has_b) return fabs(a);
+        if (!strcmp(name, "max") && has_b) return fmax(a, b);
+        if (!strcmp(name, "min") && has_b) return fmin(a, b);
+        if (!strcmp(name, "pow") && has_b) return pow(a, b);
         parser->failed = 1;
-        return 0.0f;
+        return 0.0;
     }
 
     parser->failed = 1;
-    return 0.0f;
+    return 0.0;
 }
 
-static float math_expr_parse_unary(MathExprParser *parser) {
+static double math_expr_parse_unary(MathExprParser *parser) {
     math_expr_skip_ws(parser);
     if (*parser->p == '+') {
         parser->p++;
@@ -579,40 +590,52 @@ static float math_expr_parse_unary(MathExprParser *parser) {
     return math_expr_parse_primary(parser);
 }
 
-static float math_expr_parse_product(MathExprParser *parser) {
-    float value = math_expr_parse_unary(parser);
+static double math_expr_parse_product(MathExprParser *parser) {
+    double value = math_expr_parse_unary(parser);
     while (!parser->failed) {
         math_expr_skip_ws(parser);
         char op = *parser->p;
         if (op != '*' && op != '/') break;
         parser->p++;
-        float rhs = math_expr_parse_unary(parser);
+        double rhs = math_expr_parse_unary(parser);
         value = op == '*' ? value * rhs : value / rhs;
     }
     return value;
 }
 
-static float math_expr_parse_sum(MathExprParser *parser) {
-    float value = math_expr_parse_product(parser);
+static double math_expr_parse_sum(MathExprParser *parser) {
+    double value = math_expr_parse_product(parser);
     while (!parser->failed) {
         math_expr_skip_ws(parser);
         char op = *parser->p;
         if (op != '+' && op != '-') break;
         parser->p++;
-        float rhs = math_expr_parse_product(parser);
+        double rhs = math_expr_parse_product(parser);
         value = op == '+' ? value + rhs : value - rhs;
     }
     return value;
 }
 
-int tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value) {
+int tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value) {
     if (!expr || !out_value) return 0;
-    MathExprParser parser = { expr, x, fval, 0 };
-    float value = math_expr_parse_sum(&parser);
+    MathExprParser parser = { expr, x, w, fval, 0 };
+    double value = math_expr_parse_sum(&parser);
     math_expr_skip_ws(&parser);
     if (parser.failed || *parser.p) return 0;
     *out_value = value;
     return 1;
+}
+
+int tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value) {
+    if (!out_value) return 0;
+    double val = 0.0;
+    if (!tkm_eval_math_expr_w_f64(expr, (double)x, (double)w, (double)fval, &val)) return 0;
+    *out_value = (float)val;
+    return 1;
+}
+
+int tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value) {
+    return tkm_eval_math_expr_w(expr, x, 1.0f, fval, out_value);
 }
 
 const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
@@ -657,6 +680,8 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
     int l_fc = -1, r_fc = -1, l_c[TKM_MAX_CHAIN], r_c[TKM_MAX_CHAIN], ll = 0, rl = 0;
     if (trace_fc_chain(g, n->in0, &l_fc, l_c, &ll) &&
         trace_fc_chain(g, n->in1, &r_fc, r_c, &rl)) {
+        if (g->nodes[l_fc].tie_nid >= 0 || g->nodes[r_fc].tie_nid >= 0 ||
+            g->nodes[l_fc].tie_target[0] || g->nodes[r_fc].tie_target[0]) return 0;
         return (g->nodes[l_fc].in0 == g->nodes[r_fc].in0 &&
                 g->nodes[l_fc].c_out == g->nodes[r_fc].c_out);
     }
@@ -680,6 +705,9 @@ static void apply_twin_branch_rule(TkmGraph *g, int nid) {
     fc0->op = OP_FC_TWIN_FUSED;
     fc0->cat = CAT_ANCHOR;
     fc0->c_out = half_c * 2;
+    fc0->orig_fc_ids[0] = l_fc;
+    fc0->orig_fc_ids[1] = r_fc;
+    fc0->orig_fc_ids[2] = -1;
     snprintf(fc0->tag, sizeof(fc0->tag), "twin_gemm2x_%d", fc0->id);
 
     n->in0 = fc0->id; n->in1 = -1; n->c_out = half_c;
@@ -693,6 +721,9 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
     if (trace_fc_chain(g, n->in0, &qf, qc, &ql) &&
         trace_fc_chain(g, n->in1, &kf, kc, &kl) &&
         trace_fc_chain(g, n->in2, &vf, vc, &vl)) {
+        if (g->nodes[qf].tie_nid >= 0 || g->nodes[kf].tie_nid >= 0 || g->nodes[vf].tie_nid >= 0 ||
+            g->nodes[qf].tie_target[0] || g->nodes[kf].tie_target[0] || g->nodes[vf].tie_target[0]) return 0;
+        if (g->nodes[qf].no_bias != g->nodes[kf].no_bias || g->nodes[kf].no_bias != g->nodes[vf].no_bias) return 0;
         return (g->nodes[qf].in0 == g->nodes[kf].in0 && g->nodes[kf].in0 == g->nodes[vf].in0);
     }
     return 0;
@@ -706,13 +737,14 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
     trace_fc_chain(g, n->in2, &vf, vc, &vl);
 
     int q_has_qkn = 0, k_has_qkn = 0;
+    int q_qkn_id = -1, k_qkn_id = -1;
     const TkmNode *q_rope_cfg = NULL, *k_rope_cfg = NULL;
     for (int m = 0; m < ql; m++) {
-        if (g->nodes[qc[m]].op == OP_QKNORM) q_has_qkn = 1;
+        if (g->nodes[qc[m]].op == OP_QKNORM) { q_has_qkn = 1; q_qkn_id = qc[m]; }
         if (g->nodes[qc[m]].op == OP_ROPE) q_rope_cfg = &g->nodes[qc[m]];
     }
     for (int m = 0; m < kl; m++) {
-        if (g->nodes[kc[m]].op == OP_QKNORM) k_has_qkn = 1;
+        if (g->nodes[kc[m]].op == OP_QKNORM) { k_has_qkn = 1; k_qkn_id = kc[m]; }
         if (g->nodes[kc[m]].op == OP_ROPE) k_rope_cfg = &g->nodes[kc[m]];
     }
     if (q_has_qkn != k_has_qkn ||
@@ -738,7 +770,39 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
            has_qkn ? "+QKNorm" : "", has_rp ? "+RoPE" : "", fq->c_out, fk->c_out, fv->c_out, tot);
 
     int src_in = fq->in0;
-    int prep_nid = qc[0];
+    int q_no_bias = fq->no_bias;
+    int qb_id = (ql > 0 && g->nodes[qc[0]].op == OP_BIAS) ? qc[0] : -1;
+    int kb_id = (kl > 0 && g->nodes[kc[0]].op == OP_BIAS) ? kc[0] : -1;
+    int vb_id = (vl > 0 && g->nodes[vc[0]].op == OP_BIAS) ? vc[0] : -1;
+    if (!has_qkn && !has_rp && q_no_bias) {
+        /* Pure biasless 3-Way QKV GEMM with no QKNorm/RoPE: no QKV-Prep kernel needed! */
+        kill_chain_exclude(g, n->in0, src_in);
+        kill_chain_exclude(g, n->in1, src_in);
+        kill_chain_exclude(g, n->in2, src_in);
+        fq->dead = 0; fq->op = OP_FC_QKV_FUSED; fq->cat = CAT_ANCHOR;
+        fq->q_c = fq->c_out; fq->k_c = fk->c_out; fq->v_c = fv->c_out;
+        fq->c_out = tot;
+        fq->orig_fc_ids[0] = qf; fq->orig_fc_ids[1] = kf; fq->orig_fc_ids[2] = vf;
+        snprintf(fq->tag, sizeof(fq->tag), "qkv3x_gemm_%d", fq->id);
+        n->in0 = fq->id; n->in1 = -1; n->in2 = -1;
+        return;
+    }
+
+    int prep_nid = (ql > 0) ? qc[0] : g->num_nodes++;
+    if (prep_nid == qb_id && g->num_nodes < TKM_MAX_NODES) {
+        int bak = g->num_nodes++;
+        g->nodes[bak] = g->nodes[qb_id];
+        g->nodes[bak].id = bak;
+        g->nodes[bak].dead = 1;
+        qb_id = bak;
+    }
+    if (prep_nid == q_qkn_id && g->num_nodes < TKM_MAX_NODES) {
+        int bak = g->num_nodes++;
+        g->nodes[bak] = g->nodes[q_qkn_id];
+        g->nodes[bak].id = bak;
+        g->nodes[bak].dead = 1;
+        q_qkn_id = bak;
+    }
     kill_chain_exclude(g, n->in0, src_in);
     kill_chain_exclude(g, n->in1, src_in);
     kill_chain_exclude(g, n->in2, src_in);
@@ -746,14 +810,23 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
     fq->dead = 0; fq->op = OP_FC_QKV_FUSED; fq->cat = CAT_ANCHOR;
     fq->q_c = fq->c_out; fq->k_c = fk->c_out; fq->v_c = fv->c_out;
     fq->c_out = tot;
+    fq->orig_fc_ids[0] = qf; fq->orig_fc_ids[1] = kf; fq->orig_fc_ids[2] = vf;
 
     TkmNode *prep = &g->nodes[prep_nid];
+    memset(prep, 0, sizeof(*prep));
+    prep->id = prep_nid;
+    prep->spec_id = tkm_get_spec_index(tkm_find_spec_by_op(OP_QKNORM));
+    prep->plasma_grp = -1; prep->out_buf_id = -1; prep->tie_nid = -1;
     prep->dead = 0;
     prep->op = OP_QKNORM;
     prep->cat = CAT_FLUID;
     prep->in0 = fq->id; prep->in1 = -1; prep->in2 = -1;
     prep->q_c = fq->q_c; prep->k_c = fq->k_c; prep->v_c = fq->v_c;
     prep->c_out = tot;
+    prep->no_bias = q_no_bias;
+    prep->orig_fc_ids[0] = qf; prep->orig_fc_ids[1] = kf; prep->orig_fc_ids[2] = vf;
+    prep->orig_bias_ids[0] = qb_id; prep->orig_bias_ids[1] = kb_id; prep->orig_bias_ids[2] = vb_id;
+    prep->left_nodes[0] = q_qkn_id; prep->right_nodes[0] = k_qkn_id;
     prep->q_heads = n->q_heads; prep->kv_heads = n->kv_heads; prep->head_dim = n->head_dim;
     prep->has_qknorm = has_qkn; prep->has_rope = has_rp;
     if (rope_cfg) {
@@ -763,6 +836,8 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         prep->rope_high_freq_factor = rope_cfg->rope_high_freq_factor;
         prep->rope_original_context_length = rope_cfg->rope_original_context_length;
     }
+    snprintf(prep->scope_name, sizeof(prep->scope_name), "%.54s.qkv_prep",
+             fq->scope_name[0] ? fq->scope_name : "qkv");
     snprintf(prep->tag, sizeof(prep->tag), "qkv_prep_%d", prep->id);
     snprintf(fq->tag, sizeof(fq->tag), "qkv3x_gemm_%d", fq->id);
 

@@ -27,6 +27,7 @@ static double softplus_f64(double x) {
 typedef struct {
     const char *p;
     double      x;
+    double      w;
     double      fval;
     int         failed;
 } Expr64Parser;
@@ -66,6 +67,7 @@ static double expr64_primary(Expr64Parser *ps) {
         expr64_skip_ws(ps);
         if (*ps->p != '(') {
             if (!strcmp(name, "x")) return ps->x;
+            if (!strcmp(name, "w")) return ps->w;
             if (!strcmp(name, "fval")) return ps->fval;
             if (!strcmp(name, "pi")) return 3.1415926535897932384626433832795;
             ps->failed = 1;
@@ -135,9 +137,9 @@ static double expr64_sum(Expr64Parser *ps) {
     return v;
 }
 
-static int eval_expr_f64(const char *expr, double x, double fval, double *out) {
+static int eval_expr_f64_w(const char *expr, double x, double w, double fval, double *out) {
     if (!expr || !out) return 0;
-    Expr64Parser ps = { expr, x, fval, 0 };
+    Expr64Parser ps = { expr, x, w, fval, 0 };
     double v = expr64_sum(&ps);
     expr64_skip_ws(&ps);
     if (ps.failed || *ps.p) return 0;
@@ -179,7 +181,7 @@ double tkm_cpu_scalar_op_fwd(const TkmNode *n, double x, double w, double b, dou
             const TkmOpSpec *spec = tkm_find_spec_by_node(n);
             if (spec && !strcmp(spec->dsl_name, "Softplus")) return softplus_f64(x);
             double v = x;
-            if (spec && spec->fwd_expr) eval_expr_f64(spec->fwd_expr, x, fval, &v);
+            if (spec && spec->fwd_expr) eval_expr_f64_w(spec->fwd_expr, x, w, fval, &v);
             return v;
         }
         default:             return x;
@@ -289,8 +291,13 @@ void tkm_cpu_scalar_op_bwd(const TkmNode *n, double pre, double dy, double w,
                 dx = dy * sigmoid_f64(pre);
             } else {
                 double d = 1.0;
-                if (spec && spec->bwd_expr) eval_expr_f64(spec->bwd_expr, pre, fval, &d);
+                if (spec && spec->bwd_expr) eval_expr_f64_w(spec->bwd_expr, pre, w, fval, &d);
                 dx = dy * d;
+                if (spec && (spec->res_flags & RES_PARAM_WEIGHT) && spec->bwd_w_expr) {
+                    double d_w = 0.0;
+                    eval_expr_f64_w(spec->bwd_w_expr, pre, w, fval, &d_w);
+                    dw = dy * d_w;
+                }
             }
             break;
         }
@@ -369,8 +376,15 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             int in_c = ref->graph.nodes[n->in0].C;
             p->in_dim = in_c;
             p->out_dim = C;
-            p->W  = (double*)calloc((size_t)in_c * C, sizeof(double));
-            p->dW = (double*)calloc((size_t)in_c * C, sizeof(double));
+            if (n->op != OP_FC || n->tie_nid < 0) {
+                p->W  = (double*)calloc((size_t)in_c * C, sizeof(double));
+                p->dW = (double*)calloc((size_t)in_c * C, sizeof(double));
+            }
+        } else if (n->op == OP_EMBEDDING) {
+            p->in_dim = n->vocab_size;
+            p->out_dim = C;
+            p->W  = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
+            p->dW = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
         } else if (n->op == OP_CONV) {
             int in_c = ref->graph.nodes[n->in0].C;
             int kh = n->k > 0 ? n->k : 3;
@@ -391,7 +405,8 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             p->w_vec  = (double*)calloc((size_t)C, sizeof(double));
             p->dw_vec = (double*)calloc((size_t)C, sizeof(double));
             double init_w = 1.0;
-            if (n->op == OP_LAYERSCALE || n->op == OP_XATLU) init_w = (double)n->fval;
+            if (n->op == OP_LAYERSCALE || n->op == OP_XATLU ||
+                (n->op == OP_USER_FLUID && n->fval != 0.0f)) init_w = (double)n->fval;
             for (int c = 0; c < C; c++) p->w_vec[c] = init_w;
         }
         if (f & RES_PARAM_BETA) {
@@ -880,7 +895,7 @@ static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
     }
 }
 
-double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
+double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_t *labels, int is_eval) {
     const TkmGraph *g = &ref->graph;
     int B = g->batch_size;
     size_t in_elems = (size_t)B * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
@@ -891,7 +906,6 @@ double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *l
     for (int i = 1; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead && n->plasma_grp < 0) {
-            /* Note: left_nodes/right_nodes of Twin-Branch are marked dead=1, handled inside OP_MUL twin */
             continue;
         }
         const TkmCpuNodeParams *p = &ref->params[i];
@@ -901,24 +915,47 @@ double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *l
         int C = n->C;
 
         if (n->cat == CAT_COORD) {
-            /* Deterministic pass-through when bypassed or evaluated via synced tensor */
             memcpy(out, in0, (size_t)rows * C * sizeof(double));
             continue;
         }
 
         switch (n->op) {
+            case OP_EMBEDDING: {
+                int V = n->vocab_size;
+                for (int r = 0; r < rows; r++) {
+                    int tok = (int)llround(in0[r]);
+                    if (tok < 0) tok = 0;
+                    if (tok >= V) tok = V - 1;
+                    memcpy(out + (size_t)r * C, p->W + (size_t)tok * C, (size_t)C * sizeof(double));
+                }
+                break;
+            }
             case OP_FC:
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED: {
                 int K = p->in_dim, N_out = p->out_dim;
-                for (int r = 0; r < rows; r++) {
-                    const double *xr = in0 + (size_t)r * K;
-                    double *yr = out + (size_t)r * N_out;
-                    for (int o = 0; o < N_out; o++) yr[o] = 0.0;
-                    for (int k = 0; k < K; k++) {
-                        double xk = xr[k];
-                        const double *wk = p->W + (size_t)k * N_out;
-                        for (int o = 0; o < N_out; o++) yr[o] += xk * wk[o];
+                if (n->op == OP_FC && n->tie_nid >= 0) {
+                    const double *E = ref->params[n->tie_nid].W;
+                    for (int r = 0; r < rows; r++) {
+                        const double *xr = in0 + (size_t)r * K;
+                        double *yr = out + (size_t)r * N_out;
+                        for (int o = 0; o < N_out; o++) {
+                            const double *eo = E + (size_t)o * K;
+                            double acc = 0.0;
+                            for (int k = 0; k < K; k++) acc += xr[k] * eo[k];
+                            yr[o] = acc;
+                        }
+                    }
+                } else {
+                    for (int r = 0; r < rows; r++) {
+                        const double *xr = in0 + (size_t)r * K;
+                        double *yr = out + (size_t)r * N_out;
+                        for (int o = 0; o < N_out; o++) yr[o] = 0.0;
+                        for (int k = 0; k < K; k++) {
+                            double xk = xr[k];
+                            const double *wk = p->W + (size_t)k * N_out;
+                            for (int o = 0; o < N_out; o++) yr[o] += xk * wk[o];
+                        }
                     }
                 }
                 break;
@@ -1091,16 +1128,23 @@ double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *l
             case OP_SOFTMAX_MSE: {
                 int in_cols = g->nodes[n->in0].C;
                 int loss_rows = B * g->nodes[n->in0].H * g->nodes[n->in0].W;
-                double inv_rows = 1.0 / (double)loss_rows;
+                int valid_rows = 0;
+                for (int r = 0; r < loss_rows; r++) {
+                    int lbl = labels ? (int)labels[r] : 0;
+                    if (lbl >= 0 && lbl < in_cols) valid_rows++;
+                }
+                if (valid_rows <= 0) valid_rows = 1;
+                double inv_rows = 1.0 / (double)valid_rows;
                 double gamma = (double)n->fval;
                 total_loss = 0.0;
                 for (int r = 0; r < loss_rows; r++) {
+                    int lbl = labels ? (int)labels[r] : 0;
+                    if (lbl < 0 || lbl >= in_cols) continue;
                     const double *zr = in0 + (size_t)r * in_cols;
                     double mx = zr[0];
                     for (int c = 1; c < in_cols; c++) if (zr[c] > mx) mx = zr[c];
                     double sum = 0.0;
                     for (int c = 0; c < in_cols; c++) sum += exp(zr[c] - mx);
-                    int lbl = labels ? (int)labels[r] : 0;
                     if (n->op == OP_SOFTMAX_CE) {
                         double log_py = (zr[lbl] - mx) - log(sum);
                         total_loss += -log_py * inv_rows;
@@ -1127,7 +1171,26 @@ double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *l
     return total_loss;
 }
 
-void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
+double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
+    int32_t *lbl32 = NULL;
+    if (labels) {
+        const TkmGraph *g = &ref->graph;
+        size_t cap = (size_t)g->batch_size * g->nodes[0].H * g->nodes[0].W;
+        for (int i = 1; i < g->num_nodes; i++) {
+            if (!g->nodes[i].dead && (g->nodes[i].op == OP_SOFTMAX_CE || g->nodes[i].op == OP_SOFTMAX_FOCAL || g->nodes[i].op == OP_SOFTMAX_MSE)) {
+                size_t lc = (size_t)g->batch_size * g->nodes[g->nodes[i].in0].H * g->nodes[g->nodes[i].in0].W;
+                if (lc > cap) cap = lc;
+            }
+        }
+        lbl32 = (int32_t*)malloc(cap * sizeof(int32_t));
+        for (size_t k = 0; k < cap; k++) lbl32[k] = (int32_t)labels[k];
+    }
+    double res = tkm_cpu_ref_forward_i32(ref, input, lbl32, is_eval);
+    free(lbl32);
+    return res;
+}
+
+void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const double *ext_dout) {
     const TkmGraph *g = &ref->graph;
     int B = g->batch_size;
     tkm_cpu_ref_zero_grads(ref);
@@ -1169,16 +1232,23 @@ void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *e
             case OP_SOFTMAX_MSE: {
                 int cols = g->nodes[n->in0].C;
                 int lrows = B * g->nodes[n->in0].H * g->nodes[n->in0].W;
-                double inv_rows = 1.0 / (double)lrows;
+                int valid_rows = 0;
+                for (int r = 0; r < lrows; r++) {
+                    int lbl = labels ? (int)labels[r] : 0;
+                    if (lbl >= 0 && lbl < cols) valid_rows++;
+                }
+                if (valid_rows <= 0) valid_rows = 1;
+                double inv_rows = 1.0 / (double)valid_rows;
                 double gamma = (double)n->fval;
                 for (int r = 0; r < lrows; r++) {
+                    int lbl = labels ? (int)labels[r] : 0;
+                    if (lbl < 0 || lbl >= cols) continue;
                     const double *zr = in0 + (size_t)r * cols;
                     double *dz = din0 + (size_t)r * cols;
                     double mx = zr[0];
                     for (int c = 1; c < cols; c++) if (zr[c] > mx) mx = zr[c];
                     double sum = 0.0;
                     for (int c = 0; c < cols; c++) sum += exp(zr[c] - mx);
-                    int lbl = labels ? (int)labels[r] : 0;
                     double py = exp((zr[lbl] - mx) - log(sum));
 
                     double focal_scale = 1.0;
@@ -1228,24 +1298,55 @@ void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *e
                 }
                 break;
             }
+            case OP_EMBEDDING: {
+                int V = n->vocab_size;
+                for (int r = 0; r < rows; r++) {
+                    int tok = (int)llround(in0[r]);
+                    if (tok < 0) tok = 0;
+                    if (tok >= V) tok = V - 1;
+                    double *dw_tok = p->dW + (size_t)tok * C;
+                    const double *dy = dout + (size_t)r * C;
+                    for (int c = 0; c < C; c++) dw_tok[c] += dy[c];
+                }
+                break;
+            }
             case OP_FC:
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED: {
                 int K = p->in_dim, N_out = p->out_dim;
-                for (int r = 0; r < rows; r++) {
-                    const double *xr = in0  + (size_t)r * K;
-                    const double *dy = dout + (size_t)r * N_out;
-                    double       *dx = din0 + (size_t)r * K;
-                    for (int k = 0; k < K; k++) {
-                        double xk = xr[k];
-                        double *dw_k = p->dW + (size_t)k * N_out;
-                        const double *w_k = p->W + (size_t)k * N_out;
-                        double acc_dx = 0.0;
+                if (n->op == OP_FC && n->tie_nid >= 0) {
+                    const double *E = ref->params[n->tie_nid].W;
+                    double *dE = ref->params[n->tie_nid].dW;
+                    for (int r = 0; r < rows; r++) {
+                        const double *xr = in0  + (size_t)r * K;
+                        const double *dy = dout + (size_t)r * N_out;
+                        double       *dx = din0 + (size_t)r * K;
                         for (int o = 0; o < N_out; o++) {
-                            dw_k[o] += xk * dy[o];
-                            acc_dx  += dy[o] * w_k[o];
+                            double dyo = dy[o];
+                            const double *eo = E  + (size_t)o * K;
+                            double *deo      = dE + (size_t)o * K;
+                            for (int k = 0; k < K; k++) {
+                                deo[k] += dyo * xr[k];
+                                dx[k]  += dyo * eo[k];
+                            }
                         }
-                        dx[k] += acc_dx;
+                    }
+                } else {
+                    for (int r = 0; r < rows; r++) {
+                        const double *xr = in0  + (size_t)r * K;
+                        const double *dy = dout + (size_t)r * N_out;
+                        double       *dx = din0 + (size_t)r * K;
+                        for (int k = 0; k < K; k++) {
+                            double xk = xr[k];
+                            double *dw_k = p->dW + (size_t)k * N_out;
+                            const double *w_k = p->W + (size_t)k * N_out;
+                            double acc_dx = 0.0;
+                            for (int o = 0; o < N_out; o++) {
+                                dw_k[o] += xk * dy[o];
+                                acc_dx  += dy[o] * w_k[o];
+                            }
+                            dx[k] += acc_dx;
+                        }
                     }
                 }
                 break;
@@ -1470,6 +1571,24 @@ void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *e
     }
 }
 
+void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
+    int32_t *lbl32 = NULL;
+    if (labels) {
+        const TkmGraph *g = &ref->graph;
+        size_t cap = (size_t)g->batch_size * g->nodes[0].H * g->nodes[0].W;
+        for (int i = 1; i < g->num_nodes; i++) {
+            if (!g->nodes[i].dead && (g->nodes[i].op == OP_SOFTMAX_CE || g->nodes[i].op == OP_SOFTMAX_FOCAL || g->nodes[i].op == OP_SOFTMAX_MSE)) {
+                size_t lc = (size_t)g->batch_size * g->nodes[g->nodes[i].in0].H * g->nodes[g->nodes[i].in0].W;
+                if (lc > cap) cap = lc;
+            }
+        }
+        lbl32 = (int32_t*)malloc(cap * sizeof(int32_t));
+        for (size_t k = 0; k < cap; k++) lbl32[k] = (int32_t)labels[k];
+    }
+    tkm_cpu_ref_backward_i32(ref, lbl32, ext_dout);
+    free(lbl32);
+}
+
 /* =========================================================================
    Stage A: 4th-Order Richardson Central Difference Self-Verification (FP64)
    Proves that tkm_cpu_ref's analytical backward formulas have < 1e-10 error
@@ -1497,11 +1616,18 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     for (size_t i = 0; i < 64; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph.nodes[last_id].C > 0 ? ref.graph.nodes[last_id].C : 4));
 
     /* Smooth away-from-kink deterministic inputs & weights */
-    for (size_t i = 0; i < in_elems; i++) {
-        double v = 0.7 * sin((double)(i + 1) * 0.37) + 0.4 * cos((double)(i + 3) * 0.23);
-        if (fabs(v) < 0.15) v = (v >= 0.0) ? 0.22 : -0.22;
-        if (fabs(fabs(v) - 3.0) < 0.15) v += 0.25;
-        x[i] = v;
+    if (ref.graph.nodes[0].is_token_input) {
+        int vocab = 8;
+        for (int nid = 1; nid < ref.graph.num_nodes; nid++)
+            if (ref.graph.nodes[nid].op == OP_EMBEDDING) { vocab = ref.graph.nodes[nid].vocab_size; break; }
+        for (size_t i = 0; i < in_elems; i++) x[i] = (double)((i * 3 + 1) % (size_t)vocab);
+    } else {
+        for (size_t i = 0; i < in_elems; i++) {
+            double v = 0.7 * sin((double)(i + 1) * 0.37) + 0.4 * cos((double)(i + 3) * 0.23);
+            if (fabs(v) < 0.15) v = (v >= 0.0) ? 0.22 : -0.22;
+            if (fabs(fabs(v) - 3.0) < 0.15) v += 0.25;
+            x[i] = v;
+        }
     }
     for (size_t i = 0; i < out_elems; i++) {
         cot[i] = 0.5 * cos((double)(i + 2) * 0.41) - 0.3 * sin((double)(i + 5) * 0.19);
@@ -1533,19 +1659,21 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     const double h = 1e-5;
     double max_rel = 0.0;
 
-    /* Check input gradients via 4th-order Richardson central difference */
-    size_t step_x = in_elems > 24 ? (in_elems / 24) : 1;
-    for (size_t idx = 0; idx < in_elems; idx += step_x) {
-        double orig = x[idx];
-        double f_p2, f_p1, f_m1, f_m2;
-        x[idx] = orig + 2.0 * h; f_p2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
-        x[idx] = orig + 1.0 * h; f_p1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
-        x[idx] = orig - 1.0 * h; f_m1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
-        x[idx] = orig - 2.0 * h; f_m2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
-        x[idx] = orig;
-        double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
-        double err = fabs(ana_dx[idx] - num) / fmax(1.0, fmax(fabs(ana_dx[idx]), fabs(num)));
-        if (err > max_rel) max_rel = err;
+    /* Check input gradients via 4th-order Richardson central difference (skip discrete token IDs) */
+    if (!ref.graph.nodes[0].is_token_input) {
+        size_t step_x = in_elems > 24 ? (in_elems / 24) : 1;
+        for (size_t idx = 0; idx < in_elems; idx += step_x) {
+            double orig = x[idx];
+            double f_p2, f_p1, f_m1, f_m2;
+            x[idx] = orig + 2.0 * h; f_p2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+            x[idx] = orig + 1.0 * h; f_p1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+            x[idx] = orig - 1.0 * h; f_m1 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+            x[idx] = orig - 2.0 * h; f_m2 = has_loss ? tkm_cpu_ref_forward(&ref, x, labels, 0) : (tkm_cpu_ref_forward(&ref, x, labels, 0), scalar_loss_dot(ref.acts[last_id], cot, out_elems));
+            x[idx] = orig;
+            double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
+            double err = fabs(ana_dx[idx] - num) / fmax(1.0, fmax(fabs(ana_dx[idx]), fabs(num)));
+            if (err > max_rel) max_rel = err;
+        }
     }
 
     /* Re-run fwd/bwd at orig to also check parameter gradients */
@@ -1634,7 +1762,8 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         { "Softmax (Standalone)","input: 1x2x6\nflow:\n  s: Softmax", 0, 0 },
         { "SoftmaxCE Sink",     "input: 1x2x6\nflow:\n  s: SoftmaxCE", 0, 1 },
         { "SoftmaxFocal(2.0)",  "input: 1x2x6\nflow:\n  s: SoftmaxFocal(2.0)", 0, 1 },
-        { "SoftmaxMSE Sink",    "input: 1x2x6\nflow:\n  s: SoftmaxMSE", 0, 1 }
+        { "SoftmaxMSE Sink",    "input: 1x2x6\nflow:\n  s: SoftmaxMSE", 0, 1 },
+        { "Embedding + TiedFC", "input: tokens 1x4\nflow:\n  emb: Embedding(vocab=10, c=8) -> RMSNorm -> SiLU\n  hd: FC(tie=emb) -> SoftmaxCE", 1, 1 }
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

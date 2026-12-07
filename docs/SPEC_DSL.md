@@ -9,10 +9,11 @@ This document defines the complete syntax, typing, branching semantics, and buil
 A valid `.tkm` file consists of top-level key-value headers followed by an optional `flow:` block.
 
 ### 1.1 Input Declaration (`input:`)
-Specifies the input tensor shape in `HxWxC` format (or `1xSeqxDim` for sequences).
+Specifies the input tensor shape in `HxWxC` format, `1xSeqxDim` for continuous sequences, or `tokens 1xSeq` (or `tokens Seq`) for discrete `int32_t` token-ID sequences fed into `Embedding(vocab, c)`.
 ```yaml
 input: 28x28x1       # 2D Image: Height=28, Width=28, Channels=1
-input: 1x256x512     # Sequence: Batch=1, Seq=256, HiddenDim=512
+input: 1x256x512     # Continuous Sequence: H=1, Seq=256, HiddenDim=512
+input: tokens 1x256  # Token-ID Sequence: H=1, Seq=256, C=1 (paired with Embedding)
 ```
 
 ### 1.2 PRNG Engine Selection (`prng:`)
@@ -25,6 +26,17 @@ Sets the default Pseudorandom Number Generator for all probabilistic operators (
 ```yaml
 prng: pcg32
 ```
+
+### 1.3 Optimizer & Loss-Scaling Configuration (`optimizer:`)
+Selects the in-graph multi-tensor optimizer, global L2 gradient clipping, and FP16 loss scaling (defaults to `sgd(momentum=0.9, wd=1e-4)` when omitted):
+```yaml
+# Default Nesterov SGD (backward-compatible)
+optimizer: sgd(momentum=0.9, wd=1e-4, grad_clip=0.0)
+
+# Decoupled AdamW with Global L2 Grad Clipping & In-Graph Dynamic FP16 Loss Scaler
+optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)
+```
+`loss_scale` accepts either `dynamic` (starts at `1024.0`, halves on Inf/NaN while skipping the weight update inside the CUDA Graph, doubles every 2000 clean steps up to `65536.0`) or a fixed positive float (e.g., `loss_scale=128.0`). Decoupled weight decay (`wd`) is automatically applied only to 2D/4D weight matrices (`Embedding`, `FC`, `Conv`), never to 1D biases or normalization scales.
 
 ---
 
@@ -78,9 +90,10 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 
 | Category | Operator | Arguments & Defaults | Description |
 | :--- | :--- | :--- | :--- |
-| **Compute Anchors** | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
-| | `FC` | `c` / positional (out features) | Fully Connected Linear Layer (Tensor Core GEMM) |
-| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`; supports both horizontally fused QKV and unfused 3-branch `{ q, k, v } -> GQA`) |
+| **Compute Anchors** | `Embedding` | `vocab, c` (or `vocab=V, c=C`) | Token-ID Lookup Table `[vocab, c]` (`c` even; consumes `input: tokens ...` and accumulates atomic `dW` gradients) |
+| | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
+| | `FC` | `c`, `bias=true/false`, `tie=<scope>` | Fully Connected Linear Layer (Tensor Core GEMM). `bias=false` omits auto-inserted `Bias`; `tie=emb` aliases the `Embedding` weight matrix `[vocab, dim]` in zero extra VRAM (accumulating combined $dE = dE_{\text{emb}} + dW_{\text{head}}^\top$) |
+| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and stateful `KV-Cache` autoregressive decoding) |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
@@ -115,6 +128,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `ReLU` | None | Rectified Linear Unit: $\max(0, x)$ |
 | | `ReLU2` | None | Squared ReLU: $\max(0, x)^2$ (Primer / Nemotron) |
 | | `Snake` | `alpha=1.0` (must be positive) | Periodic activation: $x + \sin^2(\alpha x)/\alpha$; formula-only fused operator used in BigVGAN ([Lee et al., 2023](https://arxiv.org/abs/2206.04658)) |
+| | `SwishW` | `init_w=1.0` | Learnable per-channel Beta-Swish: $x \cdot \sigma(w_c x)$ ([Ramachandran et al., 2017](https://arxiv.org/abs/1710.05941)); registered purely via math formulas (`fwd_expr`, `bwd_expr`, `bwd_w_expr`) with zero handwritten CUDA |
 | | `LeakyReLU` | `alpha=0.01` | Leaky ReLU with custom slope on negative axis |
 | | `ELU` | `alpha=1.0` | Exponential Linear Unit: $\alpha(e^x - 1)$ for $x < 0$ |
 | | `GELU` | None | Fast Tanh Gaussian Error Linear Unit |
@@ -138,8 +152,8 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); works both inside fused Twin-GLU / Plasma groups and standalone |
 
 `SoftmaxCE`, `SoftmaxFocal`, and `SoftmaxMSE` are terminal training-loss operators
-that consume logits and integer class labels. Each computes its own stable
-softmax; do not put a separate `Softmax` immediately before one of these sinks.
+that consume logits and integer class labels (`uint8_t` via `tkm_runtime_step`, or arbitrary-vocabulary `int32_t` with `ignore_index < 0` padding masks via `tkm_runtime_step_i32` / `tkm_runtime_step_tokens`). Each computes its own warp-cooperative stable
+softmax over arbitrary class counts (including $> 256$ LLM vocabularies); do not put a separate `Softmax` immediately before one of these sinks.
 `SoftmaxMSE` uses the one-hot Brier-score objective and averages over classes and
 batch rows. `SoftmaxFocal(gamma)` defaults to `gamma=2.0`.
 `Softmax` is now the standalone activation; models that used the former

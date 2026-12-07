@@ -89,7 +89,7 @@ static const char *cuda_math_name(const char *name) {
     return name;
 }
 
-static void emit_math_expr(StrBuf *sb, const char *expr, const char *x_name) {
+static void emit_math_expr(StrBuf *sb, const char *expr, const char *x_name, const char *w_name) {
     const char *p = expr;
     while (*p) {
         if (isalpha((unsigned char)*p) || *p == '_') {
@@ -100,6 +100,7 @@ static void emit_math_expr(StrBuf *sb, const char *expr, const char *x_name) {
             }
             name[len] = '\0';
             if (!strcmp(name, "x")) sb_printf(sb, "(%s)", x_name);
+            else if (w_name && !strcmp(name, "w")) sb_printf(sb, "(%s)", w_name);
             else if (!strcmp(name, "pi")) sb_printf(sb, "3.14159265358979323846f");
             else sb_printf(sb, "%s", cuda_math_name(name));
         } else if (isdigit((unsigned char)*p) || (*p == '.' && isdigit((unsigned char)p[1]))) {
@@ -128,11 +129,12 @@ static void emit_math_expr(StrBuf *sb, const char *expr, const char *x_name) {
 }
 
 static void emit_math_pair(StrBuf *sb, const char *expr, const char *dst,
-                           const char *x_name, const char *y_name, const char *assign) {
+                           const char *x_name, const char *y_name,
+                           const char *wx_name, const char *wy_name, const char *assign) {
     sb_printf(sb, "%s.x %s ", dst, assign);
-    emit_math_expr(sb, expr, x_name);
+    emit_math_expr(sb, expr, x_name, wx_name);
     sb_printf(sb, ";\n%s.y %s ", dst, assign);
-    emit_math_expr(sb, expr, y_name);
+    emit_math_expr(sb, expr, y_name, wy_name);
     sb_printf(sb, ";");
 }
 
@@ -240,6 +242,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     int seq_len = pg->H * pg->W;
     int C2 = pg->C / 2;
     int is_fused_qkv = (n->q_c > 0);
+    int has_bias = is_fused_qkv && !n->no_bias;
     int qk_c2 = is_fused_qkv ? ((n->q_c + n->k_c) / 2) : C2;
     int has_qkn = is_fused_qkv ? n->has_qknorm : 1;
     int has_rp  = is_fused_qkv ? n->has_rope   : 0;
@@ -255,7 +258,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "    int base_row = blockIdx.x * %d;\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
     sb_printf(sb, "        int active_c = (tid < %d);\n", C2);
-    if (is_fused_qkv) {
+    if (has_bias) {
         sb_printf(sb, "        float2 b = active_c ? b_vec_%d[tid] : make_float2(0.f, 0.f);\n", n->id);
     }
     if (has_qkn) {
@@ -264,10 +267,9 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "        for (int r = 0; r < %d; r++) {\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "            int row = base_row + r;\n");
     sb_printf(sb, "            int active = active_c && (row < %d);\n", rows);
-    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len > 0 ? seq_len : 1);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 v = active ? __half22float2(__ldg(&in_0[idx2])) : make_float2(0.f, 0.f);\n");
-    if (is_fused_qkv) {
+    if (has_bias) {
         sb_printf(sb, "            v.x += b.x; v.y += b.y;\n");
     }
     if (has_qkn) {
@@ -282,6 +284,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     }
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
+        sb_printf(sb, "                int pos = (*pos_off_%d) + (row %% %d);\n", n->id, seq_len > 0 ? seq_len : 1);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "            }\n");
@@ -290,7 +293,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
 
     emit_sig(sb, &pg->bwd_sig);
     sb_printf(sb, "    int base_row = blockIdx.x * %d; (void)replay_in_0;\n", TKM_ROWS_PER_CTA);
-    if (is_fused_qkv) sb_printf(sb, "    (void)b_vec_%d;\n", n->id);
+    if (has_bias) sb_printf(sb, "    (void)b_vec_%d;\n", n->id);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
     sb_printf(sb, "        int active_c = (tid < %d);\n", C2);
     sb_printf(sb, "        float2 acc_dw = make_float2(0.f, 0.f), acc_db = make_float2(0.f, 0.f); (void)acc_dw; (void)acc_db;\n");
@@ -300,11 +303,11 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "        for (int r = 0; r < %d; r++) {\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "            int row = base_row + r;\n");
     sb_printf(sb, "            int active = active_c && (row < %d);\n", rows);
-    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len > 0 ? seq_len : 1);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
+        sb_printf(sb, "                int pos = (*pos_off_%d) + (row %% %d);\n", n->id, seq_len > 0 ? seq_len : 1);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "            }\n");
@@ -319,7 +322,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
         sb_printf(sb, "                dy = make_float2(istd * (dxh.x - xh.x * m2), istd * (dxh.y - xh.y * m2));\n            }\n");
     }
     sb_printf(sb, "            if (active) {\n");
-    if (is_fused_qkv) {
+    if (has_bias) {
         sb_printf(sb, "                acc_db.x += dy.x; acc_db.y += dy.y;\n");
     }
     sb_printf(sb, "                float2 prev = __half22float2(din_0[idx2]);\n"
@@ -329,7 +332,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                       "            atomicAdd(&dw_vec_%d[tid*2+0], acc_dw.x); atomicAdd(&dw_vec_%d[tid*2+1], acc_dw.y);\n        }\n",
                   qk_c2, n->id, n->id);
     }
-    if (is_fused_qkv) {
+    if (has_bias) {
         sb_printf(sb, "        if (active_c) {\n"
                       "            atomicAdd(&db_vec_%d[tid*2+0], acc_db.x); atomicAdd(&db_vec_%d[tid*2+1], acc_db.y);\n        }\n",
                   n->id, n->id);
@@ -390,8 +393,10 @@ static void emit_node_fwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
     } else if (n->op == OP_ROPE) {
         int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
         int hd2 = hd / 2 > 0 ? hd / 2 : 1;
+        int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
         sb_printf(sb, "              if (active) {\n"
-                      "                int lane = tid %% %d;\n", hd2);
+                      "                int pos = (*pos_off_%d) + (row %% %d);\n"
+                      "                int lane = tid %% %d;\n", n->id, rseq, hd2);
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "              }\n");
     } else if (n->op == OP_MUL && n->in1 >= 0) {
@@ -400,7 +405,12 @@ static void emit_node_fwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
                       "                v.x *= sk.x; v.y *= sk.y;\n              }\n");
     } else if (spec->fwd_expr) {
         sb_printf(sb, "              if (active) {\n                ");
-        emit_math_pair(sb, spec->fwd_expr, "v", "v.x", "v.y", "=");
+        if (f & RES_PARAM_WEIGHT) {
+            sb_printf(sb, "float2 w = w_vec[tid];\n                ");
+            emit_math_pair(sb, spec->fwd_expr, "v", "v.x", "v.y", "w.x", "w.y", "=");
+        } else {
+            emit_math_pair(sb, spec->fwd_expr, "v", "v.x", "v.y", NULL, NULL, "=");
+        }
         sb_printf(sb, "\n              }\n");
     } else {
         sb_printf(sb, "              if (active) {\n                %s\n              }\n", spec->fwd_cuda);
@@ -554,13 +564,24 @@ static void emit_node_bwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
     } else if (n->op == OP_ROPE) {
         int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
         int hd2 = hd / 2 > 0 ? hd / 2 : 1;
+        int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
         sb_printf(sb, "              if (active) {\n"
-                      "                int lane = tid %% %d;\n", hd2);
+                      "                int pos = (*pos_off_%d) + (row %% %d);\n"
+                      "                int lane = tid %% %d;\n", n->id, rseq, hd2);
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "              }\n");
     } else if (spec->bwd_expr) {
         sb_printf(sb, "              if (active) {\n                ");
-        emit_math_pair(sb, spec->bwd_expr, "dy", "pre.x", "pre.y", "*=");
+        if (f & RES_PARAM_WEIGHT) {
+            sb_printf(sb, "float2 w = w_vec[tid];\n                ");
+            if (spec->bwd_w_expr) {
+                sb_printf(sb, "acc_dw.x += dy.x * ("); emit_math_expr(sb, spec->bwd_w_expr, "pre.x", "w.x"); sb_printf(sb, ");\n                ");
+                sb_printf(sb, "acc_dw.y += dy.y * ("); emit_math_expr(sb, spec->bwd_w_expr, "pre.y", "w.y"); sb_printf(sb, ");\n                ");
+            }
+            emit_math_pair(sb, spec->bwd_expr, "dy", "pre.x", "pre.y", "w.x", "w.y", "*=");
+        } else {
+            emit_math_pair(sb, spec->bwd_expr, "dy", "pre.x", "pre.y", NULL, NULL, "*=");
+        }
         sb_printf(sb, "\n              }\n");
     } else {
         sb_printf(sb, "              if (active) {\n                %s\n              }\n", spec->bwd_cuda);
@@ -622,7 +643,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
     sb_printf(sb, "    int row = blockIdx.x;\n");
     sb_printf(sb, "    if (row >= %d) return;\n", rows);
-    sb_printf(sb, "    int pos = row %% %d; (void)pos;\n", seq_len);
+    (void)seq_len;
     if (k_vec > 1) sb_printf(sb, "    float2 cur_v[%d];\n", k_vec);
     else           sb_printf(sb, "    float2 cur_v;\n");
 
@@ -742,7 +763,6 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     for (int i = 0; i < pg->count; i++) emit_node_bwd_acc_decl(sb, &g->nodes[pg->node_ids[i]], k_vec);
 
     sb_printf(sb, "        for (int row = blockIdx.x; row < %d; row += gridDim.x) {\n", rows);
-    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
     if (k_vec > 1) sb_printf(sb, "            float2 cur_dy[%d];\n", k_vec);
     else           sb_printf(sb, "            float2 cur_dy;\n");
     sb_printf(sb, "            #pragma unroll\n            for (int k = 0; k < %d; k++) {\n"
@@ -953,8 +973,8 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
         sb_printf(sb, "            int row = base_row + r;\n");
         sb_printf(sb, "            int active = (row < %d) && (tid < %d);\n", rows, C2);
     }
-    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
+    (void)seq_len;
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
@@ -1002,7 +1022,6 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
         sb_printf(sb, "            int row = base_row + r;\n");
         sb_printf(sb, "            int active = (row < %d) && (tid < %d);\n", rows, C2);
     }
-    sb_printf(sb, "            int pos = row %% %d; (void)pos;\n", seq_len);
     sb_printf(sb, "            int idx2 = row * %d + tid;\n", C2);
     sb_printf(sb, "            float2 cur_dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
 

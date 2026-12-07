@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v5.0.0</b></p>
+  <p><b>Current release: v6.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,21 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v6.0.0 highlights
+
+Tokamak 6.0.0 upgrades Tokamak into a self-contained **In-Graph LLM Training, Stateful Autoregressive `KV-Cache` Inference, and Zero-Dependency `.safetensors` Engine**, expanding the operator registry to 66 verified operators:
+
+* **In-Graph LLM Training Engine (`AdamW` + Dynamic Loss Scaler + `Embedding` + Zero-Copy Weight Tying)**:
+  * Adds `optimizer: adamw(beta1, beta2, eps, wd, grad_clip, loss_scale=dynamic)` alongside Nesterov `sgd`, executing FP64 global L2 gradient-norm reduction, Inf/NaN overflow detection & scale backoff, global norm clipping, and bias-corrected decoupled `AdamW` entirely inside a single captured `cudaGraphExec_t` with zero host synchronizations per step.
+  * Adds `input: tokens 1xSeq`, `Embedding(vocab, c)`, biasless `FC(c, bias=false)`, zero-copy weight-tied output heads `FC(vocab, tie=emb, bias=false)`, and warp-cooperative arbitrary-vocabulary (`> 256` classes) `int32_t` `SoftmaxCE`/`SoftmaxFocal`/`SoftmaxMSE` losses with `ignore_index < 0` padding masks (`tkm_runtime_step_tokens`, `tkm_runtime_step_i32`, `tkm_runtime_eval_tokens`, `tkm_runtime_forward_tokens`).
+* **Stateful `KV-Cache` Autoregressive Inference Engine**:
+  * Adds `tkm_runtime_enable_kv_cache`, `tkm_runtime_reset_kv_cache`, `tkm_runtime_prefill` / `tkm_runtime_prefill_tokens` (supporting arbitrary multi-chunk prompt lengths and multi-turn chat offsets), and `tkm_runtime_decode_step` / `tkm_runtime_decode_step_token` backed by a dedicated `Seq = 1` NVRTC module and static `cudaGraphExec_t` reading device-resident `*d_kv_pos` (`KARG_POS_OFFSET`) with zero host graph updates per generated token.
+* **Two-Phase Liveness Arena Reuse & Parameterized Formula-Only Research Ops**:
+  * `tkm_plan_memory_ex(g, training_enabled)` performs compile-time best-fit 256-byte-aligned `[live_birth, live_death]` interval coloring on `d_arena` (saving > 55% inference activation VRAM on multi-layer Transformers) while keeping `d_grad_arena` (`grad_offset`) strictly disjoint for `+=` accumulation.
+  * Extends `OP_USER_FLUID` (`TkmOpSpec`) with `bwd_w_expr` so learnable per-channel `RES_PARAM_WEIGHT` operators (showcased by `SwishW`) can be authored in pure math formulas (`x`, `w`, `fval`) without writing CUDA C++.
+* **Zero-Dependency Pure-C `.safetensors` Loader & Exporter (`src/tkm_safetensors.c`)**:
+  * Uses native OS memory mapping (`CreateFileMappingA`/`MapViewOfFile` on Windows, `mmap` on POSIX), strict JSON bounds validation, `F32`/`F16`/`BF16` decoding, automatic packing/unpacking of fused `FC_Twin2x` and `FC_QKV3x` + `QKV-Prep` tensors, and `TkmSafetensorMapEntry` flags (`TKM_ST_TRANSPOSE_2D`, `TKM_ST_PERMUTE_ROPE_SPLIT_HALF`) for HuggingFace weight import (`--load-st` / `--save-st`).
 
 ### v5.0.0 highlights
 
@@ -176,16 +191,17 @@ tkm/
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   └── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
 ├── docs/
-│   ├── ARCHITECTURE.md     # Compiler passes, Micro-Replay, WMMA GQA & Two-Tier Audit
-│   ├── C_API.md            # Host-side C ABI, dataset epochs & FFI integration guide
-│   ├── CONTRIBUTING_OP.md  # Formula-only & parameterized operator authoring guide
-│   ├── SPEC_DSL.md         # Complete .tkm language & 64-operator specification
+│   ├── ARCHITECTURE.md     # Compiler passes, Liveness Arena, KV-Cache & Two-Tier Audit
+│   ├── C_API.md            # Host-side C ABI, Token LM, KV-Cache, Safetensors & FFI guide
+│   ├── CONTRIBUTING_OP.md  # Formula-only & learnable w operator authoring guide
+│   ├── SPEC_DSL.md         # Complete .tkm language & 66-operator specification
 │   └── TRADEMARK.md        # Branding and redistribution policy
 ├── src/
 │   ├── tkm_registry.c      # [Contributor Hub] Operator Specs & Fusion Rules
-│   ├── tkm_core.c          # DSL Parser, Loop Macro Expander, Shape Guards & Arena Planner
+│   ├── tkm_core.c          # DSL Parser, Hierarchical Scopes & Liveness Arena Planner
 │   ├── tkm_codegen.c       # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
-│   ├── tkm_gpu.cu          # 2-Pass WMMA FlashAttention-2, NVRTC JIT & CUDA Graph Engine
+│   ├── tkm_safetensors.c   # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
+│   ├── tkm_gpu.cu          # WMMA FlashAttention-2, AdamW, KV-Cache & CUDA Graph Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
@@ -270,14 +286,7 @@ per head, a 14336-wide SwiGLU FFN, and a 128256-logit output head. The example
 uses a 128-token input chunk for shape planning; it is not the model's maximum
 context length.
 
-This is an architecture graph, not a drop-in Llama 3 runtime: input embeddings
-and tokenization remain host responsibilities. The `.tkm` graph configures
-128-dimensional GQA, causal attention, and LLaMA 3 RoPE frequency interpolation.
-Tokamak's `FC` projections include biases, unlike the reference model, and the
-current GQA runtime recomputes attention over the supplied sequence rather than
-maintaining a KV cache. The output projection emits logits without a
-`SoftmaxCE` sink; `tkm_runtime_forward` returns the final tensor to the host for
-sampling.
+This is an architecture graph using biasless `FC(..., bias=false)` or standard `FC` projections, 128-dimensional causal GQA, and LLaMA 3 RoPE frequency interpolation. For end-to-end token inputs, use `input: tokens 1xSeq` + `Embedding(vocab, dim)` + `FC(vocab, tie=emb, bias=false)`, load `.safetensors` weights via `tkm_load_safetensors` (with `TKM_ST_TRANSPOSE_2D` and `TKM_ST_PERMUTE_ROPE_SPLIT_HALF` when importing HuggingFace split-half RoPE checkpoints), and enable stateful autoregressive generation via `tkm_runtime_enable_kv_cache`, `tkm_runtime_prefill_tokens`, and `tkm_runtime_decode_step_token`.
 Static graph capacities in `include/tkm.h` are sized to accommodate this
 32-layer graph.
 
@@ -364,6 +373,6 @@ Simply add one entry to `TKM_OP_REGISTRY[]`:
     "exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))"  // Derivative with respect to x
 }
 ```
-Expressions support `x`, `fval`, `pi`, arithmetic, parentheses, and the functions `exp`, `log`/`ln`, `sqrt`, `sin`, `cos`, `tanh`, `abs`, `max`, `min`, and `pow`. The derivative expression is multiplied by the incoming gradient automatically. Advanced operators that need parameters, reductions, or special memory behavior still require dedicated engine support; existing low-level CUDA snippets remain available for those cases. See [docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md) for the full authoring contract.
+Expressions support `x`, `w` (when `RES_PARAM_WEIGHT` is set alongside `bwd_w_expr`), `fval`, `pi`, arithmetic, parentheses, and the functions `exp`, `log`/`ln`, `sqrt`, `sin`, `cos`, `tanh`, `abs`, `max`, `min`, and `pow`. The derivative expressions are multiplied by the incoming gradient automatically (`SwishW` demonstrates a formula-only learnable per-channel activation). Cross-channel reductions and spatial/attention kernels still use dedicated runtime support. See [docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md) for the full authoring contract.
 
 Research-derived example: `Snake(1.7)` is registered as a formula-only pointwise operator, so it uses generated CUDA code and remains eligible for fluid fusion. Its formula is $x+\sin^2(\alpha x)/\alpha$; `alpha` must be positive. The implementation credits [BigVGAN (Lee et al., 2023)](https://arxiv.org/abs/2206.04658).

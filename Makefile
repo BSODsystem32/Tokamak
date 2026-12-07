@@ -6,6 +6,7 @@ LDFLAGS := -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs -lnvrtc -lcuda 
 LIB_SRCS := src/tkm_registry.c \
         src/tkm_core.c \
         src/tkm_codegen.c \
+        src/tkm_safetensors.c \
         src/tkm_gpu.cu
 
 SRCS := $(LIB_SRCS) src/main.c

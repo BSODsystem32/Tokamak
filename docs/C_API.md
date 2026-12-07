@@ -356,6 +356,69 @@ to host `float` values.
 
 Call `tkm_runtime_output_elements` before allocating the output buffer.
 
+#### Token-ID & large-vocabulary (`int32_t`) execution (`v6.0.0+`)
+
+```c
+float  tkm_runtime_step_i32(TkmRuntime *rt, const float *h_input,
+                            const int32_t *h_labels, float lr);
+float  tkm_runtime_step_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                               const int32_t *h_labels, float lr);
+int    tkm_runtime_eval_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                               const int32_t *h_labels, int count);
+size_t tkm_runtime_forward_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                                  float *h_output, size_t output_capacity);
+float  tkm_runtime_get_loss_scale(const TkmRuntime *rt);
+```
+
+- `tkm_runtime_step_i32`: identical to `tkm_runtime_step`, except `h_labels` is
+  an `int32_t` array (`B * H_loss * W_loss` elements) supporting arbitrary
+  vocabulary/class counts (`> 256`) and `ignore_index < 0` masked positions.
+- `tkm_runtime_step_tokens`: runs a captured full-step `cudaGraphExec_t`
+  (`Forward + Backward + GradNorm/LossScale + SGD/AdamW`) on `B * Seq` `int32_t`
+  input token IDs (`input: tokens 1xSeq` + `Embedding`) and `B * Seq` `int32_t`
+  target labels (`< 0` positions are masked with zero gradient and excluded from
+  the loss denominator).
+- `tkm_runtime_eval_tokens` / `tkm_runtime_forward_tokens`: token-input
+  counterparts of `tkm_runtime_eval` and `tkm_runtime_forward`.
+- `tkm_runtime_get_loss_scale`: reads the current device-resident FP16 loss
+  scale (`1.0f` unless `loss_scale=dynamic` or a custom `loss_scale` is set in
+  `optimizer:`).
+
+#### Stateful `KV-Cache` autoregressive inference (`v6.0.0+`)
+
+```c
+int    tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len);
+void   tkm_runtime_reset_kv_cache(TkmRuntime *rt);
+int    tkm_runtime_get_kv_cache_pos(const TkmRuntime *rt);
+size_t tkm_runtime_prefill(TkmRuntime *rt, const float *h_input,
+                           int prompt_len, float *h_last_logits,
+                           size_t output_capacity);
+size_t tkm_runtime_prefill_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                                  int prompt_len, float *h_last_logits,
+                                  size_t output_capacity);
+size_t tkm_runtime_decode_step(TkmRuntime *rt, const float *h_step_input,
+                               float *h_logits, size_t output_capacity);
+size_t tkm_runtime_decode_step_token(TkmRuntime *rt,
+                                     const int32_t *h_step_tokens,
+                                     float *h_logits, size_t output_capacity);
+```
+
+- `tkm_runtime_enable_kv_cache` allocates per-layer FP16 `K`/`V` caches for up
+  to `max_seq_len` tokens, compiles a dedicated `Seq = 1` NVRTC module, and
+  instantiates a static `cudaGraphExec_t` decode graph reading device-side
+  `*d_kv_pos` (`0` host graph updates per generated token). Works on both
+  tensor-output and loss-sink Transformer graphs.
+- `tkm_runtime_prefill` / `tkm_runtime_prefill_tokens` populate the KV cache
+  with `prompt_len` tokens per batch item (chunked automatically if
+  `prompt_len` exceeds the DSL compile-time sequence chunk, and appendable across
+  multi-turn calls) and write the final prompt position's `[B, C_logits]`
+  logits into `h_last_logits`.
+- `tkm_runtime_decode_step` / `tkm_runtime_decode_step_token` launch the
+  captured `Seq = 1` `cudaGraphExec_t` for `1` new step per batch item, write
+  `[B, C_logits]` floats to `h_logits`, and advance the cached sequence cursor.
+- `tkm_runtime_reset_kv_cache` resets the device & host position cursor to `0`
+  without reallocating buffers or recapturing the CUDA Graph.
+
 ### 6.3 Runtime size queries
 
 ```c
@@ -487,6 +550,43 @@ in the host application's own metadata if exact job resumption is required.
 Do not load a checkpoint from one graph into another graph with a different
 learnable tensor count or shape. The runtime rejects those mismatches.
 
+#### Zero-dependency `.safetensors` file I/O (`v6.0.0+`)
+
+```c
+typedef enum {
+    TKM_ST_NONE                    = 0,
+    TKM_ST_TRANSPOSE_2D            = (1 << 0),
+    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1)
+} TkmSafetensorFlags;
+
+typedef struct {
+    const char *file_tensor_name;
+    const char *target_param_name;
+    uint32_t    flags;
+} TkmSafetensorMapEntry;
+
+int tkm_save_safetensors(TkmRuntime *rt, const char *path);
+int tkm_load_safetensors(TkmRuntime *rt, const char *path,
+                         const TkmSafetensorMapEntry *custom_map,
+                         size_t num_map_entries);
+```
+
+- `tkm_save_safetensors` exports all active parameters (in both training and
+  inference runtimes) to a standard `F32` `.safetensors` file, automatically
+  unpacking horizontally fused `FC_Twin2x`, `FC_QKV3x`, and `QKV-Prep` tensors
+  back into their canonical `.tkm` hierarchical `<scope_name>.weight` /
+  `.bias` / `.beta` keys (and skipping weight-tied aliases).
+- `tkm_load_safetensors` maps the `.safetensors` file via OS virtual memory
+  (`MapViewOfFile` / `mmap`), validates the 8-byte header size, JSON schema,
+  shapes, and `data_offsets`, decodes `F32`, `F16`, and `BF16` tensors, and
+  automatically packs Q/K/V or Twin-GLU slices into Tokamak's fused GPU buffers.
+- Pass `custom_map = NULL, num_map_entries = 0` when loading native `.tkm`
+  `.safetensors` checkpoints. When importing external PyTorch / HuggingFace
+  checkpoints, supply a `TkmSafetensorMapEntry` table with `TKM_ST_TRANSPOSE_2D`
+  (`[out, in] -> [in, out]`) and `TKM_ST_PERMUTE_ROPE_SPLIT_HALF` (converts
+  HuggingFace `rotate_half` `(j, j + hd/2)` Q/K projections to Tokamak's
+  interleaved `(2*j, 2*j + 1)` `half2` RoPE layout).
+
 ### 6.5 Dataset callbacks
 
 ```c
@@ -563,6 +663,7 @@ void  tkm_optimize_and_bind(TkmGraph *g);
 void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole,
                                int enable_vertical_fusion);
 void  tkm_plan_memory(TkmGraph *g);
+void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
 ```
