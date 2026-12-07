@@ -419,6 +419,33 @@ size_t tkm_runtime_decode_step_token(TkmRuntime *rt,
 - `tkm_runtime_reset_kv_cache` resets the device & host position cursor to `0`
   without reallocating buffers or recapturing the CUDA Graph.
 
+#### In-Graph Zero-Logits-Copy GPU Sampling (`v6.1.0+`)
+
+```c
+typedef struct {
+    float    temperature;        /* <= 0.0f selects deterministic greedy argmax */
+    int      top_k;              /* <= 0 disables top-k truncation */
+    float    top_p;              /* (0, 1) nucleus cutoff; >= 1.0f disables top-p */
+    float    repetition_penalty; /* 1.0f disables; > 1.0f penalizes recent tokens */
+    int      repeat_last_n;      /* History window for repetition_penalty (default 64, max 256) */
+    uint64_t seed;               /* Base RNG seed applied on set_sample_cfg */
+} TkmSampleCfg;
+
+TkmSampleCfg tkm_sample_cfg_default(void);
+int          tkm_runtime_set_sample_cfg(TkmRuntime *rt, const TkmSampleCfg *cfg);
+int          tkm_runtime_prefill_sample_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                                               int prompt_len, int32_t *h_next_tokens);
+int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_step_tokens,
+                                             int32_t *h_next_tokens);
+```
+
+- `tkm_sample_cfg_default` returns `{ temperature=0.7f, top_k=40, top_p=0.9f, repetition_penalty=1.0f, repeat_last_n=64, seed=42 }`. Note that `tkm_runtime_enable_kv_cache` initializes device sampling to deterministic greedy (`temperature = 0.0f`) until `tkm_runtime_set_sample_cfg` is called.
+- `tkm_runtime_set_sample_cfg` updates the device-resident `TkmSampleCfg` and RNG streams in VRAM **without rebuilding or recapturing** `decode_exec`.
+- `tkm_runtime_prefill_sample_tokens` runs chunked token prefill, records prompt history for `repetition_penalty`, executes the GPU sampler on the final prompt position, and copies only `B * sizeof(int32_t)` (**4 bytes** for `B=1`) back to `h_next_tokens`.
+- `tkm_runtime_decode_sample_token` launches the static `Seq = 1` `decode_exec` CUDA Graph (which includes `k_sample_logits_f32` at the tail) and copies `B * sizeof(int32_t)` back to `h_next_tokens`. Passing `h_step_tokens == NULL` chains the previously sampled GPU token directly on-device (`D2D`) with zero host-to-device copy.
+- `repetition_penalty` operates on a dedicated workspace buffer (`d_sample_ws_f32`), leaving `d_decode_logits_f32` completely unmutated for `tkm_runtime_decode_step_token` callers.
+- **Companion Standalone Tokenizer (`include/tkm_tokenizer.h`, `src/tkm_tokenizer.c`)**: Optional pure-C module (not linked into `libtkm` core) providing `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, stateful multi-byte UTF-8 streaming `tkm_tokenizer_decode_stream`, and `tkm_chat_format_turn` (`TKM_CHAT_CHATML`, `TKM_CHAT_LLAMA3`). See `examples/hf_llm_chat.c` and `examples/tiny_llm_train.c`.
+
 ### 6.3 Runtime size queries
 
 ```c

@@ -13,6 +13,15 @@
 # Target binary
 tkm
 tkmc
+tkm_audit
+mnist_idx
+mnist_idx_static
+cifar10_bin
+cifar10_bin_static
+hf_llm_chat
+hf_llm_chat_static
+tiny_llm_train
+tiny_llm_train_static
 
 # JIT Codegen intermediate outputs
 generated*.cu

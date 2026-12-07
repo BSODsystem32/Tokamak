@@ -989,11 +989,364 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
     }
 }
 
-__global__ void k_kvcache_advance_pos(int32_t * __restrict__ d_pos, int max_seq_len) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        int p = *d_pos;
-        if (p < max_seq_len) *d_pos = p + 1;
+__global__ void k_kvcache_record_and_advance(int32_t * __restrict__ d_pos, int max_seq_len, int B,
+                                             const int32_t * __restrict__ d_step_tok,
+                                             int32_t * __restrict__ d_history) {
+    int pos = *d_pos;
+    if (d_step_tok && d_history && pos >= 0 && pos < max_seq_len) {
+        for (int b = threadIdx.x; b < B; b += blockDim.x) {
+            d_history[(size_t)b * max_seq_len + pos] = d_step_tok[b];
+        }
     }
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (pos < max_seq_len) *d_pos = pos + 1;
+    }
+}
+
+__device__ __forceinline__ uint32_t sample_flt_to_ord(float x) {
+    if (x == 0.0f) x = 0.0f;
+    uint32_t b = __float_as_uint(x);
+    return (b & 0x80000000u) ? (~b) : (b | 0x80000000u);
+}
+
+__device__ __forceinline__ float sample_ord_to_flt(uint32_t o) {
+    uint32_t b = (o & 0x80000000u) ? (o & 0x7FFFFFFFu) : (~o);
+    return __uint_as_float(b);
+}
+
+__device__ __forceinline__ float sample_cta_fsum_256(float v, float *s_red) {
+    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffff, v, m);
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) s_red[wid] = v;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+    if (wid == 0) {
+        for (int m = 4; m >= 1; m >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, m);
+        if (lane == 0) s_red[0] = tot;
+    }
+    __syncthreads();
+    float res = s_red[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ int sample_cta_isum_256(int v, int32_t *s_red) {
+    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffff, v, m);
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) s_red[wid] = v;
+    __syncthreads();
+    int tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0;
+    if (wid == 0) {
+        for (int m = 4; m >= 1; m >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, m);
+        if (lane == 0) s_red[0] = tot;
+    }
+    __syncthreads();
+    int res = s_red[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ int sample_find_nth_eq_256(const float *ws_b, int V, uint32_t target_ord,
+                                                      uint32_t filter_ord, int filter_max_v, int need_eq,
+                                                      int32_t *s_idx, int32_t *s_red) {
+    if (need_eq <= 0) return -1;
+    int running = 0;
+    int result = V - 1;
+    int tid = threadIdx.x;
+    for (int base = 0; base < V; base += 256) {
+        int v = base + tid;
+        int match = 0;
+        if (v < V) {
+            uint32_t o = sample_flt_to_ord(ws_b[v]);
+            int in_f = (o > filter_ord) || (o == filter_ord && v <= filter_max_v);
+            if (in_f && o == target_ord) match = 1;
+        }
+        int csum = sample_cta_isum_256(match, s_red);
+        if (running + csum >= need_eq) {
+            s_idx[tid] = match;
+            __syncthreads();
+            if (tid == 0) {
+                int acc = running;
+                int picked = V - 1;
+                for (int k = 0; k < 256; k++) {
+                    acc += s_idx[k];
+                    if (acc >= need_eq) { picked = base + k; break; }
+                }
+                s_red[0] = picked;
+            }
+            __syncthreads();
+            result = s_red[0];
+            __syncthreads();
+            break;
+        }
+        running += csum;
+    }
+    return result;
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_sample_logits_f32(const float * __restrict__ d_logits,
+                         float * __restrict__ d_ws,
+                         const TkmSampleCfg * __restrict__ d_cfg,
+                         uint64_t * __restrict__ d_rng_state,
+                         const int32_t * __restrict__ d_history,
+                         const int32_t * __restrict__ d_hist_len,
+                         int32_t * __restrict__ d_sampled_tok,
+                         int B, int V, int max_seq_len) {
+    int b = blockIdx.x;
+    if (b >= B || V <= 0) return;
+    int tid = threadIdx.x;
+
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    __shared__ int32_t s_recent[256];
+    __shared__ float   s_f8[8];
+    __shared__ int32_t s_i8[8];
+    __shared__ float   s_u;
+
+    s_val[tid] = 0.0f;
+    s_idx[tid] = 0;
+    s_recent[tid] = -1;
+    if (tid < 8) { s_f8[tid] = 0.0f; s_i8[tid] = 0; }
+    if (tid == 0) s_u = 0.0f;
+    __syncthreads();
+
+    const float *logits_b = d_logits + (size_t)b * V;
+    float *ws_b = d_ws + (size_t)b * V;
+    TkmSampleCfg cfg = *d_cfg;
+    int hist_len = d_hist_len ? *d_hist_len : 0;
+    if (hist_len > max_seq_len) hist_len = max_seq_len;
+    if (hist_len < 0) hist_len = 0;
+
+    for (int v = tid; v < V; v += 256) {
+        float x = logits_b[v];
+        if (!isfinite(x)) x = (x > 0.0f) ? 1e30f : -1e30f;
+        ws_b[v] = x;
+    }
+    __syncthreads();
+
+    if (d_history && hist_len > 0 && cfg.repeat_last_n > 0 &&
+        cfg.repetition_penalty > 0.0f && fabsf(cfg.repetition_penalty - 1.0f) > 1e-6f) {
+        int win = cfg.repeat_last_n;
+        if (win > 256) win = 256;
+        if (win > hist_len) win = hist_len;
+        const int32_t *hist_b = d_history + (size_t)b * max_seq_len + (hist_len - win);
+        if (tid < win) s_recent[tid] = hist_b[tid];
+        __syncthreads();
+        if (tid < win) {
+            int32_t tok = s_recent[tid];
+            if (tok >= 0 && tok < V) {
+                int dup = 0;
+                for (int j = 0; j < tid; j++) {
+                    if (s_recent[j] == tok) { dup = 1; break; }
+                }
+                if (!dup) {
+                    float sc = ws_b[tok];
+                    float pen = cfg.repetition_penalty;
+                    ws_b[tok] = (sc < 0.0f) ? (sc * pen) : (sc / pen);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float lmax = -3.402823466e+38f;
+    float lmin =  3.402823466e+38f;
+    int32_t lidx = 0;
+    for (int v = tid; v < V; v += 256) {
+        float x = ws_b[v];
+        if (x > lmax || (x == lmax && v < lidx)) { lmax = x; lidx = v; }
+        if (x < lmin) lmin = x;
+    }
+    s_val[tid] = lmax;
+    s_idx[tid] = lidx;
+    __syncthreads();
+    for (int stride = 128; stride >= 1; stride >>= 1) {
+        if (tid < stride) {
+            float rv = s_val[tid + stride];
+            int32_t ri = s_idx[tid + stride];
+            if (rv > s_val[tid] || (rv == s_val[tid] && ri < s_idx[tid])) {
+                s_val[tid] = rv;
+                s_idx[tid] = ri;
+            }
+        }
+        __syncthreads();
+    }
+    float gmax = s_val[0];
+    int32_t gargmax = s_idx[0];
+    __syncthreads();
+
+    s_val[tid] = lmin;
+    __syncthreads();
+    for (int stride = 128; stride >= 1; stride >>= 1) {
+        if (tid < stride && s_val[tid + stride] < s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+        }
+        __syncthreads();
+    }
+    float gmin = s_val[0];
+    __syncthreads();
+
+    if (cfg.temperature <= 0.0f || cfg.top_k == 1 || cfg.top_p <= 0.0f) {
+        if (tid == 0) d_sampled_tok[b] = gargmax;
+        return;
+    }
+
+    if (tid == 0) {
+        uint64_t z = (d_rng_state[b] += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        s_u = (float)((uint32_t)(z >> 40)) * (1.0f / 16777216.0f);
+    }
+    __syncthreads();
+
+    float inv_temp = 1.0f / fmaxf(cfg.temperature, 1e-5f);
+    uint32_t ord_min = sample_flt_to_ord(gmin);
+    uint32_t ord_max = sample_flt_to_ord(gmax);
+
+    uint32_t tau_k_ord = ord_min;
+    int max_tie_k_v = V - 1;
+    int K = (cfg.top_k > 0 && cfg.top_k < V) ? cfg.top_k : V;
+    if (K < V) {
+        uint32_t lo = ord_min, hi = ord_max;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo + 1u) >> 1);
+            int lc = 0;
+            for (int v = tid; v < V; v += 256) {
+                if (sample_flt_to_ord(ws_b[v]) >= mid) lc++;
+            }
+            int tc = sample_cta_isum_256(lc, s_i8);
+            if (tc >= K) lo = mid;
+            else hi = mid - 1u;
+        }
+        tau_k_ord = lo;
+        int l_strict = 0;
+        for (int v = tid; v < V; v += 256) {
+            if (sample_flt_to_ord(ws_b[v]) > tau_k_ord) l_strict++;
+        }
+        int strict_cnt = sample_cta_isum_256(l_strict, s_i8);
+        int need_eq = K - strict_cnt;
+        max_tie_k_v = sample_find_nth_eq_256(ws_b, V, tau_k_ord, ord_min, V - 1, need_eq, s_idx, s_i8);
+    }
+
+    uint32_t tau_p_ord = tau_k_ord;
+    int max_tie_p_v = max_tie_k_v;
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
+        float l_ksum = 0.0f;
+        for (int v = tid; v < V; v += 256) {
+            uint32_t o = sample_flt_to_ord(ws_b[v]);
+            if ((o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v)) {
+                l_ksum += expf((ws_b[v] - gmax) * inv_temp);
+            }
+        }
+        float topk_sum = sample_cta_fsum_256(l_ksum, s_f8);
+        float target_p = cfg.top_p * topk_sum;
+
+        uint32_t lo = tau_k_ord, hi = ord_max;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo + 1u) >> 1);
+            float lm = 0.0f;
+            for (int v = tid; v < V; v += 256) {
+                uint32_t o = sample_flt_to_ord(ws_b[v]);
+                int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
+                if (in_k && o >= mid) lm += expf((ws_b[v] - gmax) * inv_temp);
+            }
+            float mass = sample_cta_fsum_256(lm, s_f8);
+            if (mass >= target_p) lo = mid;
+            else hi = mid - 1u;
+        }
+        tau_p_ord = lo;
+
+        float l_strict_m = 0.0f;
+        for (int v = tid; v < V; v += 256) {
+            uint32_t o = sample_flt_to_ord(ws_b[v]);
+            int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
+            if (in_k && o > tau_p_ord) l_strict_m += expf((ws_b[v] - gmax) * inv_temp);
+        }
+        float strict_mass = sample_cta_fsum_256(l_strict_m, s_f8);
+        float p_tie = expf((sample_ord_to_flt(tau_p_ord) - gmax) * inv_temp);
+        int need_p_eq = 1;
+        if (target_p > strict_mass && p_tie > 0.0f) {
+            need_p_eq = (int)ceilf((target_p - strict_mass) / p_tie - 1e-6f);
+            if (need_p_eq < 1) need_p_eq = 1;
+        } else if (strict_mass >= target_p) {
+            need_p_eq = 0;
+        }
+        max_tie_p_v = sample_find_nth_eq_256(ws_b, V, tau_p_ord, tau_k_ord, max_tie_k_v, need_p_eq, s_idx, s_i8);
+    }
+
+    float l_fsum = 0.0f;
+    for (int v = tid; v < V; v += 256) {
+        uint32_t o = sample_flt_to_ord(ws_b[v]);
+        int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
+        int in_p = (o > tau_p_ord) || (o == tau_p_ord && v <= max_tie_p_v);
+        if (in_k && in_p) l_fsum += expf((ws_b[v] - gmax) * inv_temp);
+    }
+    float final_sum = sample_cta_fsum_256(l_fsum, s_f8);
+    if (final_sum <= 0.0f) {
+        if (tid == 0) d_sampled_tok[b] = gargmax;
+        return;
+    }
+
+    float thresh = s_u * final_sum;
+    float running_cdf = 0.0f;
+    int32_t chosen = gargmax;
+    int32_t last_active = gargmax;
+
+    for (int base = 0; base < V; base += 256) {
+        int v = base + tid;
+        float p = 0.0f;
+        int act = 0;
+        if (v < V) {
+            uint32_t o = sample_flt_to_ord(ws_b[v]);
+            int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
+            int in_p = (o > tau_p_ord) || (o == tau_p_ord && v <= max_tie_p_v);
+            if (in_k && in_p) {
+                p = expf((ws_b[v] - gmax) * inv_temp);
+                act = (p > 0.0f) ? 1 : 0;
+            }
+        }
+        float csum = sample_cta_fsum_256(p, s_f8);
+        if (csum > 0.0f && running_cdf + csum > thresh) {
+            s_val[tid] = p;
+            s_idx[tid] = act;
+            __syncthreads();
+            if (tid == 0) {
+                float acc = running_cdf;
+                int32_t picked = last_active;
+                for (int k = 0; k < 256; k++) {
+                    if (s_idx[k]) {
+                        picked = base + k;
+                        acc += s_val[k];
+                        if (acc > thresh) break;
+                    }
+                }
+                s_i8[0] = picked;
+            }
+            __syncthreads();
+            chosen = s_i8[0];
+            __syncthreads();
+            break;
+        }
+        if (csum > 0.0f) {
+            s_idx[tid] = act ? v : -1;
+            __syncthreads();
+            if (tid == 0) {
+                for (int k = 255; k >= 0; k--) {
+                    if (s_idx[k] >= 0) { s_i8[0] = s_idx[k]; break; }
+                }
+            }
+            __syncthreads();
+            last_active = s_i8[0];
+            __syncthreads();
+            chosen = last_active;
+        }
+        running_cdf += csum;
+    }
+
+    if (tid == 0) d_sampled_tok[b] = chosen;
 }
 
 __global__ void k_extract_last_token_f32(const __half * __restrict__ src_h,
@@ -1560,6 +1913,12 @@ struct TkmKvCache {
     float          *d_decode_in_f32;
     int32_t        *d_decode_tok_i32;
     float          *d_decode_logits_f32;
+    float          *d_sample_ws_f32;
+    TkmSampleCfg    h_sample_cfg;
+    TkmSampleCfg   *d_sample_cfg;
+    uint64_t       *d_sample_rng;
+    int32_t        *d_sampled_tok_i32;
+    int32_t        *d_token_history;
     cudaGraph_t     decode_cgraph;
     cudaGraphExec_t decode_exec;
     int             decode_captured;
@@ -3108,6 +3467,11 @@ static void free_kv_cache(TkmRuntime *rt) {
     if (kv->d_decode_in_f32)     cudaFree(kv->d_decode_in_f32);
     if (kv->d_decode_tok_i32)    cudaFree(kv->d_decode_tok_i32);
     if (kv->d_decode_logits_f32) cudaFree(kv->d_decode_logits_f32);
+    if (kv->d_sample_ws_f32)     cudaFree(kv->d_sample_ws_f32);
+    if (kv->d_sample_cfg)        cudaFree(kv->d_sample_cfg);
+    if (kv->d_sample_rng)        cudaFree(kv->d_sample_rng);
+    if (kv->d_sampled_tok_i32)   cudaFree(kv->d_sampled_tok_i32);
+    if (kv->d_token_history)     cudaFree(kv->d_token_history);
     if (kv->d_kv_pos)            cudaFree(kv->d_kv_pos);
     for (int l = 0; l < kv->num_kv_layers; l++) {
         if (kv->d_k_cache[l]) cudaFree(kv->d_k_cache[l]);
@@ -3816,11 +4180,19 @@ static void record_decode_step_stream(TkmRuntime *rt) {
         }
     }
 
-    int out_elems = B * dg->nodes[rt->kv.logits_nid].C;
+    int out_c = dg->nodes[rt->kv.logits_nid].C;
+    int out_elems = B * out_c;
     k_f16_to_f32<<<(out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->kv.d_decode_arena + dg->nodes[rt->kv.logits_nid].out_offset),
         rt->kv.d_decode_logits_f32, out_elems);
-    k_kvcache_advance_pos<<<1, 1, 0, rt->stream>>>(rt->kv.d_kv_pos, rt->kv.max_seq_len);
+    k_kvcache_record_and_advance<<<1, 256, 0, rt->stream>>>(
+        rt->kv.d_kv_pos, rt->kv.max_seq_len, B,
+        has_emb ? rt->kv.d_decode_tok_i32 : NULL, rt->kv.d_token_history);
+    k_sample_logits_f32<<<B, 256, 0, rt->stream>>>(
+        rt->kv.d_decode_logits_f32, rt->kv.d_sample_ws_f32,
+        rt->kv.d_sample_cfg, rt->kv.d_sample_rng,
+        rt->kv.d_token_history, rt->kv.d_kv_pos,
+        rt->kv.d_sampled_tok_i32, B, out_c, rt->kv.max_seq_len);
 }
 
 int tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len) {
@@ -3954,6 +4326,27 @@ int tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len) {
     CUDA_CHECK(cudaMemset(kv->d_decode_tok_i32, 0,  (size_t)B * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&kv->d_decode_logits_f32, (size_t)B * out_c * sizeof(float)));
     CUDA_CHECK(cudaMemset(kv->d_decode_logits_f32, 0, (size_t)B * out_c * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&kv->d_sample_ws_f32,     (size_t)B * out_c * sizeof(float)));
+    CUDA_CHECK(cudaMemset(kv->d_sample_ws_f32, 0,   (size_t)B * out_c * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&kv->d_sample_cfg,        sizeof(TkmSampleCfg)));
+    CUDA_CHECK(cudaMalloc(&kv->d_sample_rng,        (size_t)B * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&kv->d_sampled_tok_i32,   (size_t)B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(kv->d_sampled_tok_i32, 0, (size_t)B * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&kv->d_token_history,     (size_t)B * max_seq_len * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(kv->d_token_history, 0,   (size_t)B * max_seq_len * sizeof(int32_t)));
+
+    kv->h_sample_cfg = tkm_sample_cfg_default();
+    kv->h_sample_cfg.temperature = 0.0f; /* Greedy fast-path default until set_sample_cfg is called */
+    CUDA_CHECK(cudaMemcpy(kv->d_sample_cfg, &kv->h_sample_cfg, sizeof(TkmSampleCfg), cudaMemcpyHostToDevice));
+    {
+        uint64_t *h_rng = (uint64_t*)malloc((size_t)B * sizeof(uint64_t));
+        for (int b = 0; b < B; b++) {
+            uint64_t s = kv->h_sample_cfg.seed + (uint64_t)b * 0x9E3779B97F4A7C15ULL;
+            h_rng[b] = s ? s : 0x5DEECE66DULL;
+        }
+        CUDA_CHECK(cudaMemcpy(kv->d_sample_rng, h_rng, (size_t)B * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        free(h_rng);
+    }
 
     kv->enabled = 1;
     kv->cur_pos = 0;
@@ -4078,6 +4471,12 @@ size_t tkm_runtime_prefill_tokens(TkmRuntime *rt, const int32_t *h_tokens, int p
                 rt->d_tokens_i32 + (size_t)b * S_cap,
                 h_tokens + (size_t)b * prompt_len + off,
                 (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+            if (rt->kv.d_token_history) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    rt->kv.d_token_history + (size_t)b * rt->kv.max_seq_len + base_pos,
+                    h_tokens + (size_t)b * prompt_len + off,
+                    (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+            }
         }
         rt->kv.prefill_chunk_len = clen;
         execute_forward_pass(rt, 1, B);
@@ -4145,6 +4544,120 @@ size_t tkm_runtime_decode_step_token(TkmRuntime *rt, const int32_t *h_step_token
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     rt->kv.cur_pos++;
     return out_elems;
+}
+
+TkmSampleCfg tkm_sample_cfg_default(void) {
+    TkmSampleCfg cfg;
+    cfg.temperature        = 0.7f;
+    cfg.top_k              = 40;
+    cfg.top_p              = 0.9f;
+    cfg.repetition_penalty = 1.0f;
+    cfg.repeat_last_n      = 64;
+    cfg.seed               = 42ULL;
+    return cfg;
+}
+
+int tkm_runtime_set_sample_cfg(TkmRuntime *rt, const TkmSampleCfg *cfg) {
+    if (!rt || !rt->kv.enabled || !rt->kv.d_sample_cfg || !cfg) return 0;
+    TkmSampleCfg clean = *cfg;
+    if (clean.repeat_last_n < 0)   clean.repeat_last_n = 0;
+    if (clean.repeat_last_n > 256) clean.repeat_last_n = 256;
+    rt->kv.h_sample_cfg = clean;
+    int B = rt->kv.decode_graph.batch_size;
+    CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_sample_cfg, &rt->kv.h_sample_cfg,
+                               sizeof(TkmSampleCfg), cudaMemcpyHostToDevice, rt->stream));
+    uint64_t *h_rng = (uint64_t*)malloc((size_t)B * sizeof(uint64_t));
+    if (!h_rng) return 0;
+    for (int b = 0; b < B; b++) {
+        uint64_t s = clean.seed + (uint64_t)b * 0x9E3779B97F4A7C15ULL;
+        h_rng[b] = s ? s : 0x5DEECE66DULL;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_sample_rng, h_rng,
+                               (size_t)B * sizeof(uint64_t), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    free(h_rng);
+    return 1;
+}
+
+int tkm_runtime_prefill_sample_tokens(TkmRuntime *rt, const int32_t *h_tokens,
+                                      int prompt_len, int32_t *h_next_tokens) {
+    if (!rt || !rt->kv.enabled || !h_tokens || !h_next_tokens || prompt_len <= 0) return 0;
+    if (graph_first_embedding_vocab(&rt->graph) <= 0) return 0;
+    if (rt->kv.cur_pos + prompt_len > rt->kv.max_seq_len) {
+        fprintf(stderr, "[TKM KV-Cache Error] Token prefill (%d + %d) exceeds max_seq_len (%d).\n",
+                rt->kv.cur_pos, prompt_len, rt->kv.max_seq_len);
+        return 0;
+    }
+    const TkmGraph *g = &rt->graph;
+    int B = g->batch_size;
+    int S_cap = g->nodes[0].H * g->nodes[0].W;
+    int C_out = g->nodes[rt->kv.logits_nid].C;
+    size_t out_elems = (size_t)B * C_out;
+
+    int last_clen = 1;
+    rt->kv.prefill_active = 1;
+    for (int off = 0; off < prompt_len; off += S_cap) {
+        int clen = (prompt_len - off < S_cap) ? (prompt_len - off) : S_cap;
+        last_clen = clen;
+        int32_t base_pos = (int32_t)rt->kv.cur_pos;
+        CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &base_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        if (clen < S_cap) {
+            CUDA_CHECK(cudaMemsetAsync(rt->d_tokens_i32, 0, (size_t)B * S_cap * sizeof(int32_t), rt->stream));
+        }
+        for (int b = 0; b < B; b++) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                rt->d_tokens_i32 + (size_t)b * S_cap,
+                h_tokens + (size_t)b * prompt_len + off,
+                (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+            CUDA_CHECK(cudaMemcpyAsync(
+                rt->kv.d_token_history + (size_t)b * rt->kv.max_seq_len + base_pos,
+                h_tokens + (size_t)b * prompt_len + off,
+                (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        }
+        rt->kv.prefill_chunk_len = clen;
+        execute_forward_pass(rt, 1, B);
+        rt->kv.cur_pos += clen;
+    }
+    rt->kv.prefill_active = 0;
+
+    int32_t final_pos = (int32_t)rt->kv.cur_pos;
+    CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
+        (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
+        rt->kv.d_decode_logits_f32, B, S_cap, last_clen - 1, C_out);
+    k_sample_logits_f32<<<B, 256, 0, rt->stream>>>(
+        rt->kv.d_decode_logits_f32, rt->kv.d_sample_ws_f32,
+        rt->kv.d_sample_cfg, rt->kv.d_sample_rng,
+        rt->kv.d_token_history, rt->kv.d_kv_pos,
+        rt->kv.d_sampled_tok_i32, B, C_out, rt->kv.max_seq_len);
+    CUDA_CHECK(cudaMemcpyAsync(h_next_tokens, rt->kv.d_sampled_tok_i32,
+                               (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_step_tokens,
+                                    int32_t *h_next_tokens) {
+    if (!rt || !rt->kv.enabled || !rt->kv.decode_captured || !h_next_tokens) return 0;
+    if (graph_first_embedding_vocab(&rt->kv.decode_graph) <= 0) return 0;
+    if (rt->kv.cur_pos >= rt->kv.max_seq_len) {
+        fprintf(stderr, "[TKM KV-Cache Error] KV-Cache full (%d / %d).\n", rt->kv.cur_pos, rt->kv.max_seq_len);
+        return 0;
+    }
+    int B = rt->kv.decode_graph.batch_size;
+    if (h_step_tokens) {
+        CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_decode_tok_i32, h_step_tokens,
+                                   (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_decode_tok_i32, rt->kv.d_sampled_tok_i32,
+                                   (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, rt->stream));
+    }
+    CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_next_tokens, rt->kv.d_sampled_tok_i32,
+                               (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    rt->kv.cur_pos++;
+    return 1;
 }
 
 int tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes) {

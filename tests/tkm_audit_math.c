@@ -3,6 +3,7 @@
 //   Algebraic Invariant, Directional Derivative, and Pathological Boundary Stress Suite
 
 #include "tkm_audit.h"
+#include "tkm_tokenizer.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1060,6 +1061,152 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
+    printf("=========================================================================================\n\n");
+    return fails;
+}
+
+static size_t helper_utf8_cp(uint32_t cp, char *out) {
+    if (cp <= 0x7Fu) { out[0] = (char)cp; return 1; }
+    out[0] = (char)(0xC0u | (cp >> 6));
+    out[1] = (char)(0x80u | (cp & 0x3Fu));
+    return 2;
+}
+
+static size_t helper_json_escape(const char *src, size_t len, char *dst) {
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = (uint8_t)src[i];
+        if (b == '"' || b == '\\') { dst[w++] = '\\'; dst[w++] = (char)b; }
+        else if (b < 32) { w += (size_t)snprintf(dst + w, 8, "\\u%04x", (unsigned)b); }
+        else dst[w++] = (char)b;
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+int tkm_run_tokenizer_audit(int verbose) {
+    printf("=========================================================================================\n");
+    printf("  PURE-C BYTELEVEL BPE TOKENIZER AUDIT (UTF-8 CJK, MERGES, STREAMING & CHAT TEMPLATES)   \n");
+    printf("=========================================================================================\n");
+    int fails = 0;
+
+    /* Construct a complete 256-byte GPT-2 ByteLevel vocabulary + merges + special tokens in memory */
+    uint16_t b2cp[256];
+    uint16_t extra = 0;
+    for (int b = 0; b < 256; b++) {
+        int dir = ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255));
+        b2cp[b] = dir ? (uint16_t)b : (uint16_t)(256u + extra++);
+    }
+
+    size_t jcap = 65536;
+    char *json = (char*)malloc(jcap);
+    size_t jlen = 0;
+    jlen += (size_t)snprintf(json + jlen, jcap - jlen,
+        "{\"added_tokens\":["
+        "{\"id\":262,\"content\":\"<|im_start|>\",\"special\":true},"
+        "{\"id\":263,\"content\":\"<|im_end|>\",\"special\":true}"
+        "],\"pre_tokenizer\":{\"type\":\"Split\",\"individual_digits\":true},"
+        "\"model\":{\"type\":\"BPE\",\"vocab\":{");
+
+    for (int b = 0; b < 256; b++) {
+        char raw_u8[8], esc[32];
+        size_t ulen = helper_utf8_cp(b2cp[b], raw_u8);
+        helper_json_escape(raw_u8, ulen, esc);
+        jlen += (size_t)snprintf(json + jlen, jcap - jlen, "%s\"%s\":%d", b > 0 ? "," : "", esc, b);
+    }
+
+    /* Merged tokens:
+       256: "Hi" ('H'+'i')
+       257: "ĠT" (' '+'T')
+       258: "ĠTo" ("ĠT"+'o')
+       259: [0xE4, 0xBD] (first 2 UTF-8 bytes of Traditional Chinese '你' = E4 BD A0!)
+       260: "你" ([0xE4, 0xBD] + [0xA0])
+       261: "'s" ('\'' + 's') */
+    char s_sp[8], s_e4[8], s_bd[8], s_a0[8], esc_sp[16], esc_e4[16], esc_bd[16], esc_a0[16];
+    size_t lsp = helper_utf8_cp(b2cp[0x20], s_sp); helper_json_escape(s_sp, lsp, esc_sp);
+    size_t le4 = helper_utf8_cp(b2cp[0xE4], s_e4); helper_json_escape(s_e4, le4, esc_e4);
+    size_t lbd = helper_utf8_cp(b2cp[0xBD], s_bd); helper_json_escape(s_bd, lbd, esc_bd);
+    size_t la0 = helper_utf8_cp(b2cp[0xA0], s_a0); helper_json_escape(s_a0, la0, esc_a0);
+
+    jlen += (size_t)snprintf(json + jlen, jcap - jlen,
+        ",\"Hi\":256,\"%sT\":257,\"%sTo\":258,\"%s%s\":259,\"%s%s%s\":260,\"'s\":261},"
+        "\"merges\":["
+        "\"H i\","
+        "[\"%s\",\"T\"],"
+        "\"%sT o\","
+        "[\"%s\",\"%s\"],"
+        "\"%s%s %s\","
+        "\"' s\""
+        "]}}",
+        esc_sp, esc_sp, esc_e4, esc_bd, esc_e4, esc_bd, esc_a0,
+        esc_sp, esc_sp, esc_e4, esc_bd, esc_e4, esc_bd, esc_a0);
+
+    TkmTokenizer *tok = tkm_tokenizer_load_buffer(json, jlen);
+    free(json);
+    if (!tok || tkm_tokenizer_vocab_size(tok) != 264) {
+        printf("  [Tokenizer FAIL] Failed to parse synthetic ByteLevel tokenizer.json!\n");
+        tkm_tokenizer_free(tok);
+        return 1;
+    }
+
+    /* 1. Verify BPE merge priority, contractions, individual_digits, special tokens & CJK UTF-8 */
+    const char *sample = "<|im_start|>Hi To's 42 你好!\n<|im_end|>";
+    int32_t ids[128];
+    size_t n_ids = tkm_tokenizer_encode(tok, sample, 0, 1, ids, 128);
+
+    int saw_im_start = (n_ids > 0 && ids[0] == 262);
+    int saw_hi       = (n_ids > 1 && ids[1] == 256);
+    int saw_sp_to    = (n_ids > 2 && ids[2] == 258);
+    int saw_apos_s   = (n_ids > 3 && ids[3] == 261);
+    int saw_im_end   = (n_ids > 4 && ids[n_ids - 1] == 263);
+    int saw_ni       = 0;
+    for (size_t i = 0; i < n_ids; i++) if (ids[i] == 260) saw_ni = 1;
+
+    char dec_keep[256], dec_skip[256];
+    tkm_tokenizer_decode(tok, ids, n_ids, 0, dec_keep, sizeof(dec_keep));
+    tkm_tokenizer_decode(tok, ids, n_ids, 1, dec_skip, sizeof(dec_skip));
+
+    if (!saw_im_start || !saw_hi || !saw_sp_to || !saw_apos_s || !saw_im_end || !saw_ni ||
+        strcmp(dec_keep, sample) != 0 || strcmp(dec_skip, "Hi To's 42 你好!\n") != 0) {
+        printf("  [Tokenizer Round-Trip FAIL] keep='%s' skip='%s' flags=(%d,%d,%d,%d,%d,%d)\n",
+               dec_keep, dec_skip, saw_im_start, saw_hi, saw_sp_to, saw_apos_s, saw_im_end, saw_ni);
+        fails++;
+    } else if (verbose) {
+        printf("  [Tokenizer BPE+UTF8 PASS] Merged 'Hi'(#256), ' To'(#258), \"'s\"(#261), '你'(#260) & lossless round-trip\n");
+    }
+
+    /* 2. Verify Stateful Streaming UTF-8 Decoder across split 3-byte CJK token boundary ([E4 BD] + [A0] -> "你") */
+    {
+        TkmUtf8Stream st;
+        tkm_utf8_stream_init(&st);
+        char p1[32], p2[32];
+        size_t l1 = tkm_tokenizer_decode_stream(tok, &st, 259, 1, p1, sizeof(p1)); /* partial [E4, BD] */
+        size_t l2 = tkm_tokenizer_decode_stream(tok, &st, (int32_t)0xA0, 1, p2, sizeof(p2)); /* trailing [A0] */
+        if (l1 != 0 || p1[0] != '\0' || l2 != 3 || strcmp(p2, "你") != 0) {
+            printf("  [Tokenizer Stream UTF-8 FAIL] l1=%zu p1='%s' l2=%zu p2='%s'\n", l1, p1, l2, p2);
+            fails++;
+        } else if (verbose) {
+            printf("  [Tokenizer Stream UTF-8 PASS] Split 3-byte CJK [E4,BD]+[A0] buffered cleanly -> '你'\n");
+        }
+    }
+
+    /* 3. Verify ChatML auto-detection & prompt formatting */
+    {
+        TkmChatTemplate tmpl = tkm_tokenizer_detect_chat_template(tok);
+        char chat_buf[512];
+        tkm_chat_format_turn(tok, TKM_CHAT_AUTO, "Sys", "Hello", 1, chat_buf, sizeof(chat_buf));
+        const char *exp_chat = "<|im_start|>system\nSys<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n";
+        if (tmpl != TKM_CHAT_CHATML || strcmp(chat_buf, exp_chat) != 0) {
+            printf("  [Tokenizer ChatML FAIL] tmpl=%d got='%s'\n", (int)tmpl, chat_buf);
+            fails++;
+        } else if (verbose) {
+            printf("  [Tokenizer ChatML PASS] Auto-detected ChatML & formatted system+user+assistant turn\n");
+        }
+    }
+
+    tkm_tokenizer_free(tok);
+    printf("-----------------------------------------------------------------------------------------\n");
+    printf("  Tokenizer Audit Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
     return fails;
 }

@@ -1,0 +1,30 @@
+# Tiny-Llama Autoregressive Language Model (4L, H=256, GQA 4/2, Tied Embeddings)
+# Ready for zero-Python pre-training with AdamW + Dynamic Loss Scaling + KV-Cache generation.
+input: tokens 64
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.01, grad_clip=1.0, loss_scale=dynamic)
+
+flow:
+  embed: Embedding(vocab=256, dim=256)
+
+  layer x 4: {
+    attn: {
+      branch: RMSNorm(1e-5) -> {
+        q: FC(256, bias=false) -> RoPE(theta=10000)
+        k: FC(128, bias=false) -> RoPE(theta=10000)
+        v: FC(128, bias=false)
+      } -> GQA(q=4, kv=2, d=64, causal=true) -> FC(256, bias=false)
+      skip: Identity
+    } -> Add
+
+    ffn: {
+      branch: RMSNorm(1e-5) -> {
+        gate: FC(512, bias=false) -> SiLU
+        up: FC(512, bias=false)
+      } -> Mul -> FC(256, bias=false)
+      skip: Identity
+    } -> Add
+  }
+
+  norm: RMSNorm(1e-5)
+  head: FC(256, tie=embed, bias=false) -> SoftmaxCE

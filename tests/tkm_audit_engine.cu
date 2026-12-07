@@ -1365,6 +1365,272 @@ static int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int
     return fails;
 }
 
+static int test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. In-Graph GPU Sampler: Greedy Exactness, Dynamic Config Update, Seed Determinism,
+          Large-Vocab (V=520) Top-K=2 Confinement, and Non-Mutating Repetition Penalty */
+    {
+        const char *dsl_s =
+            "input: tokens 1x8\nflow:\n"
+            "  emb: Embedding(520, 64)\n"
+            "  a: { b: RMSNorm -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm -> FC(520, tie=emb, bias=false)";
+        enum { B = 1, V = 520, S_pre = 5 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_s, B, 1, 1, 0, strict_ieee);
+        tkm_runtime_enable_kv_cache(rt, 64);
+
+        int32_t prompt[S_pre] = { 11, 42, 108, 255, 511 };
+        float logits_ref[V];
+        tkm_runtime_prefill_tokens(rt, prompt, S_pre, logits_ref, V);
+        int32_t cpu_argmax0 = 0;
+        for (int c = 1; c < V; c++) if (logits_ref[c] > logits_ref[cpu_argmax0]) cpu_argmax0 = c;
+
+        int32_t step_in = cpu_argmax0;
+        float logits_ref1[V];
+        tkm_runtime_decode_step_token(rt, &step_in, logits_ref1, V);
+        int32_t cpu_argmax1 = 0;
+        for (int c = 1; c < V; c++) if (logits_ref1[c] > logits_ref1[cpu_argmax1]) cpu_argmax1 = c;
+
+        /* Verify default greedy prefill_sample_tokens + zero-copy decode_sample_token(NULL) */
+        tkm_runtime_reset_kv_cache(rt);
+        int32_t gpu_tok0 = -1, gpu_tok1 = -1;
+        tkm_runtime_prefill_sample_tokens(rt, prompt, S_pre, &gpu_tok0);
+        tkm_runtime_decode_sample_token(rt, NULL, &gpu_tok1);
+
+        if (gpu_tok0 != cpu_argmax0 || gpu_tok1 != cpu_argmax1) {
+            printf("  [L1.6 GPU Greedy Sampler FAIL] got=(%d,%d) expected=(%d,%d)\n",
+                   gpu_tok0, gpu_tok1, cpu_argmax0, cpu_argmax1);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.6 GPU Greedy Sampler PASS] Prefill+ZeroCopy Decode argmax=(%d,%d) matches CPU exact\n",
+                   gpu_tok0, gpu_tok1);
+        }
+
+        /* Find top-2 indices of logits_ref (after prefill of prompt) */
+        int top1 = 0, top2 = 1;
+        if (logits_ref[top2] > logits_ref[top1]) { int t = top1; top1 = top2; top2 = t; }
+        for (int c = 2; c < V; c++) {
+            if (logits_ref[c] > logits_ref[top1]) { top2 = top1; top1 = c; }
+            else if (logits_ref[c] > logits_ref[top2]) { top2 = c; }
+        }
+
+        /* Dynamic update to stochastic Top-K=2 + Top-P=0.99 without rebuilding decode_exec */
+        TkmSampleCfg cfg = tkm_sample_cfg_default();
+        cfg.temperature = 1.2f;
+        cfg.top_k       = 2;
+        cfg.top_p       = 0.99f;
+        cfg.seed        = 77777ULL;
+        tkm_runtime_set_sample_cfg(rt, &cfg);
+
+        int out_of_top2 = 0;
+        int32_t seq_run1[16], seq_run2[16];
+        for (int i = 0; i < 16; i++) {
+            tkm_runtime_reset_kv_cache(rt);
+            int32_t sampled = -1;
+            tkm_runtime_prefill_sample_tokens(rt, prompt, S_pre, &sampled);
+            seq_run1[i] = sampled;
+            if (sampled != top1 && sampled != top2) out_of_top2++;
+        }
+
+        /* Re-seed with identical seed=77777 -> must replay exact stochastic sequence */
+        tkm_runtime_set_sample_cfg(rt, &cfg);
+        for (int i = 0; i < 16; i++) {
+            tkm_runtime_reset_kv_cache(rt);
+            tkm_runtime_prefill_sample_tokens(rt, prompt, S_pre, &seq_run2[i]);
+        }
+        int seed_mismatch = (memcmp(seq_run1, seq_run2, sizeof(seq_run1)) != 0);
+
+        /* Repetition penalty: on an untied LM head graph, set head column 11 (in prompt!) to +20.0
+           and column 12 (not in prompt!) to +10.0 so without penalty token 11 wins, and with
+           penalty=100 token 12 wins, while decode_step_token raw logits remain 100% unmutated! */
+        const char *dsl_rep64 =
+            "input: tokens 1x4\nflow:\n"
+            "  emb: Embedding(64, 64)\n"
+            "  a: { b: RMSNorm -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  head: FC(64, bias=true)";
+        TkmRuntime *rt_rep = tkm_audit_compile_dsl(dsl_rep64, 1, 1, 1, 0, strict_ieee);
+        const TkmGraph *gr = tkm_runtime_get_graph(rt_rep);
+        int bias_nid = gr->num_nodes - 1;
+        while (bias_nid > 0 && (gr->nodes[bias_nid].dead || gr->nodes[bias_nid].op != OP_BIAS)) bias_nid--;
+        float h_hb[64];
+        for (int c = 0; c < 64; c++) h_hb[c] = -10.0f;
+        h_hb[11] = 20.0f; /* token 11 IS in rep_p! */
+        h_hb[12] = 10.0f; /* token 12 is NOT in rep_p! */
+        tkm_audit_write_node_weights(rt_rep, bias_nid, NULL, h_hb, NULL, NULL);
+        tkm_runtime_enable_kv_cache(rt_rep, 16);
+
+        int32_t rep_p[3] = { 3, 11, 7 };
+        TkmSampleCfg g_cfg = tkm_sample_cfg_default();
+        g_cfg.temperature = 0.0f;
+        g_cfg.repetition_penalty = 1.0f;
+        tkm_runtime_set_sample_cfg(rt_rep, &g_cfg);
+        int32_t unpen_tok = -1;
+        tkm_runtime_prefill_sample_tokens(rt_rep, rep_p, 3, &unpen_tok);
+        float l_probe_before[64], l_probe_after[64];
+        tkm_runtime_reset_kv_cache(rt_rep);
+        tkm_runtime_prefill_tokens(rt_rep, rep_p, 3, l_probe_before, 64);
+
+        g_cfg.repetition_penalty = 100.0f;
+        g_cfg.repeat_last_n = 64;
+        tkm_runtime_set_sample_cfg(rt_rep, &g_cfg);
+        tkm_runtime_reset_kv_cache(rt_rep);
+        int32_t pen_tok = -1;
+        tkm_runtime_prefill_sample_tokens(rt_rep, rep_p, 3, &pen_tok);
+        tkm_runtime_reset_kv_cache(rt_rep);
+        tkm_runtime_prefill_tokens(rt_rep, rep_p, 3, l_probe_after, 64);
+        int raw_logits_preserved = (memcmp(l_probe_before, l_probe_after, sizeof(l_probe_before)) == 0);
+        int rep_switched = (unpen_tok == 11 && pen_tok == 12);
+        tkm_runtime_free(rt_rep);
+
+        if (out_of_top2 > 0 || seed_mismatch || !raw_logits_preserved || !rep_switched) {
+            printf("  [L1.6 GPU TopK/Seed/RepPen FAIL] out_of_top2=%d seed_mismatch=%d raw_preserved=%d unpen=%d pen=%d\n",
+                   out_of_top2, seed_mismatch, raw_logits_preserved, unpen_tok, pen_tok);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.6 GPU Stochastic Sampler PASS] V=520 Top-K=2 confined (16/16), 0-ULP seed replay, RepPen(11->12) & raw logits preserved\n");
+        }
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. Qwen2-Style Selective QKV Bias (Q/K/V bias=true, O bias=false) + 1D Split-Half RoPE Bias Import */
+    {
+        const char *dsl_qw =
+            "input: 1x4x64\nflow:\n"
+            "  layer x 1: {\n"
+            "    attn: {\n"
+            "      branch: { q: FC(64, bias=true)->RoPE(theta=1000000), k: FC(64, bias=true)->RoPE(theta=1000000), v: FC(64, bias=true) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "      skip: Identity\n"
+            "    } -> Add\n"
+            "  }";
+        enum { S_qw = 4, D = 64 };
+        TkmRuntime *rt_qw = tkm_audit_compile_dsl(dsl_qw, 1, 1, 1, 0, strict_ieee);
+
+        float wq[D * D], wk[D * D], wv[D * D], wo[D * D];
+        float bq[D], bk[D], bv[D];
+        for (int i = 0; i < D * D; i++) {
+            wq[i] = 0.06f * sinf((float)(i + 1) * 0.13f);
+            wk[i] = 0.06f * cosf((float)(i + 2) * 0.11f);
+            wv[i] = 0.06f * sinf((float)(i + 3) * 0.07f);
+            wo[i] = 0.06f * cosf((float)(i + 4) * 0.05f);
+        }
+        for (int i = 0; i < D; i++) {
+            bq[i] = 0.25f * sinf((float)(i + 1) * 0.37f);
+            bk[i] = 0.25f * cosf((float)(i + 1) * 0.29f);
+            bv[i] = 0.15f * sinf((float)(i + 2) * 0.19f);
+        }
+
+        /* Write synthetic F32 .safetensors with HF [out, in] weights + 1D Split-Half Q/K biases */
+        const char *qw_st = "tkm_audit_qwen2_bias.safetensors";
+        char hdr[2048];
+        size_t wbytes = D * D * sizeof(float);
+        size_t bbytes = D * sizeof(float);
+        int hl = snprintf(hdr, sizeof(hdr),
+            "{\"q.w\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[0,%zu]},"
+            "\"k.w\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[%zu,%zu]},"
+            "\"v.w\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[%zu,%zu]},"
+            "\"o.w\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[%zu,%zu]},"
+            "\"q.b\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[%zu,%zu]},"
+            "\"k.b\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[%zu,%zu]},"
+            "\"v.b\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[%zu,%zu]}}",
+            wbytes, wbytes, 2 * wbytes, 2 * wbytes, 3 * wbytes, 3 * wbytes, 4 * wbytes,
+            4 * wbytes, 4 * wbytes + bbytes,
+            4 * wbytes + bbytes, 4 * wbytes + 2 * bbytes,
+            4 * wbytes + 2 * bbytes, 4 * wbytes + 3 * bbytes);
+        while ((hl & 7) != 0) hdr[hl++] = ' ';
+        FILE *fp = fopen(qw_st, "wb");
+        uint8_t le[8] = {0};
+        uint64_t h64 = (uint64_t)hl;
+        for (int b = 0; b < 8; b++) le[b] = (uint8_t)((h64 >> (b * 8)) & 0xFFu);
+        fwrite(le, 1, 8, fp); fwrite(hdr, 1, (size_t)hl, fp);
+        fwrite(wq, sizeof(float), D * D, fp);
+        fwrite(wk, sizeof(float), D * D, fp);
+        fwrite(wv, sizeof(float), D * D, fp);
+        fwrite(wo, sizeof(float), D * D, fp);
+        fwrite(bq, sizeof(float), D, fp);
+        fwrite(bk, sizeof(float), D, fp);
+        fwrite(bv, sizeof(float), D, fp);
+        fclose(fp);
+
+        const TkmSafetensorMapEntry qw_map[7] = {
+            { "q.w", "layer.0.attn.branch.q.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "k.w", "layer.0.attn.branch.k.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "v.w", "layer.0.attn.branch.v.weight", TKM_ST_TRANSPOSE_2D },
+            { "o.w", "layer.0.attn.branch.weight",   TKM_ST_TRANSPOSE_2D },
+            { "q.b", "layer.0.attn.branch.q.bias",   TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "k.b", "layer.0.attn.branch.k.bias",   TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "v.b", "layer.0.attn.branch.v.bias",   TKM_ST_NONE }
+        };
+        int qw_ok = tkm_load_safetensors(rt_qw, qw_st, qw_map, 7);
+        remove(qw_st);
+
+        float x_in[S_qw * D], y_got[S_qw * D];
+        for (int i = 0; i < S_qw * D; i++) x_in[i] = 0.5f * sinf((float)(i + 1) * 0.21f);
+        tkm_runtime_forward(rt_qw, x_in, y_got, S_qw * D);
+
+        /* Pure FP64 HuggingFace Split-Half RoPE + QKV Bias + Residual reference */
+        double q_r[S_qw][D], k_r[S_qw][D], v_r[S_qw][D], y_ref[S_qw * D], y_got_d[S_qw * D];
+        for (int s = 0; s < S_qw; s++) {
+            for (int o = 0; o < D; o++) {
+                double sq = bq[o], sk = bk[o], sv = bv[o];
+                for (int c = 0; c < D; c++) {
+                    double xv = x_in[s * D + c];
+                    sq += (double)wq[o * D + c] * xv;
+                    sk += (double)wk[o * D + c] * xv;
+                    sv += (double)wv[o * D + c] * xv;
+                }
+                q_r[s][o] = sq; k_r[s][o] = sk; v_r[s][o] = sv;
+            }
+            for (int j = 0; j < D / 2; j++) {
+                double inv_f = exp(-log(1000000.0) * (2.0 * (double)j) / (double)D);
+                double ang = (double)s * inv_f;
+                double cs = cos(ang), sn = sin(ang);
+                double q0 = q_r[s][j], q1 = q_r[s][j + D / 2];
+                double k0 = k_r[s][j], k1 = k_r[s][j + D / 2];
+                q_r[s][j] = q0 * cs - q1 * sn; q_r[s][j + D / 2] = q0 * sn + q1 * cs;
+                k_r[s][j] = k0 * cs - k1 * sn; k_r[s][j + D / 2] = k0 * sn + k1 * cs;
+            }
+        }
+        for (int s = 0; s < S_qw; s++) {
+            double sc[S_qw], mx = -1e30, lsum = 0.0;
+            for (int t = 0; t <= s; t++) {
+                double dot = 0.0;
+                for (int d = 0; d < D; d++) dot += q_r[s][d] * k_r[t][d];
+                sc[t] = dot / sqrt((double)D);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            for (int t = 0; t <= s; t++) { sc[t] = exp(sc[t] - mx); lsum += sc[t]; }
+            double a_out[D] = {0};
+            for (int t = 0; t <= s; t++) {
+                double p = sc[t] / lsum;
+                for (int d = 0; d < D; d++) a_out[d] += p * v_r[t][d];
+            }
+            for (int o = 0; o < D; o++) {
+                double so = (double)x_in[s * D + o];
+                for (int d = 0; d < D; d++) so += (double)wo[o * D + d] * a_out[d];
+                y_ref[s * D + o]   = so;
+                y_got_d[s * D + o] = (double)y_got[s * D + o];
+            }
+        }
+        TkmDiffStats st_qw;
+        tkm_compute_diff_stats(y_got_d, y_ref, S_qw * D, &st_qw);
+        if (!qw_ok || st_qw.max_abs_err > 3e-3 || st_qw.cosine_sim < 0.9999) {
+            printf("  [L1.6 Qwen2 QKV-Bias+RoPE FAIL] ok=%d MaxAbs=%.4e Cos=%.6f\n",
+                   qw_ok, st_qw.max_abs_err, st_qw.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.6 Qwen2 QKV-Bias+RoPE PASS] 1D Split-Half Q/K bias permute + biasless O matches HF (MaxAbs=%.2e, Cos=%.6f)\n",
+                   st_qw.max_abs_err, st_qw.cosine_sim);
+        }
+        tkm_runtime_free(rt_qw);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -1519,7 +1785,16 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "    a: { b: RMSNorm -> { q: FC(128, bias=false)->QKNorm->RoPE, k: FC(64, bias=false)->QKNorm->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
           "    f: { b: RMSNorm -> { g: FC(256, bias=false)->SwishW(1.0), u: FC(256, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
           "  }\n"
-          "  out: RMSNorm -> FC(512, tie=emb, bias=false) -> SoftmaxCE", 2, 1, 1 }
+          "  out: RMSNorm -> FC(512, tie=emb, bias=false) -> SoftmaxCE", 2, 1, 1 },
+        { "SmolLM2-135M 30-Layer Deep Graph",
+          "input: tokens 1x16\nflow:\n"
+          "  embed: Embedding(1024, 576)\n"
+          "  layer x 30: {\n"
+          "    attn: { branch: RMSNorm(1e-5) -> { q: FC(576, bias=false)->RoPE(theta=100000), k: FC(192, bias=false)->RoPE(theta=100000), v: FC(192, bias=false) } -> GQA(q=9, kv=3, d=64, causal=true) -> FC(576, bias=false), skip: Identity } -> Add\n"
+          "    ffn:  { branch: RMSNorm(1e-5) -> { gate: FC(1536, bias=false)->SiLU, up: FC(1536, bias=false) } -> Mul -> FC(576, bias=false), skip: Identity } -> Add\n"
+          "  }\n"
+          "  norm: RMSNorm(1e-5)\n"
+          "  head: FC(1024, tie=embed, bias=false)", 1, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1541,6 +1816,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_3_accumulation_and_nonaligned_dims(strict_ieee, verbose);
     fails += test_1_4_cuda_graph_and_runtime_isolation(strict_ieee, verbose);
     fails += test_1_5_v6_arena_kvcache_safetensors_and_scaler(strict_ieee, verbose);
+    fails += test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
