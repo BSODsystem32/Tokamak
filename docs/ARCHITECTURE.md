@@ -19,14 +19,14 @@ This document details the compiler passes, memory management, GPU execution pipe
   ├── 3.1 Horizontal Merges (Sibling FCs -> 1x GEMM)
   └── 3.2 Vertical Plasma Confinement (Pre-Norm + Norm + Post-Norm)
      │
-     ▼  Pass 4: 256-Byte Aligned Static Arena & Register Confinement Planner
-[Disjoint Materialized Slots + 0-Byte Register-Only Internals]
+     ▼  Pass 4: Two-Phase Liveness Arena & Disjoint Grad-Arena Planner
+[Interval-Colored d_arena + Disjoint d_grad_arena + 0-Byte Register Internals]
      │
      ▼  Pass 5: Bi-Directional NVRTC CUDA C++ Codegen
 [In-Memory PTX String with Multi-Tier Sub-Warp / CTA / Chunked Kernels]
      │
-     ▼  Pass 6: GPU Ignite & CUDA Graph Capture
-[cudaGraphExec_t Engine Locked in VRAM]
+     ▼  Pass 6: GPU Ignite, In-Graph AdamW/Scaler & Static KV-Cache Graph Capture
+[Training & Seq=1 Autoregressive Decode cudaGraphExec_t Locked in VRAM]
 ```
 
 ---
@@ -64,12 +64,13 @@ Tokamak employs **In-Register Symbolic Micro-Replay**:
 
 ---
 
-## 4. Static Arena Planner & Per-Runtime Isolation
+## 4. Two-Phase Liveness Arena Planner & Per-Runtime Isolation
 
-Tokamak plans activation and gradient memory statically at compile time:
+Tokamak plans activation and gradient memory statically at compile time via `tkm_plan_memory_ex(g, training_enabled)`:
 * **Zero-Byte Register Confinement**: Every node internal to a `PlasmaGroup` (`i != out_node_id`) is marked `Register-Only` (`out_buf_id = -1`, `out_bytes = 0`), consuming **0 bytes** of VRAM.
-* **256-Byte Aligned Disjoint Materialized Slots**: Anchor outputs and `PlasmaGroup` terminal outputs receive disjoint 256-byte-aligned slices in `d_arena` and `d_grad_arena`, preserving forward activations needed by backward Tensor Core GEMMs and FlashAttention without runtime `cudaMalloc` / `cudaFree` calls.
-* **Per-Runtime Device State**: Optimizer tensor descriptors (`d_sgd`), cuBLAS workspaces, streams, and captured `cudaGraphExec_t` instances are owned exclusively by each `TkmRuntime`, allowing multiple independent runtimes to coexist without constant-memory collisions.
+* **Best-Fit Liveness Interval Coloring (`d_arena`)**: Materialized forward activations are tracked across a two-phase timeline `[live_birth, live_death]` (`0 .. N-1` forward, `N .. 2N-1` backward consumers such as GEMM inputs, GQA inputs, and `branch_in` micro-replay). Dead buffers are recycled into 256-byte-aligned holes, saving over 55% of inference activation VRAM on multi-layer Transformers while preserving every activation still needed by backward passes in training mode.
+* **Strictly Disjoint `d_grad_arena` (`grad_offset`)**: Because backward kernels zero `d_grad_arena` once at step start and accumulate via `+=`, `grad_offset` remains strictly disjoint across all materialized nodes (`grad_arena_bytes == 0` in inference mode).
+* **Per-Runtime Device State**: Optimizer tensor descriptors (`d_sgd`), dynamic loss-scaler state (`d_opt_state`), KV-Cache buffers (`d_k_cache`, `d_v_cache`, `d_kv_pos`), cuBLAS workspaces, streams, and captured `cudaGraphExec_t` instances are owned exclusively by each `TkmRuntime`.
 
 ---
 
@@ -86,15 +87,20 @@ Tokamak plans activation and gradient memory statically at compile time:
 * **Backward Pass 1 (`k_gqa_flash_attn_tc_bwd_dq`)**: Query-centric Tensor Core pass computing row-wise $D_i = \sum_d dO_{i,d} O_{i,d}$ and exact $dQ$ with zero atomic operations.
 * **Backward Pass 2 (`k_gqa_flash_attn_tc_bwd_dkv`)**: KV-centric Tensor Core pass iterating over all query heads in each GQA group ($g = Q_H / KV_H$) and reducing exact $dK$ and $dV$ in registers before writing once to global memory.
 
+### 5.3 In-Graph `AdamW`, Dynamic Loss Scaler & Stateful `KV-Cache` Decode Graph
+* **Zero-Host-Sync Optimizer & Loss Scaler**: For `optimizer: adamw(..., grad_clip=..., loss_scale=dynamic)`, `k_opt_begin_step`, `k_opt_reduce_grad_norm` (FP64 global squared-norm & Inf/NaN reduction), `k_opt_finalize_scale` (automatic backoff/growth + global L2 clipping), and `k_tkm_multi_tensor_adamw` all execute inside the captured training `cudaGraphExec_t`.
+* **Zero-Host-Update `KV-Cache` Decode Graph**: `tkm_runtime_enable_kv_cache` compiles a dedicated `Seq = 1` NVRTC module (`decode_mod`) and captures a static `decode_exec` (`cudaGraphExec_t`). `RoPE`, `k_kvcache_write_h`, and `k_gqa_kvcache_attn_fwd_h` read the device-side token position `*d_kv_pos` (`KARG_POS_OFFSET`) directly in VRAM, followed by `k_kvcache_advance_pos`, requiring zero `cudaGraphExecKernelNodeSetParams` updates per generated token.
+* **Zero-Dependency `.safetensors` I/O (`src/tkm_safetensors.c`)**: Maps `.safetensors` files directly via OS virtual memory (`MapViewOfFile` / `mmap`), validates all JSON shapes and byte offsets, decodes `F32`/`F16`/`BF16`, and transparently packs/unpacks horizontally fused `FC_Twin2x` and `FC_QKV3x` + `QKV-Prep` tensors (with optional 2D transpose and HuggingFace split-half $\to$ interleaved RoPE permutation).
+
 ---
 
 ## 6. Decoupled Two-Tier Verification Suite (`tkm_audit`)
 
 To prevent kernel indexing, shared-memory, fusion, or CUDA Graph bugs from corrupting or masking mathematical gradient checks, Tokamak separates verification into two independent tiers (`tests/`):
 
-1. **Layer 1 — Zero-Calculus Engine, Memory, Fusion & CUDA Graph Audit (`tkm_audit_engine.cu`)**:
-   * Static arena alignment/disjointness, `Register-Only` confinement, kernel ABI binding checks, and in-memory NVRTC PTX compilation checks.
-   * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation, fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), and multi-runtime SGD isolation.
+1. **Layer 1 — Zero-Calculus Engine, Memory, Fusion, KV-Cache, Safetensors & CUDA Graph Audit (`tkm_audit_engine.cu`)**:
+   * Static liveness-overlap disjointness proofs (training & inference), `Register-Only` confinement, kernel ABI binding checks, and in-memory NVRTC PTX compilation checks.
+   * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation, fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), multi-runtime isolation, chunked `KV-Cache` prefill+decode vs. full-sequence equivalence, `.safetensors` `0-ULP` round-trip & HF `BF16`+SplitHalf-RoPE import + corrupt-header bounds guards, and in-graph dynamic loss-scaler Inf injection probes.
 2. **Layer 2 — Multi-Tier Mathematical & Boundary Stress Verification (`tkm_cpu_ref.c`, `tkm_audit_math.c`)**:
-   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 64 operators and composite graphs, self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
-   * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`) verification, plus closed-form adjoint/null-space/Euler invariants, frozen-seed directional derivatives, and extreme numerical stress regimes (`0`, subnormals, `2048 ± 2` cancellation, `±120` saturation).
+   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 66 operators (including `Embedding`, zero-copy `TiedFC`, and learnable formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
+   * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`) verification, large-vocabulary (`> 256`) `int32_t` `SoftmaxCE` + `ignore_index < 0` checks, 5-step bias-corrected `AdamW` + global L2 `grad_clip` trajectory checks against pure FP64, end-to-end Tiny-LLaMA convergence, closed-form adjoint/null-space/Euler invariants, and extreme numerical stress regimes.

@@ -2,12 +2,13 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) Complete JIT Engine & C API Header
- *   1. Loop Macro Expansion (`block x N: { ... }`)
+ * include/tkm.h -- Tokamak (tkm) v6.0.0 Complete JIT Engine & C API Header
+ *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
- *   4. First-Principles Finite-Difference Numerical Derivative Verification (`tkm numcheck`)
- *   5. Exportable C API (`tkm.dll` / `libtkm.so`)
+ *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
+ *   5. Stateful KV-Cache Prefill & Zero-Host-Update Decode CUDA Graph
+ *   6. Two-Phase Liveness Arena Reuse, Parameterized Formula Ops & Pure-C .safetensors I/O
  */
 #ifndef TKM_H
 #define TKM_H
@@ -28,9 +29,9 @@
 extern "C" {
 #endif
 
-#define TKM_MAX_NODES   1024
-#define TKM_MAX_GROUPS  256
-#define TKM_MAX_BUFFERS 512
+#define TKM_MAX_NODES     1024
+#define TKM_MAX_GROUPS    256
+#define TKM_MAX_BUFFERS   512
 #define TKM_MAX_CHAIN     8
 #define TKM_MAX_GROUP_OPS 32
 #define TKM_MAX_KARGS     48
@@ -43,6 +44,23 @@ typedef enum {
     RNG_PCG32,
     RNG_PHILOX
 } TkmRngType;
+
+typedef enum {
+    OPT_SGD = 0,
+    OPT_ADAMW
+} TkmOptType;
+
+typedef struct {
+    TkmOptType type;
+    float      momentum;            /* SGD Nesterov momentum (default 0.9f) */
+    float      beta1;               /* AdamW beta1 (default 0.9f) */
+    float      beta2;               /* AdamW beta2 (default 0.999f) */
+    float      eps;                 /* AdamW eps (default 1e-8f) */
+    float      weight_decay;        /* SGD default 1e-4f; AdamW default 0.01f */
+    float      grad_clip;           /* Global L2 grad norm clip (0.0f = disabled) */
+    float      init_loss_scale;     /* Initial loss scale (1.0f unscaled; 1024.0f when dynamic) */
+    int        dynamic_loss_scale;  /* 1 = automatic in-graph backoff & growth */
+} TkmOptimizerCfg;
 
 typedef enum {
     RES_NONE         = 0,
@@ -71,7 +89,7 @@ typedef enum {
     OP_NONE = 0,
     OP_INPUT,
     /* Anchors */
-    OP_CONV, OP_FC, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN,
+    OP_CONV, OP_FC, OP_EMBEDDING, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN,
     /* Spatial */
     OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN,
     /* Fusable 2D Coordinate & Pixel Augmentation Bricks */
@@ -103,13 +121,15 @@ typedef struct {
     const char      *bwd_cuda;
     const char      *fwd_expr;
     const char      *bwd_expr;
+    const char      *bwd_w_expr;
 } TkmOpSpec;
 
 typedef enum {
     KARG_IN_MAIN = 0, KARG_OUT_MAIN, KARG_DOUT_MAIN, KARG_DIN_MAIN,
     KARG_BRANCH_IN, KARG_DBRANCH_OUT,
     KARG_BIAS, KARG_DBIAS, KARG_WEIGHT_VEC, KARG_DWEIGHT_VEC, KARG_BETA, KARG_DBETA,
-    KARG_SAVE_ISTD, KARG_SAVE_XHAT, KARG_SAVE_MASK, KARG_STEP_SEED
+    KARG_SAVE_ISTD, KARG_SAVE_XHAT, KARG_SAVE_MASK, KARG_STEP_SEED,
+    KARG_POS_OFFSET
 } TkmArgKind;
 
 typedef struct {
@@ -130,6 +150,8 @@ typedef struct {
     int        id;
     int        spec_id;
     char       tag[32];
+    char       scope_name[64];
+    char       tie_target[32];
     TkmOpType  op;
     TkmOpCat   cat;
     int        dead;
@@ -139,10 +161,16 @@ typedef struct {
     int        plasma_grp;
 
     int        c_out, k, s, p;
+    int        vocab_size;
+    int        tie_nid;
+    int        no_bias;
+    int        is_token_input;
     int        q_c, k_c, v_c;
     int        q_heads, kv_heads, head_dim;
     int        has_qknorm, has_rope, causal;
     int        qkv_prep_nid;
+    int        orig_fc_ids[3];
+    int        orig_bias_ids[3];
     float      fval;
     float      fval2;
     float      rope_theta, rope_scale, rope_low_freq_factor, rope_high_freq_factor;
@@ -156,7 +184,8 @@ typedef struct {
 
     int        H, W, C;
     int        out_buf_id;
-    size_t     out_offset, out_bytes;
+    int        live_birth, live_death;
+    size_t     out_offset, grad_offset, out_bytes;
 } TkmNode;
 
 typedef struct {
@@ -176,14 +205,16 @@ typedef struct {
 } PlasmaGroup;
 
 typedef struct TkmGraph {
-    TkmNode      nodes[TKM_MAX_NODES];
-    int          num_nodes;
-    PlasmaGroup  groups[TKM_MAX_GROUPS];
-    int          num_groups;
-    int          batch_size;
-    TkmRngType   default_rng;
-    size_t       total_arena_bytes;
-    size_t       naive_arena_bytes;
+    TkmNode          nodes[TKM_MAX_NODES];
+    int              num_nodes;
+    PlasmaGroup      groups[TKM_MAX_GROUPS];
+    int              num_groups;
+    int              batch_size;
+    TkmRngType       default_rng;
+    TkmOptimizerCfg  opt;
+    size_t           total_arena_bytes;
+    size_t           grad_arena_bytes;
+    size_t           naive_arena_bytes;
 } TkmGraph;
 
 typedef struct {
@@ -199,6 +230,7 @@ const TkmOpSpec     *tkm_find_spec_by_node(const TkmNode *node);
 int                  tkm_get_spec_index(const TkmOpSpec *spec);
 int                  tkm_get_spec_count(void);
 int                  tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value);
+int                  tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value);
 const TkmFusionRule *tkm_get_fusion_rules(int *out_count);
 const char          *tkm_rng_name(TkmRngType r);
 const char          *tkm_rng_struct_name(TkmRngType r);
@@ -210,21 +242,16 @@ TKM_API void  tkm_infer_shapes(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion);
 TKM_API void  tkm_plan_memory(TkmGraph *g);
+TKM_API void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 TKM_API void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 TKM_API char *tkm_codegen_cuda_string(const TkmGraph *g);
 
 /* =========================================================================
-   5. Public High-Level Engine C API (For External C / C++ / Python Callers)
+   Public High-Level Engine C API (For External C / C++ / Python / Rust Callers)
    ========================================================================= */
 typedef struct TkmRuntime TkmRuntime;
 typedef struct TkmDataset TkmDataset;
 
-/*
- * Fill up to `capacity` samples into the supplied host buffers.
- * Return a positive value for a batch, zero at end of dataset, or a negative
- * value on loader error. Training loaders must return exactly the runtime
- * batch size; evaluation loaders may return a smaller final batch.
- */
 typedef int (*TkmDatasetNext)(void *user, float *h_input, uint8_t *h_labels,
                               size_t capacity, size_t *out_count);
 
@@ -233,9 +260,32 @@ TKM_API TkmRuntime *tkm_runtime_ignite_inference(const TkmGraph *g, const char *
 TKM_API TkmRuntime *tkm_load_file(const char *tkm_path, int batch_size);
 TKM_API TkmRuntime *tkm_load_string(const char *dsl_text, int batch_size);
 TKM_API TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_size);
+
+/* Standard NHWC float + uint8_t classification APIs (100% v5.x compatible) */
 TKM_API float       tkm_runtime_step(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, float lr);
 TKM_API int         tkm_runtime_eval(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, int count);
 TKM_API size_t      tkm_runtime_forward(TkmRuntime *rt, const float *h_input, float *h_output, size_t output_capacity);
+
+/* Token-ID & Large-Vocabulary (> 256 classes, ignore_index < 0) APIs */
+TKM_API float       tkm_runtime_step_i32(TkmRuntime *rt, const float *h_input, const int32_t *h_labels, float lr);
+TKM_API float       tkm_runtime_step_tokens(TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels, float lr);
+TKM_API int         tkm_runtime_eval_tokens(TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels, int count);
+TKM_API size_t      tkm_runtime_forward_tokens(TkmRuntime *rt, const int32_t *h_tokens, float *h_output, size_t output_capacity);
+TKM_API float       tkm_runtime_get_loss_scale(const TkmRuntime *rt);
+
+/* Stateful KV-Cache Autoregressive Prefill & Zero-Host-Update Decode Graph APIs */
+TKM_API int         tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len);
+TKM_API void        tkm_runtime_reset_kv_cache(TkmRuntime *rt);
+TKM_API int         tkm_runtime_get_kv_cache_pos(const TkmRuntime *rt);
+TKM_API size_t      tkm_runtime_prefill(TkmRuntime *rt, const float *h_input, int prompt_len,
+                                        float *h_last_logits, size_t output_capacity);
+TKM_API size_t      tkm_runtime_prefill_tokens(TkmRuntime *rt, const int32_t *h_tokens, int prompt_len,
+                                               float *h_last_logits, size_t output_capacity);
+TKM_API size_t      tkm_runtime_decode_step(TkmRuntime *rt, const float *h_step_input,
+                                            float *h_logits, size_t output_capacity);
+TKM_API size_t      tkm_runtime_decode_step_token(TkmRuntime *rt, const int32_t *h_step_tokens,
+                                                  float *h_logits, size_t output_capacity);
+
 TKM_API size_t      tkm_runtime_input_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_output_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_weight_bytes(const TkmRuntime *rt);
@@ -265,6 +315,25 @@ TKM_API int         tkm_load_weights(TkmRuntime *rt, const char *bin_path);
 TKM_API int         tkm_save_weights_buffer(TkmRuntime *rt, void *buffer, size_t capacity,
                                              size_t *out_size);
 TKM_API int         tkm_load_weights_buffer(TkmRuntime *rt, const void *buffer, size_t size);
+
+/* Zero-Dependency Pure-C .safetensors Loader & Exporter */
+typedef enum {
+    TKM_ST_NONE                    = 0,
+    TKM_ST_TRANSPOSE_2D            = (1 << 0),
+    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1)
+} TkmSafetensorFlags;
+
+typedef struct {
+    const char *file_tensor_name;   /* Key inside .safetensors (e.g. "model.layers.0.self_attn.q_proj.weight") */
+    const char *target_param_name;  /* Tokamak scope key (e.g. "layer.0.attn.q.weight") */
+    uint32_t    flags;              /* Bitwise OR of TkmSafetensorFlags */
+} TkmSafetensorMapEntry;
+
+TKM_API int         tkm_save_safetensors(TkmRuntime *rt, const char *path);
+TKM_API int         tkm_load_safetensors(TkmRuntime *rt, const char *path,
+                                         const TkmSafetensorMapEntry *custom_map,
+                                         size_t num_map_entries);
+
 TKM_API void        tkm_runtime_free(TkmRuntime *rt);
 
 /* First-Principles Numerical Finite-Difference GradCheck API */

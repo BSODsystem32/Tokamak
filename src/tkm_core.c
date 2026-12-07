@@ -2,7 +2,8 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * src/tkm_core.c -- Table-Driven Parser (with `block x N:` Loop Macro), Fuser & Arena Planner
+ * src/tkm_core.c -- Table-Driven Parser (Loop Macros + Scope Paths + Optimizer Header),
+ *                   Peephole Fuser, Shape Guards & Two-Phase Liveness Arena Planner
  */
 #include "tkm.h"
 #include <stdlib.h>
@@ -29,6 +30,15 @@ static int match_kw(const char **p, const char *kw) {
 
 static void read_ident(const char **p, char *out, int max_len) {
     skip_ws(p); int i = 0;
+    while (**p && (isalnum((unsigned char)**p) || **p == '_' || **p == '.')) {
+        if (i < max_len - 1) out[i++] = **p;
+        (*p)++;
+    }
+    out[i] = '\0';
+}
+
+static void read_label_ident(const char **p, char *out, int max_len) {
+    skip_ws(p); int i = 0;
     while (**p && (isalnum((unsigned char)**p) || **p == '_')) {
         if (i < max_len - 1) out[i++] = **p;
         (*p)++;
@@ -40,7 +50,68 @@ static float read_num(const char **p) {
     skip_ws(p); char *end; float v = strtof(*p, &end); *p = end; return v;
 }
 
-static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in2, const char *tag) {
+static void join_scope(char *dst, size_t cap, const char *parent, const char *child) {
+    if (!child || !child[0]) {
+        snprintf(dst, cap, "%s", parent ? parent : "");
+    } else if (!parent || !parent[0]) {
+        snprintf(dst, cap, "%s", child);
+    } else {
+        snprintf(dst, cap, "%s.%s", parent, child);
+    }
+}
+
+static int node_is_learnable(const TkmNode *n) {
+    if (n->op == OP_CONV || n->op == OP_FC || n->op == OP_EMBEDDING ||
+        n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) return 1;
+    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    if (!spec) return 0;
+    return (spec->res_flags & (RES_PARAM_BIAS | RES_PARAM_WEIGHT | RES_PARAM_BETA)) != 0;
+}
+
+static int scope_taken_by_non_paired_node(const TkmGraph *g, int upto_id, const char *cand) {
+    for (int i = 1; i < upto_id; i++) {
+        if (!node_is_learnable(&g->nodes[i])) continue;
+        if (!strcmp(g->nodes[i].scope_name, cand)) return 1;
+    }
+    return 0;
+}
+
+static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope) {
+    const char *base = (base_scope && base_scope[0]) ? base_scope : n->tag;
+    if (!node_is_learnable(n)) {
+        snprintf(n->scope_name, sizeof(n->scope_name), "%s", base);
+        return;
+    }
+    if (!scope_taken_by_non_paired_node(g, n->id, base)) {
+        snprintf(n->scope_name, sizeof(n->scope_name), "%s", base);
+        return;
+    }
+    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    char op_low[32] = "op";
+    if (spec && spec->dsl_name) {
+        int k = 0;
+        for (int i = 0; spec->dsl_name[i] && k < (int)sizeof(op_low) - 1; i++)
+            op_low[k++] = (char)tolower((unsigned char)spec->dsl_name[i]);
+        op_low[k] = '\0';
+    }
+    char cand[64];
+    snprintf(cand, sizeof(cand), "%s.%s", base, op_low);
+    if (!scope_taken_by_non_paired_node(g, n->id, cand)) {
+        snprintf(n->scope_name, sizeof(n->scope_name), "%s", cand);
+        return;
+    }
+    for (int idx = 2; idx < 1024; idx++) {
+        snprintf(cand, sizeof(cand), "%s.%s_%d", base, op_low, idx);
+        if (!scope_taken_by_non_paired_node(g, n->id, cand)) {
+            snprintf(n->scope_name, sizeof(n->scope_name), "%s", cand);
+            return;
+        }
+    }
+    snprintf(n->scope_name, sizeof(n->scope_name), "%s_%d", base, n->id);
+}
+
+static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in2,
+                    const char *tag, const char *scope_path) {
     int id = g->num_nodes++;
     TkmNode *n = &g->nodes[id];
     memset(n, 0, sizeof(TkmNode));
@@ -50,6 +121,10 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->cat = spec ? spec->cat : CAT_META;
     n->in0 = in0; n->in1 = in1; n->in2 = in2;
     n->plasma_grp = -1; n->out_buf_id = -1;
+    n->tie_nid = -1;
+    n->orig_fc_ids[0] = n->orig_fc_ids[1] = n->orig_fc_ids[2] = -1;
+    n->orig_bias_ids[0] = n->orig_bias_ids[1] = n->orig_bias_ids[2] = -1;
+    n->live_birth = -1; n->live_death = -1;
     n->k = 1; n->s = 1; n->p = 0;
     n->fval = spec ? spec->default_fval : 0.0f;
     n->fval2 = 4.0f;
@@ -60,6 +135,7 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->rope_original_context_length = 8192.0f;
     n->rng_type = RNG_DEFAULT;
     snprintf(n->tag, sizeof(n->tag), "%s_%d", tag ? tag : (spec ? spec->dsl_name : "input"), id);
+    assign_unique_scope(g, n, scope_path);
     return id;
 }
 
@@ -68,25 +144,35 @@ static void parse_args(const char **p, TkmNode *n) {
     if (**p != '(') return;
     (*p)++;
     int pos = 0;
+    int explicit_bias = -1;
     while (**p && **p != ')') {
         skip_ws(p);
         const char *save = *p;
         char key[32];
-        read_ident(p, key, sizeof(key));
+        read_label_ident(p, key, sizeof(key));
         skip_ws(p);
         if (**p == '=') {
             (*p)++;
             if (!strcmp(key, "prng") || !strcmp(key, "rng")) {
                 char rname[32];
-                read_ident(p, rname, sizeof(rname));
+                read_label_ident(p, rname, sizeof(rname));
                 n->rng_type = tkm_parse_rng_name(rname);
             } else if (!strcmp(key, "causal") || !strcmp(key, "mask")) {
                 char value[32];
-                read_ident(p, value, sizeof(value));
+                read_label_ident(p, value, sizeof(value));
                 n->causal = !strcmp(value, "true") || !strcmp(value, "causal") || !strcmp(value, "1");
+            } else if (!strcmp(key, "bias")) {
+                char value[32];
+                read_label_ident(p, value, sizeof(value));
+                explicit_bias = (!strcmp(value, "true") || !strcmp(value, "1")) ? 1 : 0;
+                n->no_bias = !explicit_bias;
+            } else if (!strcmp(key, "tie")) {
+                read_ident(p, n->tie_target, sizeof(n->tie_target));
+                if (explicit_bias < 0) n->no_bias = 1;
             } else {
                 float v = read_num(p);
-                if (!strcmp(key, "c") || !strcmp(key, "out")) n->c_out = (int)v;
+                if (!strcmp(key, "c") || !strcmp(key, "out") || !strcmp(key, "dim")) n->c_out = (int)v;
+                else if (!strcmp(key, "vocab") || !strcmp(key, "v")) n->vocab_size = (int)v;
                 else if (!strcmp(key, "k")) n->k = (int)v;
                 else if (!strcmp(key, "s")) n->s = (int)v;
                 else if (!strcmp(key, "p")) n->p = (int)v;
@@ -106,10 +192,12 @@ static void parse_args(const char **p, TkmNode *n) {
             float v = read_num(p);
             if (pos == 0) {
                 if (n->op == OP_FC || n->op == OP_CONV) n->c_out = (int)v;
+                else if (n->op == OP_EMBEDDING) n->vocab_size = (int)v;
                 else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL) n->k = (int)v;
                 else n->fval = v;
             } else if (pos == 1) {
-                n->fval2 = v;
+                if (n->op == OP_EMBEDDING) n->c_out = (int)v;
+                else n->fval2 = v;
             }
             pos++;
         }
@@ -119,9 +207,62 @@ static void parse_args(const char **p, TkmNode *n) {
     if (**p == ')') (*p)++;
 }
 
-static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag);
+static void parse_optimizer_spec(TkmOptimizerCfg *opt, const char **p) {
+    char oname[32];
+    read_label_ident(p, oname, sizeof(oname));
+    if (!strcmp(oname, "adamw") || !strcmp(oname, "AdamW")) {
+        opt->type = OPT_ADAMW;
+        opt->weight_decay = 0.01f;
+    } else {
+        opt->type = OPT_SGD;
+        opt->weight_decay = 1e-4f;
+    }
+    skip_ws(p);
+    if (**p != '(') return;
+    (*p)++;
+    while (**p && **p != ')') {
+        skip_ws(p);
+        char key[32];
+        read_label_ident(p, key, sizeof(key));
+        skip_ws(p);
+        if (**p == '=') {
+            (*p)++;
+            skip_ws(p);
+            if (!strcmp(key, "loss_scale")) {
+                if (isalpha((unsigned char)**p)) {
+                    char mode[32];
+                    read_label_ident(p, mode, sizeof(mode));
+                    if (!strcmp(mode, "dynamic") || !strcmp(mode, "auto") || !strcmp(mode, "true")) {
+                        opt->dynamic_loss_scale = 1;
+                        if (opt->init_loss_scale <= 1.0f) opt->init_loss_scale = 1024.0f;
+                    } else {
+                        opt->dynamic_loss_scale = 0;
+                        opt->init_loss_scale = 1.0f;
+                    }
+                } else {
+                    opt->init_loss_scale = read_num(p);
+                    opt->dynamic_loss_scale = 0;
+                }
+            } else {
+                float val = read_num(p);
+                if (!strcmp(key, "momentum") || !strcmp(key, "mom")) opt->momentum = val;
+                else if (!strcmp(key, "beta1") || !strcmp(key, "b1")) opt->beta1 = val;
+                else if (!strcmp(key, "beta2") || !strcmp(key, "b2")) opt->beta2 = val;
+                else if (!strcmp(key, "eps")) opt->eps = val;
+                else if (!strcmp(key, "wd") || !strcmp(key, "weight_decay")) opt->weight_decay = val;
+                else if (!strcmp(key, "grad_clip") || !strcmp(key, "clip")) opt->grad_clip = val;
+                else if (!strcmp(key, "init_scale")) opt->init_loss_scale = val;
+            }
+        }
+        skip_ws(p);
+        if (**p == ',') (*p)++;
+    }
+    if (**p == ')') (*p)++;
+}
 
-static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag) {
+static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path);
+
+static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path) {
     skip_ws(p);
     if (**p == '{') {
         (*p)++;
@@ -130,10 +271,18 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag) 
             skip_ws(p); if (**p == '}') break;
             char btag[32] = "br";
             const char *save = *p;
-            read_ident(p, btag, sizeof(btag));
+            read_label_ident(p, btag, sizeof(btag));
             skip_ws(p);
-            if (**p == ':') (*p)++; else *p = save;
-            ends[nb++] = parse_chain(g, p, cur_in, btag);
+            char bscope[64];
+            if (**p == ':') {
+                (*p)++;
+                join_scope(bscope, sizeof(bscope), scope_path, btag);
+            } else {
+                *p = save;
+                snprintf(btag, sizeof(btag), "br%d", nb);
+                join_scope(bscope, sizeof(bscope), scope_path, btag);
+            }
+            ends[nb++] = parse_chain(g, p, cur_in, btag, bscope);
             skip_ws(p);
             if (**p == ',' || **p == ';') (*p)++;
         }
@@ -141,16 +290,16 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag) 
         skip_ws(p);
         if ((*p)[0] == '-' && (*p)[1] == '>') *p += 2;
         char mop_s[32];
-        read_ident(p, mop_s, sizeof(mop_s));
+        read_label_ident(p, mop_s, sizeof(mop_s));
         const TkmOpSpec *mspec = tkm_find_spec_by_name(mop_s);
         if (!mspec) { fprintf(stderr, "Unknown merge op '%s'\n", mop_s); exit(1); }
-        int nid = new_node(g, mspec, nb > 0 ? ends[0] : -1, nb > 1 ? ends[1] : -1, nb > 2 ? ends[2] : -1, tag);
+        int nid = new_node(g, mspec, nb > 0 ? ends[0] : -1, nb > 1 ? ends[1] : -1, nb > 2 ? ends[2] : -1, tag, scope_path);
         parse_args(p, &g->nodes[nid]);
         return nid;
     }
 
     char op_s[32];
-    read_ident(p, op_s, sizeof(op_s));
+    read_label_ident(p, op_s, sizeof(op_s));
     if (!op_s[0]) return cur_in;
     if (!strcmp(op_s, "Identity")) return cur_in;
 
@@ -160,27 +309,30 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag) 
         exit(1);
     }
 
-    int nid = new_node(g, spec, cur_in, -1, -1, tag);
+    int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
     parse_args(p, &g->nodes[nid]);
-    if (spec->op == OP_CONV || spec->op == OP_FC) {
-        return new_node(g, tkm_find_spec_by_op(OP_BIAS), nid, -1, -1, tag);
+    if ((spec->op == OP_CONV || spec->op == OP_FC) && !g->nodes[nid].no_bias) {
+        int bid = new_node(g, tkm_find_spec_by_op(OP_BIAS), nid, -1, -1, tag, scope_path);
+        /* Pair Bias directly with its owning Conv/FC scope so they expose <scope>.weight and <scope>.bias */
+        snprintf(g->nodes[bid].scope_name, sizeof(g->nodes[bid].scope_name), "%s", g->nodes[nid].scope_name);
+        return bid;
     }
     return nid;
 }
 
-static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag) {
-    int cur = parse_step(g, p, cur_in, tag);
+static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path) {
+    int cur = parse_step(g, p, cur_in, tag, scope_path);
     while (1) {
         skip_ws(p);
         if ((*p)[0] == '-' && (*p)[1] == '>') {
             *p += 2;
-            cur = parse_step(g, p, cur, tag);
+            cur = parse_step(g, p, cur, tag, scope_path);
         } else break;
     }
     return cur;
 }
 
-static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int stop_at_brace) {
+static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int stop_at_brace, const char *parent_scope) {
     while (**p) {
         skip_ws(p);
         if (!**p) break;
@@ -190,20 +342,39 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
         }
         if (match_kw(p, "input")) {
             skip_ws(p); if (**p == ':') (*p)++;
+            int is_tok = match_kw(p, "tokens") || match_kw(p, "token");
             int d0 = (int)read_num(p);
-            skip_ws(p); if (**p == 'x' || **p == 'X') (*p)++;
-            int d1 = (int)read_num(p);
-            int d2 = 1;
-            skip_ws(p); if (**p == 'x' || **p == 'X') { (*p)++; d2 = (int)read_num(p); }
-            cur_tail = new_node(g, NULL, -1, -1, -1, "input");
-            g->nodes[cur_tail].H = d0; g->nodes[cur_tail].W = d1; g->nodes[cur_tail].C = d2;
+            int d1 = 1, d2 = 1;
+            skip_ws(p);
+            if (**p == 'x' || **p == 'X') {
+                (*p)++;
+                d1 = (int)read_num(p);
+                skip_ws(p);
+                if (**p == 'x' || **p == 'X') {
+                    (*p)++;
+                    d2 = (int)read_num(p);
+                }
+            } else if (is_tok) {
+                /* `input: tokens 256` shorthand -> 1x256x1 */
+                d1 = d0; d0 = 1; d2 = 1;
+            }
+            cur_tail = new_node(g, NULL, -1, -1, -1, "input", "input");
+            g->nodes[cur_tail].H = d0;
+            g->nodes[cur_tail].W = d1;
+            g->nodes[cur_tail].C = d2;
+            g->nodes[cur_tail].is_token_input = is_tok;
             continue;
         }
         if (match_kw(p, "prng") || match_kw(p, "rng")) {
             skip_ws(p); if (**p == ':') (*p)++;
             char rname[32];
-            read_ident(p, rname, sizeof(rname));
+            read_label_ident(p, rname, sizeof(rname));
             g->default_rng = tkm_parse_rng_name(rname);
+            continue;
+        }
+        if (match_kw(p, "optimizer") || match_kw(p, "opt")) {
+            skip_ws(p); if (**p == ':') (*p)++;
+            parse_optimizer_spec(&g->opt, p);
             continue;
         }
         if (match_kw(p, "flow")) {
@@ -212,17 +383,18 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
         }
 
         char label[32];
-        read_ident(p, label, sizeof(label));
-        if (!label[0]) break; /* Safely break on trailing whitespace / EOF */
+        read_label_ident(p, label, sizeof(label));
+        if (!label[0]) break;
 
         skip_ws(p);
-        int repeat_cnt = 1;
+        int repeat_cnt = 1, has_repeat = 0;
         if (**p == 'x' || **p == 'X' || **p == '*') {
             const char *save = *p;
             (*p)++;
             skip_ws(p);
             if (isdigit((unsigned char)**p)) {
                 repeat_cnt = (int)read_num(p);
+                has_repeat = 1;
             } else {
                 *p = save;
             }
@@ -231,16 +403,21 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
         if (**p == ':') (*p)++;
         skip_ws(p);
 
-        if (repeat_cnt > 1 && **p == '{') {
+        if (**p == '{' && has_repeat && repeat_cnt >= 1) {
             (*p)++;
             const char *body_start = *p;
             for (int r = 0; r < repeat_cnt; r++) {
+                char iter_scope[64], idx_part[48];
+                snprintf(idx_part, sizeof(idx_part), "%s.%d", label, r);
+                join_scope(iter_scope, sizeof(iter_scope), parent_scope, idx_part);
                 const char *iter_p = body_start;
-                cur_tail = parse_statement_block(g, &iter_p, cur_tail, 1);
+                cur_tail = parse_statement_block(g, &iter_p, cur_tail, 1, iter_scope);
                 if (r == repeat_cnt - 1) *p = iter_p;
             }
         } else {
-            cur_tail = parse_chain(g, p, cur_tail, label);
+            char child_scope[64];
+            join_scope(child_scope, sizeof(child_scope), parent_scope, label);
+            cur_tail = parse_chain(g, p, cur_tail, label, child_scope);
         }
     }
     return cur_tail;
@@ -248,14 +425,35 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
 
 void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     memset(g, 0, sizeof(TkmGraph));
-    g->batch_size  = batch_size;
-    g->default_rng = RNG_WANG_XORSHIFT32;
-    const char *p  = dsl_text;
-    parse_statement_block(g, &p, -1, 0);
+    g->batch_size              = batch_size;
+    g->default_rng             = RNG_WANG_XORSHIFT32;
+    g->opt.type                = OPT_SGD;
+    g->opt.momentum            = 0.9f;
+    g->opt.beta1               = 0.9f;
+    g->opt.beta2               = 0.999f;
+    g->opt.eps                 = 1e-8f;
+    g->opt.weight_decay        = 1e-4f;
+    g->opt.grad_clip           = 0.0f;
+    g->opt.init_loss_scale     = 1.0f;
+    g->opt.dynamic_loss_scale  = 0;
+
+    const char *p = dsl_text;
+    parse_statement_block(g, &p, -1, 0, "");
 
     for (int i = 0; i < g->num_nodes; i++) {
         if (g->nodes[i].rng_type == RNG_DEFAULT) g->nodes[i].rng_type = g->default_rng;
     }
+}
+
+static int resolve_tie_target(const TkmGraph *g, int upto_id, const char *target) {
+    for (int i = 1; i < upto_id; i++) {
+        const TkmNode *cand = &g->nodes[i];
+        if (cand->dead || cand->op != OP_EMBEDDING) continue;
+        if (!strcmp(cand->scope_name, target)) return i;
+        size_t tlen = strlen(target);
+        if (strncmp(cand->tag, target, tlen) == 0 && cand->tag[tlen] == '_') return i;
+    }
+    return -1;
 }
 
 void tkm_infer_shapes(TkmGraph *g) {
@@ -265,13 +463,46 @@ void tkm_infer_shapes(TkmGraph *g) {
         TkmNode *in0 = &g->nodes[n->in0];
         n->H = in0->H; n->W = in0->W; n->C = in0->C;
         switch (n->op) {
-            case OP_CONV: n->H = (in0->H + 2*n->p - n->k)/n->s + 1; n->W = (in0->W + 2*n->p - n->k)/n->s + 1; n->C = n->c_out; break;
-            case OP_MIXPOOL: case OP_AVGPOOL: n->H = in0->H / n->k; n->W = in0->W / n->k; break;
-            case OP_FLATTEN: n->C = in0->H * in0->W * in0->C; n->H = 1; n->W = 1; break;
-            case OP_FC: case OP_FC_TWIN_FUSED: case OP_FC_QKV_FUSED: n->C = n->c_out; break;
-            case OP_QKNORM: if (n->c_out > 0) n->C = n->c_out; break;
-            case OP_MUL: if (n->c_out > 0) n->C = n->c_out; break;
-            case OP_GQA_ATTN: n->C = n->q_heads * n->head_dim; break;
+            case OP_CONV:
+                n->H = (in0->H + 2 * n->p - n->k) / n->s + 1;
+                n->W = (in0->W + 2 * n->p - n->k) / n->s + 1;
+                n->C = n->c_out;
+                break;
+            case OP_EMBEDDING:
+                n->C = n->c_out;
+                break;
+            case OP_MIXPOOL:
+            case OP_AVGPOOL:
+                n->H = in0->H / n->k;
+                n->W = in0->W / n->k;
+                break;
+            case OP_FLATTEN:
+                n->C = in0->H * in0->W * in0->C;
+                n->H = 1;
+                n->W = 1;
+                break;
+            case OP_FC:
+                if (n->tie_target[0] && n->tie_nid < 0) {
+                    n->tie_nid = resolve_tie_target(g, i, n->tie_target);
+                }
+                if (n->tie_nid >= 0 && n->c_out == 0) {
+                    n->c_out = g->nodes[n->tie_nid].vocab_size;
+                }
+                n->C = n->c_out;
+                break;
+            case OP_FC_TWIN_FUSED:
+            case OP_FC_QKV_FUSED:
+                n->C = n->c_out;
+                break;
+            case OP_QKNORM:
+                if (n->c_out > 0) n->C = n->c_out;
+                break;
+            case OP_MUL:
+                if (n->c_out > 0) n->C = n->c_out;
+                break;
+            case OP_GQA_ATTN:
+                n->C = n->q_heads * n->head_dim;
+                break;
             case OP_ADD: {
                 TkmNode *in1 = &g->nodes[n->in1];
                 if (in0->H != in1->H || in0->W != in1->W || in0->C != in1->C) {
@@ -302,16 +533,21 @@ static void bind_node_fwd_resources(TkmKernelSig *fs, const TkmNode *n) {
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
-    if ((f & RES_PARAM_BIAS) && (n->op != OP_QKNORM || n->q_c > 0))
+    if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0))
         add_karg(fs, KARG_BIAS, n->id, 1, "const float2* __restrict__", "b_vec");
-    if (f & RES_PARAM_WEIGHT) add_karg(fs, KARG_WEIGHT_VEC,  n->id,  1, "const float2* __restrict__", "w_vec");
+    if ((f & RES_PARAM_WEIGHT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
+        add_karg(fs, KARG_WEIGHT_VEC, n->id, 1, "const float2* __restrict__", "w_vec");
     if (f & RES_PARAM_BETA)   add_karg(fs, KARG_BETA,        n->id,  1, "const float2* __restrict__", "beta_vec");
-    if (f & RES_SAVE_ISTD)    add_karg(fs, KARG_SAVE_ISTD,   n->id,  1, "float* __restrict__",        "save_istd");
-    if (f & RES_SAVE_XHAT)    add_karg(fs, KARG_SAVE_XHAT,   n->id,  1, "__half2* __restrict__",      "save_xhat");
+    if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
+        add_karg(fs, KARG_SAVE_ISTD,  n->id,  1, "float* __restrict__",        "save_istd");
+    if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
+        add_karg(fs, KARG_SAVE_XHAT,  n->id,  1, "__half2* __restrict__",      "save_xhat");
     if (f & RES_SAVE_MASK)    add_karg(fs, KARG_SAVE_MASK,   n->id,  1, "uint16_t* __restrict__",     "save_mask");
     if (f & RES_RNG_SEED)     add_karg(fs, KARG_STEP_SEED,   n->id,  1, "const uint32_t* __restrict__","d_seed");
+    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope))
+        add_karg(fs, KARG_POS_OFFSET, n->id,  1, "const int* __restrict__",    "pos_off");
     if ((f & RES_BRANCH_IN) && n->in1 >= 0)
-        add_karg(fs, KARG_BRANCH_IN, n->in1, 1, "const __half2* __restrict__", "branch_in");
+        add_karg(fs, KARG_BRANCH_IN,  n->in1, 1, "const __half2* __restrict__", "branch_in");
 }
 
 static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
@@ -323,9 +559,11 @@ static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
         add_karg(bs, KARG_DBRANCH_OUT, n->in1, 1, "__half2* __restrict__",       "dbranch_out");
     }
     if (f & RES_SAVE_MASK)    add_karg(bs, KARG_SAVE_MASK,   n->id,  1, "const uint16_t* __restrict__", "save_mask");
-    if (f & RES_SAVE_XHAT)    add_karg(bs, KARG_SAVE_XHAT,   n->id,  1, "const __half2* __restrict__",  "save_xhat");
-    if (f & RES_SAVE_ISTD)    add_karg(bs, KARG_SAVE_ISTD,   n->id,  1, "const float* __restrict__",    "save_istd");
-    if (f & RES_PARAM_WEIGHT) {
+    if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
+        add_karg(bs, KARG_SAVE_XHAT,   n->id,  1, "const __half2* __restrict__",  "save_xhat");
+    if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
+        add_karg(bs, KARG_SAVE_ISTD,   n->id,  1, "const float* __restrict__",    "save_istd");
+    if ((f & RES_PARAM_WEIGHT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
         add_karg(bs, KARG_WEIGHT_VEC,  n->id, 1, "const float2* __restrict__", "w_vec");
         add_karg(bs, KARG_DWEIGHT_VEC, n->id, 1, "float* __restrict__",        "dw_vec");
     }
@@ -333,10 +571,12 @@ static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
         add_karg(bs, KARG_BETA,  n->id, 1, "const float2* __restrict__", "beta_vec");
         add_karg(bs, KARG_DBETA, n->id, 1, "float* __restrict__",        "dbeta_vec");
     }
-    if ((f & RES_PARAM_BIAS) && (n->op != OP_QKNORM || n->q_c > 0)) {
+    if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0)) {
         add_karg(bs, KARG_BIAS,  n->id, 1, "const float2* __restrict__", "b_vec");
         add_karg(bs, KARG_DBIAS, n->id, 1, "float* __restrict__",        "db_vec");
     }
+    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope))
+        add_karg(bs, KARG_POS_OFFSET,  n->id, 1, "const int* __restrict__",    "pos_off");
 }
 
 static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
@@ -405,6 +645,27 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
 
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
+        if (!n->dead && n->op == OP_EMBEDDING) {
+            if (n->vocab_size <= 0 || n->c_out <= 0 || (n->c_out % 2 != 0) ||
+                n->in0 != 0 || g->nodes[0].C != 1) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Embedding node #%d (%s) requires vocab>0, even dim>0, and 1-channel token Input.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_FC && n->tie_target[0]) {
+            if (n->tie_nid < 0 || g->nodes[n->tie_nid].op != OP_EMBEDDING ||
+                n->C != g->nodes[n->tie_nid].vocab_size ||
+                g->nodes[n->in0].C != g->nodes[n->tie_nid].C) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Tied FC node #%d (%s) target '%s' invalid or dimension mismatch (expected in=%d, out=%d).\n",
+                        i, n->tag, n->tie_target,
+                        n->tie_nid >= 0 ? g->nodes[n->tie_nid].C : -1,
+                        n->tie_nid >= 0 ? g->nodes[n->tie_nid].vocab_size : -1);
+                exit(1);
+            }
+        }
         if (!n->dead && n->op == OP_GQA_ATTN) {
             if ((n->head_dim != 64 && n->head_dim != 128) ||
                 n->q_heads <= 0 || n->kv_heads <= 0 ||
@@ -448,8 +709,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         if (!n->dead && n->cat == CAT_COORD) {
             int p = n->in0;
             while (p >= 0 && g->nodes[p].cat == CAT_COORD) p = g->nodes[p].in0;
-            if (p != 0 || g->nodes[0].op != OP_INPUT) {
-                fprintf(stderr, "[TKM Shape Error] Augmentation node #%d (%s) must directly follow Input.\n",
+            if (p != 0 || g->nodes[0].op != OP_INPUT || g->nodes[0].is_token_input) {
+                fprintf(stderr, "[TKM Shape Error] Augmentation node #%d (%s) must directly follow image Input.\n",
                         i, n->tag);
                 exit(1);
             }
@@ -583,31 +844,186 @@ void tkm_optimize_and_bind(TkmGraph *g) {
     tkm_optimize_and_bind_ex(g, 1, 1);
 }
 
-void tkm_plan_memory(TkmGraph *g) {
+static void extend_death(TkmGraph *g, int nid, int step_t) {
+    if (nid < 0 || nid >= g->num_nodes) return;
+    if (g->nodes[nid].out_buf_id < 0) return;
+    if (step_t > g->nodes[nid].live_death) g->nodes[nid].live_death = step_t;
+}
+
+static int intervals_overlap(int b0, int d0, int b1, int d1) {
+    return !(d0 < b1 || d1 < b0);
+}
+
+static int range_conflicts(const TkmGraph *g, const int *placed_ids, int num_placed,
+                           int birth, int death, size_t cand_off, size_t cand_bytes,
+                           size_t *out_next_block_start) {
+    size_t next_start = (size_t)-1;
+    size_t cand_end = cand_off + cand_bytes;
+    for (int p = 0; p < num_placed; p++) {
+        const TkmNode *pn = &g->nodes[placed_ids[p]];
+        if (!intervals_overlap(birth, death, pn->live_birth, pn->live_death)) continue;
+        size_t p0 = pn->out_offset, p1 = p0 + pn->out_bytes;
+        if (cand_off < p1 && p0 < cand_end) return 1;
+        if (p0 >= cand_end && p0 < next_start) next_start = p0;
+    }
+    if (out_next_block_start) *out_next_block_start = next_start;
+    return 0;
+}
+
+void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     int num_slots = 0;
-    size_t peak_bytes = 0, naive_bytes = 0;
+    size_t grad_peak = 0, naive_bytes = 0;
+    int last_live_id = 0;
 
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
+        n->live_birth = -1;
+        n->live_death = -1;
         if (n->dead) continue;
+        last_live_id = i;
 
         size_t bytes = (size_t)g->batch_size * n->H * n->W * n->C * 2;
         bytes = (bytes + 255) & ~(size_t)255;
         naive_bytes += bytes;
 
         if (n->plasma_grp >= 0 && g->groups[n->plasma_grp].out_node_id != i) {
-            n->out_buf_id = -1;
-            n->out_bytes = 0;
+            n->out_buf_id  = -1;
+            n->out_bytes   = 0;
+            n->out_offset  = 0;
+            n->grad_offset = 0;
             continue;
         }
 
-        n->out_bytes  = bytes;
-        n->out_buf_id = num_slots++;
-        n->out_offset = peak_bytes;
-        peak_bytes   += bytes;
+        n->out_bytes   = bytes;
+        n->out_buf_id  = num_slots++;
+        n->live_birth  = i;
+        n->live_death  = i;
+        n->grad_offset = training_enabled ? grad_peak : 0;
+        if (training_enabled) grad_peak += bytes;
     }
+
+    int N = g->num_nodes;
+    int end_timeline = 2 * N;
+    extend_death(g, 0, end_timeline);
+    extend_death(g, last_live_id, end_timeline);
+
+    /* Forward liveness consumers (t = 0 .. N - 1) */
+    for (int i = 0; i < N; i++) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
+        if (n->plasma_grp >= 0) {
+            const PlasmaGroup *pg = &g->groups[n->plasma_grp];
+            if (pg->out_node_id != i) continue;
+            extend_death(g, pg->anchor_id, i);
+            for (int a = 0; a < pg->fwd_sig.num_args; a++) {
+                if (pg->fwd_sig.args[a].kind == KARG_BRANCH_IN)
+                    extend_death(g, pg->fwd_sig.args[a].node_id, i);
+            }
+        } else {
+            extend_death(g, n->in0, i);
+            extend_death(g, n->in1, i);
+            extend_death(g, n->in2, i);
+        }
+    }
+
+    /* Backward liveness readers of forward activations (t = N + 1 .. 2*N - 1) */
+    if (training_enabled) {
+        for (int i = N - 1; i >= 1; i--) {
+            const TkmNode *n = &g->nodes[i];
+            if (n->dead) continue;
+            int bwd_t = 2 * N - i;
+            if (n->plasma_grp >= 0) {
+                const PlasmaGroup *pg = &g->groups[n->plasma_grp];
+                if (pg->out_node_id != i) continue;
+                extend_death(g, pg->anchor_id, bwd_t);
+                for (int a = 0; a < pg->bwd_sig.num_args; a++) {
+                    if (pg->bwd_sig.args[a].kind == KARG_BRANCH_IN)
+                        extend_death(g, pg->bwd_sig.args[a].node_id, bwd_t);
+                }
+            } else {
+                switch (n->op) {
+                    case OP_FC:
+                    case OP_FC_TWIN_FUSED:
+                    case OP_FC_QKV_FUSED:
+                    case OP_CONV:
+                    case OP_EMBEDDING:
+                        extend_death(g, n->in0, bwd_t);
+                        break;
+                    case OP_GQA_ATTN:
+                        extend_death(g, i,      bwd_t);
+                        extend_death(g, n->in0, bwd_t);
+                        extend_death(g, n->in1, bwd_t);
+                        extend_death(g, n->in2, bwd_t);
+                        break;
+                    case OP_SOFTMAX:
+                        extend_death(g, i, bwd_t);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    /* Best-fit interval coloring for d_arena (256-byte aligned, provably zero live overlap) */
+    int placed_ids[TKM_MAX_NODES];
+    int num_placed = 0;
+    size_t peak_bytes = 0;
+
+    for (int i = 0; i < N; i++) {
+        TkmNode *n = &g->nodes[i];
+        if (n->dead || n->out_buf_id < 0) continue;
+
+        size_t bytes = n->out_bytes;
+        size_t best_in_peak_off = (size_t)-1;
+        size_t best_in_peak_gap = (size_t)-1;
+        size_t best_grow_off    = peak_bytes;
+        size_t best_grow_peak   = peak_bytes + bytes;
+
+        size_t cands[TKM_MAX_NODES + 1];
+        int nc = 0;
+        cands[nc++] = 0;
+        for (int p = 0; p < num_placed; p++) {
+            cands[nc++] = g->nodes[placed_ids[p]].out_offset + g->nodes[placed_ids[p]].out_bytes;
+        }
+
+        for (int c = 0; c < nc; c++) {
+            size_t cand = cands[c];
+            size_t next_blk = (size_t)-1;
+            if (range_conflicts(g, placed_ids, num_placed, n->live_birth, n->live_death, cand, bytes, &next_blk))
+                continue;
+            if (cand + bytes <= peak_bytes) {
+                size_t gap_end = (next_blk < peak_bytes) ? next_blk : peak_bytes;
+                size_t gap_sz  = gap_end - cand;
+                if (gap_sz < best_in_peak_gap || (gap_sz == best_in_peak_gap && cand < best_in_peak_off)) {
+                    best_in_peak_gap = gap_sz;
+                    best_in_peak_off = cand;
+                }
+            } else {
+                size_t new_pk = cand + bytes;
+                if (new_pk < best_grow_peak) {
+                    best_grow_peak = new_pk;
+                    best_grow_off  = cand;
+                }
+            }
+        }
+
+        if (best_in_peak_off != (size_t)-1) {
+            n->out_offset = best_in_peak_off;
+        } else {
+            n->out_offset = best_grow_off;
+            peak_bytes    = best_grow_peak;
+        }
+        placed_ids[num_placed++] = i;
+    }
+
     g->total_arena_bytes = peak_bytes;
+    g->grad_arena_bytes  = grad_peak;
     g->naive_arena_bytes = naive_bytes;
+}
+
+void tkm_plan_memory(TkmGraph *g) {
+    tkm_plan_memory_ex(g, 1);
 }
 
 void tkm_dump_summary(const TkmGraph *g, FILE *out) {
@@ -615,11 +1031,12 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
     double peak_mb  = g->total_arena_bytes / (1024.0 * 1024.0);
     double saved    = 100.0 * (1.0 - peak_mb / (naive_mb > 0 ? naive_mb : 1.0));
 
-    fprintf(out, "  [Default PRNG ] %s\n", tkm_rng_name(g->default_rng));
-    fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Fused Arena: %.2f MB (Saved %.1f%%)\n\n",
+    fprintf(out, "  [Default PRNG ] %s | [Optimizer] %s\n",
+            tkm_rng_name(g->default_rng), g->opt.type == OPT_ADAMW ? "AdamW" : "Nesterov-SGD");
+    fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)\n\n",
             naive_mb, peak_mb, saved);
-    fprintf(out, " ID | %-18s | %-18s | In:(0,1) | Out Shape     | Memory Confinement\n", "Tag", "OpType");
-    fprintf(out, "----+--------------------+--------------------+----------+---------------+----------------------------------\n");
+    fprintf(out, " ID | %-22s | %-16s | In:(0,1) | Out Shape     | Memory Confinement\n", "Scope / Tag", "OpType");
+    fprintf(out, "----+------------------------+------------------+----------+---------------+----------------------------------\n");
     for (int i = 0; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
@@ -633,8 +1050,9 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
         } else {
             snprintf(mem_s, sizeof(mem_s), "Slot #%d (Off:%5zuKB) [Anchor Out]", n->out_buf_id, n->out_offset / 1024);
         }
-        fprintf(out, " #%2d| %-18s | %-18s | (%2d,%3d) | [%2dx%3dx%4d] | %s\n",
-                n->id, n->tag, op_s, n->in0, n->in1, n->H, n->W, n->C, mem_s);
+        const char *disp = n->scope_name[0] ? n->scope_name : n->tag;
+        fprintf(out, " #%2d| %-22s | %-16s | (%2d,%3d) | [%2dx%3dx%4d] | %s\n",
+                n->id, disp, op_s, n->in0, n->in1, n->H, n->W, n->C, mem_s);
     }
     fprintf(out, "\n");
 }
@@ -664,12 +1082,18 @@ int tkm_verify_registry(void) {
             fprintf(stderr, "[Registry Error] Operator '%s' cannot mix CUDA snippets and math expressions per direction!\n", spec->dsl_name);
             errors++;
         }
-        if (spec->fwd_expr || spec->bwd_expr) {
+        if (spec->op == OP_USER_FLUID && (spec->res_flags & RES_PARAM_WEIGHT) && !spec->bwd_w_expr) {
+            fprintf(stderr, "[Registry Error] Parameterized formula operator '%s' must provide bwd_w_expr!\n", spec->dsl_name);
+            errors++;
+        }
+        if (spec->fwd_expr || spec->bwd_expr || spec->bwd_w_expr) {
             const float probes[] = { -1.0f, 0.25f, 1.5f };
+            float w_probe = (spec->default_fval != 0.0f) ? spec->default_fval : 0.8f;
             for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
                 float ignored;
-                if ((spec->fwd_expr && !tkm_eval_math_expr(spec->fwd_expr, probes[p], spec->default_fval, &ignored)) ||
-                    (spec->bwd_expr && !tkm_eval_math_expr(spec->bwd_expr, probes[p], spec->default_fval, &ignored))) {
+                if ((spec->fwd_expr && !tkm_eval_math_expr_w(spec->fwd_expr, probes[p], w_probe, spec->default_fval, &ignored)) ||
+                    (spec->bwd_expr && !tkm_eval_math_expr_w(spec->bwd_expr, probes[p], w_probe, spec->default_fval, &ignored)) ||
+                    (spec->bwd_w_expr && !tkm_eval_math_expr_w(spec->bwd_w_expr, probes[p], w_probe, spec->default_fval, &ignored))) {
                     fprintf(stderr, "[Registry Error] Operator '%s' has an invalid math expression.\n", spec->dsl_name);
                     errors++;
                     break;

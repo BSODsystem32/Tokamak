@@ -930,6 +930,441 @@ static int test_1_4_cuda_graph_and_runtime_isolation(int strict_ieee, int verbos
     return fails;
 }
 
+/* =========================================================================
+   Level 1.5 (v6.0.0): Arena Liveness, Stateful KV-Cache, Safetensors & Dynamic Scaler
+   ========================================================================= */
+static uint16_t f32_to_bf16_bits_test(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(uint32_t));
+    return (uint16_t)(u >> 16);
+}
+
+static uint16_t f32_to_fp16_bits_test(float f) {
+    __half h = __float2half(f);
+    uint16_t u = 0;
+    memcpy(&u, &h, sizeof(uint16_t));
+    return u;
+}
+
+static void sync_runtime_weights_a_to_b(TkmRuntime *src, TkmRuntime *dst) {
+    const TkmGraph *g = tkm_runtime_get_graph(src);
+    for (int nid = 1; nid < g->num_nodes; nid++) {
+        int in_d = 0, out_d = 0;
+        tkm_audit_get_node_dims(src, nid, &in_d, &out_d);
+        int C = g->nodes[nid].C;
+        int wn = in_d * out_d;
+        float *w  = (wn > 0) ? (float*)calloc((size_t)wn, sizeof(float)) : NULL;
+        float *b  = (C > 0)  ? (float*)calloc((size_t)C,  sizeof(float)) : NULL;
+        float *wv = (C > 0)  ? (float*)calloc((size_t)C,  sizeof(float)) : NULL;
+        float *bt = (C > 0)  ? (float*)calloc((size_t)C,  sizeof(float)) : NULL;
+        tkm_audit_read_node_weights(src, nid, w, b, wv, bt, 1);
+        tkm_audit_write_node_weights(dst, nid, w, b, wv, bt);
+        free(w); free(b); free(wv); free(bt);
+    }
+}
+
+static int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Inference Liveness Arena Compression Check (> 55% VRAM savings on 4-layer Transformer) */
+    {
+        const char *dsl_4l =
+            "input: 1x32x128\n"
+            "flow:\n"
+            "  blk x 4: {\n"
+            "    a: { b: RMSNorm -> { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm -> { g: FC(256)->SiLU, u: FC(256) } -> Mul -> FC(128), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm -> FC(64)";
+        TkmRuntime *rt_inf = tkm_audit_compile_dsl(dsl_4l, 2, 1, 1, 0, strict_ieee);
+        const TkmGraph *g_inf = tkm_runtime_get_graph(rt_inf);
+        double ratio = (double)g_inf->total_arena_bytes / (double)(g_inf->naive_arena_bytes > 0 ? g_inf->naive_arena_bytes : 1);
+        if (ratio > 0.45 || g_inf->grad_arena_bytes != 0) {
+            printf("  [L1.5 Arena Reuse FAIL] 4-layer Transformer arena=%zu / naive=%zu (ratio=%.3f, grad=%zu)!\n",
+                   g_inf->total_arena_bytes, g_inf->naive_arena_bytes, ratio, g_inf->grad_arena_bytes);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Arena Reuse PASS] 4-layer Transformer infer arena %.1f KB vs naive %.1f KB (%.1f%% saved)\n",
+                   g_inf->total_arena_bytes / 1024.0, g_inf->naive_arena_bytes / 1024.0, (1.0 - ratio) * 100.0);
+        }
+        tkm_runtime_free(rt_inf);
+    }
+
+    /* 2. Stateful KV-Cache: Chunked Prefill (19 = 16 + 3) + 8 Static-Graph Decode Steps vs Full Seq=27 */
+    {
+        const char *dsl_full =
+            "input: 1x27x128\nflow:\n"
+            "  blk x 2: {\n"
+            "    a: { b: RMSNorm -> { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm -> { g: FC(256)->SiLU, u: FC(256) } -> Mul -> FC(128), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm -> FC(32)";
+        const char *dsl_kv =
+            "input: 1x16x128\nflow:\n"
+            "  blk x 2: {\n"
+            "    a: { b: RMSNorm -> { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm -> { g: FC(256)->SiLU, u: FC(256) } -> Mul -> FC(128), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm -> FC(32)";
+        const int B = 2, S_tot = 27, S_pre = 19, C_in = 128, C_out = 32;
+        TkmRuntime *rt_full = tkm_audit_compile_dsl(dsl_full, B, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_kv   = tkm_audit_compile_dsl(dsl_kv,   B, 1, 1, 0, strict_ieee);
+        sync_runtime_weights_a_to_b(rt_full, rt_kv);
+
+        int num_gnodes = 0;
+        if (!tkm_runtime_enable_kv_cache(rt_kv, 32) ||
+            tkm_audit_inspect_kv_decode_graph(rt_kv, &num_gnodes) != 0 || num_gnodes < 10) {
+            printf("  [L1.5 KV-Cache Graph FAIL] Failed to capture static Seq=1 decode graph (nodes=%d)!\n", num_gnodes);
+            fails++;
+        }
+
+        float *x_all = (float*)malloc((size_t)B * S_tot * C_in * sizeof(float));
+        float *y_all = (float*)calloc((size_t)B * S_tot * C_out, sizeof(float));
+        for (int i = 0; i < B * S_tot * C_in; i++) {
+            float v = 0.6f * sinf((float)(i + 1) * 0.137f) + 0.3f * cosf((float)(i + 3) * 0.071f);
+            x_all[i] = __half2float(__float2half(v));
+        }
+        tkm_runtime_forward(rt_full, x_all, y_all, (size_t)B * S_tot * C_out);
+
+        float *x_pre = (float*)malloc((size_t)B * S_pre * C_in * sizeof(float));
+        for (int b = 0; b < B; b++) {
+            memcpy(x_pre + (size_t)b * S_pre * C_in,
+                   x_all + (size_t)b * S_tot * C_in,
+                   (size_t)S_pre * C_in * sizeof(float));
+        }
+        float y_step[B * C_out];
+        double got_d[B * C_out], ref_d[B * C_out];
+        double worst_abs = 0.0, worst_cos = 1.0;
+
+        tkm_runtime_prefill(rt_kv, x_pre, S_pre, y_step, B * C_out);
+        for (int b = 0; b < B; b++) {
+            for (int c = 0; c < C_out; c++) {
+                got_d[b * C_out + c] = y_step[b * C_out + c];
+                ref_d[b * C_out + c] = y_all[((size_t)b * S_tot + (S_pre - 1)) * C_out + c];
+            }
+        }
+        TkmDiffStats st;
+        tkm_compute_diff_stats(got_d, ref_d, B * C_out, &st);
+        if (st.max_abs_err > worst_abs) worst_abs = st.max_abs_err;
+        if (st.cosine_sim  < worst_cos) worst_cos = st.cosine_sim;
+
+        float x_one[B * C_in];
+        for (int s = S_pre; s < S_tot; s++) {
+            for (int b = 0; b < B; b++) {
+                memcpy(x_one + (size_t)b * C_in,
+                       x_all + ((size_t)b * S_tot + s) * C_in,
+                       (size_t)C_in * sizeof(float));
+            }
+            tkm_runtime_decode_step(rt_kv, x_one, y_step, B * C_out);
+            for (int b = 0; b < B; b++) {
+                for (int c = 0; c < C_out; c++) {
+                    got_d[b * C_out + c] = y_step[b * C_out + c];
+                    ref_d[b * C_out + c] = y_all[((size_t)b * S_tot + s) * C_out + c];
+                }
+            }
+            tkm_compute_diff_stats(got_d, ref_d, B * C_out, &st);
+            if (st.max_abs_err > worst_abs) worst_abs = st.max_abs_err;
+            if (st.cosine_sim  < worst_cos) worst_cos = st.cosine_sim;
+        }
+
+        if (tkm_runtime_get_kv_cache_pos(rt_kv) != S_tot || worst_abs > 1e-2 || worst_cos < 0.9999) {
+            printf("  [L1.5 KV-Cache Equivalence FAIL] pos=%d MaxAbs=%.4e Cos=%.6f\n",
+                   tkm_runtime_get_kv_cache_pos(rt_kv), worst_abs, worst_cos);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 KV-Cache F32 Equivalence PASS] Chunked Prefill(19)+8 DecodeSteps == Seq(27) (MaxAbs=%.2e, Cos=%.6f, GraphNodes=%d)\n",
+                   worst_abs, worst_cos, num_gnodes);
+        }
+
+        free(x_pre); free(x_all); free(y_all);
+        tkm_runtime_free(rt_kv);
+        tkm_runtime_free(rt_full);
+    }
+
+    /* 3. Token-LM KV-Cache (d=128 LLaMA-3 RoPE + Embedding + TiedFC) + Reset Determinism */
+    {
+        const char *dsl_tok =
+            "input: tokens 1x16\nflow:\n"
+            "  emb: Embedding(160, 256)\n"
+            "  a: { b: RMSNorm -> { q: FC(256, bias=false)->RoPE(theta=500000, scale=8, low_freq_factor=1, high_freq_factor=4, original_context_length=8192),"
+            " k: FC(128, bias=false)->RoPE(theta=500000, scale=8, low_freq_factor=1, high_freq_factor=4, original_context_length=8192),"
+            " v: FC(128, bias=false) } -> GQA(q=2, kv=1, d=128, causal=true) -> FC(256, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm -> FC(160, tie=emb, bias=false)";
+        const int B = 2, S = 16, S_pre = 9, V = 160;
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_tok, B, 1, 1, 0, strict_ieee);
+        int32_t toks[B * S];
+        for (int i = 0; i < B * S; i++) toks[i] = (i * 17 + 5) % V;
+
+        float *y_full = (float*)calloc((size_t)B * S * V, sizeof(float));
+        tkm_runtime_forward_tokens(rt, toks, y_full, (size_t)B * S * V);
+
+        tkm_runtime_enable_kv_cache(rt, 32);
+        int32_t pre_toks[B * S_pre];
+        for (int b = 0; b < B; b++)
+            memcpy(pre_toks + b * S_pre, toks + b * S, (size_t)S_pre * sizeof(int32_t));
+
+        float y_step[B * V], y_first_decode[B * V];
+        tkm_runtime_prefill_tokens(rt, pre_toks, S_pre, y_step, B * V);
+        double worst_abs = 0.0;
+        for (int s = S_pre; s < S; s++) {
+            int32_t step_t[B] = { toks[0 * S + s], toks[1 * S + s] };
+            tkm_runtime_decode_step_token(rt, step_t, y_step, B * V);
+            if (s == S_pre) memcpy(y_first_decode, y_step, sizeof(y_step));
+            for (int b = 0; b < B; b++) {
+                for (int c = 0; c < V; c++) {
+                    double d = fabs((double)y_step[b * V + c] - (double)y_full[(b * S + s) * V + c]);
+                    if (d > worst_abs) worst_abs = d;
+                }
+            }
+        }
+        /* Reset KV-cache and verify 0-ULP replay determinism */
+        tkm_runtime_reset_kv_cache(rt);
+        float y_reset_pre[B * V], y_reset_dec[B * V];
+        tkm_runtime_prefill_tokens(rt, pre_toks, S_pre, y_reset_pre, B * V);
+        int32_t step0[B] = { toks[0 * S + S_pre], toks[1 * S + S_pre] };
+        tkm_runtime_decode_step_token(rt, step0, y_reset_dec, B * V);
+        int bit_diff = memcmp(y_first_decode, y_reset_dec, sizeof(y_first_decode));
+
+        if (worst_abs > 1e-2 || bit_diff != 0) {
+            printf("  [L1.5 Token KV-Cache FAIL] d=128 TiedFC MaxAbs=%.4e reset_memcmp=%d\n", worst_abs, bit_diff);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Token KV-Cache d=128 PASS] TiedFC+LLaMA3-RoPE MaxAbs=%.2e & 0-ULP Reset Replay\n", worst_abs);
+        }
+        free(y_full);
+        tkm_runtime_free(rt);
+    }
+
+    /* 4. Pure-C .safetensors Round-Trip (Fused QKV3x + Twin2x + SwishW + TiedFC),
+          HF BF16/F16 Transpose + Split-Half RoPE Import, and Corrupt Header Guards */
+    {
+        const char *dsl_st =
+            "input: tokens 1x8\nflow:\n"
+            "  emb: Embedding(96, 64)\n"
+            "  blk x 1: {\n"
+            "    a: { b: RMSNorm -> { q: FC(64)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64), s: Identity } -> Add\n"
+            "    f: { b: LN -> { g: FC(128)->SwishW(1.2), u: FC(128) } -> Mul -> FC(64), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm -> FC(96, tie=emb, bias=false)";
+        TkmRuntime *rt_a = tkm_audit_compile_dsl(dsl_st, 2, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_b = tkm_audit_compile_dsl(dsl_st, 2, 1, 1, 0, strict_ieee);
+        int32_t toks[16];
+        for (int i = 0; i < 16; i++) toks[i] = (i * 11 + 3) % 96;
+        float y_a[2 * 8 * 96], y_b[2 * 8 * 96];
+        tkm_runtime_forward_tokens(rt_a, toks, y_a, 2 * 8 * 96);
+
+        const char *st_path = "tkm_audit_roundtrip_v6.safetensors";
+        int save_ok = tkm_save_safetensors(rt_a, st_path);
+        int load_ok = save_ok && tkm_load_safetensors(rt_b, st_path, NULL, 0);
+        tkm_runtime_forward_tokens(rt_b, toks, y_b, 2 * 8 * 96);
+        remove(st_path);
+
+        if (!save_ok || !load_ok || memcmp(y_a, y_b, sizeof(y_a)) != 0) {
+            printf("  [L1.5 Safetensors Round-Trip FAIL] save=%d load=%d memcmp=%d\n",
+                   save_ok, load_ok, memcmp(y_a, y_b, sizeof(y_a)));
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Safetensors Round-Trip PASS] Fused QKV3x+QKNorm+Twin2x+SwishW+TiedFC 0-ULP bitwise exact\n");
+        }
+        tkm_runtime_free(rt_a);
+        tkm_runtime_free(rt_b);
+
+        /* Synthetic HuggingFace BF16 + F16 + F32 .safetensors with [out, in] + Split-Half RoPE */
+        const char *dsl_hf =
+            "input: 1x4x64\nflow:\n"
+            "  attn: { q: FC(64, bias=false)->RoPE(theta=10000), k: FC(64, bias=false)->RoPE(theta=10000), v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)";
+        const int D = 64, S_hf = 4;
+        float wq_hf[D * D], wk_hf[D * D], wv_hf[D * D], wo_hf[D * D];
+        uint16_t wq_bf16[D * D], wk_bf16[D * D], wv_fp16[D * D];
+        for (int i = 0; i < D * D; i++) {
+            float fq = 0.12f * sinf((float)(i + 1) * 0.19f);
+            float fk = 0.12f * cosf((float)(i + 2) * 0.23f);
+            float fv = 0.12f * sinf((float)(i + 5) * 0.11f);
+            float fo = 0.12f * cosf((float)(i + 7) * 0.17f);
+            wq_bf16[i] = f32_to_bf16_bits_test(fq);
+            wk_bf16[i] = f32_to_bf16_bits_test(fk);
+            wv_fp16[i] = f32_to_fp16_bits_test(fv);
+            uint32_t uq = ((uint32_t)wq_bf16[i]) << 16; memcpy(&wq_hf[i], &uq, 4);
+            uint32_t uk = ((uint32_t)wk_bf16[i]) << 16; memcpy(&wk_hf[i], &uk, 4);
+            __half hv; memcpy(&hv, &wv_fp16[i], 2); wv_hf[i] = __half2float(hv);
+            wo_hf[i] = __half2float(__float2half(fo));
+        }
+
+        const char *hf_hdr =
+            "{\"hf.q.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,8192]},"
+            "\"hf.k.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[8192,16384]},"
+            "\"hf.v.weight\":{\"dtype\":\"F16\",\"shape\":[64,64],\"data_offsets\":[16384,24576]},"
+            "\"hf.o.weight\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[24576,40960]}}";
+        const char *hf_path = "tkm_audit_hf_v6.safetensors";
+        {
+            FILE *fp = fopen(hf_path, "wb");
+            uint64_t hlen = (uint64_t)strlen(hf_hdr);
+            uint8_t le[8];
+            for (int b = 0; b < 8; b++) le[b] = (uint8_t)((hlen >> (b * 8)) & 0xFFu);
+            fwrite(le, 1, 8, fp);
+            fwrite(hf_hdr, 1, (size_t)hlen, fp);
+            fwrite(wq_bf16, sizeof(uint16_t), D * D, fp);
+            fwrite(wk_bf16, sizeof(uint16_t), D * D, fp);
+            fwrite(wv_fp16, sizeof(uint16_t), D * D, fp);
+            fwrite(wo_hf,   sizeof(float),    D * D, fp);
+            fclose(fp);
+        }
+
+        TkmRuntime *rt_hf = tkm_audit_compile_dsl(dsl_hf, 1, 1, 1, 0, strict_ieee);
+        const TkmSafetensorMapEntry hf_map[] = {
+            { "hf.q.weight", "attn.q.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "hf.k.weight", "attn.k.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "hf.v.weight", "attn.v.weight", TKM_ST_TRANSPOSE_2D },
+            { "hf.o.weight", "attn.weight",   TKM_ST_TRANSPOSE_2D }
+        };
+        int hf_ok = tkm_load_safetensors(rt_hf, hf_path, hf_map, 4);
+        remove(hf_path);
+
+        float x_hf[S_hf * D], y_got_hf[S_hf * D];
+        for (int i = 0; i < S_hf * D; i++) x_hf[i] = __half2float(__float2half(0.4f * sinf((float)(i + 1) * 0.31f)));
+        tkm_runtime_forward(rt_hf, x_hf, y_got_hf, S_hf * D);
+
+        /* Compute exact HuggingFace split-half rotate_half reference in FP64 */
+        double q_ref[S_hf][D], k_ref[S_hf][D], v_ref[S_hf][D], y_ref_hf[S_hf * D], y_got_d[S_hf * D];
+        for (int s = 0; s < S_hf; s++) {
+            for (int o = 0; o < D; o++) {
+                double sq = 0.0, sk = 0.0, sv = 0.0;
+                for (int c = 0; c < D; c++) {
+                    double xv = (double)x_hf[s * D + c];
+                    sq += (double)wq_hf[o * D + c] * xv;
+                    sk += (double)wk_hf[o * D + c] * xv;
+                    sv += (double)wv_hf[o * D + c] * xv;
+                }
+                q_ref[s][o] = sq; k_ref[s][o] = sk; v_ref[s][o] = sv;
+            }
+            for (int j = 0; j < D / 2; j++) {
+                double inv_f = exp(-log(10000.0) * (2.0 * (double)j) / (double)D);
+                double ang = (double)s * inv_f;
+                double cs = cos(ang), sn = sin(ang);
+                double q0 = q_ref[s][j], q1 = q_ref[s][j + D / 2];
+                double k0 = k_ref[s][j], k1 = k_ref[s][j + D / 2];
+                q_ref[s][j]         = q0 * cs - q1 * sn;
+                q_ref[s][j + D / 2] = q0 * sn + q1 * cs;
+                k_ref[s][j]         = k0 * cs - k1 * sn;
+                k_ref[s][j + D / 2] = k0 * sn + k1 * cs;
+            }
+        }
+        for (int s = 0; s < S_hf; s++) {
+            double sc[S_hf], mx = -1e30, lsum = 0.0;
+            for (int t = 0; t <= s; t++) {
+                double dot = 0.0;
+                for (int d = 0; d < D; d++) dot += q_ref[s][d] * k_ref[t][d];
+                sc[t] = dot / sqrt((double)D);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            for (int t = 0; t <= s; t++) { sc[t] = exp(sc[t] - mx); lsum += sc[t]; }
+            double a_out[D] = {0};
+            for (int t = 0; t <= s; t++) {
+                double p = sc[t] / lsum;
+                for (int d = 0; d < D; d++) a_out[d] += p * v_ref[t][d];
+            }
+            for (int o = 0; o < D; o++) {
+                double so = 0.0;
+                for (int d = 0; d < D; d++) so += (double)wo_hf[o * D + d] * a_out[d];
+                y_ref_hf[s * D + o] = so;
+                y_got_d[s * D + o]  = (double)y_got_hf[s * D + o];
+            }
+        }
+        TkmDiffStats st_hf;
+        tkm_compute_diff_stats(y_got_d, y_ref_hf, S_hf * D, &st_hf);
+        if (!hf_ok || st_hf.max_abs_err > 2e-3 || st_hf.cosine_sim < 0.9999) {
+            printf("  [L1.5 Safetensors HF BF16+RoPE FAIL] ok=%d MaxAbs=%.4e Cos=%.6f\n",
+                   hf_ok, st_hf.max_abs_err, st_hf.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Safetensors HF BF16+RoPE PASS] Transpose+SplitHalf-RoPE matches HF rotate_half (MaxAbs=%.2e, Cos=%.6f)\n",
+                   st_hf.max_abs_err, st_hf.cosine_sim);
+        }
+
+        /* Malformed / Truncated .safetensors Security Rejection Tests */
+        const char *bad_path = "tkm_audit_bad_v6.safetensors";
+        int bad_rejected = 1;
+        {
+            /* Case A: Header length claims 1 MB in a 16-byte file */
+            FILE *fp = fopen(bad_path, "wb");
+            uint8_t bad1[16] = { 0x00, 0x00, 0x10, 0x00, 0,0,0,0, '{', '}', 0,0,0,0,0,0 };
+            fwrite(bad1, 1, 16, fp); fclose(fp);
+            if (tkm_load_safetensors(rt_hf, bad_path, hf_map, 4) != 0) bad_rejected = 0;
+
+            /* Case B: Out-of-bounds data_offsets exceeding payload */
+            const char *oob_hdr = "{\"hf.q.weight\":{\"dtype\":\"F32\",\"shape\":[64,64],\"data_offsets\":[0,16384]}}";
+            fp = fopen(bad_path, "wb");
+            uint64_t hl = strlen(oob_hdr);
+            uint8_t le[8] = { (uint8_t)hl, 0,0,0,0,0,0,0 };
+            fwrite(le, 1, 8, fp); fwrite(oob_hdr, 1, (size_t)hl, fp);
+            fwrite(le, 1, 8, fp); /* only 8 bytes of payload instead of 16384! */
+            fclose(fp);
+            if (tkm_load_safetensors(rt_hf, bad_path, hf_map, 4) != 0) bad_rejected = 0;
+            remove(bad_path);
+        }
+        if (!bad_rejected) {
+            printf("  [L1.5 Safetensors Bounds Guard FAIL] Accepted truncated/OOB .safetensors header!\n");
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Safetensors Bounds Guard PASS] Truncated & OOB headers safely rejected\n");
+        }
+        tkm_runtime_free(rt_hf);
+    }
+
+    /* 5. In-Graph Dynamic Loss Scaler Inf/NaN Skip & Scale Backoff Probe */
+    {
+        const char *dsl_dyn =
+            "input: tokens 1x8\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.98, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)\n"
+            "flow:\n"
+            "  emb: Embedding(64, 32)\n"
+            "  x: RMSNorm -> FC(32) -> SiLU\n"
+            "  out: FC(64, tie=emb, bias=false) -> SoftmaxCE";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_dyn, 2, 1, 1, 1, strict_ieee);
+        int32_t toks[16], lbls[16];
+        for (int i = 0; i < 16; i++) { toks[i] = i % 64; lbls[i] = (i + 1) % 64; }
+
+        float scale0 = tkm_runtime_get_loss_scale(rt);
+        tkm_runtime_step_tokens(rt, toks, lbls, 1e-3f); /* Step 1: captures graph & updates weights */
+        float scale1 = tkm_runtime_get_loss_scale(rt);
+
+        float *m_snap1 = NULL, *m_snap2 = NULL, *m_snap3 = NULL;
+        uint16_t *h_snap1 = NULL, *h_snap2 = NULL;
+        size_t tot_p = 0;
+        tkm_audit_snapshot_weights(rt, &m_snap1, &h_snap1, NULL, &tot_p, NULL);
+
+        /* Step 2: Inject Inf inside captured cudaGraphExec_t -> must skip weight update & halve loss_scale! */
+        tkm_audit_inject_inf_on_next_step(rt, 1);
+        tkm_runtime_step_tokens(rt, toks, lbls, 1e-3f);
+        float scale2 = tkm_runtime_get_loss_scale(rt);
+        tkm_audit_snapshot_weights(rt, &m_snap2, &h_snap2, NULL, &tot_p, NULL);
+
+        int skipped_exact = (memcmp(m_snap1, m_snap2, tot_p * sizeof(float)) == 0) &&
+                            (memcmp(h_snap1, h_snap2, tot_p * sizeof(uint16_t)) == 0);
+
+        /* Step 3: Next clean step -> must resume updating weights at halved scale! */
+        tkm_runtime_step_tokens(rt, toks, lbls, 1e-3f);
+        float scale3 = tkm_runtime_get_loss_scale(rt);
+        tkm_audit_snapshot_weights(rt, &m_snap3, NULL, NULL, &tot_p, NULL);
+        int resumed_update = (memcmp(m_snap2, m_snap3, tot_p * sizeof(float)) != 0);
+
+        if (fabsf(scale0 - 1024.0f) > 1e-3f || fabsf(scale1 - 1024.0f) > 1e-3f ||
+            fabsf(scale2 - 512.0f) > 1e-3f  || fabsf(scale3 - 512.0f) > 1e-3f  ||
+            !skipped_exact || !resumed_update) {
+            printf("  [L1.5 Dynamic Loss Scaler FAIL] scales=(%.0f,%.0f,%.0f,%.0f) skipped=%d resumed=%d\n",
+                   scale0, scale1, scale2, scale3, skipped_exact, resumed_update);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.5 Dynamic Loss Scaler PASS] In-Graph Inf skip (0-ULP unchanged), scale 1024->512 & clean resume\n");
+        }
+        free(m_snap1); free(m_snap2); free(m_snap3); free(h_snap1); free(h_snap2);
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -940,7 +1375,8 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
     tkm_plan_memory(g);
 
     int errs = 0;
-    /* 1. Verify 256-byte alignment, Register-Only internal PlasmaGroup confinement, and pairwise non-overlap */
+    /* 1. Verify 256-byte alignment, Register-Only internal PlasmaGroup confinement,
+          disjointness across ALL overlapping liveness intervals in d_arena, and disjoint grad_arena */
     for (int i = 0; i < g->num_nodes; i++) {
         const TkmNode *ni = &g->nodes[i];
         if (ni->dead) continue;
@@ -952,22 +1388,61 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
             continue;
         }
         if (ni->out_buf_id < 0 || (ni->out_offset % 256) != 0 ||
-            ni->out_offset + ni->out_bytes > g->total_arena_bytes) {
-            printf("  [L1.0 Arena FAIL] %-32s | node #%d invalid arena slice [off=%zu, bytes=%zu, total=%zu]\n",
-                   label, i, ni->out_offset, ni->out_bytes, g->total_arena_bytes);
+            ni->out_offset + ni->out_bytes > g->total_arena_bytes ||
+            (ni->grad_offset % 256) != 0 ||
+            ni->grad_offset + ni->out_bytes > g->grad_arena_bytes) {
+            printf("  [L1.0 Arena FAIL] %-32s | node #%d invalid arena slice [off=%zu, goff=%zu, bytes=%zu]\n",
+                   label, i, ni->out_offset, ni->grad_offset, ni->out_bytes);
             errs++;
         }
         for (int j = i + 1; j < g->num_nodes; j++) {
             const TkmNode *nj = &g->nodes[j];
             if (nj->dead || nj->out_buf_id < 0) continue;
-            size_t a0 = ni->out_offset, a1 = a0 + ni->out_bytes;
-            size_t b0 = nj->out_offset, b1 = b0 + nj->out_bytes;
-            if (a0 < b1 && b0 < a1) {
-                printf("  [L1.0 Arena FAIL] %-32s | nodes #%d and #%d overlap in arena!\n", label, i, j);
+            int live_overlap = !(ni->live_death < nj->live_birth || nj->live_death < ni->live_birth);
+            if (live_overlap) {
+                size_t a0 = ni->out_offset, a1 = a0 + ni->out_bytes;
+                size_t b0 = nj->out_offset, b1 = b0 + nj->out_bytes;
+                if (a0 < b1 && b0 < a1) {
+                    printf("  [L1.0 Arena FAIL] %-32s | live-overlapping nodes #%d [%d..%d] and #%d [%d..%d] alias in d_arena!\n",
+                           label, i, ni->live_birth, ni->live_death, j, nj->live_birth, nj->live_death);
+                    errs++;
+                }
+            }
+            size_t ga0 = ni->grad_offset, ga1 = ga0 + ni->out_bytes;
+            size_t gb0 = nj->grad_offset, gb1 = gb0 + nj->out_bytes;
+            if (ga0 < gb1 && gb0 < ga1) {
+                printf("  [L1.0 GradArena FAIL] %-28s | nodes #%d and #%d alias in d_grad_arena!\n", label, i, j);
                 errs++;
             }
         }
     }
+
+    /* Verify inference-mode liveness coloring is also valid and <= training arena */
+    size_t train_arena = g->total_arena_bytes;
+    tkm_plan_memory_ex(g, 0);
+    size_t infer_arena = g->total_arena_bytes;
+    if (infer_arena > train_arena || g->grad_arena_bytes != 0) {
+        printf("  [L1.0 InferArena FAIL] %-27s | infer=%zu > train=%zu or grad=%zu!=0\n",
+               label, infer_arena, train_arena, g->grad_arena_bytes);
+        errs++;
+    }
+    for (int i = 0; i < g->num_nodes; i++) {
+        const TkmNode *ni = &g->nodes[i];
+        if (ni->dead || ni->out_buf_id < 0) continue;
+        for (int j = i + 1; j < g->num_nodes; j++) {
+            const TkmNode *nj = &g->nodes[j];
+            if (nj->dead || nj->out_buf_id < 0) continue;
+            if (!(ni->live_death < nj->live_birth || nj->live_death < ni->live_birth)) {
+                size_t a0 = ni->out_offset, a1 = a0 + ni->out_bytes;
+                size_t b0 = nj->out_offset, b1 = b0 + nj->out_bytes;
+                if (a0 < b1 && b0 < a1) {
+                    printf("  [L1.0 InferArena FAIL] %-27s | live-overlapping nodes #%d and #%d alias in infer arena!\n", label, i, j);
+                    errs++;
+                }
+            }
+        }
+    }
+    tkm_plan_memory_ex(g, 1);
 
     /* 2. Verify every PlasmaGroup kernel ABI argument references a materialized (non-Register-Only) tensor when required */
     for (int gid = 0; gid < g->num_groups; gid++) {
@@ -1034,7 +1509,17 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
         { "Micro-Replay Add+Drop+StandaloneMul",
           "input: 1x4x32\nprng: wang_xorshift32\nflow:\n"
           "  r: { a: FC(32)->SiLU, b: FC(32)->Tanh } -> Add -> SiLU -> Drop(0.3) -> GELU\n"
-          "  m: { u: SiLU, v: HardSwish } -> Mul -> Softmax -> FC(6) -> SoftmaxCE", 2, 0, 1 }
+          "  m: { u: SiLU, v: HardSwish } -> Mul -> Softmax -> FC(6) -> SoftmaxCE", 2, 0, 1 },
+        { "Tiny-LLaMA TokenLM AdamW+TiedFC+SwishW",
+          "input: tokens 1x24\n"
+          "optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)\n"
+          "flow:\n"
+          "  emb: Embedding(512, 128)\n"
+          "  blk x 2: {\n"
+          "    a: { b: RMSNorm -> { q: FC(128, bias=false)->QKNorm->RoPE, k: FC(64, bias=false)->QKNorm->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+          "    f: { b: RMSNorm -> { g: FC(256, bias=false)->SwishW(1.0), u: FC(256, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+          "  }\n"
+          "  out: RMSNorm -> FC(512, tie=emb, bias=false) -> SoftmaxCE", 2, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1055,6 +1540,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_2_compiler_fusion_equivalence(strict_ieee, verbose);
     fails += test_1_3_accumulation_and_nonaligned_dims(strict_ieee, verbose);
     fails += test_1_4_cuda_graph_and_runtime_isolation(strict_ieee, verbose);
+    fails += test_1_5_v6_arena_kvcache_safetensors_and_scaler(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

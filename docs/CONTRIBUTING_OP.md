@@ -1,11 +1,12 @@
 # Contributor Guide: Adding Custom Operators to Tokamak
 
-Tokamak uses a central operator registry (`src/tkm_registry.c`). A new stateless
-pointwise `CAT_FLUID` operator can be registered using **two scalar math
-formulas** (forward value and scalar derivative); the engine automatically
-generates the vectorized `half2` NVRTC CUDA C++ code, single-precision float
-literals, vertical `PlasmaGroup` fusion, Twin-GLU fusion, and Register
-Micro-Replay support.
+Tokamak uses a central operator registry (`src/tkm_registry.c`). Both stateless
+and **learnable per-channel (`RES_PARAM_WEIGHT`)** pointwise `CAT_FLUID`
+operators can be registered using **pure scalar math formulas** (`fwd_expr`,
+`bwd_expr`, and optional `bwd_w_expr`); the engine automatically generates the
+vectorized `half2` NVRTC CUDA C++ code, single-precision float literals,
+parameter allocation, multi-tensor `SGD`/`AdamW` registration, vertical
+`PlasmaGroup` fusion, Twin-GLU fusion, and Register Micro-Replay support.
 
 Structural operators, cross-channel reductions, normalizations, and terminal
 losses require dedicated enum values and codegen/runtime kernels (such as `GQA`,
@@ -14,9 +15,10 @@ losses require dedicated enum values and codegen/runtime kernels (such as `GQA`,
 ---
 
 ## Step 1: Add an enum only for runtime-specialized operators
-Math-defined pointwise `CAT_FLUID` operators share `OP_USER_FLUID` and **skip
-this step completely**. Only add a `TkmOpType` enum in `include/tkm.h` when
-writing a stateful/parameterized or runtime-specialized operator:
+Math-defined pointwise `CAT_FLUID` operators—including those with a learnable
+per-channel weight vector `w` (`RES_PARAM_WEIGHT`)—share `OP_USER_FLUID` and
+**skip this step completely**. Only add a `TkmOpType` enum in `include/tkm.h`
+when writing a cross-channel reduction or runtime-specialized operator:
 ```c
 typedef enum {
     ...
@@ -60,11 +62,23 @@ expressions (zero CUDA syntax):
   $f_\alpha(x) = x + \sin^2(\alpha x)/\alpha$, $f'_\alpha(x) = 1 + \sin(2\alpha x)$
   with $\alpha > 0$.
 
-### Case B: Learnable Per-Channel Vector Parameters (CUDA Snippets)
-Operators with learnable per-channel weights (`RES_PARAM_WEIGHT`,
-`RES_PARAM_BIAS`, `RES_PARAM_BETA`) use concise `half2`/`float2` CUDA snippets.
-The compiler automatically allocates parameters, registers them with Nesterov
-SGD, and reduces thread-local `acc_dw` / `acc_db` accumulators:
+### Case B: Learnable Per-Channel Vector Parameters (Formula-Only `w` or CUDA Snippets)
+In Tokamak `v6.0.0+`, per-channel learnable `RES_PARAM_WEIGHT` activations can
+also be written **purely with scalar math formulas** (`x`, `w`, `fval`) by
+supplying `bwd_w_expr` ($\frac{\partial f(x, w)}{\partial w}$), initialized per
+channel to `fval` (defaulting to `default_fval` when non-zero, or `1.0f`):
+```c
+{
+    OP_USER_FLUID, "SwishW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f,
+    NULL, NULL,
+    "x * exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))",
+    "(exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))) + (w * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)",
+    "(x * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)"
+}
+```
+
+For operators needing piecewise branches or `RES_PARAM_BIAS` / `RES_PARAM_BETA`,
+concise `half2`/`float2` CUDA snippets remain supported as well:
 ```c
 {
     OP_PRELU,

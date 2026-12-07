@@ -764,6 +764,235 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
     return fails;
 }
 
+/* =========================================================================
+   Level 2.5 (v6.0.0): Embedding+TiedFC, Large-Vocab IgnoreIndex, AdamW+Clip & LM Convergence
+   ========================================================================= */
+static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Embedding + Zero-Copy Weight-Tied FC + SwishW + ignore_index=-1 vs CPU FP64 */
+    {
+        const char *dsl =
+            "input: tokens 1x8\nflow:\n"
+            "  emb: Embedding(64, 32)\n"
+            "  h: RMSNorm -> FC(32, bias=false) -> SwishW(1.2)\n"
+            "  out: FC(64, tie=emb, bias=false) -> SoftmaxCE";
+        enum { B = 2, S = 8, V = 64, C = 32 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+
+        /* Include duplicate token IDs (0, 3, 7 repeated) AND masked ignore_index = -1 positions */
+        int32_t toks[B * S] = { 0, 3, 7, 3, 12, 0, 19, 7,   5, 3, 0, 21, 7, 12, 3, 8 };
+        int32_t lbls[B * S] = { 3, 7, -1, 12, 0, 19, -1, 2,  3, 0, 21, -1, 12, 3, 8, -1 };
+
+        float gpu_loss = 0.0f;
+        double toks_d[B * S];
+        for (int i = 0; i < B * S; i++) toks_d[i] = (double)toks[i];
+        tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &gpu_loss);
+        double ref_loss = tkm_cpu_ref_forward_i32(&ref, toks_d, lbls, 0);
+        tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
+
+        double *gdW_emb = (double*)calloc((size_t)V * C, sizeof(double));
+        tkm_audit_pull_node_grads(rt, 1, gdW_emb, NULL, NULL, NULL);
+        TkmDiffStats st_emb;
+        tkm_compute_diff_stats(gdW_emb, ref.params[1].dW, (size_t)V * C, &st_emb);
+        double loss_err = fabs((double)gpu_loss - ref_loss);
+
+        if (loss_err > 3e-3 || !tkm_stats_pass(&st_emb, 1.5e-2, 2.5e-2, 0.9995)) {
+            printf("  [L2.5 TiedFC+Embedding FAIL] loss_err=%.2e dE MaxAbs=%.4e Cos=%.6f\n",
+                   loss_err, st_emb.max_abs_err, st_emb.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.5 TiedFC+Embedding PASS] Combined dE=dE_emb+dW_head^T + ignore_index (loss_err=%.2e, Cos=%.6f)\n",
+                   loss_err, st_emb.cosine_sim);
+        }
+        free(gdW_emb);
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. Large-Vocabulary (C = 520 > 256) Warp-Cooperative SoftmaxCE + ignore_index = -1 */
+    {
+        const char *dsl_lv = "input: 1x5x520\nflow:\n  s: SoftmaxCE";
+        enum { B = 2, S = 5, V = 520, R = 10 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_lv, B, 1, 1, 1, strict_ieee);
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+
+        float *x_f = (float*)malloc((size_t)R * V * sizeof(float));
+        double *x_d = (double*)malloc((size_t)R * V * sizeof(double));
+        for (int i = 0; i < R * V; i++) {
+            x_f[i] = round_to_fp16_as_f32(1.5f * sinf((float)(i + 1) * 0.173f));
+            x_d[i] = (double)x_f[i];
+        }
+        int32_t lbls[R] = { 311, -1, 519, 0, 402,  -1, 277, 518, -1, 389 };
+
+        float gpu_loss = 0.0f;
+        tkm_audit_exec_fwd_bwd_i32(rt, x_f, NULL, lbls, &gpu_loss);
+        double ref_loss = tkm_cpu_ref_forward_i32(&ref, x_d, lbls, 0);
+        tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
+
+        double *dx_got = (double*)malloc((size_t)R * V * sizeof(double));
+        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)R * V);
+        double masked_max = 0.0;
+        for (int r = 0; r < R; r++) {
+            if (lbls[r] < 0) {
+                for (int c = 0; c < V; c++) {
+                    double a = fabs(dx_got[r * V + c]);
+                    if (a > masked_max) masked_max = a;
+                }
+            }
+        }
+        TkmDiffStats st_dx;
+        tkm_compute_diff_stats(dx_got, ref.grads[0], (size_t)R * V, &st_dx);
+        if (fabs((double)gpu_loss - ref_loss) > 3e-3 || masked_max != 0.0 ||
+            !tkm_stats_pass(&st_dx, 2e-3, 1e-2, 0.9999)) {
+            printf("  [L2.5 LargeVocab(520) FAIL] loss=%.5f(ref=%.5f) masked_max=%.2e Cos=%.6f\n",
+                   gpu_loss, ref_loss, masked_max, st_dx.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.5 LargeVocab(520) PASS] i32 labels >256 + ignore_index=-1 exact zeroing (Cos=%.6f)\n",
+                   st_dx.cosine_sim);
+        }
+        free(x_f); free(x_d); free(dx_got);
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 3. Multi-Step Bias-Corrected AdamW + Global L2 grad_clip Trajectory vs Pure FP64 Reference */
+    {
+        const double lr = 2e-2, b1 = 0.9, b2 = 0.98, eps = 1e-8, wd = 0.05, gclip = 0.20;
+        const char *dsl_aw =
+            "input: 1x2x16\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.98, eps=1e-8, wd=0.05, grad_clip=0.20, loss_scale=128.0)\n"
+            "flow:\n"
+            "  f: FC(12) -> SoftmaxCE";
+        enum { B = 2, S = 2, Cin = 16, Cout = 12, Wn = 192 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_aw, B, 1, 1, 1, strict_ieee);
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        /* Read exact FP32 master weights & bias from GPU */
+        float w0_f[Wn], b0_f[Cout];
+        tkm_audit_read_node_weights(rt, 1, w0_f, NULL, NULL, NULL, 0);
+        tkm_audit_read_node_weights(rt, 2, NULL, b0_f, NULL, NULL, 0);
+        double w_m[Wn], w_v[Wn], b_m[Cout], b_v[Cout], w_ref[Wn], b_ref[Cout];
+        memset(w_m, 0, sizeof(w_m)); memset(w_v, 0, sizeof(w_v));
+        memset(b_m, 0, sizeof(b_m)); memset(b_v, 0, sizeof(b_v));
+        for (int i = 0; i < Wn; i++)   w_ref[i] = w0_f[i];
+        for (int i = 0; i < Cout; i++) b_ref[i] = b0_f[i];
+
+        float x_f[B * S * Cin];
+        double x_d[B * S * Cin];
+        for (int i = 0; i < B * S * Cin; i++) {
+            x_f[i] = round_to_fp16_as_f32(1.4f * sinf((float)(i + 1) * 0.27f));
+            x_d[i] = (double)x_f[i];
+        }
+        int32_t lbls[B * S] = { 2, 7, 11, 0 };
+
+        int clipped_steps = 0;
+        for (int step = 1; step <= 5; step++) {
+            tkm_runtime_step_i32(rt, x_f, lbls, (float)lr);
+
+            /* Simulate FP16 quantized forward weights just like GPU's master -> fp16_w mirror */
+            for (int i = 0; i < Wn; i++)   ref.params[1].W[i]    = (double)round_to_fp16_as_f32((float)w_ref[i]);
+            for (int i = 0; i < Cout; i++) ref.params[2].bias[i] = b_ref[i];
+            tkm_cpu_ref_forward_i32(&ref, x_d, lbls, 0);
+            tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
+
+            double sq = 0.0;
+            for (int i = 0; i < Wn; i++)   sq += ref.params[1].dW[i]    * ref.params[1].dW[i];
+            for (int i = 0; i < Cout; i++) sq += ref.params[2].dbias[i] * ref.params[2].dbias[i];
+            double gnorm = sqrt(sq);
+            double coef = 1.0;
+            if (gnorm > gclip) { coef = gclip / (gnorm + 1e-12); clipped_steps++; }
+
+            double bc1 = 1.0 - pow(b1, (double)step);
+            double bc2 = 1.0 - pow(b2, (double)step);
+            for (int i = 0; i < Wn; i++) {
+                double gr = ref.params[1].dW[i] * coef;
+                w_ref[i] -= lr * wd * w_ref[i]; /* apply_wd = 1 on FC matrix W */
+                w_m[i] = b1 * w_m[i] + (1.0 - b1) * gr;
+                w_v[i] = b2 * w_v[i] + (1.0 - b2) * gr * gr;
+                w_ref[i] -= lr * (w_m[i] / bc1) / (sqrt(w_v[i] / bc2) + eps);
+            }
+            for (int i = 0; i < Cout; i++) {
+                double gr = ref.params[2].dbias[i] * coef; /* apply_wd = 0 on 1D bias! */
+                b_m[i] = b1 * b_m[i] + (1.0 - b1) * gr;
+                b_v[i] = b2 * b_v[i] + (1.0 - b2) * gr * gr;
+                b_ref[i] -= lr * (b_m[i] / bc1) / (sqrt(b_v[i] / bc2) + eps);
+            }
+        }
+
+        float w5_f[Wn], b5_f[Cout];
+        tkm_audit_read_node_weights(rt, 1, w5_f, NULL, NULL, NULL, 0);
+        tkm_audit_read_node_weights(rt, 2, NULL, b5_f, NULL, NULL, 0);
+        double w5_d[Wn + Cout], ref5_d[Wn + Cout];
+        for (int i = 0; i < Wn; i++)   { w5_d[i] = w5_f[i];        ref5_d[i] = w_ref[i]; }
+        for (int i = 0; i < Cout; i++) { w5_d[Wn + i] = b5_f[i];   ref5_d[Wn + i] = b_ref[i]; }
+
+        TkmDiffStats st_aw;
+        tkm_compute_diff_stats(w5_d, ref5_d, Wn + Cout, &st_aw);
+        if (clipped_steps == 0 || !tkm_stats_pass(&st_aw, 2e-3, 1e-2, 0.9999)) {
+            printf("  [L2.5 AdamW+Clip 5-Step FAIL] clipped=%d MaxAbs=%.4e Cos=%.6f\n",
+                   clipped_steps, st_aw.max_abs_err, st_aw.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.5 AdamW+Clip 5-Step PASS] Decoupled WD + bias-corr + L2 clip (%d/5 clipped, MaxAbs=%.2e, Cos=%.6f)\n",
+                   clipped_steps, st_aw.max_abs_err, st_aw.cosine_sim);
+        }
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 4. End-to-End Tiny-LLaMA Token LM Convergence Check (< 40 steps) */
+    {
+        const char *dsl_lm =
+            "input: tokens 1x16\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)\n"
+            "flow:\n"
+            "  emb: Embedding(128, 64)\n"
+            "  blk x 1: {\n"
+            "    a: { b: RMSNorm -> { q: FC(64, bias=false)->QKNorm->RoPE, k: FC(64, bias=false)->QKNorm->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm -> FC(128, tie=emb, bias=false) -> SoftmaxCE";
+        enum { B = 4, S = 16 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_lm, B, 1, 1, 1, strict_ieee);
+        int32_t toks[B * S], lbls[B * S];
+        for (int b = 0; b < B; b++) {
+            for (int s = 0; s < S; s++) {
+                toks[b * S + s] = (b * 16 + s) % 64;
+                lbls[b * S + s] = (s >= S - 2) ? -1 : ((b * 16 + s + 1) % 64);
+            }
+        }
+        float loss0 = tkm_runtime_step_tokens(rt, toks, lbls, 8e-3f);
+        float loss_last = loss0;
+        for (int st = 1; st < 35; st++) {
+            loss_last = tkm_runtime_step_tokens(rt, toks, lbls, 8e-3f);
+        }
+        int corr = tkm_runtime_eval_tokens(rt, toks, lbls, B);
+        int total_valid = B * (S - 2);
+        if (!isfinite(loss0) || !isfinite(loss_last) || loss_last > loss0 * 0.25f || corr < (total_valid * 9) / 10) {
+            printf("  [L2.5 Tiny-LLaMA Convergence FAIL] loss %.4f -> %.4f, acc %d/%d\n",
+                   loss0, loss_last, corr, total_valid);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.5 Tiny-LLaMA Convergence PASS] 35-step in-graph AdamW loss %.4f -> %.4f, acc %d/%d\n",
+                   loss0, loss_last, corr, total_valid);
+        }
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
@@ -775,7 +1004,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
         printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
         fails += stage_a;
     } else {
-        printf("  [Stage A PASS] All 64 operators & fused/GQA/Conv/Loss FP64 formulas verified (< 1e-9).\n");
+        printf("  [Stage A PASS] All 66 operators & fused/GQA/Conv/Loss/Embedding FP64 formulas verified (< 1e-9).\n");
     }
 
     /* Verify LN null-space, RMSNorm Euler homogeneity, and SoftmaxFocal saturation on pure CPU reference */
@@ -828,6 +1057,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_2_analytical_identities_and_adjoints(strict_ieee, verbose);
     fails += test_2_3_directional_master_weight_fd(strict_ieee, verbose);
     fails += test_2_4_extreme_values_and_cancellation_stress(strict_ieee, verbose);
+    fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

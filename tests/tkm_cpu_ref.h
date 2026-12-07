@@ -45,6 +45,8 @@ int    tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quan
 /* Textbook double-precision forward & analytical backward */
 double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval);
 void   tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout);
+double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_t *labels, int is_eval);
+void   tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const double *ext_dout);
 
 /* Single-operator double-precision forward & backward helpers (for Stage A 4th-order FD & algebraic laws) */
 double tkm_cpu_scalar_op_fwd(const TkmNode *n, double x, double w, double b, double beta);

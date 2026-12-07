@@ -81,10 +81,12 @@ jobs:
           printf "input: 1x1x15\nflow:\n  x: SiLU\n" > bad_odd.tkm
           printf "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" > bad_conv.tkm
           printf "input: 8x8x4\nflow:\n  a: FC(8) -> RandShift(2)\n" > bad_aug.tkm
+          printf "input: tokens 1x8\nflow:\n  emb: Embedding(64, 32)\n  h: FC(64, tie=missing, bias=false)\n" > bad_tie.tkm
           ! ./tkm inspect bad_odd.tkm
           ! ./tkm inspect bad_conv.tkm
           ! ./tkm inspect bad_aug.tkm
-          rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm
+          ! ./tkm inspect bad_tie.tkm
+          rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm
 
       # ================= Windows Workflow =================
       - name: Install CUDA 12.6 on Windows
@@ -138,14 +140,15 @@ jobs:
           "input: 1x1x15`nflow:`n  x: SiLU" | Set-Content -Encoding ascii bad_odd.tkm
           "input: 8x8x4`nflow:`n  c: Conv(c=8, k=0)" | Set-Content -Encoding ascii bad_conv.tkm
           "input: 8x8x4`nflow:`n  a: FC(8) -> RandShift(2)" | Set-Content -Encoding ascii bad_aug.tkm
-          foreach ($f in @("bad_odd.tkm", "bad_conv.tkm", "bad_aug.tkm")) {
+          "input: tokens 1x8`nflow:`n  emb: Embedding(64, 32)`n  h: FC(64, tie=missing, bias=false)" | Set-Content -Encoding ascii bad_tie.tkm
+          foreach ($f in @("bad_odd.tkm", "bad_conv.tkm", "bad_aug.tkm", "bad_tie.tkm")) {
             .\tkm.exe inspect $f
             if ($LASTEXITCODE -eq 0) {
               Write-Error "Expected non-zero exit code for invalid DSL $f"
               exit 1
             }
           }
-          Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm
+          Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm, bad_tie.tkm
           $global:LASTEXITCODE = 0
           exit 0
 

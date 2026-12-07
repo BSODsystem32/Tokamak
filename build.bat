@@ -49,6 +49,7 @@ nvcc %FLAGS% %ARCH% ^
     src\tkm_registry.c ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
+    src\tkm_safetensors.c ^
     src\tkm_gpu.cu ^
     src\main.c ^
     %RES_FILE% ^
@@ -65,6 +66,7 @@ nvcc --shared %FLAGS% -DTKM_BUILD_DLL %ARCH% ^
     src\tkm_registry.c ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
+    src\tkm_safetensors.c ^
     src\tkm_gpu.cu ^
     -lnvrtc -lcuda -lcublas ^
     -o tkm.dll
@@ -79,6 +81,7 @@ nvcc --lib %STATIC_FLAGS% %ARCH% ^
     src\tkm_registry.c ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
+    src\tkm_safetensors.c ^
     src\tkm_gpu.cu ^
     -o tkm_static.lib
 
@@ -139,6 +142,7 @@ nvcc %FLAGS% -Itests %ARCH% ^
     src\tkm_registry.c ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
+    src\tkm_safetensors.c ^
     src\tkm_gpu.cu ^
     tests\tkm_cpu_ref.c ^
     tests\tkm_audit_engine.cu ^

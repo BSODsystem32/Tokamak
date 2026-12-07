@@ -228,9 +228,10 @@ static int run_numerical_calculus_check(void) {
                 float ana_dx, num_dx;
                 if (spec->op == OP_USER_FLUID) {
                     float deriv, y_plus, y_minus;
-                    if (!tkm_eval_math_expr(spec->bwd_expr, x, fval, &deriv) ||
-                        !tkm_eval_math_expr(spec->fwd_expr, x + eps, fval, &y_plus) ||
-                        !tkm_eval_math_expr(spec->fwd_expr, x - eps, fval, &y_minus)) {
+                    float w_eff = (spec->res_flags & RES_PARAM_WEIGHT) ? w : 1.0f;
+                    if (!tkm_eval_math_expr_w(spec->bwd_expr, x, w_eff, fval, &deriv) ||
+                        !tkm_eval_math_expr_w(spec->fwd_expr, x + eps, w_eff, fval, &y_plus) ||
+                        !tkm_eval_math_expr_w(spec->fwd_expr, x - eps, w_eff, fval, &y_minus)) {
                         max_err = INFINITY;
                         break;
                     }
@@ -593,6 +594,8 @@ int main(int argc, char **argv) {
     const char *emit_cu  = NULL;
     const char *save_bin = NULL;
     const char *load_bin = NULL;
+    const char *save_st  = NULL;
+    const char *load_st  = NULL;
     int         batch_sz = 64;
     int         steps    = 100;
     int         requested_mode = -1; /* -1=auto, 0=train, 1=inference */
@@ -607,6 +610,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--emit") && i + 1 < argc) emit_cu = argv[++i];
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_bin = argv[++i];
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load_bin = argv[++i];
+        else if (!strcmp(argv[i], "--save-st") && i + 1 < argc) save_st = argv[++i];
+        else if (!strcmp(argv[i], "--load-st") && i + 1 < argc) load_st = argv[++i];
     }
 
     char *dsl_text = load_text_file(tkm_path);
@@ -614,7 +619,8 @@ int main(int argc, char **argv) {
     printf("=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
     tkm_parse_dsl(&g_shared_graph, dsl_text, batch_sz);
     tkm_optimize_and_bind(&g_shared_graph);
-    tkm_plan_memory(&g_shared_graph);
+    int train_plan = (requested_mode == 1) ? 0 : ((requested_mode == 0) ? 1 : graph_has_loss_sink(&g_shared_graph));
+    tkm_plan_memory_ex(&g_shared_graph, train_plan);
     tkm_dump_summary(&g_shared_graph, stdout);
 
     char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
@@ -637,12 +643,10 @@ int main(int argc, char **argv) {
         TkmRuntime *rt = inference_only
             ? tkm_runtime_ignite_inference(&g_shared_graph, cuda_src)
             : tkm_runtime_ignite(&g_shared_graph, cuda_src);
-        if (load_bin && !inference_only) {
-            if (!tkm_load_weights(rt, load_bin))
-                fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
-        } else if (load_bin) {
-            fprintf(stderr, "  [Warning] --load is only supported for training runtimes; using initialized inference weights.\n");
-        }
+        if (load_bin && !tkm_load_weights(rt, load_bin))
+            fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
+        if (load_st && !tkm_load_safetensors(rt, load_st, NULL, 0))
+            fprintf(stderr, "  [Warning] Failed to load safetensors from '%s'\n", load_st);
 
         double t0 = tkm_time_ms();
         if (inference_only) {
@@ -670,8 +674,10 @@ int main(int argc, char **argv) {
                 tkm_runtime_step(rt, NULL, NULL, lr);
         }
 
-        if (save_bin && !inference_only && !tkm_save_weights(rt, save_bin))
+        if (save_bin && !tkm_save_weights(rt, save_bin))
             fprintf(stderr, "  [Warning] Failed to save weights to '%s'\n", save_bin);
+        if (save_st && !tkm_save_safetensors(rt, save_st))
+            fprintf(stderr, "  [Warning] Failed to save safetensors to '%s'\n", save_st);
         tkm_runtime_free(rt);
 
         double ms = tkm_time_ms() - t0;
