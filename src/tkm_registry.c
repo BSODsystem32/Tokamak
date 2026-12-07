@@ -498,9 +498,9 @@ int tkm_get_spec_count(void) {
 
 typedef struct {
     const char *p;
-    float x;
-    float w;
-    float fval;
+    double x;
+    double w;
+    double fval;
     int failed;
 } MathExprParser;
 
@@ -508,13 +508,13 @@ static void math_expr_skip_ws(MathExprParser *parser) {
     while (isspace((unsigned char)*parser->p)) parser->p++;
 }
 
-static float math_expr_parse_sum(MathExprParser *parser);
+static double math_expr_parse_sum(MathExprParser *parser);
 
-static float math_expr_parse_primary(MathExprParser *parser) {
+static double math_expr_parse_primary(MathExprParser *parser) {
     math_expr_skip_ws(parser);
     if (*parser->p == '(') {
         parser->p++;
-        float value = math_expr_parse_sum(parser);
+        double value = math_expr_parse_sum(parser);
         math_expr_skip_ws(parser);
         if (*parser->p != ')') parser->failed = 1;
         else parser->p++;
@@ -523,7 +523,7 @@ static float math_expr_parse_primary(MathExprParser *parser) {
 
     if (isdigit((unsigned char)*parser->p) || *parser->p == '.') {
         char *end = NULL;
-        float value = strtof(parser->p, &end);
+        double value = strtod(parser->p, &end);
         if (end == parser->p) parser->failed = 1;
         else parser->p = end;
         return value;
@@ -541,16 +541,16 @@ static float math_expr_parse_primary(MathExprParser *parser) {
             if (!strcmp(name, "x")) return parser->x;
             if (!strcmp(name, "w")) return parser->w;
             if (!strcmp(name, "fval")) return parser->fval;
-            if (!strcmp(name, "pi")) return 3.14159265358979323846f;
+            if (!strcmp(name, "pi")) return 3.14159265358979323846;
             parser->failed = 1;
-            return 0.0f;
+            return 0.0;
         }
 
         parser->p++;
-        float a = math_expr_parse_sum(parser);
+        double a = math_expr_parse_sum(parser);
         math_expr_skip_ws(parser);
         int has_b = (*parser->p == ',');
-        float b = 0.0f;
+        double b = 0.0;
         if (has_b) {
             parser->p++;
             b = math_expr_parse_sum(parser);
@@ -559,25 +559,25 @@ static float math_expr_parse_primary(MathExprParser *parser) {
         if (*parser->p != ')') parser->failed = 1;
         else parser->p++;
 
-        if (!strcmp(name, "exp") && !has_b) return expf(a);
-        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return logf(a);
-        if (!strcmp(name, "sqrt") && !has_b) return sqrtf(a);
-        if (!strcmp(name, "sin") && !has_b) return sinf(a);
-        if (!strcmp(name, "cos") && !has_b) return cosf(a);
-        if (!strcmp(name, "tanh") && !has_b) return tanhf(a);
-        if (!strcmp(name, "abs") && !has_b) return fabsf(a);
-        if (!strcmp(name, "max") && has_b) return fmaxf(a, b);
-        if (!strcmp(name, "min") && has_b) return fminf(a, b);
-        if (!strcmp(name, "pow") && has_b) return powf(a, b);
+        if (!strcmp(name, "exp") && !has_b) return exp(a);
+        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return log(a);
+        if (!strcmp(name, "sqrt") && !has_b) return sqrt(a);
+        if (!strcmp(name, "sin") && !has_b) return sin(a);
+        if (!strcmp(name, "cos") && !has_b) return cos(a);
+        if (!strcmp(name, "tanh") && !has_b) return tanh(a);
+        if (!strcmp(name, "abs") && !has_b) return fabs(a);
+        if (!strcmp(name, "max") && has_b) return fmax(a, b);
+        if (!strcmp(name, "min") && has_b) return fmin(a, b);
+        if (!strcmp(name, "pow") && has_b) return pow(a, b);
         parser->failed = 1;
-        return 0.0f;
+        return 0.0;
     }
 
     parser->failed = 1;
-    return 0.0f;
+    return 0.0;
 }
 
-static float math_expr_parse_unary(MathExprParser *parser) {
+static double math_expr_parse_unary(MathExprParser *parser) {
     math_expr_skip_ws(parser);
     if (*parser->p == '+') {
         parser->p++;
@@ -590,39 +590,47 @@ static float math_expr_parse_unary(MathExprParser *parser) {
     return math_expr_parse_primary(parser);
 }
 
-static float math_expr_parse_product(MathExprParser *parser) {
-    float value = math_expr_parse_unary(parser);
+static double math_expr_parse_product(MathExprParser *parser) {
+    double value = math_expr_parse_unary(parser);
     while (!parser->failed) {
         math_expr_skip_ws(parser);
         char op = *parser->p;
         if (op != '*' && op != '/') break;
         parser->p++;
-        float rhs = math_expr_parse_unary(parser);
+        double rhs = math_expr_parse_unary(parser);
         value = op == '*' ? value * rhs : value / rhs;
     }
     return value;
 }
 
-static float math_expr_parse_sum(MathExprParser *parser) {
-    float value = math_expr_parse_product(parser);
+static double math_expr_parse_sum(MathExprParser *parser) {
+    double value = math_expr_parse_product(parser);
     while (!parser->failed) {
         math_expr_skip_ws(parser);
         char op = *parser->p;
         if (op != '+' && op != '-') break;
         parser->p++;
-        float rhs = math_expr_parse_product(parser);
+        double rhs = math_expr_parse_product(parser);
         value = op == '+' ? value + rhs : value - rhs;
     }
     return value;
 }
 
-int tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value) {
+int tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value) {
     if (!expr || !out_value) return 0;
     MathExprParser parser = { expr, x, w, fval, 0 };
-    float value = math_expr_parse_sum(&parser);
+    double value = math_expr_parse_sum(&parser);
     math_expr_skip_ws(&parser);
     if (parser.failed || *parser.p) return 0;
     *out_value = value;
+    return 1;
+}
+
+int tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value) {
+    if (!out_value) return 0;
+    double val = 0.0;
+    if (!tkm_eval_math_expr_w_f64(expr, (double)x, (double)w, (double)fval, &val)) return 0;
+    *out_value = (float)val;
     return 1;
 }
 
@@ -828,7 +836,7 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         prep->rope_high_freq_factor = rope_cfg->rope_high_freq_factor;
         prep->rope_original_context_length = rope_cfg->rope_original_context_length;
     }
-    snprintf(prep->scope_name, sizeof(prep->scope_name), "%.110s.qkv_prep",
+    snprintf(prep->scope_name, sizeof(prep->scope_name), "%.54s.qkv_prep",
              fq->scope_name[0] ? fq->scope_name : "qkv");
     snprintf(prep->tag, sizeof(prep->tag), "qkv_prep_%d", prep->id);
     snprintf(fq->tag, sizeof(fq->tag), "qkv3x_gemm_%d", fq->id);

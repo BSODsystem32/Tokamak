@@ -231,6 +231,7 @@ int                  tkm_get_spec_index(const TkmOpSpec *spec);
 int                  tkm_get_spec_count(void);
 int                  tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value);
 int                  tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value);
+int                  tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value);
 const TkmFusionRule *tkm_get_fusion_rules(int *out_count);
 const char          *tkm_rng_name(TkmRngType r);
 const char          *tkm_rng_struct_name(TkmRngType r);

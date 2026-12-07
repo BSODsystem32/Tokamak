@@ -66,6 +66,7 @@ jobs:
 
           ./tkm verify-registry
           ./tkm numcheck
+          ./tkm numcheck --headless
           ./tkm_audit --verbose
           ./tkm_audit --strict-ieee
 
@@ -114,6 +115,8 @@ jobs:
           tkm.exe verify-registry
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe numcheck --headless
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm_audit.exe --verbose
           if %ERRORLEVEL% neq 0 exit /b 1
