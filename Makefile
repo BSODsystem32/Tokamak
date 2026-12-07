@@ -49,7 +49,13 @@ tiny_llm_train: examples/tiny_llm_train.c src/tkm_tokenizer.c include/tkm.h incl
 tiny_llm_train_static: examples/tiny_llm_train.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/tiny_llm_train.c src/tkm_tokenizer.c libtkm.a $(LDFLAGS) -o tiny_llm_train_static
 
-clean:
-	rm -f tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static *.so *.a *.cu.out *.ptx
+qlora_finetune: examples/qlora_finetune.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.so
+	$(CC) -O2 -Iinclude examples/qlora_finetune.c src/tkm_tokenizer.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o qlora_finetune
 
-.PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static
+qlora_finetune_static: examples/qlora_finetune.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.a
+	$(NVCC) $(CFLAGS) $(ARCH) examples/qlora_finetune.c src/tkm_tokenizer.c libtkm.a $(LDFLAGS) -o qlora_finetune_static
+
+clean:
+	rm -f tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static *.so *.a *.cu.out *.ptx
+
+.PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static

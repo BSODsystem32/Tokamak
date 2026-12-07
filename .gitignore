@@ -22,6 +22,11 @@ hf_llm_chat
 hf_llm_chat_static
 tiny_llm_train
 tiny_llm_train_static
+qlora_finetune
+qlora_finetune_static
+qlora_adapter*
+qlora_out/
+scratch/
 
 # JIT Codegen intermediate outputs
 generated*.cu

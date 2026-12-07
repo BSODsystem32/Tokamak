@@ -2,13 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v6.1.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v7.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
  *   5. Stateful KV-Cache Prefill, Zero-Host-Update Decode Graph & In-Graph GPU Sampling
  *   6. Two-Phase Liveness Arena Reuse, Parameterized Formula Ops & Pure-C .safetensors I/O
+ *   7. Group-Wise W4A16 Quantized Inference (Native/AWQ/GPTQ) & DSL-Native LoRA / QLoRA
  */
 #ifndef TKM_H
 #define TKM_H
@@ -35,7 +36,7 @@ extern "C" {
 #define TKM_MAX_CHAIN     8
 #define TKM_MAX_GROUP_OPS 32
 #define TKM_MAX_KARGS     48
-#define TKM_MAX_TENSORS   1024
+#define TKM_MAX_TENSORS   2048
 
 typedef enum {
     RNG_DEFAULT = 0,
@@ -49,6 +50,12 @@ typedef enum {
     OPT_SGD = 0,
     OPT_ADAMW
 } TkmOptType;
+
+typedef enum {
+    TKM_QUANT_NONE  = 0,
+    TKM_QUANT_FP16  = 0,
+    TKM_QUANT_W4A16 = 1
+} TkmQuantType;
 
 typedef struct {
     TkmOptType type;
@@ -177,6 +184,13 @@ typedef struct {
     float      rope_original_context_length;
     TkmRngType rng_type;
 
+    TkmQuantType quant_type;
+    int        quant_explicit;
+    int        quant_group_size;
+    int        lora_r;
+    int        lora_explicit;
+    float      lora_alpha;
+
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
     int        right_nodes[TKM_MAX_CHAIN];
@@ -212,6 +226,11 @@ typedef struct TkmGraph {
     int              batch_size;
     TkmRngType       default_rng;
     TkmOptimizerCfg  opt;
+    TkmQuantType     default_quant;
+    int              default_quant_group;
+    int              default_lora_r;
+    float            default_lora_alpha;
+    int              freeze_base;
     size_t           total_arena_bytes;
     size_t           grad_arena_bytes;
     size_t           naive_arena_bytes;
@@ -351,6 +370,15 @@ TKM_API int         tkm_save_safetensors(TkmRuntime *rt, const char *path);
 TKM_API int         tkm_load_safetensors(TkmRuntime *rt, const char *path,
                                          const TkmSafetensorMapEntry *custom_map,
                                          size_t num_map_entries);
+
+/* v7.0.0 Quantization & PEFT LoRA / QLoRA APIs */
+TKM_API size_t      tkm_runtime_trainable_bytes(const TkmRuntime *rt);
+TKM_API int         tkm_save_lora_safetensors(TkmRuntime *rt, const char *path,
+                                              const TkmSafetensorMapEntry *custom_map,
+                                              size_t num_map_entries);
+TKM_API int         tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
+                                              const TkmSafetensorMapEntry *custom_map,
+                                              size_t num_map_entries);
 
 TKM_API void        tkm_runtime_free(TkmRuntime *rt);
 

@@ -127,6 +127,15 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
+    examples\qlora_finetune.c src\tkm_tokenizer.c tkm.lib ^
+    /Fe:qlora_finetune.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] qlora_finetune.exe build failed!
+    exit /b 1
+)
+
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
     examples\mnist_idx.c tkm_static.lib ^
     "%CUDA_PATH%\lib\x64\cudart.lib" ^
@@ -180,6 +189,20 @@ cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
 
 if %ERRORLEVEL% neq 0 (
     echo [Error] Static tiny_llm_train C ABI link check failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
+    examples\qlora_finetune.c src\tkm_tokenizer.c tkm_static.lib ^
+    "%CUDA_PATH%\lib\x64\cudart.lib" ^
+    "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
+    "%CUDA_PATH%\lib\x64\cuda.lib" ^
+    "%CUDA_PATH%\lib\x64\cublas.lib" ^
+    "%CUDA_PATH%\lib\x64\cublasLt.lib" ^
+    /Fe:qlora_finetune_static.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] Static qlora_finetune C ABI link check failed!
     exit /b 1
 )
 

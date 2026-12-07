@@ -682,6 +682,10 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
         trace_fc_chain(g, n->in1, &r_fc, r_c, &rl)) {
         if (g->nodes[l_fc].tie_nid >= 0 || g->nodes[r_fc].tie_nid >= 0 ||
             g->nodes[l_fc].tie_target[0] || g->nodes[r_fc].tie_target[0]) return 0;
+        if (g->nodes[l_fc].quant_type != g->nodes[r_fc].quant_type ||
+            g->nodes[l_fc].quant_group_size != g->nodes[r_fc].quant_group_size ||
+            g->nodes[l_fc].lora_r != g->nodes[r_fc].lora_r ||
+            g->nodes[l_fc].lora_alpha != g->nodes[r_fc].lora_alpha) return 0;
         return (g->nodes[l_fc].in0 == g->nodes[r_fc].in0 &&
                 g->nodes[l_fc].c_out == g->nodes[r_fc].c_out);
     }
@@ -724,6 +728,10 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
         if (g->nodes[qf].tie_nid >= 0 || g->nodes[kf].tie_nid >= 0 || g->nodes[vf].tie_nid >= 0 ||
             g->nodes[qf].tie_target[0] || g->nodes[kf].tie_target[0] || g->nodes[vf].tie_target[0]) return 0;
         if (g->nodes[qf].no_bias != g->nodes[kf].no_bias || g->nodes[kf].no_bias != g->nodes[vf].no_bias) return 0;
+        if (g->nodes[qf].quant_type != g->nodes[kf].quant_type || g->nodes[kf].quant_type != g->nodes[vf].quant_type ||
+            g->nodes[qf].quant_group_size != g->nodes[kf].quant_group_size || g->nodes[kf].quant_group_size != g->nodes[vf].quant_group_size ||
+            g->nodes[qf].lora_r != g->nodes[kf].lora_r || g->nodes[kf].lora_r != g->nodes[vf].lora_r ||
+            g->nodes[qf].lora_alpha != g->nodes[kf].lora_alpha || g->nodes[kf].lora_alpha != g->nodes[vf].lora_alpha) return 0;
         return (g->nodes[qf].in0 == g->nodes[kf].in0 && g->nodes[kf].in0 == g->nodes[vf].in0);
     }
     return 0;

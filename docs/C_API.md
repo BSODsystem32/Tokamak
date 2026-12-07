@@ -444,7 +444,7 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
 - `tkm_runtime_prefill_sample_tokens` runs chunked token prefill, records prompt history for `repetition_penalty`, executes the GPU sampler on the final prompt position, and copies only `B * sizeof(int32_t)` (**4 bytes** for `B=1`) back to `h_next_tokens`.
 - `tkm_runtime_decode_sample_token` launches the static `Seq = 1` `decode_exec` CUDA Graph (which includes `k_sample_logits_f32` at the tail) and copies `B * sizeof(int32_t)` back to `h_next_tokens`. Passing `h_step_tokens == NULL` chains the previously sampled GPU token directly on-device (`D2D`) with zero host-to-device copy.
 - `repetition_penalty` operates on a dedicated workspace buffer (`d_sample_ws_f32`), leaving `d_decode_logits_f32` completely unmutated for `tkm_runtime_decode_step_token` callers.
-- **Companion Standalone Tokenizer (`include/tkm_tokenizer.h`, `src/tkm_tokenizer.c`)**: Optional pure-C module (not linked into `libtkm` core) providing `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, stateful multi-byte UTF-8 streaming `tkm_tokenizer_decode_stream`, and `tkm_chat_format_turn` (`TKM_CHAT_CHATML`, `TKM_CHAT_LLAMA3`). See `examples/hf_llm_chat.c` and `examples/tiny_llm_train.c`.
+- **Companion Standalone Tokenizer (`include/tkm_tokenizer.h`, `src/tkm_tokenizer.c`)**: Optional pure-C module (not linked into `libtkm` core) providing `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, stateful multi-byte UTF-8 streaming `tkm_tokenizer_decode_stream`, and `tkm_chat_format_turn` (`TKM_CHAT_CHATML`, `TKM_CHAT_LLAMA3`). See `examples/hf_llm_chat.c`, `examples/tiny_llm_train.c`, and `examples/qlora_finetune.c` (`models/tiny_qlora_lm.tkm`).
 
 ### 6.3 Runtime size queries
 
@@ -452,6 +452,7 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
 size_t tkm_runtime_input_elements(const TkmRuntime *rt);
 size_t tkm_runtime_output_elements(const TkmRuntime *rt);
 size_t tkm_runtime_weight_bytes(const TkmRuntime *rt);
+size_t tkm_runtime_trainable_bytes(const TkmRuntime *rt);
 ```
 
 These queries return allocation sizes in **elements or bytes**, as named:
@@ -462,8 +463,23 @@ These queries return allocation sizes in **elements or bytes**, as named:
   complete runtime batch, or `0` for a loss graph.
 - `tkm_runtime_weight_bytes`: exact size of the current opaque checkpoint
   representation, or `0` on invalid runtime/overflow.
+- `tkm_runtime_trainable_bytes`: total FP32 master parameter bytes across
+  currently trainable tensors (for QLoRA / `freeze_base == 1` runtimes, this
+  counts only the active LoRA `A`/`B` adapter parameters).
 
 The queries do not allocate memory and remain valid until the runtime is freed.
+
+#### Quantization & LoRA IR enums (`v7.0.0`)
+
+```c
+typedef enum {
+    TKM_QUANT_NONE  = 0,
+    TKM_QUANT_FP16  = 0,
+    TKM_QUANT_W4A16 = 1
+} TkmQuantType;
+```
+
+`TkmGraph` exposes `default_quant`, `default_quant_group`, `default_lora_r`, `default_lora_alpha`, and `freeze_base`; individual `TkmNode` entries carry `quant_type`, `quant_group_size`, `lora_r`, and `lora_alpha`.
 
 ### 6.4 Weight checkpoints
 
@@ -577,7 +593,7 @@ in the host application's own metadata if exact job resumption is required.
 Do not load a checkpoint from one graph into another graph with a different
 learnable tensor count or shape. The runtime rejects those mismatches.
 
-#### Zero-dependency `.safetensors` file I/O (`v6.0.0+`)
+#### Zero-dependency `.safetensors` & PEFT LoRA file I/O (`v6.0.0+` / `v7.0.0+`)
 
 ```c
 typedef enum {
@@ -596,23 +612,41 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path);
 int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                          const TkmSafetensorMapEntry *custom_map,
                          size_t num_map_entries);
+
+/* v7.0.0 Quantization & PEFT LoRA / QLoRA APIs */
+int tkm_save_lora_safetensors(TkmRuntime *rt, const char *path,
+                              const TkmSafetensorMapEntry *custom_map,
+                              size_t num_map_entries);
+int tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
+                              const TkmSafetensorMapEntry *custom_map,
+                              size_t num_map_entries);
 ```
 
 - `tkm_save_safetensors` exports all active parameters (in both training and
-  inference runtimes) to a standard `F32` `.safetensors` file, automatically
+  inference runtimes) to a `.safetensors` file (`F32` for dense weights,
+  Native `W4A16` `.qweight` `[U32]` / `.scales` `[F16]` / `.qzeros` `[F16]`, plus
+  LoRA `.lora_A.weight` / `.lora_B.weight` when attached), automatically
   unpacking horizontally fused `FC_Twin2x`, `FC_QKV3x`, and `QKV-Prep` tensors
-  back into their canonical `.tkm` hierarchical `<scope_name>.weight` /
-  `.bias` / `.beta` keys (and skipping weight-tied aliases).
+  back into their canonical `.tkm` hierarchical `<scope_name>.*` keys (and
+  skipping weight-tied aliases).
 - `tkm_load_safetensors` maps the `.safetensors` file via OS virtual memory
   (`MapViewOfFile` / `mmap`), validates the 8-byte header size, JSON schema,
-  shapes, and `data_offsets`, decodes `F32`, `F16`, and `BF16` tensors, and
-  automatically packs Q/K/V or Twin-GLU slices into Tokamak's fused GPU buffers.
-- Pass `custom_map = NULL, num_map_entries = 0` when loading native `.tkm`
-  `.safetensors` checkpoints. When importing external PyTorch / HuggingFace
-  checkpoints, supply a `TkmSafetensorMapEntry` table with `TKM_ST_TRANSPOSE_2D`
-  (`[out, in] -> [in, out]`) and `TKM_ST_PERMUTE_ROPE_SPLIT_HALF` (converts
-  HuggingFace `rotate_half` `(j, j + hd/2)` Q/K projections to Tokamak's
-  interleaved `(2*j, 2*j + 1)` `half2` RoPE layout).
+  shapes, and `data_offsets`, decodes `F32`, `F16`, `BF16`, `I32`, and `U8`
+  tensors, and automatically packs Q/K/V or Twin-GLU slices into Tokamak's fused
+  GPU buffers. When loading into `W4A16` layers, it transparently supports:
+  - **Native Tokamak `W4A16`**: `.qweight` + `.scales` + `.qzeros`.
+  - **AutoAWQ (`I32`)**: automatically un-shuffles AWQ's `{0, 2, 4, 6, 1, 3, 5, 7}` nibble order into Tokamak's sequential `[0..7]` nibble layout (`TKM_ST_PERMUTE_ROPE_SPLIT_HALF` supported on Q/K output rows).
+  - **AutoGPTQ (`I32`)**: automatically applies GPTQ `qzeros + 1` offset correction and optional `g_idx` row permutation into group-wise sequential `[in/8, out]` INT4 layout.
+  - **On-the-Fly INT4 Quantization**: quantizes standard `F16`/`BF16`/`F32` checkpoint weights directly into group-wise `W4A16` (`q4`, `scales`, `qzeros`) in host memory during load.
+- `tkm_save_lora_safetensors` and `tkm_load_lora_safetensors` read and write
+  PEFT-compatible `adapter_model.safetensors` files (`F32` `lora_A.weight`
+  `[r, in]` and `lora_B.weight` `[out, r]`). When `custom_map` is supplied, keys
+  with HuggingFace `.weight` suffixes map to HuggingFace PEFT names
+  `base_model.model.<prefix>.lora_A.weight` / `.lora_B.weight` (splitting
+  horizontally fused `FC_QKV3x` / `FC_Twin2x` slices transparently, and
+  applying `TKM_ST_PERMUTE_ROPE_SPLIT_HALF` when present on the corresponding
+  base Q/K map entry). When `custom_map == NULL`, native Tokamak `<scope>.lora_A.weight`
+  and `<scope>.lora_B.weight` keys are used.
 
 ### 6.5 Dataset callbacks
 

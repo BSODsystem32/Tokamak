@@ -25,6 +25,16 @@ typedef struct {
     double   *dbeta;
     uint16_t *drop_mask;  /* [rows * (C / 2)] optional GPU-synced dropout bitmask */
     int       has_gpu_mask;
+
+    /* v7.0.0 LoRA Reference Buffers (per-slice for OP_FC, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED) */
+    int       lora_r;
+    double    lora_alpha;
+    int       lora_slices;
+    int       lora_slice_n[3];
+    double   *lora_A[3];
+    double   *lora_B[3];
+    double   *lora_dA[3];
+    double   *lora_dB[3];
 } TkmCpuNodeParams;
 
 typedef struct {

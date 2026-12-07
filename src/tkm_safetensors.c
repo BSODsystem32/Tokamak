@@ -38,6 +38,18 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
                                  const float *h_w_vec, const float *h_beta);
 int tkm_st_node_has_params(const TkmRuntime *rt, int nid,
                            int *has_W, int *has_bias, int *has_w_vec, int *has_beta, int *is_aliased_W);
+int tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
+                           int *quant_type, int *group_size, int *in_dim, int *out_dim);
+int tkm_st_read_w4a16_node(TkmRuntime *rt, int nid,
+                           uint32_t *h_q4, uint16_t *h_scales, uint8_t *h_zeros);
+int tkm_st_write_w4a16_node(TkmRuntime *rt, int nid,
+                            const uint32_t *h_q4, const uint16_t *h_scales, const uint8_t *h_zeros);
+int tkm_st_write_w4a16_slice(TkmRuntime *rt, int nid, int col_offset, int col_count,
+                             const uint32_t *h_q4_slice, const uint16_t *h_scales_slice, const uint8_t *h_zeros_slice);
+int tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
+                          int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
+int tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
+int tkm_st_write_lora_slice(TkmRuntime *rt, int nid, int slice_idx, const float *h_A, const float *h_B);
 
 /* =========================================================================
    Cross-Platform Read-Only Memory Mapped File
@@ -123,7 +135,9 @@ typedef enum {
     ST_DTYPE_UNKNOWN = 0,
     ST_DTYPE_F32     = 1,
     ST_DTYPE_F16     = 2,
-    ST_DTYPE_BF16    = 3
+    ST_DTYPE_BF16    = 3,
+    ST_DTYPE_I32     = 4,
+    ST_DTYPE_U8      = 5
 } StDtype;
 
 typedef struct {
@@ -257,6 +271,8 @@ static size_t st_dtype_bytes(StDtype dt) {
         case ST_DTYPE_F32:  return 4;
         case ST_DTYPE_F16:  return 2;
         case ST_DTYPE_BF16: return 2;
+        case ST_DTYPE_I32:  return 4;
+        case ST_DTYPE_U8:   return 1;
         default:            return 0;
     }
 }
@@ -334,6 +350,8 @@ static int parse_safetensors_header(const uint8_t *file_bytes, size_t file_size,
                     if (!strcmp(dstr, "F32"))       ent.dtype = ST_DTYPE_F32;
                     else if (!strcmp(dstr, "F16"))  ent.dtype = ST_DTYPE_F16;
                     else if (!strcmp(dstr, "BF16")) ent.dtype = ST_DTYPE_BF16;
+                    else if (!strcmp(dstr, "I32"))  ent.dtype = ST_DTYPE_I32;
+                    else if (!strcmp(dstr, "U8"))   ent.dtype = ST_DTYPE_U8;
                     else                            ent.dtype = ST_DTYPE_UNKNOWN;
                     seen_dtype = 1;
                 } else if (!strcmp(fkey, "shape")) {
@@ -462,6 +480,127 @@ static float bf16_bits_to_f32(uint16_t b) {
     return out;
 }
 
+static uint16_t f32_to_fp16_bits(float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(float));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    uint32_t exp  = (bits >> 23) & 0xFFu;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    int new_exp = (int)exp - 127 + 15;
+    if (new_exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    if (new_exp <= 0) {
+        if (new_exp < -10) return (uint16_t)sign;
+        uint32_t m = mant | 0x800000u;
+        int shift = 14 - new_exp;
+        uint32_t r = (m >> shift);
+        uint32_t rem = m & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (r & 1u))) r++;
+        return (uint16_t)(sign | r);
+    }
+    uint32_t r = (mant >> 13);
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) {
+        r++;
+        if (r == 0x0400u) {
+            r = 0;
+            new_exp++;
+            if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)new_exp << 10) | r);
+}
+
+static uint32_t st_read_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static float st_read_scalar_f32(const StTensorEntry *ent, const uint8_t *data_base, size_t idx) {
+    const uint8_t *p = data_base + ent->data_begin;
+    if (ent->dtype == ST_DTYPE_F32) {
+        float v = 0.0f; memcpy(&v, p + idx * 4, 4); return v;
+    } else if (ent->dtype == ST_DTYPE_F16) {
+        uint16_t h = (uint16_t)p[idx * 2] | ((uint16_t)p[idx * 2 + 1] << 8);
+        return fp16_bits_to_f32(h);
+    } else if (ent->dtype == ST_DTYPE_BF16) {
+        uint16_t b = (uint16_t)p[idx * 2] | ((uint16_t)p[idx * 2 + 1] << 8);
+        return bf16_bits_to_f32(b);
+    }
+    return 0.0f;
+}
+
+static uint16_t st_read_scalar_f16_bits(const StTensorEntry *ent, const uint8_t *data_base, size_t idx) {
+    const uint8_t *p = data_base + ent->data_begin;
+    if (ent->dtype == ST_DTYPE_F16) {
+        return (uint16_t)p[idx * 2] | ((uint16_t)p[idx * 2 + 1] << 8);
+    }
+    return f32_to_fp16_bits(st_read_scalar_f32(ent, data_base, idx));
+}
+
+static int st_map_out_col(int col_hf, int out_dim, int rope_hd, uint32_t flags) {
+    if ((flags & TKM_ST_PERMUTE_ROPE_SPLIT_HALF) &&
+        rope_hd >= 2 && (rope_hd % 2 == 0) && (out_dim % rope_hd == 0)) {
+        int h = col_hf / rope_hd;
+        int j = col_hf % rope_hd;
+        int half_d = rope_hd / 2;
+        int mapped_j = (j < half_d) ? (2 * j) : (2 * (j - half_d) + 1);
+        return h * rope_hd + mapped_j;
+    }
+    return col_hf;
+}
+
+static void quantize_f32_kn_to_w4a16(const float *w_kn, int K, int Ns, int G,
+                                     uint32_t *q4_out, uint16_t *sc_out, uint8_t *zp_out) {
+    int K8 = K / 8;
+    int ng = K / G;
+    memset(q4_out, 0, (size_t)Ns * (size_t)K8 * sizeof(uint32_t));
+    for (int n = 0; n < Ns; n++) {
+        for (int g = 0; g < ng; g++) {
+            float vmin = 0.0f, vmax = 0.0f;
+            int k0 = g * G;
+            for (int ki = 0; ki < G; ki++) {
+                float v = w_kn[(size_t)(k0 + ki) * (size_t)Ns + (size_t)n];
+                if (v < vmin) vmin = v;
+                if (v > vmax) vmax = v;
+            }
+            float span = vmax - vmin;
+            if (span < 1e-12f) {
+                sc_out[(size_t)n * (size_t)ng + (size_t)g] = 0x3C00u; /* 1.0f */
+                zp_out[(size_t)n * (size_t)ng + (size_t)g] = 8u;
+                for (int ki = 0; ki < G; ki++) {
+                    int k = k0 + ki;
+                    q4_out[(size_t)n * (size_t)K8 + (size_t)(k >> 3)] |= (8u << (4 * (k & 7)));
+                }
+                continue;
+            }
+            uint16_t hs = f32_to_fp16_bits(span / 15.0f);
+            float s_act = fp16_bits_to_f32(hs);
+            if (s_act <= 0.0f) {
+                hs = 0x3C00u;
+                s_act = 1.0f;
+            }
+            int z = (int)lrintf(-vmin / s_act);
+            if (z < 0) z = 0;
+            if (z > 15) z = 15;
+            sc_out[(size_t)n * (size_t)ng + (size_t)g] = hs;
+            zp_out[(size_t)n * (size_t)ng + (size_t)g] = (uint8_t)z;
+            for (int ki = 0; ki < G; ki++) {
+                int k = k0 + ki;
+                float v = w_kn[(size_t)k * (size_t)Ns + (size_t)n];
+                int q = (int)lrintf(v / s_act) + z;
+                if (q < 0) q = 0;
+                if (q > 15) q = 15;
+                q4_out[(size_t)n * (size_t)K8 + (size_t)(k >> 3)] |= (((uint32_t)q & 0xFu) << (4 * (k & 7)));
+            }
+        }
+    }
+}
+
 static int infer_rope_head_dim(const TkmGraph *g, int nid, int out_dim) {
     for (int i = nid; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
@@ -576,21 +715,115 @@ static const char *node_effective_scope(const TkmGraph *g, int nid) {
     return "param";
 }
 
+static int strip_weight_suffix(const char *name, char *prefix, size_t cap) {
+    if (!name) return 0;
+    size_t len = strlen(name);
+    const char *suf = ".weight";
+    size_t slen = 7;
+    if (len > slen && !strcmp(name + len - slen, suf)) {
+        size_t plen = len - slen;
+        if (plen >= cap) plen = cap - 1;
+        memcpy(prefix, name, plen);
+        prefix[plen] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static const char *find_custom_hf_weight_name(const TkmSafetensorMapEntry *custom_map, size_t num_map,
+                                             const char *canon_scope, uint32_t *out_flags) {
+    if (out_flags) *out_flags = TKM_ST_NONE;
+    if (!custom_map || num_map == 0 || !canon_scope) return NULL;
+    char wkey[192];
+    snprintf(wkey, sizeof(wkey), "%s.weight", canon_scope);
+    for (size_t m = 0; m < num_map; m++) {
+        if (custom_map[m].target_param_name && custom_map[m].file_tensor_name &&
+            !strcmp(custom_map[m].target_param_name, wkey)) {
+            if (out_flags) *out_flags = custom_map[m].flags;
+            return custom_map[m].file_tensor_name;
+        }
+    }
+    return NULL;
+}
+
+static const StTensorEntry *resolve_quant_subtensor(const StTensorEntry *entries, size_t count,
+                                                    const TkmSafetensorMapEntry *custom_map, size_t num_map,
+                                                    const char *canon_scope, const char *suffix,
+                                                    uint32_t *out_flags) {
+    uint32_t wflags = TKM_ST_NONE;
+    const char *hf_w = find_custom_hf_weight_name(custom_map, num_map, canon_scope, &wflags);
+    char sub_key[192];
+    snprintf(sub_key, sizeof(sub_key), "%s.%s", canon_scope, suffix);
+    uint32_t explicit_flags = TKM_ST_NONE;
+    const StTensorEntry *direct_map = resolve_tkm_tensor(entries, count, custom_map, num_map, sub_key, &explicit_flags);
+    if (direct_map) {
+        if (out_flags) *out_flags = (explicit_flags != TKM_ST_NONE) ? explicit_flags : wflags;
+        return direct_map;
+    }
+    if (hf_w) {
+        char prefix[192], hf_sub[224];
+        if (strip_weight_suffix(hf_w, prefix, sizeof(prefix))) {
+            snprintf(hf_sub, sizeof(hf_sub), "%s.%s", prefix, suffix);
+            const StTensorEntry *hf_e = find_st_entry_by_name(entries, count, hf_sub);
+            if (hf_e) {
+                if (out_flags) *out_flags = wflags;
+                return hf_e;
+            }
+        }
+    }
+    if (out_flags) *out_flags = wflags;
+    return NULL;
+}
+
+static int gather_fc_slices(const TkmGraph *g, int nid, int out_dim,
+                            const char *scopes[3], int widths[3], int col_offs[3]) {
+    const TkmNode *n = &g->nodes[nid];
+    if (n->op == OP_FC_TWIN_FUSED && n->orig_fc_ids[0] >= 0 && n->orig_fc_ids[1] >= 0) {
+        int half_c = out_dim / 2;
+        scopes[0] = node_effective_scope(g, n->orig_fc_ids[0]);
+        scopes[1] = node_effective_scope(g, n->orig_fc_ids[1]);
+        widths[0] = half_c;
+        widths[1] = out_dim - half_c;
+        col_offs[0] = 0;
+        col_offs[1] = half_c;
+        return 2;
+    }
+    if (n->op == OP_FC_QKV_FUSED && n->orig_fc_ids[0] >= 0 &&
+        n->orig_fc_ids[1] >= 0 && n->orig_fc_ids[2] >= 0) {
+        int off = 0;
+        int ws[3] = { n->q_c, n->k_c, n->v_c };
+        for (int s = 0; s < 3; s++) {
+            scopes[s]   = node_effective_scope(g, n->orig_fc_ids[s]);
+            widths[s]   = ws[s];
+            col_offs[s] = off;
+            off += ws[s];
+        }
+        return 3;
+    }
+    scopes[0]   = node_effective_scope(g, nid);
+    widths[0]   = out_dim;
+    col_offs[0] = 0;
+    return 1;
+}
+
 /* =========================================================================
-   Lossless F32 .safetensors Exporter (tkm_save_safetensors)
+   Lossless Generic .safetensors Exporter (F32 / F16 / I32 / U8)
    ========================================================================= */
 typedef struct {
-    char    name[192];
-    int     ndims;
-    int64_t shape[4];
-    float  *data;
-    size_t  numel;
-    size_t  byte_begin;
-    size_t  byte_end;
+    char     name[224];
+    char     dtype_str[8];
+    size_t   elem_bytes;
+    int      ndims;
+    int64_t  shape[4];
+    void    *data;
+    size_t   numel;
+    size_t   byte_begin;
+    size_t   byte_end;
 } ExportTensor;
 
-static int append_export(ExportTensor **arr, size_t *cnt, size_t *cap,
-                         const char *name, int ndims, const int64_t *shape, const float *src, size_t numel) {
+static int append_export_typed(ExportTensor **arr, size_t *cnt, size_t *cap,
+                               const char *name, const char *dtype_str, size_t elem_bytes,
+                               int ndims, const int64_t *shape, const void *src, size_t numel) {
     if (*cnt >= *cap) {
         size_t ncap = (*cap == 0) ? 64 : (*cap * 2);
         ExportTensor *n = (ExportTensor*)realloc(*arr, ncap * sizeof(ExportTensor));
@@ -601,19 +834,87 @@ static int append_export(ExportTensor **arr, size_t *cnt, size_t *cap,
     ExportTensor *e = &(*arr)[(*cnt)++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->dtype_str, sizeof(e->dtype_str), "%s", dtype_str);
+    e->elem_bytes = elem_bytes;
     e->ndims = ndims;
     for (int d = 0; d < ndims; d++) e->shape[d] = shape[d];
     e->numel = numel;
-    e->data = (float*)malloc((numel > 0 ? numel : 1) * sizeof(float));
+    size_t bytes = numel * elem_bytes;
+    e->data = malloc(bytes > 0 ? bytes : 1);
     if (!e->data) return 0;
-    if (numel > 0) memcpy(e->data, src, numel * sizeof(float));
+    if (bytes > 0 && src) memcpy(e->data, src, bytes);
     return 1;
+}
+
+static int append_export(ExportTensor **arr, size_t *cnt, size_t *cap,
+                         const char *name, int ndims, const int64_t *shape, const float *src, size_t numel) {
+    return append_export_typed(arr, cnt, cap, name, "F32", sizeof(float), ndims, shape, src, numel);
 }
 
 static void free_exports(ExportTensor *arr, size_t cnt) {
     if (!arr) return;
     for (size_t i = 0; i < cnt; i++) free(arr[i].data);
     free(arr);
+}
+
+static int write_export_safetensors(const char *path, ExportTensor *exports, size_t cnt, const char *fmt) {
+    size_t cur_byte = 0;
+    size_t hdr_cap = 1024 + cnt * 280;
+    char *hdr = (char*)malloc(hdr_cap);
+    if (!hdr) return 0;
+    size_t hlen = (size_t)snprintf(hdr, hdr_cap, "{\"__metadata__\":{\"format\":\"%s\"}", fmt ? fmt : "tokamak_v7");
+
+    for (size_t i = 0; i < cnt; i++) {
+        ExportTensor *e = &exports[i];
+        size_t bytes = e->numel * e->elem_bytes;
+        e->byte_begin = cur_byte;
+        e->byte_end   = cur_byte + bytes;
+        cur_byte      = e->byte_end;
+
+        char shape_buf[128];
+        size_t slen = 0;
+        shape_buf[slen++] = '[';
+        for (int d = 0; d < e->ndims; d++) {
+            slen += (size_t)snprintf(shape_buf + slen, sizeof(shape_buf) - slen,
+                                     "%s%lld", d > 0 ? "," : "", (long long)e->shape[d]);
+        }
+        shape_buf[slen++] = ']';
+        shape_buf[slen] = '\0';
+
+        if (hlen + 512 > hdr_cap) {
+            hdr_cap *= 2;
+            char *nh = (char*)realloc(hdr, hdr_cap);
+            if (!nh) { free(hdr); return 0; }
+            hdr = nh;
+        }
+        hlen += (size_t)snprintf(hdr + hlen, hdr_cap - hlen,
+                                 ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%llu,%llu]}",
+                                 e->name, e->dtype_str, shape_buf,
+                                 (unsigned long long)e->byte_begin,
+                                 (unsigned long long)e->byte_end);
+    }
+    hdr[hlen++] = '}';
+    while ((hlen & 7u) != 0) hdr[hlen++] = ' ';
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        perror(path);
+        free(hdr);
+        return 0;
+    }
+
+    uint8_t sz_le[8];
+    uint64_t h64 = (uint64_t)hlen;
+    for (int b = 0; b < 8; b++) sz_le[b] = (uint8_t)((h64 >> (b * 8)) & 0xFFu);
+
+    int ok = (fwrite(sz_le, 1, 8, f) == 8) && (fwrite(hdr, 1, hlen, f) == hlen);
+    for (size_t i = 0; ok && i < cnt; i++) {
+        size_t bytes = exports[i].numel * exports[i].elem_bytes;
+        if (bytes > 0 && fwrite(exports[i].data, 1, bytes, f) != bytes) ok = 0;
+    }
+    fclose(f);
+    free(hdr);
+    return ok;
 }
 
 static void extract_col_slice(const float *src, int rows, int total_cols,
@@ -641,20 +942,78 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
 
     ExportTensor *exports = NULL;
     size_t cnt = 0, cap = 0;
-    char key[192];
+    char key[224];
 
     for (int nid = 1; nid < g->num_nodes; nid++) {
         int has_W = 0, has_bias = 0, has_w_vec = 0, has_beta = 0, is_aliased_W = 0;
         if (!tkm_st_node_has_params(rt, nid, &has_W, &has_bias, &has_w_vec, &has_beta, &is_aliased_W))
             continue;
-        if (!has_W && !has_bias && !has_w_vec && !has_beta) continue;
+        int quant_type = 0, group_size = 0, q_in = 0, q_out = 0;
+        tkm_st_node_quant_info(rt, nid, &quant_type, &group_size, &q_in, &q_out);
+        int lora_r = 0, num_slices_lora = 0, lora_slice_n[3] = {0, 0, 0}, l_in = 0;
+        float lora_alpha = 0.0f;
+        tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices_lora, lora_slice_n, &l_in);
+
+        if (!has_W && !has_bias && !has_w_vec && !has_beta && lora_r <= 0) continue;
 
         const TkmNode *n = &g->nodes[nid];
         int in_dim = 0, out_dim = 0;
         tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
         int C = n->C;
 
-        float *h_W     = (has_W && !is_aliased_W && in_dim * out_dim > 0) ? (float*)malloc((size_t)in_dim * out_dim * sizeof(float)) : NULL;
+        if (has_W && !is_aliased_W && quant_type == TKM_QUANT_W4A16 && in_dim > 0 && out_dim > 0) {
+            int K8 = in_dim / 8;
+            int ng = in_dim / group_size;
+            uint32_t *h_q4 = (uint32_t*)malloc((size_t)out_dim * (size_t)K8 * sizeof(uint32_t));
+            uint16_t *h_sc = (uint16_t*)malloc((size_t)out_dim * (size_t)ng * sizeof(uint16_t));
+            uint8_t  *h_zp = (uint8_t*)malloc((size_t)out_dim * (size_t)ng * sizeof(uint8_t));
+            if (tkm_st_read_w4a16_node(rt, nid, h_q4, h_sc, h_zp)) {
+                const char *scopes[3];
+                int widths[3], col_offs[3];
+                int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+                for (int s = 0; s < ns; s++) {
+                    int Ns = widths[s];
+                    int off = col_offs[s];
+                    int64_t sh_q[2] = { Ns, K8 };
+                    int64_t sh_g[2] = { Ns, ng };
+                    snprintf(key, sizeof(key), "%s.qweight", scopes[s]);
+                    append_export_typed(&exports, &cnt, &cap, key, "I32", 4, 2, sh_q,
+                                        h_q4 + (size_t)off * (size_t)K8, (size_t)Ns * (size_t)K8);
+                    snprintf(key, sizeof(key), "%s.scales", scopes[s]);
+                    append_export_typed(&exports, &cnt, &cap, key, "F16", 2, 2, sh_g,
+                                        h_sc + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
+                    snprintf(key, sizeof(key), "%s.qzeros", scopes[s]);
+                    append_export_typed(&exports, &cnt, &cap, key, "U8",  1, 2, sh_g,
+                                        h_zp + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
+                }
+            }
+            free(h_q4);
+            free(h_sc);
+            free(h_zp);
+        }
+
+        if (lora_r > 0 && num_slices_lora > 0 && in_dim > 0) {
+            const char *scopes[3];
+            int widths[3], col_offs[3];
+            int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+            for (int s = 0; s < ns && s < num_slices_lora; s++) {
+                int Ns = lora_slice_n[s];
+                float *h_A = (float*)malloc((size_t)in_dim * (size_t)lora_r * sizeof(float));
+                float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+                if (tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+                    int64_t sh_a[2] = { in_dim, lora_r };
+                    int64_t sh_b[2] = { lora_r, Ns };
+                    snprintf(key, sizeof(key), "%s.lora_A.weight", scopes[s]);
+                    append_export(&exports, &cnt, &cap, key, 2, sh_a, h_A, (size_t)in_dim * (size_t)lora_r);
+                    snprintf(key, sizeof(key), "%s.lora_B.weight", scopes[s]);
+                    append_export(&exports, &cnt, &cap, key, 2, sh_b, h_B, (size_t)lora_r * (size_t)Ns);
+                }
+                free(h_A);
+                free(h_B);
+            }
+        }
+
+        float *h_W     = (has_W && !is_aliased_W && quant_type != TKM_QUANT_W4A16 && in_dim * out_dim > 0) ? (float*)malloc((size_t)in_dim * out_dim * sizeof(float)) : NULL;
         float *h_bias  = (has_bias  && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
         float *h_w_vec = (has_w_vec && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
         float *h_beta  = (has_beta  && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
@@ -743,62 +1102,7 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
         free(h_beta);
     }
 
-    size_t cur_byte = 0;
-    size_t hdr_cap = 1024 + cnt * 256;
-    char *hdr = (char*)malloc(hdr_cap);
-    if (!hdr) { free_exports(exports, cnt); return 0; }
-    size_t hlen = (size_t)snprintf(hdr, hdr_cap, "{\"__metadata__\":{\"format\":\"tokamak_v6\"}");
-
-    for (size_t i = 0; i < cnt; i++) {
-        ExportTensor *e = &exports[i];
-        e->byte_begin = cur_byte;
-        e->byte_end   = cur_byte + e->numel * sizeof(float);
-        cur_byte      = e->byte_end;
-
-        char shape_buf[128];
-        size_t slen = 0;
-        shape_buf[slen++] = '[';
-        for (int d = 0; d < e->ndims; d++) {
-            slen += (size_t)snprintf(shape_buf + slen, sizeof(shape_buf) - slen,
-                                     "%s%lld", d > 0 ? "," : "", (long long)e->shape[d]);
-        }
-        shape_buf[slen++] = ']';
-        shape_buf[slen] = '\0';
-
-        if (hlen + 512 > hdr_cap) {
-            hdr_cap *= 2;
-            char *nh = (char*)realloc(hdr, hdr_cap);
-            if (!nh) { free(hdr); free_exports(exports, cnt); return 0; }
-            hdr = nh;
-        }
-        hlen += (size_t)snprintf(hdr + hlen, hdr_cap - hlen,
-                                 ",\"%s\":{\"dtype\":\"F32\",\"shape\":%s,\"data_offsets\":[%llu,%llu]}",
-                                 e->name, shape_buf,
-                                 (unsigned long long)e->byte_begin,
-                                 (unsigned long long)e->byte_end);
-    }
-    hdr[hlen++] = '}';
-    while ((hlen & 7u) != 0) hdr[hlen++] = ' ';
-
-    FILE *f = fopen(path, "wb");
-    if (!f) {
-        perror(path);
-        free(hdr);
-        free_exports(exports, cnt);
-        return 0;
-    }
-
-    uint8_t sz_le[8];
-    uint64_t h64 = (uint64_t)hlen;
-    for (int b = 0; b < 8; b++) sz_le[b] = (uint8_t)((h64 >> (b * 8)) & 0xFFu);
-
-    int ok = (fwrite(sz_le, 1, 8, f) == 8) && (fwrite(hdr, 1, hlen, f) == hlen);
-    for (size_t i = 0; ok && i < cnt; i++) {
-        size_t bytes = exports[i].numel * sizeof(float);
-        if (bytes > 0 && fwrite(exports[i].data, 1, bytes, f) != bytes) ok = 0;
-    }
-    fclose(f);
-    free(hdr);
+    int ok = write_export_safetensors(path, exports, cnt, "tokamak_v7");
     free_exports(exports, cnt);
     if (ok) {
         printf("  [TKM Safetensors] Exported %zu tensors to '%s'\n", cnt, path);
@@ -807,8 +1111,204 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
 }
 
 /* =========================================================================
-   Memory-Mapped .safetensors Loader (tkm_load_safetensors)
+   Memory-Mapped .safetensors Loader (Native / AutoAWQ / AutoGPTQ / On-the-Fly)
    ========================================================================= */
+static int load_w4a16_slice(TkmRuntime *rt, const TkmGraph *g, int nid,
+                            const char *canon_scope, int col_off, int K, int Ns, int G,
+                            const StTensorEntry *entries, size_t num_entries,
+                            const uint8_t *data_base,
+                            const TkmSafetensorMapEntry *custom_map, size_t num_map_entries,
+                            size_t *loaded_count) {
+    int K8 = K / 8;
+    int ng = K / G;
+    uint32_t sflags = TKM_ST_NONE;
+    const StTensorEntry *ew = resolve_quant_subtensor(entries, num_entries, custom_map, num_map_entries, canon_scope, "qweight", &sflags);
+    const StTensorEntry *es = resolve_quant_subtensor(entries, num_entries, custom_map, num_map_entries, canon_scope, "scales",  NULL);
+    const StTensorEntry *ez = resolve_quant_subtensor(entries, num_entries, custom_map, num_map_entries, canon_scope, "qzeros",  NULL);
+    const StTensorEntry *eg = resolve_quant_subtensor(entries, num_entries, custom_map, num_map_entries, canon_scope, "g_idx",   NULL);
+
+    int r_hd = infer_rope_head_dim(g, nid, Ns);
+    uint32_t *q4_s = (uint32_t*)calloc((size_t)Ns * (size_t)K8, sizeof(uint32_t));
+    uint16_t *sc_s = (uint16_t*)calloc((size_t)Ns * (size_t)ng, sizeof(uint16_t));
+    uint8_t  *zp_s = (uint8_t*)calloc((size_t)Ns * (size_t)ng, sizeof(uint8_t));
+    if (!q4_s || !sc_s || !zp_s) {
+        free(q4_s); free(sc_s); free(zp_s);
+        return 0;
+    }
+
+    int ok = 1;
+    if (ew && es && ez && ew->dtype == ST_DTYPE_I32 && ew->ndims == 2 &&
+        ez->ndims == 2 && es->ndims == 2 &&
+        ew->shape[0] == Ns && ew->shape[1] == K8 &&
+        ez->dtype == ST_DTYPE_U8 && ez->shape[0] == Ns && ez->shape[1] == ng &&
+        es->shape[0] == Ns && es->shape[1] == ng) {
+        /* 1. Native Tokamak W4A16 format */
+        const uint8_t *qw_p = data_base + ew->data_begin;
+        const uint8_t *qz_p = data_base + ez->data_begin;
+        for (int n = 0; n < Ns; n++) {
+            int col_tkm = st_map_out_col(n, Ns, r_hd, sflags);
+            for (int k8 = 0; k8 < K8; k8++) {
+                q4_s[(size_t)col_tkm * (size_t)K8 + (size_t)k8] = st_read_u32(qw_p + ((size_t)n * (size_t)K8 + (size_t)k8) * 4);
+            }
+            for (int gg = 0; gg < ng; gg++) {
+                sc_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = st_read_scalar_f16_bits(es, data_base, (size_t)n * (size_t)ng + (size_t)gg);
+                zp_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = qz_p[(size_t)n * (size_t)ng + (size_t)gg];
+            }
+        }
+        *loaded_count += 3;
+    } else if (ew && es && ez && (Ns % 8) == 0 && ew->dtype == ST_DTYPE_I32 && ew->ndims == 2 &&
+               ez->dtype == ST_DTYPE_I32 && ez->ndims == 2 && es->ndims == 2 &&
+               ew->shape[0] == K && ew->shape[1] == (Ns / 8) &&
+               ez->shape[0] == ng && ez->shape[1] == (Ns / 8) &&
+               es->shape[0] == ng && es->shape[1] == Ns) {
+        /* 2. AutoAWQ WQLinear_GEMM format */
+        static const int awq_order[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+        int n_pack = Ns / 8;
+        const uint8_t *qw_p = data_base + ew->data_begin;
+        const uint8_t *qz_p = data_base + ez->data_begin;
+        for (int k8 = 0; k8 < K8; k8++) {
+            for (int b8 = 0; b8 < 8; b8++) {
+                int k = k8 * 8 + b8;
+                const uint8_t *row_p = qw_p + (size_t)k * (size_t)n_pack * 4;
+                for (int cp = 0; cp < n_pack; cp++) {
+                    uint32_t w = st_read_u32(row_p + (size_t)cp * 4);
+                    for (int b = 0; b < 8; b++) {
+                        int col_hf  = cp * 8 + awq_order[b];
+                        int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                        uint32_t nib = (w >> (4 * b)) & 0xFu;
+                        q4_s[(size_t)col_tkm * (size_t)K8 + (size_t)k8] |= (nib << (4 * b8));
+                    }
+                }
+            }
+        }
+        for (int gg = 0; gg < ng; gg++) {
+            const uint8_t *zrow_p = qz_p + (size_t)gg * (size_t)n_pack * 4;
+            for (int cp = 0; cp < n_pack; cp++) {
+                uint32_t zw = st_read_u32(zrow_p + (size_t)cp * 4);
+                for (int b = 0; b < 8; b++) {
+                    int col_hf  = cp * 8 + awq_order[b];
+                    int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                    zp_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = (uint8_t)((zw >> (4 * b)) & 0xFu);
+                }
+            }
+            for (int col_hf = 0; col_hf < Ns; col_hf++) {
+                int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                sc_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = st_read_scalar_f16_bits(es, data_base, (size_t)gg * (size_t)Ns + (size_t)col_hf);
+            }
+        }
+        *loaded_count += 3;
+    } else if (ew && es && ez && (Ns % 8) == 0 && ew->dtype == ST_DTYPE_I32 && ew->ndims == 2 &&
+               ez->dtype == ST_DTYPE_I32 && ez->ndims == 2 && es->ndims == 2 &&
+               ew->shape[0] == K8 && ew->shape[1] == Ns &&
+               ez->shape[0] == ng && ez->shape[1] == (Ns / 8) &&
+               es->shape[0] == ng && es->shape[1] == Ns) {
+        /* 3. AutoGPTQ format (qzeros + 1, optional g_idx) */
+        int sequential_gidx = 1;
+        if (eg && eg->dtype == ST_DTYPE_I32 && eg->numel == (size_t)K) {
+            const uint8_t *gp = data_base + eg->data_begin;
+            for (int k = 0; k < K; k++) {
+                if ((int)st_read_u32(gp + (size_t)k * 4) != (k / G)) {
+                    sequential_gidx = 0;
+                    break;
+                }
+            }
+        }
+        int n_pack = Ns / 8;
+        const uint8_t *qw_p = data_base + ew->data_begin;
+        const uint8_t *qz_p = data_base + ez->data_begin;
+        if (sequential_gidx) {
+            for (int k8 = 0; k8 < K8; k8++) {
+                const uint8_t *wrow_p = qw_p + (size_t)k8 * (size_t)Ns * 4;
+                for (int col_hf = 0; col_hf < Ns; col_hf++) {
+                    int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                    q4_s[(size_t)col_tkm * (size_t)K8 + (size_t)k8] = st_read_u32(wrow_p + (size_t)col_hf * 4);
+                }
+            }
+            for (int gg = 0; gg < ng; gg++) {
+                const uint8_t *zrow_p = qz_p + (size_t)gg * (size_t)n_pack * 4;
+                for (int cp = 0; cp < n_pack; cp++) {
+                    uint32_t zw = st_read_u32(zrow_p + (size_t)cp * 4);
+                    for (int b = 0; b < 8; b++) {
+                        int col_hf  = cp * 8 + b;
+                        int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                        zp_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = (uint8_t)(((zw >> (4 * b)) & 0xFu) + 1u);
+                    }
+                }
+                for (int col_hf = 0; col_hf < Ns; col_hf++) {
+                    int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                    sc_s[(size_t)col_tkm * (size_t)ng + (size_t)gg] = st_read_scalar_f16_bits(es, data_base, (size_t)gg * (size_t)Ns + (size_t)col_hf);
+                }
+            }
+        } else {
+            /* Non-sequential g_idx: dequantize to F32 [K, Ns] then re-quantize sequentially */
+            float *w_tmp = (float*)calloc((size_t)K * (size_t)Ns, sizeof(float));
+            uint8_t *z_unp = (uint8_t*)malloc((size_t)ng * (size_t)Ns);
+            if (!w_tmp || !z_unp) {
+                free(w_tmp); free(z_unp);
+                free(q4_s); free(sc_s); free(zp_s);
+                return 0;
+            }
+            for (int gg = 0; gg < ng; gg++) {
+                const uint8_t *zrow_p = qz_p + (size_t)gg * (size_t)n_pack * 4;
+                for (int cp = 0; cp < n_pack; cp++) {
+                    uint32_t zw = st_read_u32(zrow_p + (size_t)cp * 4);
+                    for (int b = 0; b < 8; b++) {
+                        z_unp[(size_t)gg * (size_t)Ns + (size_t)(cp * 8 + b)] = (uint8_t)(((zw >> (4 * b)) & 0xFu) + 1u);
+                    }
+                }
+            }
+            const uint8_t *gp = data_base + eg->data_begin;
+            for (int k8 = 0; k8 < K8; k8++) {
+                const uint8_t *wrow_p = qw_p + (size_t)k8 * (size_t)Ns * 4;
+                for (int col_hf = 0; col_hf < Ns; col_hf++) {
+                    uint32_t w = st_read_u32(wrow_p + (size_t)col_hf * 4);
+                    int col_tkm = st_map_out_col(col_hf, Ns, r_hd, sflags);
+                    for (int b8 = 0; b8 < 8; b8++) {
+                        int k = k8 * 8 + b8;
+                        int gg = (int)st_read_u32(gp + (size_t)k * 4);
+                        if (gg < 0 || gg >= ng) gg = k / G;
+                        float s = st_read_scalar_f32(es, data_base, (size_t)gg * (size_t)Ns + (size_t)col_hf);
+                        float z = (float)z_unp[(size_t)gg * (size_t)Ns + (size_t)col_hf];
+                        w_tmp[(size_t)k * (size_t)Ns + (size_t)col_tkm] = ((float)((w >> (4 * b8)) & 0xFu) - z) * s;
+                    }
+                }
+            }
+            quantize_f32_kn_to_w4a16(w_tmp, K, Ns, G, q4_s, sc_s, zp_s);
+            free(w_tmp);
+            free(z_unp);
+        }
+        *loaded_count += 3;
+    } else if (!ew) {
+        /* 4. On-the-fly FP32/FP16/BF16 -> W4A16 Quantization */
+        char key[224];
+        uint32_t wflags = TKM_ST_NONE;
+        snprintf(key, sizeof(key), "%s.weight", canon_scope);
+        const StTensorEntry *wf = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &wflags);
+        if (!wf || wf->numel != (size_t)K * (size_t)Ns) {
+            ok = 0;
+        } else {
+            float *w_tmp = (float*)malloc((size_t)K * (size_t)Ns * sizeof(float));
+            if (!w_tmp || !decode_tensor_to_f32(wf, data_base, K, Ns, 1, wflags, r_hd, w_tmp)) {
+                ok = 0;
+            } else {
+                quantize_f32_kn_to_w4a16(w_tmp, K, Ns, G, q4_s, sc_s, zp_s);
+                *loaded_count += 1;
+            }
+            free(w_tmp);
+        }
+    } else {
+        ok = 0;
+    }
+
+    if (ok) {
+        if (!tkm_st_write_w4a16_slice(rt, nid, col_off, Ns, q4_s, sc_s, zp_s)) ok = 0;
+    }
+    free(q4_s);
+    free(sc_s);
+    free(zp_s);
+    return ok;
+}
+
 int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                          const TkmSafetensorMapEntry *custom_map, size_t num_map_entries) {
     if (!rt || !path) return 0;
@@ -829,20 +1329,38 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
 
     int ok = 1;
     size_t loaded_count = 0;
-    char key[192], alt_key[192];
+    char key[224], alt_key[224];
 
     for (int nid = 1; ok && nid < g->num_nodes; nid++) {
         int has_W = 0, has_bias = 0, has_w_vec = 0, has_beta = 0, is_aliased_W = 0;
         if (!tkm_st_node_has_params(rt, nid, &has_W, &has_bias, &has_w_vec, &has_beta, &is_aliased_W))
             continue;
-        if (!has_W && !has_bias && !has_w_vec && !has_beta) continue;
+        int quant_type = 0, group_size = 0, q_in = 0, q_out = 0;
+        tkm_st_node_quant_info(rt, nid, &quant_type, &group_size, &q_in, &q_out);
+        int lora_r = 0, num_slices_lora = 0, lora_slice_n[3] = {0, 0, 0}, l_in = 0;
+        float lora_alpha = 0.0f;
+        tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices_lora, lora_slice_n, &l_in);
+
+        if (!has_W && !has_bias && !has_w_vec && !has_beta && lora_r <= 0) continue;
 
         const TkmNode *n = &g->nodes[nid];
         int in_dim = 0, out_dim = 0;
         tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
         int C = n->C;
 
-        float *h_W     = (has_W && !is_aliased_W && in_dim * out_dim > 0) ? (float*)calloc((size_t)in_dim * out_dim, sizeof(float)) : NULL;
+        if (has_W && !is_aliased_W && quant_type == TKM_QUANT_W4A16 && in_dim > 0 && out_dim > 0) {
+            const char *scopes[3];
+            int widths[3], col_offs[3];
+            int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+            for (int s = 0; ok && s < ns; s++) {
+                if (!load_w4a16_slice(rt, g, nid, scopes[s], col_offs[s], in_dim, widths[s], group_size,
+                                      entries, num_entries, data_base, custom_map, num_map_entries, &loaded_count)) {
+                    ok = 0;
+                }
+            }
+        }
+
+        float *h_W     = (has_W && !is_aliased_W && quant_type != TKM_QUANT_W4A16 && in_dim * out_dim > 0) ? (float*)calloc((size_t)in_dim * out_dim, sizeof(float)) : NULL;
         float *h_bias  = (has_bias  && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
         float *h_w_vec = (has_w_vec && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
         float *h_beta  = (has_beta  && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
@@ -989,6 +1507,34 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
 
         if (ok) {
             tkm_audit_write_node_weights(rt, nid, h_W, h_bias, h_w_vec, h_beta);
+            if (lora_r > 0 && num_slices_lora > 0 && in_dim > 0) {
+                const char *scopes[3];
+                int widths[3], col_offs[3];
+                int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+                for (int s = 0; ok && s < ns && s < num_slices_lora; s++) {
+                    int Ns = lora_slice_n[s];
+                    uint32_t fA = TKM_ST_NONE, fB = TKM_ST_NONE;
+                    snprintf(key, sizeof(key), "%s.lora_A.weight", scopes[s]);
+                    const StTensorEntry *eA = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &fA);
+                    snprintf(alt_key, sizeof(alt_key), "%s.lora_B.weight", scopes[s]);
+                    const StTensorEntry *eB = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, alt_key, &fB);
+                    if (eA && eB) {
+                        float *h_A = (float*)malloc((size_t)in_dim * (size_t)lora_r * sizeof(float));
+                        float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+                        int r_hd = infer_rope_head_dim(g, nid, Ns);
+                        if (!h_A || !h_B ||
+                            !decode_tensor_to_f32(eA, data_base, in_dim, lora_r, 1, fA, lora_r, h_A) ||
+                            !decode_tensor_to_f32(eB, data_base, lora_r, Ns, 1, fB, r_hd, h_B) ||
+                            !tkm_st_write_lora_slice(rt, nid, s, h_A, h_B)) {
+                            ok = 0;
+                        } else {
+                            loaded_count += 2;
+                        }
+                        free(h_A);
+                        free(h_B);
+                    }
+                }
+            }
         }
 
         free(h_W);
@@ -1001,6 +1547,209 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
     tkm_mmap_close(&mf);
     if (ok) {
         printf("  [TKM Safetensors] Loaded %zu tensors from '%s'\n", loaded_count, path);
+    }
+    return ok;
+}
+
+/* =========================================================================
+   PEFT-Compatible LoRA Adapter Exporter & Loader (v7.0.0)
+   ========================================================================= */
+int tkm_save_lora_safetensors(TkmRuntime *rt, const char *path,
+                              const TkmSafetensorMapEntry *custom_map, size_t num_map_entries) {
+    if (!rt || !path) return 0;
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    if (!g) return 0;
+
+    ExportTensor *exports = NULL;
+    size_t cnt = 0, cap = 0;
+    char keyA[224], keyB[224], prefix[192];
+
+    for (int nid = 1; nid < g->num_nodes; nid++) {
+        int lora_r = 0, num_slices = 0, slice_n[3] = {0, 0, 0}, in_dim = 0;
+        float lora_alpha = 0.0f;
+        if (!tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices, slice_n, &in_dim))
+            continue;
+        if (lora_r <= 0 || num_slices <= 0 || in_dim <= 0) continue;
+
+        int d_in = 0, out_dim = 0;
+        tkm_audit_get_node_dims(rt, nid, &d_in, &out_dim);
+        const char *scopes[3];
+        int widths[3], col_offs[3];
+        int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+
+        for (int s = 0; s < ns && s < num_slices; s++) {
+            int Ns = slice_n[s];
+            float *h_A = (float*)malloc((size_t)in_dim * (size_t)lora_r * sizeof(float));
+            float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+            if (!h_A || !h_B || !tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+                free(h_A); free(h_B);
+                free_exports(exports, cnt);
+                return 0;
+            }
+
+            uint32_t sflags = TKM_ST_NONE;
+            const char *hf_w = find_custom_hf_weight_name(custom_map, num_map_entries, scopes[s], &sflags);
+            if (hf_w && strip_weight_suffix(hf_w, prefix, sizeof(prefix))) {
+                snprintf(keyA, sizeof(keyA), "base_model.model.%s.lora_A.weight", prefix);
+                snprintf(keyB, sizeof(keyB), "base_model.model.%s.lora_B.weight", prefix);
+            } else {
+                snprintf(keyA, sizeof(keyA), "%s.lora_A.weight", scopes[s]);
+                snprintf(keyB, sizeof(keyB), "%s.lora_B.weight", scopes[s]);
+            }
+
+            if (sflags & TKM_ST_TRANSPOSE_2D) {
+                float *a_t = (float*)malloc((size_t)lora_r * (size_t)in_dim * sizeof(float));
+                for (int r = 0; r < in_dim; r++) {
+                    for (int c = 0; c < lora_r; c++) {
+                        a_t[(size_t)c * (size_t)in_dim + (size_t)r] = h_A[(size_t)r * (size_t)lora_r + (size_t)c];
+                    }
+                }
+                int64_t shA[2] = { lora_r, in_dim };
+                append_export(&exports, &cnt, &cap, keyA, 2, shA, a_t, (size_t)lora_r * (size_t)in_dim);
+                free(a_t);
+            } else {
+                int64_t shA[2] = { in_dim, lora_r };
+                append_export(&exports, &cnt, &cap, keyA, 2, shA, h_A, (size_t)in_dim * (size_t)lora_r);
+            }
+
+            if (sflags & TKM_ST_PERMUTE_ROPE_SPLIT_HALF) {
+                int r_hd = infer_rope_head_dim(g, nid, Ns);
+                if (r_hd >= 2 && (r_hd % 2 == 0) && (Ns % r_hd == 0)) {
+                    int n_heads = Ns / r_hd;
+                    int half_d  = r_hd / 2;
+                    float *tmp = (float*)malloc((size_t)r_hd * sizeof(float));
+                    for (int r = 0; r < lora_r; r++) {
+                        float *row = h_B + (size_t)r * (size_t)Ns;
+                        for (int h = 0; h < n_heads; h++) {
+                            float *dh = row + (size_t)h * (size_t)r_hd;
+                            memcpy(tmp, dh, (size_t)r_hd * sizeof(float));
+                            for (int j = 0; j < half_d; j++) {
+                                dh[j]          = tmp[2 * j];
+                                dh[half_d + j] = tmp[2 * j + 1];
+                            }
+                        }
+                    }
+                    free(tmp);
+                }
+            }
+
+            if (sflags & TKM_ST_TRANSPOSE_2D) {
+                float *b_t = (float*)malloc((size_t)Ns * (size_t)lora_r * sizeof(float));
+                for (int r = 0; r < lora_r; r++) {
+                    for (int c = 0; c < Ns; c++) {
+                        b_t[(size_t)c * (size_t)lora_r + (size_t)r] = h_B[(size_t)r * (size_t)Ns + (size_t)c];
+                    }
+                }
+                int64_t shB[2] = { Ns, lora_r };
+                append_export(&exports, &cnt, &cap, keyB, 2, shB, b_t, (size_t)Ns * (size_t)lora_r);
+                free(b_t);
+            } else {
+                int64_t shB[2] = { lora_r, Ns };
+                append_export(&exports, &cnt, &cap, keyB, 2, shB, h_B, (size_t)lora_r * (size_t)Ns);
+            }
+
+            free(h_A);
+            free(h_B);
+        }
+    }
+
+    int ok = write_export_safetensors(path, exports, cnt, "pt");
+    free_exports(exports, cnt);
+    if (ok) {
+        printf("  [TKM LoRA] Exported %zu adapter tensors to '%s'\n", cnt, path);
+    }
+    return ok;
+}
+
+int tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
+                              const TkmSafetensorMapEntry *custom_map, size_t num_map_entries) {
+    if (!rt || !path) return 0;
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    if (!g) return 0;
+
+    TkmMappedFile mf;
+    if (!tkm_mmap_open(path, &mf)) return 0;
+
+    StTensorEntry *entries = NULL;
+    size_t num_entries = 0;
+    const uint8_t *data_base = NULL;
+    size_t data_len = 0;
+    if (!parse_safetensors_header(mf.data, mf.size, &entries, &num_entries, &data_base, &data_len)) {
+        tkm_mmap_close(&mf);
+        return 0;
+    }
+
+    int ok = 1;
+    size_t loaded = 0;
+    char keyA[224], keyB[224], prefix[192], peftA[256], peftB[256];
+
+    for (int nid = 1; ok && nid < g->num_nodes; nid++) {
+        int lora_r = 0, num_slices = 0, slice_n[3] = {0, 0, 0}, in_dim = 0;
+        float lora_alpha = 0.0f;
+        if (!tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices, slice_n, &in_dim))
+            continue;
+        if (lora_r <= 0 || num_slices <= 0 || in_dim <= 0) continue;
+
+        int d_in = 0, out_dim = 0;
+        tkm_audit_get_node_dims(rt, nid, &d_in, &out_dim);
+        const char *scopes[3];
+        int widths[3], col_offs[3];
+        int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
+
+        for (int s = 0; ok && s < ns && s < num_slices; s++) {
+            int Ns = slice_n[s];
+            uint32_t wflags = TKM_ST_NONE, fA = TKM_ST_NONE, fB = TKM_ST_NONE;
+            const char *hf_w = find_custom_hf_weight_name(custom_map, num_map_entries, scopes[s], &wflags);
+
+            snprintf(keyA, sizeof(keyA), "%s.lora_A.weight", scopes[s]);
+            snprintf(keyB, sizeof(keyB), "%s.lora_B.weight", scopes[s]);
+            const StTensorEntry *eA = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, keyA, &fA);
+            const StTensorEntry *eB = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, keyB, &fB);
+            if (!eA && hf_w && strip_weight_suffix(hf_w, prefix, sizeof(prefix))) {
+                snprintf(peftA, sizeof(peftA), "base_model.model.%s.lora_A.weight", prefix);
+                eA = find_st_entry_by_name(entries, num_entries, peftA);
+                if (!eA) {
+                    snprintf(peftA, sizeof(peftA), "%s.lora_A.weight", prefix);
+                    eA = find_st_entry_by_name(entries, num_entries, peftA);
+                }
+                fA = wflags;
+            }
+            if (!eB && hf_w && strip_weight_suffix(hf_w, prefix, sizeof(prefix))) {
+                snprintf(peftB, sizeof(peftB), "base_model.model.%s.lora_B.weight", prefix);
+                eB = find_st_entry_by_name(entries, num_entries, peftB);
+                if (!eB) {
+                    snprintf(peftB, sizeof(peftB), "%s.lora_B.weight", prefix);
+                    eB = find_st_entry_by_name(entries, num_entries, peftB);
+                }
+                fB = wflags;
+            }
+
+            if (!eA || !eB) {
+                /* Adapter might omit target modules that had no LoRA weights trained: only fail if explicit map expected */
+                continue;
+            }
+
+            float *h_A = (float*)malloc((size_t)in_dim * (size_t)lora_r * sizeof(float));
+            float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+            int r_hd = infer_rope_head_dim(g, nid, Ns);
+            if (!h_A || !h_B ||
+                !decode_tensor_to_f32(eA, data_base, in_dim, lora_r, 1, (fA & ~TKM_ST_PERMUTE_ROPE_SPLIT_HALF), lora_r, h_A) ||
+                !decode_tensor_to_f32(eB, data_base, lora_r, Ns, 1, fB, r_hd, h_B) ||
+                !tkm_st_write_lora_slice(rt, nid, s, h_A, h_B)) {
+                ok = 0;
+            } else {
+                loaded += 2;
+            }
+            free(h_A);
+            free(h_B);
+        }
+    }
+
+    free(entries);
+    tkm_mmap_close(&mf);
+    if (ok && loaded == 0) ok = 0;
+    if (ok) {
+        printf("  [TKM LoRA] Loaded %zu adapter tensors from '%s'\n", loaded, path);
     }
     return ok;
 }

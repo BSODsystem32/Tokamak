@@ -2,10 +2,10 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * examples/hf_llm_chat.c -- Generic Zero-Python HuggingFace LLM Chat & Benchmark Runner
+ * examples/hf_llm_chat.c -- Generic Zero-Python HuggingFace LLM Chat & Benchmark Runner (v7.0.0)
  *   Directly loads <model-dir>/{config.json, tokenizer.json, model.safetensors}:
  *     - Auto-synthesizes exact Tokamak .tkm DSL (SmolLM2, Qwen2.5, Llama-3.2, Mistral)
- *     - Inspects .safetensors header to ground-truth QKV/O/MLP biases & tied embeddings
+ *     - Supports native FP16, AutoAWQ / AutoGPTQ INT4, On-the-Fly W4A16, and PEFT LoRA Adapters
  *     - Runs chunked prefill + static Seq=1 CUDA Graph decode with In-Graph GPU Sampling
  *     - Supports streaming UTF-8 multi-turn REPL (/reset, /quit) & single-shot --prompt
  */
@@ -101,6 +101,12 @@ typedef struct {
     int     qkv_bias;
     int     o_bias;
     int     mlp_bias;
+    int     is_w4a16;
+    char    quant_method[32];
+    int     quant_bits;
+    int     quant_group_size;
+    int     lora_r;
+    float   lora_alpha;
     int32_t bos_id;
     int32_t eos_ids[16];
     int     num_eos_ids;
@@ -202,6 +208,27 @@ static void json_collect_eos_ids(const char *json, HfModelConfig *cfg) {
     }
 }
 
+static const char *find_json_obj_end(const char *obj_start) {
+    if (!obj_start || *obj_start != '{') return NULL;
+    int depth = 0, in_str = 0, esc = 0;
+    for (const char *p = obj_start; *p; p++) {
+        char ch = *p;
+        if (esc) { esc = 0; continue; }
+        if (in_str) {
+            if (ch == '\\') esc = 1;
+            else if (ch == '"') in_str = 0;
+            continue;
+        }
+        if (ch == '"') in_str = 1;
+        else if (ch == '{') depth++;
+        else if (ch == '}') {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
 static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->rms_norm_eps          = 1e-5f;
@@ -210,6 +237,8 @@ static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
     cfg->rope_low_freq_factor  = 1.0f;
     cfg->rope_high_freq_factor = 4.0f;
     cfg->rope_orig_ctx         = 8192.0f;
+    cfg->quant_group_size      = 128;
+    cfg->lora_alpha            = 32.0f;
     cfg->bos_id                = -1;
 
     char *json = read_whole_text(config_path, NULL);
@@ -243,7 +272,7 @@ static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
 
     const char *rs = find_json_key_val(json, "rope_scaling");
     if (rs && *rs == '{') {
-        const char *rs_end = strchr(rs, '}');
+        const char *rs_end = find_json_obj_end(rs);
         if (rs_end) {
             size_t rlen = (size_t)(rs_end - rs + 1);
             char *sub = (char*)malloc(rlen + 1);
@@ -261,6 +290,27 @@ static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
                     cfg->rope_orig_ctx         = json_get_float(sub, "original_max_position_embeddings", 8192.0f);
                 }
                 free(sub);
+            }
+        }
+    }
+
+    const char *qc = find_json_key_val(json, "quantization_config");
+    if (qc && *qc == '{') {
+        const char *qc_end = find_json_obj_end(qc);
+        if (qc_end) {
+            size_t qlen = (size_t)(qc_end - qc + 1);
+            char *qsub = (char*)malloc(qlen + 1);
+            if (qsub) {
+                memcpy(qsub, qc, qlen);
+                qsub[qlen] = '\0';
+                json_get_str(qsub, "quant_method", cfg->quant_method, sizeof(cfg->quant_method), "");
+                cfg->quant_bits       = json_get_int(qsub, "bits", 0);
+                cfg->quant_group_size = json_get_int(qsub, "group_size", 128);
+                if (cfg->quant_bits == 4 &&
+                    (!strcmp(cfg->quant_method, "awq") || !strcmp(cfg->quant_method, "gptq"))) {
+                    cfg->is_w4a16 = 1;
+                }
+                free(qsub);
             }
         }
     }
@@ -290,7 +340,13 @@ static void inspect_safetensors_header(const char *st_path, HfModelConfig *cfg) 
     if (!hdr) { fclose(f); return; }
     if (fread(hdr, 1, (size_t)hlen, f) == (size_t)hlen) {
         hdr[hlen] = '\0';
-        cfg->qkv_bias = hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.bias") ? 1 : 0;
+        cfg->qkv_bias = (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.bias") ||
+                         (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight") && cfg->qkv_bias)) ? 1 : 0;
+        if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight")) {
+            cfg->is_w4a16 = 1;
+            if (!cfg->quant_method[0]) snprintf(cfg->quant_method, sizeof(cfg->quant_method), "awq/gptq");
+            if (cfg->quant_group_size <= 0) cfg->quant_group_size = 128;
+        }
         cfg->o_bias   = hdr_has_tensor(hdr, "model.layers.0.self_attn.o_proj.bias") ? 1 : 0;
         cfg->mlp_bias = hdr_has_tensor(hdr, "model.layers.0.mlp.gate_proj.bias") ? 1 : 0;
         if (!hdr_has_tensor(hdr, "lm_head.weight")) {
@@ -326,10 +382,22 @@ static char *synthesize_hf_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
     const char *o_b   = cfg->o_bias   ? "true" : "false";
     const char *mlp_b = cfg->mlp_bias ? "true" : "false";
 
+    char quant_line[64] = "";
+    char lora_line[64]  = "";
+    if (cfg->is_w4a16) {
+        int gs = cfg->quant_group_size > 0 ? cfg->quant_group_size : 128;
+        snprintf(quant_line, sizeof(quant_line), "quant: w4a16(group=%d)\n", gs);
+    }
+    if (cfg->lora_r > 0) {
+        snprintf(lora_line, sizeof(lora_line), "lora: r=%d, alpha=%.4g\n",
+                 cfg->lora_r, cfg->lora_alpha > 0.0f ? cfg->lora_alpha : 32.0f);
+    }
+
     snprintf(dsl, cap,
-        "# Auto-synthesized by Tokamak v6.1 hf_llm_chat (%s: %dL, H=%d, V=%d)\n"
+        "# Auto-synthesized by Tokamak v7.0.0 hf_llm_chat (%s: %dL, H=%d, V=%d)\n"
         "input: tokens %d\n"
-        "prng: pcg32\n\n"
+        "prng: pcg32\n"
+        "%s%s\n"
         "flow:\n"
         "  embed: Embedding(vocab=%d, dim=%d)\n\n"
         "  layer x %d: {\n"
@@ -353,6 +421,7 @@ static char *synthesize_hf_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
         "  head: FC(%d%s, bias=false)\n",
         cfg->model_type, cfg->num_hidden_layers, cfg->hidden_size, cfg->vocab_size,
         prefill_chunk_seq,
+        quant_line, lora_line,
         cfg->vocab_size, cfg->hidden_size,
         cfg->num_hidden_layers,
         cfg->rms_norm_eps,
@@ -573,6 +642,11 @@ static void print_usage(const char *prog) {
            "  --rep-penalty <float> Repetition penalty (default: 1.05)\n"
            "  --seed <uint64>       RNG seed (default: 42)\n"
            "  --raw                 Disable chat template formatting (raw completion mode)\n"
+           "  --quant <mode>        Quantization mode: auto|fp16|none|w4a16 (default: auto)\n"
+           "  --group-size <N>      W4A16 group size (default: 128)\n"
+           "  --lora <path>         Load PEFT LoRA adapter dir or adapter_model.safetensors\n"
+           "  --lora-r <N>          Override LoRA rank (default: read adapter_config.json or 16)\n"
+           "  --lora-alpha <float>  Override LoRA alpha (default: read adapter_config.json or 32)\n"
            "  --emit-tkm <path>     Export synthesized .tkm DSL file and continue\n", prog);
 }
 
@@ -583,6 +657,11 @@ int main(int argc, char **argv) {
     const char *prompt    = NULL;
     const char *sys_msg   = "You are a helpful, concise assistant.";
     const char *emit_tkm  = NULL;
+    const char *quant_cli = "auto";
+    const char *lora_path = NULL;
+    int group_override    = 0;
+    int lora_r_override   = 0;
+    float lora_a_override = 0.0f;
     int max_tokens        = 256;
     int max_seq           = 2048;
     int chunk_seq         = 64;
@@ -604,6 +683,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rep-penalty") && i + 1 < argc) scfg.repetition_penalty = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc)        scfg.seed = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--raw"))                         raw_mode = 1;
+        else if (!strcmp(argv[i], "--quant") && i + 1 < argc)       quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)  group_override = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lora") && i + 1 < argc)        lora_path = argv[++i];
+        else if (!strcmp(argv[i], "--lora-r") && i + 1 < argc)      lora_r_override = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lora-alpha") && i + 1 < argc)  lora_a_override = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--emit-tkm") && i + 1 < argc)    emit_tkm = argv[++i];
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]);
@@ -627,13 +711,56 @@ int main(int argc, char **argv) {
         return 1;
     }
     inspect_safetensors_header(st_path, &mcfg);
+    if (!strcmp(quant_cli, "w4a16") || !strcmp(quant_cli, "int4")) {
+        mcfg.is_w4a16 = 1;
+        if (!mcfg.quant_method[0]) snprintf(mcfg.quant_method, sizeof(mcfg.quant_method), "w4a16");
+    } else if (!strcmp(quant_cli, "fp16") || !strcmp(quant_cli, "none")) {
+        mcfg.is_w4a16 = 0;
+    }
+    if (group_override > 0) mcfg.quant_group_size = group_override;
 
-    printf("=== [Tokamak v6.1 HuggingFace Pure-C Runner] ===\n");
+    char lora_weights_file[512] = "";
+    char lora_cfg_file[512]     = "";
+    if (lora_path) {
+        size_t lp_len = strlen(lora_path);
+        if (lp_len >= 12 && !strcmp(lora_path + lp_len - 12, ".safetensors")) {
+            snprintf(lora_weights_file, sizeof(lora_weights_file), "%s", lora_path);
+            const char *slash = strrchr(lora_path, '/');
+            const char *bslash = strrchr(lora_path, '\\');
+            const char *sep = (!slash || (bslash && bslash > slash)) ? bslash : slash;
+            if (sep) {
+                size_t dlen = (size_t)(sep - lora_path);
+                if (dlen > 0 && dlen + 24 < sizeof(lora_cfg_file)) {
+                    memcpy(lora_cfg_file, lora_path, dlen);
+                    lora_cfg_file[dlen] = '\0';
+                    strcat(lora_cfg_file, "/adapter_config.json");
+                }
+            } else {
+                snprintf(lora_cfg_file, sizeof(lora_cfg_file), "adapter_config.json");
+            }
+        } else {
+            snprintf(lora_weights_file, sizeof(lora_weights_file), "%s/adapter_model.safetensors", lora_path);
+            snprintf(lora_cfg_file, sizeof(lora_cfg_file), "%s/adapter_config.json", lora_path);
+        }
+        char *ac_json = read_whole_text(lora_cfg_file, NULL);
+        if (ac_json) {
+            mcfg.lora_r     = json_get_int(ac_json, "r", 16);
+            mcfg.lora_alpha = json_get_float(ac_json, "lora_alpha", 32.0f);
+            free(ac_json);
+        }
+        if (mcfg.lora_r <= 0) mcfg.lora_r = 16;
+    }
+    if (lora_r_override > 0)   mcfg.lora_r = lora_r_override;
+    if (lora_a_override > 0.f) mcfg.lora_alpha = lora_a_override;
+
+    printf("=== [Tokamak v7.0.0 HuggingFace Pure-C Runner] ===\n");
     printf("  Model Type : %s (%d layers, hidden=%d, ffn=%d, heads=%d/%d, hd=%d, vocab=%d)\n",
            mcfg.model_type, mcfg.num_hidden_layers, mcfg.hidden_size, mcfg.intermediate_size,
            mcfg.num_attention_heads, mcfg.num_key_value_heads, mcfg.head_dim, mcfg.vocab_size);
-    printf("  Traits     : eps=%.1e | rope_theta=%.0f (scale=%.1f) | qkv_bias=%d | tied_emb=%d\n",
-           mcfg.rms_norm_eps, mcfg.rope_theta, mcfg.rope_scale, mcfg.qkv_bias, mcfg.tie_word_embeddings);
+    printf("  Traits     : eps=%.1e | rope_theta=%.0f (scale=%.1f) | qkv_bias=%d | tied_emb=%d | quant=%s(g=%d) | lora_r=%d\n",
+           mcfg.rms_norm_eps, mcfg.rope_theta, mcfg.rope_scale, mcfg.qkv_bias, mcfg.tie_word_embeddings,
+           mcfg.is_w4a16 ? (mcfg.quant_method[0] ? mcfg.quant_method : "w4a16") : "fp16",
+           mcfg.is_w4a16 ? mcfg.quant_group_size : 0, mcfg.lora_r);
 
     double t_tok0 = hf_now_ms();
     TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
@@ -687,6 +814,9 @@ int main(int argc, char **argv) {
     HfWeightMap wmap = build_hf_weight_map(&mcfg);
     double t_st0 = hf_now_ms();
     int st_ok = tkm_load_safetensors(rt, st_path, wmap.entries, wmap.count);
+    if (st_ok && lora_weights_file[0]) {
+        st_ok = tkm_load_lora_safetensors(rt, lora_weights_file, wmap.entries, wmap.count);
+    }
     free_hf_weight_map(&wmap);
     if (!st_ok) {
         fprintf(stderr, "[Error] Failed to load weights from %s\n", st_path);
@@ -694,8 +824,8 @@ int main(int argc, char **argv) {
         tkm_tokenizer_free(tok);
         return 1;
     }
-    printf("  Weights    : mmap-loaded in %.1f ms (~%.2f MB FP16 VRAM)\n",
-           hf_now_ms() - t_st0, (tkm_runtime_weight_bytes(rt) * 0.5) / (1024.0 * 1024.0));
+    printf("  Weights    : mmap-loaded in %.1f ms (trainable=%zu B)\n",
+           hf_now_ms() - t_st0, tkm_runtime_trainable_bytes(rt));
     fflush(stdout);
 
     if (!tkm_runtime_enable_kv_cache(rt, max_seq)) {

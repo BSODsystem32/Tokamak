@@ -54,7 +54,7 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static
+          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static
           test -f tkm
           test -f libtkm.a
           test -f tkm_audit
@@ -64,7 +64,7 @@ jobs:
           ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
           mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src
-          cp tkm libtkm.so hf_llm_chat tiny_llm_train dist/
+          cp tkm libtkm.so hf_llm_chat tiny_llm_train qlora_finetune dist/
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
           cp README* dist/
@@ -121,6 +121,7 @@ jobs:
           copy tkm.lib dist\
           copy hf_llm_chat.exe dist\
           copy tiny_llm_train.exe dist\
+          copy qlora_finetune.exe dist\
           copy "%CUDA_PATH%\bin\cudart64_*.dll" dist\
           copy "%CUDA_PATH%\bin\nvrtc64_*.dll" dist\
           copy "%CUDA_PATH%\bin\nvrtc-builtins64_*.dll" dist\

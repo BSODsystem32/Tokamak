@@ -60,6 +60,20 @@ int   tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_has_gpu(void);
 int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);
 
+/* v7.0.0 W4A16 & LoRA Audit Hooks (implemented in src/tkm_gpu.cu) */
+int   tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
+                             int *quant_type, int *group_size, int *in_dim, int *out_dim);
+int   tkm_st_read_w4a16_node(TkmRuntime *rt, int nid,
+                             uint32_t *h_q4, uint16_t *h_scales, uint8_t *h_zeros);
+int   tkm_st_write_w4a16_node(TkmRuntime *rt, int nid,
+                              const uint32_t *h_q4, const uint16_t *h_scales, const uint8_t *h_zeros);
+int   tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
+                            int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
+int   tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
+int   tkm_st_write_lora_slice(TkmRuntime *rt, int nid, int slice_idx, const float *h_A, const float *h_B);
+int   tkm_audit_read_lora_grads(TkmRuntime *rt, int nid, int slice_idx, float *h_dA, float *h_dB);
+int   tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
+
 /* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
 int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);

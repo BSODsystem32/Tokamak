@@ -169,6 +169,16 @@ static void parse_args(const char **p, TkmNode *n) {
             } else if (!strcmp(key, "tie")) {
                 read_ident(p, n->tie_target, sizeof(n->tie_target));
                 if (explicit_bias < 0) n->no_bias = 1;
+            } else if (!strcmp(key, "quant")) {
+                char qmode[32];
+                read_label_ident(p, qmode, sizeof(qmode));
+                if (!strcmp(qmode, "w4a16") || !strcmp(qmode, "int4") || !strcmp(qmode, "q4") ||
+                    !strcmp(qmode, "W4A16") || !strcmp(qmode, "INT4")) {
+                    n->quant_type = TKM_QUANT_W4A16;
+                } else {
+                    n->quant_type = TKM_QUANT_NONE;
+                }
+                n->quant_explicit = 1;
             } else {
                 float v = read_num(p);
                 if (!strcmp(key, "c") || !strcmp(key, "out") || !strcmp(key, "dim")) n->c_out = (int)v;
@@ -179,6 +189,9 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "q")) n->q_heads = (int)v;
                 else if (!strcmp(key, "kv")) n->kv_heads = (int)v;
                 else if (!strcmp(key, "d")) n->head_dim = (int)v;
+                else if (!strcmp(key, "group") || !strcmp(key, "group_size")) n->quant_group_size = (int)v;
+                else if (!strcmp(key, "lora_r")) { n->lora_r = (int)v; n->lora_explicit = 1; }
+                else if (!strcmp(key, "lora_alpha")) n->lora_alpha = v;
                 else if (!strcmp(key, "theta")) n->rope_theta = v;
                 else if (!strcmp(key, "scale")) n->rope_scale = v;
                 else if (!strcmp(key, "low_freq_factor")) n->rope_low_freq_factor = v;
@@ -377,6 +390,86 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             parse_optimizer_spec(&g->opt, p);
             continue;
         }
+        if (match_kw(p, "quant")) {
+            skip_ws(p); if (**p == ':') (*p)++;
+            char qmode[32];
+            read_label_ident(p, qmode, sizeof(qmode));
+            if (!strcmp(qmode, "w4a16") || !strcmp(qmode, "int4") || !strcmp(qmode, "q4") ||
+                !strcmp(qmode, "W4A16") || !strcmp(qmode, "INT4")) {
+                g->default_quant = TKM_QUANT_W4A16;
+            } else {
+                g->default_quant = TKM_QUANT_NONE;
+            }
+            skip_ws(p);
+            if (**p == '(') {
+                (*p)++;
+                while (**p && **p != ')') {
+                    skip_ws(p);
+                    char key[32];
+                    read_label_ident(p, key, sizeof(key));
+                    skip_ws(p);
+                    if (**p == '=') {
+                        (*p)++;
+                        float v = read_num(p);
+                        if (!strcmp(key, "group") || !strcmp(key, "group_size")) {
+                            g->default_quant_group = (int)v;
+                        }
+                    } else if (isdigit((unsigned char)key[0])) {
+                        /* ignore */
+                    }
+                    skip_ws(p);
+                    if (**p == ',') (*p)++;
+                    else if (!key[0]) break;
+                }
+                if (**p == ')') (*p)++;
+            }
+            continue;
+        }
+        if (match_kw(p, "lora")) {
+            skip_ws(p); if (**p == ':') (*p)++;
+            skip_ws(p);
+            int in_parens = 0;
+            if (isalpha((unsigned char)**p)) {
+                const char *save = *p;
+                char k0[32];
+                read_label_ident(p, k0, sizeof(k0));
+                skip_ws(p);
+                if (**p == '(') {
+                    in_parens = 1;
+                    (*p)++;
+                } else {
+                    *p = save;
+                }
+            } else if (**p == '(') {
+                in_parens = 1;
+                (*p)++;
+            }
+            while (**p) {
+                skip_ws(p);
+                if (in_parens && **p == ')') { (*p)++; break; }
+                const char *save = *p;
+                char key[32];
+                read_label_ident(p, key, sizeof(key));
+                skip_ws(p);
+                if (**p == '=') {
+                    (*p)++;
+                    float v = read_num(p);
+                    if (!strcmp(key, "r") || !strcmp(key, "rank")) g->default_lora_r = (int)v;
+                    else if (!strcmp(key, "alpha")) g->default_lora_alpha = v;
+                    skip_ws(p);
+                    if (**p == ',') { (*p)++; continue; }
+                    if (in_parens) continue;
+                    break;
+                } else {
+                    *p = save;
+                    if (!in_parens && isdigit((unsigned char)**p)) {
+                        g->default_lora_r = (int)read_num(p);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
         if (match_kw(p, "flow")) {
             skip_ws(p); if (**p == ':') (*p)++;
             continue;
@@ -427,6 +520,11 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     memset(g, 0, sizeof(TkmGraph));
     g->batch_size              = batch_size;
     g->default_rng             = RNG_WANG_XORSHIFT32;
+    g->default_quant           = TKM_QUANT_NONE;
+    g->default_quant_group     = 128;
+    g->default_lora_r          = 0;
+    g->default_lora_alpha      = 32.0f;
+    g->freeze_base             = 0;
     g->opt.type                = OPT_SGD;
     g->opt.momentum            = 0.9f;
     g->opt.beta1               = 0.9f;
@@ -440,8 +538,52 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     const char *p = dsl_text;
     parse_statement_block(g, &p, -1, 0, "");
 
+    /* Identify terminal head FCs (no downstream compute trunk ops; only logits/loss ops) */
+    uint8_t is_term_head[TKM_MAX_NODES];
+    memset(is_term_head, 0, sizeof(is_term_head));
     for (int i = 0; i < g->num_nodes; i++) {
-        if (g->nodes[i].rng_type == RNG_DEFAULT) g->nodes[i].rng_type = g->default_rng;
+        if (g->nodes[i].dead || g->nodes[i].op != OP_FC) continue;
+        uint8_t reach[TKM_MAX_NODES];
+        memset(reach, 0, (size_t)g->num_nodes);
+        reach[i] = 1;
+        int trunk_consumer = 0;
+        for (int j = i + 1; j < g->num_nodes; j++) {
+            const TkmNode *cj = &g->nodes[j];
+            if (cj->dead) continue;
+            if ((cj->in0 >= 0 && reach[cj->in0]) ||
+                (cj->in1 >= 0 && reach[cj->in1]) ||
+                (cj->in2 >= 0 && reach[cj->in2])) {
+                reach[j] = 1;
+                if (cj->op == OP_FC || cj->op == OP_CONV || cj->op == OP_GQA_ATTN ||
+                    cj->op == OP_ADD || cj->op == OP_MUL || cj->cat == CAT_NORM) {
+                    trunk_consumer = 1;
+                    break;
+                }
+            }
+        }
+        if (!trunk_consumer) is_term_head[i] = 1;
+    }
+
+    for (int i = 0; i < g->num_nodes; i++) {
+        TkmNode *nd = &g->nodes[i];
+        if (nd->rng_type == RNG_DEFAULT) nd->rng_type = g->default_rng;
+        if (nd->dead) continue;
+        if (nd->op == OP_FC) {
+            int is_tied = (nd->tie_target[0] != '\0' || nd->tie_nid >= 0);
+            if (!nd->quant_explicit && !is_tied && !is_term_head[i]) {
+                nd->quant_type = g->default_quant;
+            }
+            if (nd->quant_type == TKM_QUANT_W4A16 && nd->quant_group_size <= 0) {
+                nd->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
+            }
+            if (!nd->lora_explicit && !is_tied && !is_term_head[i]) {
+                nd->lora_r = g->default_lora_r;
+                if (nd->lora_alpha <= 0.0f) nd->lora_alpha = g->default_lora_alpha;
+            } else if (nd->lora_r > 0 && nd->lora_alpha <= 0.0f) {
+                nd->lora_alpha = g->default_lora_alpha;
+            }
+            if (nd->lora_r > 0) g->freeze_base = 1;
+        }
     }
 }
 
@@ -488,10 +630,40 @@ void tkm_infer_shapes(TkmGraph *g) {
                 if (n->tie_nid >= 0 && n->c_out == 0) {
                     n->c_out = g->nodes[n->tie_nid].vocab_size;
                 }
+                if (n->tie_nid >= 0 && n->quant_type == TKM_QUANT_W4A16) {
+                    fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC cannot use W4A16.\n",
+                            i, n->scope_name[0] ? n->scope_name : n->tag);
+                    exit(1);
+                }
+                if (n->tie_nid >= 0 && n->lora_r > 0) {
+                    fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC cannot attach LoRA.\n",
+                            i, n->scope_name[0] ? n->scope_name : n->tag);
+                    exit(1);
+                }
+                if (n->quant_type == TKM_QUANT_W4A16) {
+                    if (n->quant_group_size <= 0) {
+                        n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
+                    }
+                    if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
+                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
+                        exit(1);
+                    }
+                }
                 n->C = n->c_out;
                 break;
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED:
+                if (n->quant_type == TKM_QUANT_W4A16) {
+                    if (n->quant_group_size <= 0) {
+                        n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
+                    }
+                    if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
+                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
+                        exit(1);
+                    }
+                }
                 n->C = n->c_out;
                 break;
             case OP_QKNORM:
@@ -1031,8 +1203,9 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
     double peak_mb  = g->total_arena_bytes / (1024.0 * 1024.0);
     double saved    = 100.0 * (1.0 - peak_mb / (naive_mb > 0 ? naive_mb : 1.0));
 
-    fprintf(out, "  [Default PRNG ] %s | [Optimizer] %s\n",
-            tkm_rng_name(g->default_rng), g->opt.type == OPT_ADAMW ? "AdamW" : "Nesterov-SGD");
+    fprintf(out, "  [Default PRNG ] %s | [Optimizer] %s%s\n",
+            tkm_rng_name(g->default_rng), g->opt.type == OPT_ADAMW ? "AdamW" : "Nesterov-SGD",
+            g->freeze_base ? " (QLoRA/LoRA Base Frozen)" : "");
     fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)\n\n",
             naive_mb, peak_mb, saved);
     fprintf(out, " ID | %-22s | %-16s | In:(0,1) | Out Shape     | Memory Confinement\n", "Scope / Tag", "OpType");
