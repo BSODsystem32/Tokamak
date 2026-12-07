@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v6.1.0</b></p>
+  <p><b>Current release: v7.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,19 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v7.0.0 highlights
+
+Tokamak 7.0.0 brings **Group-Wise `W4A16` 4-Bit Quantized Inference & DSL-Native `LoRA / QLoRA` Fine-Tuning** with zero Python dependencies:
+
+* **Group-Wise `W4A16` Quantized Linear Engine**:
+  * Add `quant: w4a16(group=128)` globally in `.tkm` DSLs or per-node `quant=w4a16, group=...` inline, automatically quantizing transformer trunk `FC` layers (skipping weight-tied and terminal head projections unless explicitly overridden).
+  * Dual execution paths: warp-cooperative fused `k_w4a16_gemv_fwd_h` inside the static `Seq = 1` `decode_exec` CUDA Graph for memory-bandwidth-bound token generation (`rows <= 4`), and `k_w4a16_dequant_to_f16` + Tensor Core `cuBLAS` GEMM for prefill and backward `dX` (`rows > 4`).
+* **Native, AutoAWQ, AutoGPTQ & On-the-Fly INT4 Checkpoints (`src/tkm_safetensors.c`)**:
+  * `tkm_load_safetensors` natively imports **AutoAWQ** (`I32` un-shuffle `{0,2,4,6,1,3,5,7}`), **AutoGPTQ** (`I32` `qzeros + 1` + `g_idx` row permutation), **Native Tokamak `W4A16`** (`.qweight`/`.scales`/`.qzeros`), and quantizes standard `F16`/`BF16`/`F32` HuggingFace checkpoints on the fly during load (`--quant w4a16 --group-size 128`).
+* **DSL-Native `LoRA / QLoRA` & HuggingFace PEFT Adapter Interop**:
+  * Add `lora: r=16, alpha=32` (or per-node `lora_r=...`, `lora_alpha=...`) to attach fused 2-way (`FC_Twin2x`) and 3-way (`FC_QKV3x`) low-rank adapters while automatically engaging `freeze_base = 1` (zero gradients and zero AdamW optimizer states for frozen 4-bit base weights, norms, and embeddings; query exact trainable bytes via `tkm_runtime_trainable_bytes`).
+  * Export and reload standard HuggingFace PEFT `adapter_model.safetensors` + `adapter_config.json` via `tkm_save_lora_safetensors` / `tkm_load_lora_safetensors` (`examples/qlora_finetune.c`, `models/tiny_qlora_lm.tkm`, and `--lora <dir>` in `examples/hf_llm_chat.c`).
 
 ### v6.1.0 highlights
 
@@ -207,7 +220,8 @@ tkm/
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
 │   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace .safetensors chat runner
-│   └── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
+│   ├── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
+│   └── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
 ├── docs/
 │   ├── ARCHITECTURE.md     # Compiler passes, Liveness Arena, KV-Cache & Two-Tier Audit
 │   ├── C_API.md            # Host-side C ABI, Token LM, KV-Cache, Sampler & Safetensors
@@ -233,6 +247,7 @@ tkm/
 │   ├── resnet_cifar10.tkm  # ResNet-CNN with 17-op RGB augmentation for CIFAR-10
 │   ├── exotic_llama.tkm    # 4-Layer experimental GQA + SwiGLU transformer
 │   ├── tiny_llama_lm.tkm   # 4-Layer Token-LM with AdamW, Tied Embeddings & SoftmaxCE
+│   ├── tiny_qlora_lm.tkm   # 2-Layer W4A16+LoRA Token-LM for standalone QLoRA fine-tuning
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
@@ -248,13 +263,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tiny_llm_train`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tiny_llm_train`, `qlora_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static`.
 
 ---
 
@@ -350,6 +365,31 @@ Or pre-train, checkpoint (`.safetensors`), and live-generate from a 4-layer Tiny
 tiny_llm_train.exe --steps 100 --batch 8 --save tiny_ckpt.safetensors --prompt "TOKAMAK "
 tiny_llm_train.exe --resume tiny_ckpt.safetensors --eval-only --batch 1 --prompt "TOKAMAK "
 ```
+
+### 7. Zero-Python `W4A16` 4-Bit Inference & `QLoRA` PEFT Fine-Tuning (`v7.0.0`)
+Run pre-quantized **AutoAWQ** / **AutoGPTQ** checkpoints automatically (`--quant auto`), quantize `FP16`/`BF16` models on the fly (`--quant w4a16 --group-size 128`), or fine-tune PEFT LoRA adapters in pure C and attach them directly at inference time:
+```bash
+# 1. Load native AutoAWQ / AutoGPTQ or on-the-fly W4A16 inference
+hf_llm_chat.exe --model-dir ./Qwen2.5-1.5B-Instruct-AWQ --max-seq 1024 --temp 0 --prompt "Explain Tokamak."
+hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --quant w4a16 --group-size 128 --prompt "Explain Tokamak."
+
+# 2. Standalone synthetic QLoRA convergence + PEFT export/reload verification
+qlora_finetune.exe --steps 50
+
+# 3. Fine-tune a HuggingFace model with W4A16+LoRA, export PEFT adapter, then chat with it
+qlora_finetune.exe --model-dir ./Qwen2.5-0.5B-Instruct --text ./corpus.txt --out-dir ./qwen_lora --lora-r 16 --lora-alpha 32 --steps 45 --lr 5e-4
+hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --quant w4a16 --lora ./qwen_lora --prompt "Your prompt"
+```
+
+Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
+
+| Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Qwen2.5-0.5B-Instruct** | `FP16` (`24L, H=896`) | `3150 MiB` (`+1184 MiB`) | `1143.9 tok/s` | `169.1 tok/s` | Baseline `FP16` CUDA Graph |
+| **Qwen2.5-0.5B-Instruct** | On-the-Fly `W4A16 (g=128)` | `2557 MiB` (`+591 MiB`) | `1071.3 tok/s` | **`223.8 tok/s`** | `-593 MiB` VRAM, `+32.3%` decode |
+| **Qwen2.5-0.5B-Instruct** | Live `QLoRA (r=16, alpha=32)` | `2920 MiB` (`+954 MiB`) | — | `187.5 tok/s`* | `33.56 MB` trainable FP32 (`45.9 ms/step`); `*`PEFT reload |
+| **Qwen2.5-1.5B-Instruct-AWQ** | Native `AWQ (g=128)` (`28L, H=1536`) | `4509 MiB` (`+2458 MiB`) | `817.1 tok/s` | `114.4 tok/s` | `22.61 MB` activation arena |
+| **Qwen2.5-1.5B-Instruct-GPTQ-Int4** | Native `GPTQ (g=128)` (`28L, H=1536`) | `4174 MiB` (`+2178 MiB`) | `732.9 tok/s` | **`123.2 tok/s`** | `22.61 MB` activation arena |
 
 ---
 

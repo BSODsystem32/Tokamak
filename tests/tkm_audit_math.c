@@ -994,6 +994,208 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
     return fails;
 }
 
+static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. GPU QLoRA (W4A16 + LoRA across QKV_FUSED, TWIN_FUSED, FC) Gradients vs FP64 CPU Ref */
+    {
+        const char *dsl_qlora =
+            "input: 1x4x64\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=4, alpha=16\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  a: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  f: RMSNorm(1e-5) -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false)\n"
+            "  h: FC(8, bias=false) -> SoftmaxCE\n";
+        enum { B = 2, S = 4, D = 64, H_OUT = 8 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_qlora, B, 1, 1, 1, strict_ieee);
+        if (!rt) return fails + 1;
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+
+        /* Set non-zero deterministic LoRA weights so BOTH dA and dB are non-zero on step 0 */
+        for (int nid = 1; nid < g->num_nodes; nid++) {
+            const TkmNode *n = &g->nodes[nid];
+            if (n->dead || n->lora_r <= 0) continue;
+            int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
+            float alpha = 0.0f;
+            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            for (int s = 0; s < ns; s++) {
+                size_t nA = (size_t)in_d * (size_t)r;
+                size_t nB = (size_t)r * (size_t)sn[s];
+                float *fA = (float*)malloc(nA * sizeof(float));
+                float *fB = (float*)malloc(nB * sizeof(float));
+                for (size_t k = 0; k < nA; k++) fA[k] = 0.25f * sinf((float)(k + nid * 3 + s) * 0.37f);
+                for (size_t k = 0; k < nB; k++) fB[k] = 0.20f * cosf((float)(k + nid * 5 + s) * 0.43f);
+                tkm_st_write_lora_slice(rt, nid, s, fA, fB);
+                free(fA); free(fB);
+            }
+        }
+
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+
+        float x_in[B * S * D];
+        double x_in_d[B * S * D];
+        uint8_t labels[B * S];
+        for (int i = 0; i < B * S * D; i++) {
+            x_in[i] = 0.6f * sinf((float)(i + 1) * 0.29f) - 0.15f;
+            x_in_d[i] = (double)x_in[i];
+        }
+        for (int i = 0; i < B * S; i++) labels[i] = (uint8_t)((i * 3 + 1) % H_OUT);
+
+        float loss_gpu = 0.0f;
+        tkm_audit_exec_fwd_bwd_only(rt, x_in, labels, NULL, 1, 0x12345u, &loss_gpu);
+        double loss_cpu = tkm_cpu_ref_forward(&ref, x_in_d, labels, 0);
+        tkm_cpu_ref_backward(&ref, labels, NULL);
+
+        double din_gpu[B * S * D];
+        tkm_audit_pull_arena_tensor(rt, 0, 1, din_gpu, (size_t)B * S * D);
+        TkmDiffStats st_dx;
+        tkm_compute_diff_stats(din_gpu, ref.grads[0], (size_t)B * S * D, &st_dx);
+        if (!tkm_stats_pass(&st_dx, 3e-2, 3e-2, 0.998)) {
+            printf("  [L2.6 QLoRA dIn FAIL] MaxRel=%.3e Cos=%.5f\n", st_dx.max_rel_err, st_dx.cosine_sim);
+            fails++;
+        }
+
+        double loss_rel = fabs((double)loss_gpu - loss_cpu) / fmax(1.0, fabs(loss_cpu));
+        if (loss_rel > 2e-2) {
+            printf("  [L2.6 QLoRA Loss FAIL] GPU=%.6f vs CPU=%.6f (rel=%.3e)\n", loss_gpu, loss_cpu, loss_rel);
+            fails++;
+        }
+
+        double max_grad_rel = 0.0, min_grad_cos = 1.0;
+        for (int nid = 1; nid < g->num_nodes; nid++) {
+            const TkmNode *n = &g->nodes[nid];
+            if (n->dead || n->lora_r <= 0) continue;
+            int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
+            float alpha = 0.0f;
+            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            const TkmCpuNodeParams *cp = &ref.params[nid];
+            for (int s = 0; s < ns; s++) {
+                size_t nA = (size_t)in_d * (size_t)r;
+                size_t nB = (size_t)r * (size_t)sn[s];
+                float *gdA = (float*)malloc(nA * sizeof(float));
+                float *gdB = (float*)malloc(nB * sizeof(float));
+                double *gdAd = (double*)malloc(nA * sizeof(double));
+                double *gdBd = (double*)malloc(nB * sizeof(double));
+                tkm_audit_read_lora_grads(rt, nid, s, gdA, gdB);
+                for (size_t k = 0; k < nA; k++) gdAd[k] = (double)gdA[k];
+                for (size_t k = 0; k < nB; k++) gdBd[k] = (double)gdB[k];
+
+                TkmDiffStats stA, stB;
+                tkm_compute_diff_stats(gdAd, cp->lora_dA[s], nA, &stA);
+                tkm_compute_diff_stats(gdBd, cp->lora_dB[s], nB, &stB);
+                if (stA.max_rel_err > max_grad_rel) max_grad_rel = stA.max_rel_err;
+                if (stB.max_rel_err > max_grad_rel) max_grad_rel = stB.max_rel_err;
+                if (stA.cosine_sim < min_grad_cos)  min_grad_cos = stA.cosine_sim;
+                if (stB.cosine_sim < min_grad_cos)  min_grad_cos = stB.cosine_sim;
+                if (!tkm_stats_pass(&stA, 3e-2, 3e-2, 0.998) || !tkm_stats_pass(&stB, 3e-2, 3e-2, 0.998)) {
+                    printf("  [L2.6 QLoRA Grad FAIL] node #%d slice %d: dA(rel=%.2e cos=%.5f) dB(rel=%.2e cos=%.5f)\n",
+                           nid, s, stA.max_rel_err, stA.cosine_sim, stB.max_rel_err, stB.cosine_sim);
+                    fails++;
+                }
+                free(gdA); free(gdB); free(gdAd); free(gdBd);
+            }
+        }
+        if (verbose && fails == 0) {
+            printf("  [L2.6 QLoRA Grad PASS]   LossRel=%.2e | All LoRA dA/dB MaxRel=%.2e MinCos=%.6f\n",
+                   loss_rel, max_grad_rel, min_grad_cos);
+        }
+
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. QLoRA Base-Weight Immutability & 25-Step Convergence Audit */
+    {
+        const char *dsl_conv =
+            "input: tokens 1x16\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=8, alpha=32\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  embed: Embedding(32, 64)\n"
+            "  blk x 1: {\n"
+            "    a: { b: RMSNorm -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  }\n"
+            "  norm: RMSNorm\n"
+            "  head: FC(32, tie=embed, bias=false) -> SoftmaxCE\n";
+        enum { B = 2, S = 16 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_conv, B, 1, 1, 1, strict_ieee);
+        if (!rt) return fails + 1;
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+
+        /* Snapshot frozen Embedding weight (nid=1), RMSNorm (first norm), & one W4A16 node */
+        int emb_nid = 1, w4_nid = -1;
+        for (int i = 1; i < g->num_nodes; i++) {
+            int qt = 0, gs = 0, id = 0, od = 0;
+            if (!g->nodes[i].dead && tkm_st_node_quant_info(rt, i, &qt, &gs, &id, &od) && qt == TKM_QUANT_W4A16) {
+                w4_nid = i;
+                break;
+            }
+        }
+        float *emb_before = (float*)malloc(32 * 64 * sizeof(float));
+        float *emb_after  = (float*)malloc(32 * 64 * sizeof(float));
+        for (int v = 0; v < 32; v++) {
+            for (int c = 0; c < 64; c++) {
+                emb_before[v * 64 + c] = 0.5f * cosf((float)((v + 1) * (c + 1)) * 0.37f);
+            }
+        }
+        tkm_audit_write_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL);
+        tkm_audit_read_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL, 1);
+
+        int qin = 0, qout = 0, qt = 0, gs = 0;
+        tkm_st_node_quant_info(rt, w4_nid, &qt, &gs, &qin, &qout);
+        size_t nw = (size_t)qout * (size_t)(qin / 8);
+        size_t ng = (size_t)qout * (size_t)(qin / gs);
+        uint32_t *q4_b = (uint32_t*)malloc(nw * sizeof(uint32_t));
+        uint32_t *q4_a = (uint32_t*)malloc(nw * sizeof(uint32_t));
+        uint16_t *sc_b = (uint16_t*)malloc(ng * sizeof(uint16_t));
+        uint16_t *sc_a = (uint16_t*)malloc(ng * sizeof(uint16_t));
+        uint8_t  *zp_b = (uint8_t*)malloc(ng);
+        uint8_t  *zp_a = (uint8_t*)malloc(ng);
+        tkm_st_read_w4a16_node(rt, w4_nid, q4_b, sc_b, zp_b);
+
+        int32_t toks[B * S], lbls[B * S];
+        for (int b = 0; b < B; b++) {
+            for (int s = 0; s < S; s++) {
+                toks[b * S + s] = (b * 5 + s) % 16;
+                lbls[b * S + s] = (b * 5 + s + 1) % 16;
+            }
+        }
+        float loss0 = tkm_runtime_step_tokens(rt, toks, lbls, 1.5e-2f);
+        float loss_last = loss0;
+        for (int st = 1; st < 40; st++) {
+            loss_last = tkm_runtime_step_tokens(rt, toks, lbls, 1.5e-2f);
+        }
+
+        tkm_audit_read_node_weights(rt, emb_nid, emb_after, NULL, NULL, NULL, 1);
+        tkm_st_read_w4a16_node(rt, w4_nid, q4_a, sc_a, zp_a);
+        int frozen_diff = (memcmp(emb_before, emb_after, 32 * 64 * sizeof(float)) != 0) ||
+                          (memcmp(q4_b, q4_a, nw * sizeof(uint32_t)) != 0) ||
+                          (memcmp(sc_b, sc_a, ng * sizeof(uint16_t)) != 0) ||
+                          (memcmp(zp_b, zp_a, ng) != 0);
+
+        if (frozen_diff || !isfinite(loss0) || !isfinite(loss_last) || loss_last >= loss0 * 0.45f) {
+            printf("  [L2.6 QLoRA Freeze/Conv FAIL] frozen_diff=%d loss %.4f -> %.4f\n",
+                   frozen_diff, loss0, loss_last);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.6 QLoRA Freeze+Conv PASS] 40-step loss %.4f -> %.4f | Base/Embedding 0-bit mutated\n",
+                   loss0, loss_last);
+        }
+
+        free(emb_before); free(emb_after);
+        free(q4_b); free(q4_a); free(sc_b); free(sc_a); free(zp_b); free(zp_a);
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
@@ -1059,6 +1261,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_3_directional_master_weight_fd(strict_ieee, verbose);
     fails += test_2_4_extreme_values_and_cancellation_stress(strict_ieee, verbose);
     fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
+    fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

@@ -384,6 +384,30 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
                 p->W  = (double*)calloc((size_t)in_c * C, sizeof(double));
                 p->dW = (double*)calloc((size_t)in_c * C, sizeof(double));
             }
+            if (n->lora_r > 0) {
+                p->lora_r     = n->lora_r;
+                p->lora_alpha = (n->lora_alpha > 0.0f) ? (double)n->lora_alpha : 32.0;
+                if (n->op == OP_FC_TWIN_FUSED) {
+                    p->lora_slices = 2;
+                    p->lora_slice_n[0] = C / 2;
+                    p->lora_slice_n[1] = C - (C / 2);
+                } else if (n->op == OP_FC_QKV_FUSED) {
+                    p->lora_slices = 3;
+                    p->lora_slice_n[0] = n->q_c;
+                    p->lora_slice_n[1] = n->k_c;
+                    p->lora_slice_n[2] = n->v_c;
+                } else {
+                    p->lora_slices = 1;
+                    p->lora_slice_n[0] = C;
+                }
+                for (int s = 0; s < p->lora_slices; s++) {
+                    int Ns = p->lora_slice_n[s];
+                    p->lora_A[s]  = (double*)calloc((size_t)in_c * p->lora_r, sizeof(double));
+                    p->lora_B[s]  = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                    p->lora_dA[s] = (double*)calloc((size_t)in_c * p->lora_r, sizeof(double));
+                    p->lora_dB[s] = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                }
+            }
         } else if (n->op == OP_EMBEDDING) {
             p->in_dim = n->vocab_size;
             p->out_dim = C;
@@ -438,6 +462,12 @@ void tkm_cpu_ref_free(TkmCpuRef *ref) {
             free(ref->params[i].beta);
             free(ref->params[i].dbeta);
             free(ref->params[i].drop_mask);
+            for (int s = 0; s < 3; s++) {
+                free(ref->params[i].lora_A[s]);
+                free(ref->params[i].lora_B[s]);
+                free(ref->params[i].lora_dA[s]);
+                free(ref->params[i].lora_dB[s]);
+            }
         }
     }
     free(ref->graph);
@@ -461,6 +491,10 @@ void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
         if (p->dbias) memset(p->dbias, 0, (size_t)C * sizeof(double));
         if (p->dw_vec)memset(p->dw_vec,0, (size_t)C * sizeof(double));
         if (p->dbeta) memset(p->dbeta, 0, (size_t)C * sizeof(double));
+        for (int s = 0; s < p->lora_slices; s++) {
+            if (p->lora_dA[s]) memset(p->lora_dA[s], 0, (size_t)p->in_dim * p->lora_r * sizeof(double));
+            if (p->lora_dB[s]) memset(p->lora_dB[s], 0, (size_t)p->lora_r * p->lora_slice_n[s] * sizeof(double));
+        }
     }
 }
 
@@ -968,6 +1002,34 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                         }
                     }
                 }
+                if (p->lora_r > 0 && p->lora_slices > 0) {
+                    int rank = p->lora_r;
+                    double lscale = p->lora_alpha / (double)rank;
+                    int col_off = 0;
+                    double *xa = (double*)malloc((size_t)rank * sizeof(double));
+                    for (int s = 0; s < p->lora_slices; s++) {
+                        int Ns = p->lora_slice_n[s];
+                        const double *A = p->lora_A[s];
+                        const double *B_m = p->lora_B[s];
+                        for (int r = 0; r < rows; r++) {
+                            const double *xr = in0 + (size_t)r * K;
+                            double *yr = out + (size_t)r * N_out + col_off;
+                            for (int j = 0; j < rank; j++) xa[j] = 0.0;
+                            for (int k = 0; k < K; k++) {
+                                double xk = xr[k];
+                                const double *ak = A + (size_t)k * rank;
+                                for (int j = 0; j < rank; j++) xa[j] += xk * ak[j];
+                            }
+                            for (int j = 0; j < rank; j++) {
+                                double s_xaj = lscale * xa[j];
+                                const double *bj = B_m + (size_t)j * Ns;
+                                for (int o = 0; o < Ns; o++) yr[o] += s_xaj * bj[o];
+                            }
+                        }
+                        col_off += Ns;
+                    }
+                    free(xa);
+                }
                 break;
             }
             case OP_CONV: {
@@ -1359,6 +1421,54 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                         }
                     }
                 }
+                if (p->lora_r > 0 && p->lora_slices > 0) {
+                    int rank = p->lora_r;
+                    double lscale = p->lora_alpha / (double)rank;
+                    int col_off = 0;
+                    double *xa   = (double*)malloc((size_t)rank * sizeof(double));
+                    double *d_xa = (double*)malloc((size_t)rank * sizeof(double));
+                    for (int s = 0; s < p->lora_slices; s++) {
+                        int Ns = p->lora_slice_n[s];
+                        const double *A   = p->lora_A[s];
+                        const double *B_m = p->lora_B[s];
+                        double *dA        = p->lora_dA[s];
+                        double *dB        = p->lora_dB[s];
+                        for (int r = 0; r < rows; r++) {
+                            const double *xr = in0  + (size_t)r * K;
+                            const double *dy = dout + (size_t)r * N_out + col_off;
+                            double       *dx = din0 + (size_t)r * K;
+                            for (int j = 0; j < rank; j++) { xa[j] = 0.0; d_xa[j] = 0.0; }
+                            for (int k = 0; k < K; k++) {
+                                double xk = xr[k];
+                                const double *ak = A + (size_t)k * rank;
+                                for (int j = 0; j < rank; j++) xa[j] += xk * ak[j];
+                            }
+                            for (int j = 0; j < rank; j++) {
+                                double xaj = xa[j], acc_dxa = 0.0;
+                                const double *bj = B_m + (size_t)j * Ns;
+                                double       *dbj = dB + (size_t)j * Ns;
+                                for (int o = 0; o < Ns; o++) {
+                                    dbj[o]  += lscale * xaj * dy[o];
+                                    acc_dxa += dy[o] * bj[o];
+                                }
+                                d_xa[j] = lscale * acc_dxa;
+                            }
+                            for (int k = 0; k < K; k++) {
+                                double xk = xr[k], acc_dx = 0.0;
+                                const double *ak  = A  + (size_t)k * rank;
+                                double       *dak = dA + (size_t)k * rank;
+                                for (int j = 0; j < rank; j++) {
+                                    dak[j] += xk * d_xa[j];
+                                    acc_dx += d_xa[j] * ak[j];
+                                }
+                                dx[k] += acc_dx;
+                            }
+                        }
+                        col_off += Ns;
+                    }
+                    free(xa);
+                    free(d_xa);
+                }
                 break;
             }
             case OP_CONV: {
@@ -1649,6 +1759,16 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
             size_t wn = (size_t)p->in_dim * p->out_dim;
             for (size_t k = 0; k < wn; k++) p->W[k] = 0.25 * sin((double)(k + nid) * 0.53);
         }
+        for (int ls = 0; ls < p->lora_slices; ls++) {
+            if (p->lora_A[ls]) {
+                size_t na = (size_t)p->in_dim * p->lora_r;
+                for (size_t k = 0; k < na; k++) p->lora_A[ls][k] = 0.21 * cos((double)(k + ls * 7 + nid) * 0.41);
+            }
+            if (p->lora_B[ls]) {
+                size_t nb = (size_t)p->lora_r * p->lora_slice_n[ls];
+                for (size_t k = 0; k < nb; k++) p->lora_B[ls][k] = 0.19 * sin((double)(k + ls * 11 + nid) * 0.37);
+            }
+        }
         if (p->bias)  for (int c = 0; c < C; c++) p->bias[c]  = 0.12 * cos((double)(c + nid) * 0.31);
         if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.65 + 0.25 * sin((double)(c + 1) * 0.47);
         if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.08 * sin((double)(c + 2) * 0.29);
@@ -1693,13 +1813,19 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     for (int nid = 1; nid < ref.graph->num_nodes; nid++) {
         TkmCpuNodeParams *p = &ref.params[nid];
         int C = ref.graph->nodes[nid].C;
-        struct { double *val; const double *grad; size_t len; } psets[4] = {
+        struct { double *val; const double *grad; size_t len; } psets[10] = {
             { p->W,     p->dW,     (size_t)p->in_dim * p->out_dim },
             { p->bias,  p->dbias,  (size_t)C },
             { p->w_vec, p->dw_vec, (size_t)C },
-            { p->beta,  p->dbeta,  (size_t)C }
+            { p->beta,  p->dbeta,  (size_t)C },
+            { p->lora_A[0], p->lora_dA[0], p->lora_slices > 0 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_B[0], p->lora_dB[0], p->lora_slices > 0 ? (size_t)p->lora_r * p->lora_slice_n[0] : 0 },
+            { p->lora_A[1], p->lora_dA[1], p->lora_slices > 1 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_B[1], p->lora_dB[1], p->lora_slices > 1 ? (size_t)p->lora_r * p->lora_slice_n[1] : 0 },
+            { p->lora_A[2], p->lora_dA[2], p->lora_slices > 2 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_B[2], p->lora_dB[2], p->lora_slices > 2 ? (size_t)p->lora_r * p->lora_slice_n[2] : 0 }
         };
-        for (int s = 0; s < 4; s++) {
+        for (int s = 0; s < 10; s++) {
             if (!psets[s].val || !psets[s].grad || psets[s].len == 0) continue;
             double *saved_g = (double*)malloc(psets[s].len * sizeof(double));
             memcpy(saved_g, psets[s].grad, psets[s].len * sizeof(double));
@@ -1773,7 +1899,13 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         { "SoftmaxCE Sink",     "input: 1x2x6\nflow:\n  s: SoftmaxCE", 0, 1 },
         { "SoftmaxFocal(2.0)",  "input: 1x2x6\nflow:\n  s: SoftmaxFocal(2.0)", 0, 1 },
         { "SoftmaxMSE Sink",    "input: 1x2x6\nflow:\n  s: SoftmaxMSE", 0, 1 },
-        { "Embedding + TiedFC", "input: tokens 1x4\nflow:\n  emb: Embedding(vocab=10, c=8) -> RMSNorm -> SiLU\n  hd: FC(tie=emb) -> SoftmaxCE", 1, 1 }
+        { "Embedding + TiedFC", "input: tokens 1x4\nflow:\n  emb: Embedding(vocab=10, c=8) -> RMSNorm -> SiLU\n  hd: FC(tie=emb) -> SoftmaxCE", 1, 1 },
+        { "QLoRA Fused QKV+Twin",
+          "input: 1x2x64\nquant: w4a16(group=8)\nlora: r=4, alpha=12\nflow:\n"
+          "  a: { q: FC(64)->RoPE, k: FC(64)->RoPE, v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)\n"
+          "  m: { g: FC(64)->SiLU, u: FC(64) } -> Mul\n"
+          "  p: FC(8)\n"
+          "  h: FC(6, bias=false) -> SoftmaxCE", 1, 1 }
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

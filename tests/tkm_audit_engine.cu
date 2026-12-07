@@ -79,11 +79,33 @@ extern "C" int tkm_audit_pull_node_params(TkmRuntime *rt, int nid, TkmCpuNodePar
     float *hw = (dst->w_vec && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
     float *hbt= (dst->beta && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
 
-    tkm_audit_read_node_weights(rt, nid, hW, hb, hw, hbt, quantize_w_fp16);
+    int qtype = 0, qgs = 0, qin = 0, qout = 0;
+    tkm_st_node_quant_info(rt, nid, &qtype, &qgs, &qin, &qout);
+    if (hW && qtype == TKM_QUANT_W4A16) {
+        tkm_audit_dequant_w4a16_to_f32(rt, nid, hW);
+        tkm_audit_read_node_weights(rt, nid, NULL, hb, hw, hbt, quantize_w_fp16);
+    } else {
+        tkm_audit_read_node_weights(rt, nid, hW, hb, hw, hbt, quantize_w_fp16);
+    }
     if (hW)  { for (int i = 0; i < wn; i++) dst->W[i]     = (double)hW[i];  free(hW); }
     if (hb)  { for (int i = 0; i < C;  i++) dst->bias[i]  = (double)hb[i];  free(hb); }
     if (hw)  { for (int i = 0; i < C;  i++) dst->w_vec[i] = (double)hw[i];  free(hw); }
     if (hbt) { for (int i = 0; i < C;  i++) dst->beta[i]  = (double)hbt[i]; free(hbt); }
+
+    if (dst->lora_r > 0 && dst->lora_slices > 0 && in_dim > 0) {
+        for (int s = 0; s < dst->lora_slices; s++) {
+            int Ns = dst->lora_slice_n[s];
+            size_t nA = (size_t)in_dim * (size_t)dst->lora_r;
+            size_t nB = (size_t)dst->lora_r * (size_t)Ns;
+            float *fA = (float*)malloc(nA * sizeof(float));
+            float *fB = (float*)malloc(nB * sizeof(float));
+            if (fA && fB && tkm_st_read_lora_slice(rt, nid, s, fA, fB)) {
+                if (dst->lora_A[s]) for (size_t k = 0; k < nA; k++) dst->lora_A[s][k] = (double)fA[k];
+                if (dst->lora_B[s]) for (size_t k = 0; k < nB; k++) dst->lora_B[s][k] = (double)fB[k];
+            }
+            free(fA); free(fB);
+        }
+    }
 
     if (dst->drop_mask && C > 0) {
         size_t cnt = (size_t)g->batch_size * n->H * n->W * (size_t)(C / 2);
@@ -113,6 +135,19 @@ extern "C" int tkm_audit_push_node_params(TkmRuntime *rt, int nid, const TkmCpuN
 
     tkm_audit_write_node_weights(rt, nid, hW, hb, hw, hbt);
     free(hW); free(hb); free(hw); free(hbt);
+    if (src->lora_r > 0 && src->lora_slices > 0 && in_dim > 0) {
+        for (int s = 0; s < src->lora_slices; s++) {
+            int Ns = src->lora_slice_n[s];
+            size_t nA = (size_t)in_dim * (size_t)src->lora_r;
+            size_t nB = (size_t)src->lora_r * (size_t)Ns;
+            float *fA = src->lora_A[s] ? (float*)malloc(nA * sizeof(float)) : NULL;
+            float *fB = src->lora_B[s] ? (float*)malloc(nB * sizeof(float)) : NULL;
+            if (fA) for (size_t k = 0; k < nA; k++) fA[k] = (float)src->lora_A[s][k];
+            if (fB) for (size_t k = 0; k < nB; k++) fB[k] = (float)src->lora_B[s][k];
+            tkm_st_write_lora_slice(rt, nid, s, fA, fB);
+            free(fA); free(fB);
+        }
+    }
     return 1;
 }
 
@@ -1631,6 +1666,315 @@ static int test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(int strict_ieee, int verbo
     return fails;
 }
 
+static uint16_t audit_f32_to_f16_bits(float v) {
+    uint32_t bits = 0; memcpy(&bits, &v, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int e = (int)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = (bits >> 13) & 0x03FFu;
+    if (e <= 0) return (uint16_t)sign;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)e << 10) | m);
+}
+
+static int test_1_7_v7_w4a16_awq_gptq_and_qlora(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. W4A16 GEMV (rows=1 & rows=4) vs Dequant+cuBLAS (rows=8) vs Analytical FP64 Ref */
+    {
+        const char *dsl_gemv =
+            "input: 1x1x16\n"
+            "flow:\n"
+            "  x: FC(24, bias=false, quant=w4a16, group=8)\n";
+        enum { K = 16, N = 24, G = 8 };
+        const int K8 = K / 8, ng = K / G;
+        uint32_t h_q4[N * K8];
+        uint16_t h_sc[N * ng];
+        uint8_t  h_zp[N * ng];
+        double   W_ref[K * N];
+        for (int n = 0; n < N; n++) {
+            for (int g = 0; g < ng; g++) {
+                float sc = (g == 0) ? 0.25f : 0.5f;
+                uint8_t zp = (uint8_t)(4 + ((n + g) % 6));
+                h_sc[n * ng + g] = audit_f32_to_f16_bits(sc);
+                h_zp[n * ng + g] = zp;
+            }
+            for (int k8 = 0; k8 < K8; k8++) {
+                uint32_t w = 0;
+                for (int q = 0; q < 8; q++) {
+                    int k = k8 * 8 + q;
+                    uint32_t nib = (uint32_t)((n * 3 + k * 5 + 2) % 13 + 1);
+                    w |= (nib << (4 * q));
+                    int g = k / G;
+                    double s = (g == 0) ? 0.25 : 0.5;
+                    double z = (double)h_zp[n * ng + g];
+                    W_ref[k * N + n] = ((double)nib - z) * s;
+                }
+                h_q4[n * K8 + k8] = w;
+            }
+        }
+        const int test_batches[3] = { 1, 4, 8 }; /* <=4 uses GEMV kernel, 8 uses Dequant+cuBLAS */
+        for (int bi = 0; bi < 3; bi++) {
+            int B = test_batches[bi];
+            TkmRuntime *rt = tkm_audit_compile_dsl(dsl_gemv, B, 1, 1, 0, strict_ieee);
+            if (!rt || !tkm_st_write_w4a16_node(rt, 1, h_q4, h_sc, h_zp)) { fails++; continue; }
+            float *xin = (float*)malloc((size_t)B * K * sizeof(float));
+            float *ygot = (float*)malloc((size_t)B * N * sizeof(float));
+            double *ygd = (double*)malloc((size_t)B * N * sizeof(double));
+            double *yref = (double*)calloc((size_t)B * N, sizeof(double));
+            for (int i = 0; i < B * K; i++) xin[i] = 0.5f * ((i % 5) - 2);
+            tkm_runtime_forward(rt, xin, ygot, (size_t)B * N);
+            for (int r = 0; r < B; r++) {
+                for (int n = 0; n < N; n++) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; k++) acc += (double)xin[r * K + k] * W_ref[k * N + n];
+                    yref[r * N + n] = acc;
+                    ygd[r * N + n]  = (double)ygot[r * N + n];
+                }
+            }
+            TkmDiffStats st;
+            tkm_compute_diff_stats(ygd, yref, (size_t)B * N, &st);
+            if (!tkm_stats_pass(&st, 2e-2, 2e-2, 0.99999)) {
+                printf("  [L1.7 W4A16 Fwd FAIL] rows=%d (%s) MaxAbs=%.4e Cos=%.6f\n",
+                       B, B <= 4 ? "GEMV" : "Dequant+cuBLAS", st.max_abs_err, st.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.7 W4A16 Fwd PASS] rows=%d (%s) MaxAbs=%.2e Cos=%.6f\n",
+                       B, B <= 4 ? "GEMV" : "Dequant+cuBLAS", st.max_abs_err, st.cosine_sim);
+            }
+            free(xin); free(ygot); free(ygd); free(yref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Synthetic AutoAWQ & AutoGPTQ Unpacking + RoPE Split-Half Exact 0-ULP Audit */
+    {
+        const char *dsl_qkv =
+            "input: 1x2x64\n"
+            "quant: w4a16(group=8)\n"
+            "flow:\n"
+            "  a: { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)\n";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_qkv, 1, 1, 1, 0, strict_ieee);
+        if (!rt) return fails + 1;
+
+        enum { K = 64, N = 64, G = 8 };
+        const int K8 = K / 8, ng = K / G, N8 = N / 8;
+        static const int awq_order[8] = { 0, 2, 4, 6, 1, 3, 5, 7 };
+
+        int32_t  q_qw[K * N8],  q_qz[ng * N8],  k_qw[K8 * N],  k_qz[ng * N8], v_qw[K * N8], v_qz[ng * N8];
+        uint16_t q_sc[ng * N],  k_sc[ng * N],   v_sc[ng * N];
+        double   q_ref[K * N],  k_ref[K * N],   v_ref[K * N];
+        memset(q_qw, 0, sizeof(q_qw)); memset(q_qz, 0, sizeof(q_qz));
+        memset(k_qw, 0, sizeof(k_qw)); memset(k_qz, 0, sizeof(k_qz));
+        memset(v_qw, 0, sizeof(v_qw)); memset(v_qz, 0, sizeof(v_qz));
+
+        /* Build analytical AWQ (q, v) & GPTQ (k) integer nibbles */
+        for (int g = 0; g < ng; g++) {
+            for (int cp = 0; cp < N8; cp++) {
+                uint32_t qz_w = 0, kz_w = 0, vz_w = 0;
+                for (int b = 0; b < 8; b++) {
+                    int col_q = cp * 8 + awq_order[b];
+                    uint32_t qz_nib = (uint32_t)(5 + ((col_q + g) % 5));
+                    qz_w |= (qz_nib << (4 * b));
+                    uint32_t vz_nib = (uint32_t)(4 + ((col_q + g * 2) % 6));
+                    vz_w |= (vz_nib << (4 * b));
+                    uint32_t kz_nib = (uint32_t)(3 + ((cp * 8 + b + g) % 7)); /* GPTQ true_zero = kz_nib + 1 */
+                    kz_w |= (kz_nib << (4 * b));
+                }
+                q_qz[g * N8 + cp] = (int32_t)qz_w;
+                v_qz[g * N8 + cp] = (int32_t)vz_w;
+                k_qz[g * N8 + cp] = (int32_t)kz_w;
+            }
+            for (int col = 0; col < N; col++) {
+                q_sc[g * N + col] = audit_f32_to_f16_bits(0.25f * (float)(1 + (col % 2)));
+                k_sc[g * N + col] = audit_f32_to_f16_bits(0.5f  * (float)(1 + (g % 2)));
+                v_sc[g * N + col] = audit_f32_to_f16_bits(0.25f);
+            }
+        }
+        for (int k = 0; k < K; k++) {
+            for (int cp = 0; cp < N8; cp++) {
+                uint32_t qw = 0, vw = 0;
+                for (int b = 0; b < 8; b++) {
+                    uint32_t qn = (uint32_t)((k * 3 + cp * 7 + b) % 15);
+                    uint32_t vn = (uint32_t)((k * 5 + cp * 3 + b + 1) % 15);
+                    qw |= (qn << (4 * b));
+                    vw |= (vn << (4 * b));
+                }
+                q_qw[k * N8 + cp] = (int32_t)qw;
+                v_qw[k * N8 + cp] = (int32_t)vw;
+            }
+        }
+        for (int k8 = 0; k8 < K8; k8++) {
+            for (int col = 0; col < N; col++) {
+                uint32_t kw = 0;
+                for (int b8 = 0; b8 < 8; b8++) {
+                    uint32_t kn = (uint32_t)(((k8 * 8 + b8) * 7 + col * 3 + 2) % 15);
+                    kw |= (kn << (4 * b8));
+                }
+                k_qw[k8 * N + col] = (int32_t)kw;
+            }
+        }
+        /* Compute exact expected [K, N] RoPE-permuted weights for Q, K, V */
+        for (int k = 0; k < K; k++) {
+            int g = k / G, k8 = k / 8, b8 = k & 7;
+            for (int col_hf = 0; col_hf < N; col_hf++) {
+                int j = col_hf;
+                int mapped_col = (j < N / 2) ? (2 * j) : (2 * (j - N / 2) + 1);
+                /* Decode AWQ Q */
+                int cp = col_hf / 8;
+                int b_awq = -1;
+                for (int x = 0; x < 8; x++) if (cp * 8 + awq_order[x] == col_hf) b_awq = x;
+                uint32_t qn = (((uint32_t)q_qw[k * N8 + cp]) >> (4 * b_awq)) & 0xFu;
+                uint32_t qz = (((uint32_t)q_qz[g * N8 + cp]) >> (4 * b_awq)) & 0xFu;
+                double qs   = 0.25 * (double)(1 + (col_hf % 2));
+                q_ref[k * N + mapped_col] = ((double)qn - (double)qz) * qs;
+
+                /* Decode AWQ V (no RoPE permutation) */
+                uint32_t vn = (((uint32_t)v_qw[k * N8 + cp]) >> (4 * b_awq)) & 0xFu;
+                uint32_t vz = (((uint32_t)v_qz[g * N8 + cp]) >> (4 * b_awq)) & 0xFu;
+                v_ref[k * N + col_hf] = ((double)vn - (double)vz) * 0.25;
+
+                /* Decode GPTQ K (qzeros + 1, RoPE permuted) */
+                uint32_t kn = (((uint32_t)k_qw[k8 * N + col_hf]) >> (4 * b8)) & 0xFu;
+                uint32_t kz = ((((uint32_t)k_qz[g * N8 + (col_hf / 8)]) >> (4 * (col_hf & 7))) & 0xFu) + 1u;
+                double ks   = 0.5 * (double)(1 + (g % 2));
+                k_ref[k * N + mapped_col] = ((double)kn - (double)kz) * ks;
+            }
+        }
+
+        const char *st_path = "v7_awq_gptq_test.safetensors";
+        struct { const char *name; const char *dt; int r; int c; const void *p; size_t nb; } items[9] = {
+            { "q.qweight", "I32", K,  N8, q_qw, sizeof(q_qw) },
+            { "q.qzeros",  "I32", ng, N8, q_qz, sizeof(q_qz) },
+            { "q.scales",  "F16", ng, N,  q_sc, sizeof(q_sc) },
+            { "k.qweight", "I32", K8, N,  k_qw, sizeof(k_qw) },
+            { "k.qzeros",  "I32", ng, N8, k_qz, sizeof(k_qz) },
+            { "k.scales",  "F16", ng, N,  k_sc, sizeof(k_sc) },
+            { "v.qweight", "I32", K,  N8, v_qw, sizeof(v_qw) },
+            { "v.qzeros",  "I32", ng, N8, v_qz, sizeof(v_qz) },
+            { "v.scales",  "F16", ng, N,  v_sc, sizeof(v_sc) }
+        };
+        char hdr[2048];
+        int hl = snprintf(hdr, sizeof(hdr), "{");
+        size_t cur_b = 0;
+        for (int ti = 0; ti < 9; ti++) {
+            hl += snprintf(hdr + hl, sizeof(hdr) - hl,
+                           "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%zu,%zu]}",
+                           ti > 0 ? "," : "", items[ti].name, items[ti].dt, items[ti].r, items[ti].c,
+                           cur_b, cur_b + items[ti].nb);
+            cur_b += items[ti].nb;
+        }
+        hl += snprintf(hdr + hl, sizeof(hdr) - hl, "}");
+        (void)hl;
+        while ((hl & 7) != 0) hdr[hl++] = ' ';
+        FILE *fp = fopen(st_path, "wb");
+        uint8_t le[8] = {0}; uint64_t h64 = (uint64_t)hl;
+        for (int b = 0; b < 8; b++) le[b] = (uint8_t)((h64 >> (b * 8)) & 0xFFu);
+        fwrite(le, 1, 8, fp); fwrite(hdr, 1, (size_t)hl, fp);
+        for (int ti = 0; ti < 9; ti++) fwrite(items[ti].p, 1, items[ti].nb, fp);
+        fclose(fp);
+
+        const TkmSafetensorMapEntry qmap[3] = {
+            { "q.weight", "a.q.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "k.weight", "a.k.weight", TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "v.weight", "a.v.weight", TKM_ST_TRANSPOSE_2D }
+        };
+        int loaded_ok = tkm_load_safetensors(rt, st_path, qmap, 3);
+        remove(st_path);
+
+        float fused_w[K * 3 * N];
+        memset(fused_w, 0, sizeof(fused_w));
+        tkm_audit_dequant_w4a16_to_f32(rt, 1, fused_w); /* Node 1 becomes OP_FC_QKV_FUSED */
+        double max_ulp_err = 0.0;
+        for (int k = 0; k < K; k++) {
+            for (int n = 0; n < N; n++) {
+                double e0 = fabs((double)fused_w[k * (3 * N) + 0 * N + n] - q_ref[k * N + n]);
+                double e1 = fabs((double)fused_w[k * (3 * N) + 1 * N + n] - k_ref[k * N + n]);
+                double e2 = fabs((double)fused_w[k * (3 * N) + 2 * N + n] - v_ref[k * N + n]);
+                if (e0 > max_ulp_err) max_ulp_err = e0;
+                if (e1 > max_ulp_err) max_ulp_err = e1;
+                if (e2 > max_ulp_err) max_ulp_err = e2;
+            }
+        }
+        if (!loaded_ok || max_ulp_err != 0.0) {
+            printf("  [L1.7 AWQ/GPTQ 0-ULP FAIL] loaded=%d max_err=%.6e\n", loaded_ok, max_ulp_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.7 AWQ/GPTQ 0-ULP PASS] AutoAWQ + AutoGPTQ(qz+1) + RoPE Split-Half -> MaxErr=0.0!\n");
+        }
+        tkm_runtime_free(rt);
+    }
+
+    /* 3. Native Save/Load W4A16 0-ULP + On-the-Fly INT4 + PEFT LoRA KV-Cache Decode Parity */
+    {
+        const char *dsl_peft =
+            "input: tokens 4\n"
+            "quant: w4a16(group=8)\n"
+            "lora: r=4, alpha=16\n"
+            "flow:\n"
+            "  embed: Embedding(vocab=32, dim=64)\n"
+            "  blk: { a: RMSNorm -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  head: FC(32, tie=embed, bias=false)\n";
+        TkmRuntime *rt_a = tkm_audit_compile_dsl(dsl_peft, 1, 1, 1, 1, strict_ieee);
+        if (!rt_a) return fails + 1;
+
+        /* Non-zero LoRA weights on fused QKV node */
+        const TkmGraph *ga = tkm_runtime_get_graph(rt_a);
+        int qkv_nid = -1;
+        for (int i = 1; i < ga->num_nodes; i++) {
+            if (!ga->nodes[i].dead && ga->nodes[i].op == OP_FC_QKV_FUSED) { qkv_nid = i; break; }
+        }
+        float hA[64 * 4], hB[4 * 64];
+        for (int i = 0; i < 256; i++) { hA[i] = 0.1f * sinf((float)i * 0.3f); hB[i] = 0.1f * cosf((float)i * 0.25f); }
+        if (qkv_nid >= 0) {
+            tkm_st_write_lora_slice(rt_a, qkv_nid, 0, hA, hB);
+            tkm_st_write_lora_slice(rt_a, qkv_nid, 1, hA, hB);
+        }
+
+        const TkmSafetensorMapEntry peft_map[4] = {
+            { "model.layers.0.self_attn.q_proj.weight", "blk.a.q.weight",  TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "model.layers.0.self_attn.k_proj.weight", "blk.a.k.weight",  TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+            { "model.layers.0.self_attn.v_proj.weight", "blk.a.v.weight",  TKM_ST_TRANSPOSE_2D },
+            { "model.layers.0.self_attn.o_proj.weight", "blk.a.fc.weight", TKM_ST_TRANSPOSE_2D }
+        };
+        int io_ok = tkm_save_safetensors(rt_a, "v7_native_base.safetensors") &&
+                    tkm_save_lora_safetensors(rt_a, "v7_peft_adapter.safetensors", peft_map, 4);
+
+        /* Load into fresh inference runtime with KV-Cache */
+        TkmRuntime *rt_b = tkm_audit_compile_dsl(dsl_peft, 1, 1, 1, 0, strict_ieee);
+        if (!rt_b || !io_ok ||
+            !tkm_load_safetensors(rt_b, "v7_native_base.safetensors", NULL, 0) ||
+            !tkm_load_lora_safetensors(rt_b, "v7_peft_adapter.safetensors", peft_map, 4)) {
+            printf("  [L1.7 Native/PEFT Reload FAIL]\n");
+            fails++;
+        } else {
+            int32_t toks[4] = { 1, 5, 9, 13 };
+            float out_eager[4 * 32], out_kv[32], out_step[32];
+            tkm_runtime_forward_tokens(rt_b, toks, out_eager, 4 * 32);
+            int kv_ok = tkm_runtime_enable_kv_cache(rt_b, 16) &&
+                        tkm_runtime_prefill_tokens(rt_b, toks, 3, out_kv, 32) > 0 &&
+                        tkm_runtime_decode_step_token(rt_b, &toks[3], out_step, 32) > 0;
+            double dec_d[32], eag_d[32];
+            for (int c = 0; c < 32; c++) { dec_d[c] = (double)out_step[c]; eag_d[c] = (double)out_eager[3 * 32 + c]; }
+            TkmDiffStats st_kv;
+            tkm_compute_diff_stats(dec_d, eag_d, 32, &st_kv);
+            if (!kv_ok || !tkm_stats_pass(&st_kv, 2e-2, 2e-2, 0.9999)) {
+                printf("  [L1.7 W4A16+LoRA KV-Decode Parity FAIL] kv_ok=%d MaxAbs=%.4e Cos=%.6f\n",
+                       kv_ok, st_kv.max_abs_err, st_kv.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.7 W4A16+LoRA Native+PEFT+KV PASS] Prefill+Seq1 Decode MaxAbs=%.2e Cos=%.6f\n",
+                       st_kv.max_abs_err, st_kv.cosine_sim);
+            }
+        }
+        remove("v7_native_base.safetensors");
+        remove("v7_peft_adapter.safetensors");
+        if (rt_b) tkm_runtime_free(rt_b);
+        tkm_runtime_free(rt_a);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -1794,7 +2138,20 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "    ffn:  { branch: RMSNorm(1e-5) -> { gate: FC(1536, bias=false)->SiLU, up: FC(1536, bias=false) } -> Mul -> FC(576, bias=false), skip: Identity } -> Add\n"
           "  }\n"
           "  norm: RMSNorm(1e-5)\n"
-          "  head: FC(1024, tie=embed, bias=false)", 1, 1, 1 }
+          "  head: FC(1024, tie=embed, bias=false)", 1, 1, 1 },
+        { "Qwen2-Style W4A16 QLoRA Trunk",
+          "input: tokens 1x16\n"
+          "quant: w4a16(group=128)\n"
+          "lora: r=16, alpha=32\n"
+          "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+          "flow:\n"
+          "  embed: Embedding(512, 256)\n"
+          "  layer x 2: {\n"
+          "    attn: { branch: RMSNorm(1e-6) -> { q: FC(256)->RoPE(theta=1000000), k: FC(128)->RoPE(theta=1000000), v: FC(128) } -> GQA(q=4, kv=2, d=64, causal=true) -> FC(256, bias=false), skip: Identity } -> Add\n"
+          "    ffn:  { branch: RMSNorm(1e-6) -> { gate: FC(512, bias=false)->SiLU, up: FC(512, bias=false) } -> Mul -> FC(256, bias=false), skip: Identity } -> Add\n"
+          "  }\n"
+          "  norm: RMSNorm(1e-6)\n"
+          "  head: FC(512, tie=embed, bias=false) -> SoftmaxCE", 2, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1817,6 +2174,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_4_cuda_graph_and_runtime_isolation(strict_ieee, verbose);
     fails += test_1_5_v6_arena_kvcache_safetensors_and_scaler(strict_ieee, verbose);
     fails += test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(strict_ieee, verbose);
+    fails += test_1_7_v7_w4a16_awq_gptq_and_qlora(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

@@ -1,0 +1,33 @@
+# Tokamak v7.0.0 Compact QLoRA Causal Language Model
+# 2-Layer W4A16 Quantized Transformer with LoRA (r=8, alpha=16), RoPE, GQA & Tied Head
+input: tokens 16
+prng: philox
+quant: w4a16(group=64)
+lora: r=8, alpha=16
+optimizer: adamw(grad_clip=1.0, loss_scale=1.0)
+
+flow:
+  embed: Embedding(vocab=256, dim=64)
+
+  layer x 2: {
+    attn: {
+      branch: RMSNorm(1e-5) -> {
+        q: FC(64, bias=false) -> RoPE(theta=10000.0)
+        k: FC(64, bias=false) -> RoPE(theta=10000.0)
+        v: FC(64, bias=false)
+      } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)
+      skip: Identity
+    } -> Add
+
+    ffn: {
+      branch: RMSNorm(1e-5) -> {
+        gate: FC(128, bias=false) -> SiLU
+        up: FC(128, bias=false)
+      } -> Mul -> FC(64, bias=false)
+      skip: Identity
+    } -> Add
+  }
+
+  norm: RMSNorm(1e-5)
+  head: FC(tie=embed)
+  loss: SoftmaxCE
