@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v7.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v7.1.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
- *   5. Stateful KV-Cache Prefill, Zero-Host-Update Decode Graph & In-Graph GPU Sampling
- *   6. Two-Phase Liveness Arena Reuse, Parameterized Formula Ops & Pure-C .safetensors I/O
- *   7. Group-Wise W4A16 Quantized Inference (Native/AWQ/GPTQ) & DSL-Native LoRA / QLoRA
+ *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Zero-Host-Update Decode & Sampling
+ *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE & Multi-Shard .safetensors I/O
+ *   7. Group-Wise W4A16/W8A16 Quantization (Native/AWQ/GPTQ) & DSL-Native LoRA / QLoRA
  */
 #ifndef TKM_H
 #define TKM_H
@@ -54,8 +54,15 @@ typedef enum {
 typedef enum {
     TKM_QUANT_NONE  = 0,
     TKM_QUANT_FP16  = 0,
-    TKM_QUANT_W4A16 = 1
+    TKM_QUANT_W4A16 = 1,
+    TKM_QUANT_W8A16 = 2
 } TkmQuantType;
+
+typedef enum {
+    TKM_KV_FP16 = 0,
+    TKM_KV_INT8 = 1,
+    TKM_KV_INT4 = 2
+} TkmKvQuantType;
 
 typedef struct {
     TkmOptType type;
@@ -190,6 +197,10 @@ typedef struct {
     int        lora_r;
     int        lora_explicit;
     float      lora_alpha;
+    float      attn_softcap;
+    int        sliding_window;
+    int        chunk_rows;
+    int        chunk_explicit;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -227,6 +238,7 @@ typedef struct TkmGraph {
     TkmRngType       default_rng;
     TkmOptimizerCfg  opt;
     TkmQuantType     default_quant;
+    TkmKvQuantType   default_kv_quant;
     int              default_quant_group;
     int              default_lora_r;
     float            default_lora_alpha;
@@ -295,6 +307,7 @@ TKM_API float       tkm_runtime_get_loss_scale(const TkmRuntime *rt);
 
 /* Stateful KV-Cache Autoregressive Prefill & Zero-Host-Update Decode Graph APIs */
 TKM_API int         tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len);
+TKM_API int         tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantType kv_quant);
 TKM_API void        tkm_runtime_reset_kv_cache(TkmRuntime *rt);
 TKM_API int         tkm_runtime_get_kv_cache_pos(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_prefill(TkmRuntime *rt, const float *h_input, int prompt_len,
@@ -357,11 +370,13 @@ TKM_API int         tkm_load_weights_buffer(TkmRuntime *rt, const void *buffer, 
 typedef enum {
     TKM_ST_NONE                    = 0,
     TKM_ST_TRANSPOSE_2D            = (1 << 0),
-    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1)
+    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1),
+    TKM_ST_ADD_ONE                 = (1 << 2),
+    TKM_ST_TILE_HEADS              = (1 << 3)
 } TkmSafetensorFlags;
 
 typedef struct {
-    const char *file_tensor_name;   /* Key inside .safetensors (e.g. "model.layers.0.self_attn.q_proj.weight") */
+    const char *file_tensor_name;   /* Key inside .safetensors (optional "[row0:row1]" 2D slice suffix for packed projections) */
     const char *target_param_name;  /* Tokamak scope key (e.g. "layer.0.attn.q.weight") */
     uint32_t    flags;              /* Bitwise OR of TkmSafetensorFlags */
 } TkmSafetensorMapEntry;

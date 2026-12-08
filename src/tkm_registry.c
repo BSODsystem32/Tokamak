@@ -765,8 +765,8 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         fprintf(stderr, "[TKM Shape Error] Fused GQA requires matching Q/K QKNorm and RoPE configurations.\n");
         exit(1);
     }
-    if (q_has_qkn && n->head_dim != 64) {
-        fprintf(stderr, "[TKM Shape Error] QKNorm currently supports 64-dimensional GQA heads only.\n");
+    if (q_has_qkn && n->head_dim != 64 && n->head_dim != 128) {
+        fprintf(stderr, "[TKM Shape Error] QKNorm currently supports 64- or 128-dimensional GQA heads only.\n");
         exit(1);
     }
     int has_qkn = q_has_qkn, has_rp = q_rope_cfg != NULL;
@@ -837,6 +837,7 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
     prep->left_nodes[0] = q_qkn_id; prep->right_nodes[0] = k_qkn_id;
     prep->q_heads = n->q_heads; prep->kv_heads = n->kv_heads; prep->head_dim = n->head_dim;
     prep->has_qknorm = has_qkn; prep->has_rope = has_rp;
+    prep->fval = (q_qkn_id >= 0 && g->nodes[q_qkn_id].fval > 0.0f) ? g->nodes[q_qkn_id].fval : 1e-5f;
     if (rope_cfg) {
         prep->rope_theta = rope_cfg->rope_theta;
         prep->rope_scale = rope_cfg->rope_scale;

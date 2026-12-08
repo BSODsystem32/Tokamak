@@ -2,12 +2,12 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * examples/hf_llm_chat.c -- Generic Zero-Python HuggingFace LLM Chat & Benchmark Runner (v7.0.0)
- *   Directly loads <model-dir>/{config.json, tokenizer.json, model.safetensors}:
- *     - Auto-synthesizes exact Tokamak .tkm DSL (SmolLM2, Qwen2.5, Llama-3.2, Mistral)
- *     - Supports native FP16, AutoAWQ / AutoGPTQ INT4, On-the-Fly W4A16, and PEFT LoRA Adapters
+ * examples/hf_llm_chat.c -- Generic Zero-Python HuggingFace LLM Chat & Benchmark Runner (v7.1.0)
+ *   Directly loads <model-dir>/{config.json, tokenizer.json, model.safetensors|model.safetensors.index.json}:
+ *     - Auto-synthesizes exact Tokamak .tkm DSL (Qwen3, Qwen2.5, Gemma-2, Phi-3, Llama-3.2, SmolLM2, Mistral)
+ *     - Supports native FP16, AutoAWQ/AutoGPTQ INT4, W8A16, Quantized Embedding & KV-Cache (FP16/INT8/INT4), & PEFT LoRA
  *     - Runs chunked prefill + static Seq=1 CUDA Graph decode with In-Graph GPU Sampling
- *     - Supports streaming UTF-8 multi-turn REPL (/reset, /quit) & single-shot --prompt
+ *     - Supports streaming UTF-8 multi-turn REPL (/reset, /think, /nothink, /quit) & single-shot --prompt
  */
 #include "tkm.h"
 #include "tkm_tokenizer.h"
@@ -83,31 +83,41 @@ static int hf_read_utf8_line(char *buf, size_t cap) {
    HuggingFace config.json + .safetensors Header Ground-Truth Inspector
    ========================================================================= */
 typedef struct {
-    char    model_type[32];
-    int     hidden_size;
-    int     intermediate_size;
-    int     num_hidden_layers;
-    int     num_attention_heads;
-    int     num_key_value_heads;
-    int     head_dim;
-    int     vocab_size;
-    float   rms_norm_eps;
-    float   rope_theta;
-    float   rope_scale;
-    float   rope_low_freq_factor;
-    float   rope_high_freq_factor;
-    float   rope_orig_ctx;
-    int     tie_word_embeddings;
-    int     qkv_bias;
-    int     o_bias;
-    int     mlp_bias;
-    int     is_w4a16;
-    char    quant_method[32];
-    int     quant_bits;
-    int     quant_group_size;
-    int     lora_r;
-    float   lora_alpha;
-    int32_t bos_id;
+    char           model_type[32];
+    int            hidden_size;
+    int            intermediate_size;
+    int            num_hidden_layers;
+    int            num_attention_heads;
+    int            num_key_value_heads;
+    int            head_dim;
+    int            vocab_size;
+    float          rms_norm_eps;
+    float          rope_theta;
+    float          rope_scale;
+    float          rope_low_freq_factor;
+    float          rope_high_freq_factor;
+    float          rope_orig_ctx;
+    int            tie_word_embeddings;
+    int            qkv_bias;
+    int            o_bias;
+    int            mlp_bias;
+    TkmQuantType   quant_mode;
+    TkmQuantType   emb_quant_mode;
+    TkmKvQuantType kv_quant_mode;
+    char           quant_method[32];
+    int            quant_bits;
+    int            quant_group_size;
+    int            has_qk_norm;
+    int            has_qkv_proj;
+    int            has_gate_up_proj;
+    int            has_pre_ffn_norm;
+    int            is_gemma2;
+    float          attn_softcap;
+    float          final_softcap;
+    int            sliding_window;
+    int            lora_r;
+    float          lora_alpha;
+    int32_t        bos_id;
     int32_t eos_ids[16];
     int     num_eos_ids;
 } HfModelConfig;
@@ -259,6 +269,12 @@ static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
     cfg->bos_id              = (int32_t)json_get_int(json, "bos_token_id", -1);
     json_collect_eos_ids(json, cfg);
 
+    cfg->is_gemma2      = (!strcmp(cfg->model_type, "gemma2")) ? 1 : 0;
+    cfg->attn_softcap   = json_get_float(json, "attn_logit_softcapping", 0.0f);
+    cfg->final_softcap  = json_get_float(json, "final_logit_softcapping", 0.0f);
+    cfg->sliding_window = json_get_int(json, "sliding_window", 0);
+    if (!strcmp(cfg->model_type, "qwen3")) cfg->has_qk_norm = 1;
+
     int attn_bias = json_get_bool(json, "attention_bias", -1);
     if (!strcmp(cfg->model_type, "qwen2")) {
         cfg->qkv_bias = 1;
@@ -308,7 +324,9 @@ static int parse_hf_config_json(const char *config_path, HfModelConfig *cfg) {
                 cfg->quant_group_size = json_get_int(qsub, "group_size", 128);
                 if (cfg->quant_bits == 4 &&
                     (!strcmp(cfg->quant_method, "awq") || !strcmp(cfg->quant_method, "gptq"))) {
-                    cfg->is_w4a16 = 1;
+                    cfg->quant_mode = TKM_QUANT_W4A16;
+                } else if (cfg->quant_bits == 8) {
+                    cfg->quant_mode = TKM_QUANT_W8A16;
                 }
                 free(qsub);
             }
@@ -328,7 +346,24 @@ static int hdr_has_tensor(const char *hdr, const char *tensor_name) {
     return strstr(hdr, pat) != NULL;
 }
 
-static void inspect_safetensors_header(const char *st_path, HfModelConfig *cfg) {
+static int hdr_get_tensor_begin(const char *hdr, uint64_t hdr_len, const char *tensor_name, uint64_t *out_abs_off) {
+    char pat[160];
+    snprintf(pat, sizeof(pat), "\"%s\"", tensor_name);
+    const char *p = strstr(hdr, pat);
+    if (!p) return 0;
+    const char *doff = strstr(p, "\"data_offsets\"");
+    if (!doff) return 0;
+    const char *lb = strchr(doff, '[');
+    if (!lb) return 0;
+    uint64_t rel = (uint64_t)strtoull(lb + 1, NULL, 10);
+    *out_abs_off = 8ULL + hdr_len + rel;
+    return 1;
+}
+
+static void inspect_single_st_hdr(const char *st_path, HfModelConfig *cfg,
+                                  int *saw_lm_head, uint64_t *emb_off, char *emb_shard,
+                                  uint64_t *head_off, char *head_shard,
+                                  int *saw_layer0, int *saw_qbias) {
     FILE *f = fopen(st_path, "rb");
     if (!f) return;
     uint8_t sz_le[8];
@@ -340,28 +375,110 @@ static void inspect_safetensors_header(const char *st_path, HfModelConfig *cfg) 
     if (!hdr) { fclose(f); return; }
     if (fread(hdr, 1, (size_t)hlen, f) == (size_t)hlen) {
         hdr[hlen] = '\0';
-        cfg->qkv_bias = (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.bias") ||
-                         (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight") && cfg->qkv_bias)) ? 1 : 0;
-        if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight")) {
-            cfg->is_w4a16 = 1;
-            if (!cfg->quant_method[0]) snprintf(cfg->quant_method, sizeof(cfg->quant_method), "awq/gptq");
-            if (cfg->quant_group_size <= 0) cfg->quant_group_size = 128;
+        if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.weight") ||
+            hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight") ||
+            hdr_has_tensor(hdr, "model.layers.0.self_attn.qkv_proj.weight")) {
+            *saw_layer0 = 1;
+            if (hdr_has_tensor(hdr, "model.layers.0.self_attn.qkv_proj.weight")) cfg->has_qkv_proj = 1;
+            if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_norm.weight"))   cfg->has_qk_norm  = 1;
+            if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.bias") ||
+                hdr_has_tensor(hdr, "model.layers.0.self_attn.qkv_proj.bias")) *saw_qbias = 1;
+            if (hdr_has_tensor(hdr, "model.layers.0.self_attn.o_proj.bias")) cfg->o_bias = 1;
+            if (hdr_has_tensor(hdr, "model.layers.0.self_attn.q_proj.qweight")) {
+                cfg->quant_mode = TKM_QUANT_W4A16;
+                if (!cfg->quant_method[0]) snprintf(cfg->quant_method, sizeof(cfg->quant_method), "awq/gptq");
+                if (cfg->quant_group_size <= 0) cfg->quant_group_size = 128;
+            }
         }
-        cfg->o_bias   = hdr_has_tensor(hdr, "model.layers.0.self_attn.o_proj.bias") ? 1 : 0;
-        cfg->mlp_bias = hdr_has_tensor(hdr, "model.layers.0.mlp.gate_proj.bias") ? 1 : 0;
-        if (!hdr_has_tensor(hdr, "lm_head.weight")) {
-            cfg->tie_word_embeddings = 1;
+        if (hdr_has_tensor(hdr, "model.layers.0.mlp.gate_up_proj.weight")) cfg->has_gate_up_proj = 1;
+        if (hdr_has_tensor(hdr, "model.layers.0.mlp.gate_proj.bias"))    cfg->mlp_bias = 1;
+        if (hdr_has_tensor(hdr, "model.layers.0.pre_feedforward_layernorm.weight")) cfg->has_pre_ffn_norm = 1;
+
+        uint64_t off = 0;
+        if (hdr_get_tensor_begin(hdr, hlen, "model.embed_tokens.weight", &off)) {
+            *emb_off = off;
+            snprintf(emb_shard, 1024, "%s", st_path);
+        }
+        if (hdr_get_tensor_begin(hdr, hlen, "lm_head.weight", &off)) {
+            *saw_lm_head = 1;
+            *head_off = off;
+            snprintf(head_shard, 1024, "%s", st_path);
         }
     }
     free(hdr);
     fclose(f);
 }
 
+static void inspect_safetensors_dir(const char *model_dir, HfModelConfig *cfg) {
+    char single_path[1024], idx_path[1024];
+    snprintf(single_path, sizeof(single_path), "%s/model.safetensors", model_dir);
+    snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", model_dir);
+
+    int saw_lm_head = 0, saw_layer0 = 0, saw_qbias = 0;
+    uint64_t emb_off = 0, head_off = 0;
+    char emb_shard[1024] = "", head_shard[1024] = "";
+
+    FILE *fs = fopen(single_path, "rb");
+    if (fs) {
+        fclose(fs);
+        inspect_single_st_hdr(single_path, cfg, &saw_lm_head, &emb_off, emb_shard,
+                              &head_off, head_shard, &saw_layer0, &saw_qbias);
+    } else {
+        char *idx_json = read_whole_text(idx_path, NULL);
+        if (idx_json) {
+            const char *keys[7] = {
+                "model.layers.0.self_attn.q_proj.weight",
+                "model.layers.0.self_attn.q_proj.qweight",
+                "model.layers.0.self_attn.qkv_proj.weight",
+                "model.layers.0.mlp.gate_up_proj.weight",
+                "model.layers.0.mlp.gate_proj.weight",
+                "model.embed_tokens.weight",
+                "lm_head.weight"
+            };
+            char visited[8][512];
+            int n_vis = 0;
+            for (int k = 0; k < 7; k++) {
+                char shard_rel[512] = "";
+                json_get_str(idx_json, keys[k], shard_rel, sizeof(shard_rel), "");
+                if (!shard_rel[0]) continue;
+                int dup = 0;
+                for (int v = 0; v < n_vis; v++) if (!strcmp(visited[v], shard_rel)) { dup = 1; break; }
+                if (dup) continue;
+                if (n_vis < 8) snprintf(visited[n_vis++], 512, "%s", shard_rel);
+                char shard_full[1024];
+                snprintf(shard_full, sizeof(shard_full), "%s/%s", model_dir, shard_rel);
+                inspect_single_st_hdr(shard_full, cfg, &saw_lm_head, &emb_off, emb_shard,
+                                      &head_off, head_shard, &saw_layer0, &saw_qbias);
+            }
+            free(idx_json);
+        }
+    }
+
+    if (saw_layer0) cfg->qkv_bias = saw_qbias ? 1 : 0;
+    if (!saw_lm_head) {
+        cfg->tie_word_embeddings = 1;
+    } else if (emb_shard[0] && head_shard[0]) {
+        FILE *fe = fopen(emb_shard, "rb");
+        FILE *fh = fopen(head_shard, "rb");
+        if (fe && fh) {
+            uint8_t be[256], bh[256];
+            memset(be, 0, sizeof(be)); memset(bh, 0, sizeof(bh));
+            int ok_read = 0;
+            if (fseek(fe, (long)emb_off, SEEK_SET) == 0 && fseek(fh, (long)head_off, SEEK_SET) == 0) {
+                if (fread(be, 1, 256, fe) == 256 && fread(bh, 1, 256, fh) == 256) ok_read = 1;
+            }
+            if (ok_read && memcmp(be, bh, 256) != 0) cfg->tie_word_embeddings = 0;
+        }
+        if (fe) fclose(fe);
+        if (fh) fclose(fh);
+    }
+}
+
 /* =========================================================================
    Dynamic .tkm DSL Synthesis & HuggingFace Safetensors Key Mapping
    ========================================================================= */
 static char *synthesize_hf_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_seq) {
-    size_t cap = 8192;
+    size_t cap = (size_t)cfg->num_hidden_layers * 768 + 8192;
     char *dsl = (char*)malloc(cap);
     if (!dsl) return NULL;
 
@@ -383,59 +500,111 @@ static char *synthesize_hf_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
     const char *mlp_b = cfg->mlp_bias ? "true" : "false";
 
     char quant_line[64] = "";
+    char kv_line[32]    = "";
     char lora_line[64]  = "";
-    if (cfg->is_w4a16) {
-        int gs = cfg->quant_group_size > 0 ? cfg->quant_group_size : 128;
+    int gs = cfg->quant_group_size > 0 ? cfg->quant_group_size : 128;
+    if (cfg->quant_mode == TKM_QUANT_W4A16) {
         snprintf(quant_line, sizeof(quant_line), "quant: w4a16(group=%d)\n", gs);
+    } else if (cfg->quant_mode == TKM_QUANT_W8A16) {
+        snprintf(quant_line, sizeof(quant_line), "quant: w8a16(group=%d)\n", gs);
     }
+    if (cfg->kv_quant_mode == TKM_KV_INT8) snprintf(kv_line, sizeof(kv_line), "kv_quant: int8\n");
+    else if (cfg->kv_quant_mode == TKM_KV_INT4) snprintf(kv_line, sizeof(kv_line), "kv_quant: int4\n");
     if (cfg->lora_r > 0) {
         snprintf(lora_line, sizeof(lora_line), "lora: r=%d, alpha=%.4g\n",
                  cfg->lora_r, cfg->lora_alpha > 0.0f ? cfg->lora_alpha : 32.0f);
     }
 
-    snprintf(dsl, cap,
-        "# Auto-synthesized by Tokamak v7.0.0 hf_llm_chat (%s: %dL, H=%d, V=%d)\n"
+    char emb_spec[128];
+    if (cfg->emb_quant_mode == TKM_QUANT_W4A16) {
+        snprintf(emb_spec, sizeof(emb_spec), "Embedding(vocab=%d, dim=%d, quant=w4a16, group=%d)",
+                 cfg->vocab_size, cfg->hidden_size, gs);
+    } else if (cfg->emb_quant_mode == TKM_QUANT_W8A16) {
+        snprintf(emb_spec, sizeof(emb_spec), "Embedding(vocab=%d, dim=%d, quant=w8a16, group=%d)",
+                 cfg->vocab_size, cfg->hidden_size, gs);
+    } else {
+        snprintf(emb_spec, sizeof(emb_spec), "Embedding(vocab=%d, dim=%d)",
+                 cfg->vocab_size, cfg->hidden_size);
+    }
+
+    char emb_scale_str[64] = "";
+    if (cfg->is_gemma2) {
+        snprintf(emb_scale_str, sizeof(emb_scale_str), " -> Scale(%.8g)", sqrt((double)cfg->hidden_size));
+    }
+
+    char q_norm_str[64] = "", k_norm_str[64] = "";
+    if (cfg->has_qk_norm) {
+        snprintf(q_norm_str, sizeof(q_norm_str), " -> QKNorm(%.8g, d=%d)", cfg->rms_norm_eps, cfg->head_dim);
+        snprintf(k_norm_str, sizeof(k_norm_str), " -> QKNorm(%.8g, d=%d)", cfg->rms_norm_eps, cfg->head_dim);
+    }
+
+    const char *act_name = cfg->is_gemma2 ? "GELU" : "SiLU";
+    int heterogeneous_layers = (cfg->is_gemma2 && cfg->sliding_window > 0);
+    size_t pos = (size_t)snprintf(dsl, cap,
+        "# Auto-synthesized by Tokamak v7.1.0 hf_llm_chat (%s: %dL, H=%d, V=%d)\n"
         "input: tokens %d\n"
         "prng: pcg32\n"
-        "%s%s\n"
+        "%s%s%s\n"
         "flow:\n"
-        "  embed: Embedding(vocab=%d, dim=%d)\n\n"
-        "  layer x %d: {\n"
-        "    attn: {\n"
-        "      branch: RMSNorm(%.8g) -> {\n"
-        "        q: FC(%d, bias=%s) -> RoPE(%s)\n"
-        "        k: FC(%d, bias=%s) -> RoPE(%s)\n"
-        "        v: FC(%d, bias=%s)\n"
-        "      } -> GQA(q=%d, kv=%d, d=%d, causal=true) -> FC(%d, bias=%s)\n"
-        "      skip: Identity\n"
-        "    } -> Add\n\n"
-        "    ffn: {\n"
-        "      branch: RMSNorm(%.8g) -> {\n"
-        "        gate: FC(%d, bias=%s) -> SiLU\n"
-        "        up: FC(%d, bias=%s)\n"
-        "      } -> Mul -> FC(%d, bias=%s)\n"
-        "      skip: Identity\n"
-        "    } -> Add\n"
-        "  }\n\n"
-        "  norm: RMSNorm(%.8g)\n"
-        "  head: FC(%d%s, bias=false)\n",
+        "  embed: %s%s\n\n",
         cfg->model_type, cfg->num_hidden_layers, cfg->hidden_size, cfg->vocab_size,
-        prefill_chunk_seq,
-        quant_line, lora_line,
-        cfg->vocab_size, cfg->hidden_size,
-        cfg->num_hidden_layers,
+        prefill_chunk_seq, quant_line, kv_line, lora_line, emb_spec, emb_scale_str);
+
+    int loop_n = heterogeneous_layers ? cfg->num_hidden_layers : 1;
+    for (int l = 0; l < loop_n; l++) {
+        char gqa_extra[96] = "";
+        size_t gx = 0;
+        if (cfg->attn_softcap > 0.0f) {
+            gx += (size_t)snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", softcap=%.6g", cfg->attn_softcap);
+        }
+        int layer_win = cfg->sliding_window;
+        if (cfg->is_gemma2 && (l % 2) != 0) layer_win = 0;
+        if (layer_win > 0) {
+            snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", window=%d", layer_win);
+        }
+        char hdr_line[64];
+        if (heterogeneous_layers) snprintf(hdr_line, sizeof(hdr_line), "  layer_%d: {\n", l);
+        else                      snprintf(hdr_line, sizeof(hdr_line), "  layer x %d: {\n", cfg->num_hidden_layers);
+        pos += (size_t)snprintf(dsl + pos, cap - pos,
+            "%s"
+            "    attn: {\n"
+            "      branch: RMSNorm(%.8g) -> {\n"
+            "        q: FC(%d, bias=%s)%s -> RoPE(%s)\n"
+            "        k: FC(%d, bias=%s)%s -> RoPE(%s)\n"
+            "        v: FC(%d, bias=%s)\n"
+            "      } -> GQA(q=%d, kv=%d, d=%d, causal=true%s) -> FC(%d, bias=%s)\n"
+            "      skip: Identity\n"
+            "    } -> Add\n\n"
+            "    ffn: {\n"
+            "      branch: RMSNorm(%.8g) -> {\n"
+            "        gate: FC(%d, bias=%s) -> %s\n"
+            "        up: FC(%d, bias=%s)\n"
+            "      } -> Mul -> FC(%d, bias=%s)\n"
+            "      skip: Identity\n"
+            "    } -> Add\n"
+            "  }\n\n",
+            hdr_line,
+            cfg->rms_norm_eps,
+            q_dim, qkv_b, q_norm_str, rope_args,
+            kv_dim, qkv_b, k_norm_str, rope_args,
+            kv_dim, qkv_b,
+            cfg->num_attention_heads, cfg->num_key_value_heads, cfg->head_dim, gqa_extra,
+            cfg->hidden_size, o_b,
+            cfg->rms_norm_eps,
+            cfg->intermediate_size, mlp_b, act_name,
+            cfg->intermediate_size, mlp_b,
+            cfg->hidden_size, mlp_b);
+    }
+
+    char head_cap_str[48] = "";
+    if (cfg->final_softcap > 0.0f) {
+        snprintf(head_cap_str, sizeof(head_cap_str), " -> SoftCap(%.6g)", cfg->final_softcap);
+    }
+    snprintf(dsl + pos, cap - pos,
+        "  norm: RMSNorm(%.8g)\n"
+        "  head: FC(%d%s, bias=false)%s\n",
         cfg->rms_norm_eps,
-        q_dim,  qkv_b, rope_args,
-        kv_dim, qkv_b, rope_args,
-        kv_dim, qkv_b,
-        cfg->num_attention_heads, cfg->num_key_value_heads, cfg->head_dim,
-        cfg->hidden_size, o_b,
-        cfg->rms_norm_eps,
-        cfg->intermediate_size, mlp_b,
-        cfg->intermediate_size, mlp_b,
-        cfg->hidden_size, mlp_b,
-        cfg->rms_norm_eps,
-        cfg->vocab_size, cfg->tie_word_embeddings ? ", tie=embed" : "");
+        cfg->vocab_size, cfg->tie_word_embeddings ? ", tie=embed" : "", head_cap_str);
 
     return dsl;
 }
@@ -467,87 +636,131 @@ static void add_map_pair(HfWeightMap *m, size_t *arena_off, size_t arena_cap,
 static HfWeightMap build_hf_weight_map(const HfModelConfig *cfg) {
     HfWeightMap m;
     memset(&m, 0, sizeof(m));
-    size_t max_entries = (size_t)cfg->num_hidden_layers * 16 + 8;
-    size_t arena_cap   = max_entries * 160;
+    size_t max_entries = (size_t)cfg->num_hidden_layers * 20 + 8;
+    size_t arena_cap   = max_entries * 180;
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(arena_cap);
     size_t off  = 0;
 
+    uint32_t norm_flag = cfg->is_gemma2 ? TKM_ST_ADD_ONE : TKM_ST_NONE;
+    int q_dim  = cfg->num_attention_heads * cfg->head_dim;
+    int kv_dim = cfg->num_key_value_heads * cfg->head_dim;
+    int heterogeneous = (cfg->is_gemma2 && cfg->sliding_window > 0);
+
     add_map_pair(&m, &off, arena_cap, "model.embed_tokens.weight", "embed.weight", TKM_ST_NONE);
-    add_map_pair(&m, &off, arena_cap, "model.norm.weight",         "norm.weight",  TKM_ST_NONE);
+    add_map_pair(&m, &off, arena_cap, "model.norm.weight",         "norm.weight",  norm_flag);
     if (!cfg->tie_word_embeddings) {
         add_map_pair(&m, &off, arena_cap, "lm_head.weight", "head.weight", TKM_ST_TRANSPOSE_2D);
     }
 
-    char hf[128], tk[128];
+    char hf[160], tk[160], lpfx[32];
     for (int i = 0; i < cfg->num_hidden_layers; i++) {
+        if (heterogeneous) snprintf(lpfx, sizeof(lpfx), "layer_%d", i);
+        else               snprintf(lpfx, sizeof(lpfx), "layer.%d", i);
+
         snprintf(hf, sizeof(hf), "model.layers.%d.input_layernorm.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.attn.branch.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        snprintf(tk, sizeof(tk), "%s.attn.branch.weight", lpfx);
+        add_map_pair(&m, &off, arena_cap, hf, tk, norm_flag);
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.q_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.attn.branch.q.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+        if (cfg->has_qkv_proj) {
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.qkv_proj.weight[0:%d]", i, q_dim);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.q.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.k_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.attn.branch.k.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.qkv_proj.weight[%d:%d]", i, q_dim, q_dim + kv_dim);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.k.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.v_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.attn.branch.v.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.qkv_proj.weight[%d:%d]", i, q_dim + kv_dim, q_dim + 2 * kv_dim);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.v.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        } else {
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.q_proj.weight", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.q.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.k_proj.weight", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.k.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.v_proj.weight", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.v.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        }
+
+        if (cfg->has_qk_norm) {
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.q_norm.weight", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.q.qknorm.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF | TKM_ST_TILE_HEADS);
+
+            snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.k_norm.weight", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.k.qknorm.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF | TKM_ST_TILE_HEADS);
+        }
 
         if (cfg->qkv_bias) {
             snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.q_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.attn.branch.q.bias", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.q.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
 
             snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.k_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.attn.branch.k.bias", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.k.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
 
             snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.v_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.attn.branch.v.bias", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.v.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
         }
 
         snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.o_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.attn.branch.fc.weight", i);
+        snprintf(tk, sizeof(tk), "%s.attn.branch.fc.weight", lpfx);
         add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
 
         if (cfg->o_bias) {
             snprintf(hf, sizeof(hf), "model.layers.%d.self_attn.o_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.attn.branch.fc.bias", i);
+            snprintf(tk, sizeof(tk), "%s.attn.branch.fc.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
         }
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.post_attention_layernorm.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        snprintf(hf, sizeof(hf), cfg->has_pre_ffn_norm
+                 ? "model.layers.%d.pre_feedforward_layernorm.weight"
+                 : "model.layers.%d.post_attention_layernorm.weight", i);
+        snprintf(tk, sizeof(tk), "%s.ffn.branch.weight", lpfx);
+        add_map_pair(&m, &off, arena_cap, hf, tk, norm_flag);
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.mlp.gate_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.gate.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        if (cfg->has_gate_up_proj) {
+            snprintf(hf, sizeof(hf), "model.layers.%d.mlp.gate_up_proj.weight[0:%d]", i, cfg->intermediate_size);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
 
-        snprintf(hf, sizeof(hf), "model.layers.%d.mlp.up_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.up.weight", i);
-        add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "model.layers.%d.mlp.gate_up_proj.weight[%d:%d]", i, cfg->intermediate_size, 2 * cfg->intermediate_size);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        } else {
+            snprintf(hf, sizeof(hf), "model.layers.%d.mlp.gate_proj.weight", i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+            snprintf(hf, sizeof(hf), "model.layers.%d.mlp.up_proj.weight", i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
+            add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        }
 
         snprintf(hf, sizeof(hf), "model.layers.%d.mlp.down_proj.weight", i);
-        snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.fc.weight", i);
+        snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.weight", lpfx);
         add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
 
         if (cfg->mlp_bias) {
             snprintf(hf, sizeof(hf), "model.layers.%d.mlp.gate_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.gate.bias", i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
 
             snprintf(hf, sizeof(hf), "model.layers.%d.mlp.up_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.up.bias", i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
 
             snprintf(hf, sizeof(hf), "model.layers.%d.mlp.down_proj.bias", i);
-            snprintf(tk, sizeof(tk), "layer.%d.ffn.branch.fc.bias", i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.bias", lpfx);
             add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
         }
     }
@@ -642,8 +855,11 @@ static void print_usage(const char *prog) {
            "  --rep-penalty <float> Repetition penalty (default: 1.05)\n"
            "  --seed <uint64>       RNG seed (default: 42)\n"
            "  --raw                 Disable chat template formatting (raw completion mode)\n"
-           "  --quant <mode>        Quantization mode: auto|fp16|none|w4a16 (default: auto)\n"
-           "  --group-size <N>      W4A16 group size (default: 128)\n"
+           "  --no-think            Append empty <think> block for Qwen3 direct answers\n"
+           "  --quant <mode>        Weight mode: auto|fp16|w8a16|w4a16 (default: auto)\n"
+           "  --emb-quant <mode>    Embedding/Tied-Head mode: fp16|w8a16|w4a16 (default: fp16)\n"
+           "  --kv-quant <mode>     KV-Cache precision: fp16|int8|int4 (default: fp16)\n"
+           "  --group-size <N>      Quantization group size (default: 128)\n"
            "  --lora <path>         Load PEFT LoRA adapter dir or adapter_model.safetensors\n"
            "  --lora-r <N>          Override LoRA rank (default: read adapter_config.json or 16)\n"
            "  --lora-alpha <float>  Override LoRA alpha (default: read adapter_config.json or 32)\n"
@@ -657,8 +873,10 @@ int main(int argc, char **argv) {
     const char *prompt    = NULL;
     const char *sys_msg   = "You are a helpful, concise assistant.";
     const char *emit_tkm  = NULL;
-    const char *quant_cli = "auto";
-    const char *lora_path = NULL;
+    const char *quant_cli     = "auto";
+    const char *emb_quant_cli = "fp16";
+    const char *kv_quant_cli  = "fp16";
+    const char *lora_path     = NULL;
     int group_override    = 0;
     int lora_r_override   = 0;
     float lora_a_override = 0.0f;
@@ -666,6 +884,7 @@ int main(int argc, char **argv) {
     int max_seq           = 2048;
     int chunk_seq         = 64;
     int raw_mode          = 0;
+    int no_think          = 0;
 
     TkmSampleCfg scfg = tkm_sample_cfg_default();
     scfg.repetition_penalty = 1.05f;
@@ -683,7 +902,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rep-penalty") && i + 1 < argc) scfg.repetition_penalty = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc)        scfg.seed = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--raw"))                         raw_mode = 1;
+        else if (!strcmp(argv[i], "--no-think") || !strcmp(argv[i], "--nothink")) no_think = 1;
         else if (!strcmp(argv[i], "--quant") && i + 1 < argc)       quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--emb-quant") && i + 1 < argc)   emb_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--kv-quant") && i + 1 < argc)    kv_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)  group_override = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc)        lora_path = argv[++i];
         else if (!strcmp(argv[i], "--lora-r") && i + 1 < argc)      lora_r_override = atoi(argv[++i]);
@@ -700,23 +922,32 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char cfg_path[512], tok_path[512], st_path[512];
+    char cfg_path[512], tok_path[512];
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
-    snprintf(st_path,  sizeof(st_path),  "%s/model.safetensors", model_dir);
 
     HfModelConfig mcfg;
     if (!parse_hf_config_json(cfg_path, &mcfg)) {
         fprintf(stderr, "[Error] Failed to parse HuggingFace config: %s\n", cfg_path);
         return 1;
     }
-    inspect_safetensors_header(st_path, &mcfg);
+    inspect_safetensors_dir(model_dir, &mcfg);
     if (!strcmp(quant_cli, "w4a16") || !strcmp(quant_cli, "int4")) {
-        mcfg.is_w4a16 = 1;
+        mcfg.quant_mode = TKM_QUANT_W4A16;
         if (!mcfg.quant_method[0]) snprintf(mcfg.quant_method, sizeof(mcfg.quant_method), "w4a16");
+    } else if (!strcmp(quant_cli, "w8a16") || !strcmp(quant_cli, "int8")) {
+        mcfg.quant_mode = TKM_QUANT_W8A16;
+        snprintf(mcfg.quant_method, sizeof(mcfg.quant_method), "w8a16");
     } else if (!strcmp(quant_cli, "fp16") || !strcmp(quant_cli, "none")) {
-        mcfg.is_w4a16 = 0;
+        mcfg.quant_mode = TKM_QUANT_NONE;
     }
+    if (!strcmp(emb_quant_cli, "w4a16") || !strcmp(emb_quant_cli, "int4")) mcfg.emb_quant_mode = TKM_QUANT_W4A16;
+    else if (!strcmp(emb_quant_cli, "w8a16") || !strcmp(emb_quant_cli, "int8")) mcfg.emb_quant_mode = TKM_QUANT_W8A16;
+    else mcfg.emb_quant_mode = TKM_QUANT_NONE;
+
+    if (!strcmp(kv_quant_cli, "int8") || !strcmp(kv_quant_cli, "q8")) mcfg.kv_quant_mode = TKM_KV_INT8;
+    else if (!strcmp(kv_quant_cli, "int4") || !strcmp(kv_quant_cli, "q4")) mcfg.kv_quant_mode = TKM_KV_INT4;
+    else mcfg.kv_quant_mode = TKM_KV_FP16;
     if (group_override > 0) mcfg.quant_group_size = group_override;
 
     char lora_weights_file[512] = "";
@@ -753,14 +984,19 @@ int main(int argc, char **argv) {
     if (lora_r_override > 0)   mcfg.lora_r = lora_r_override;
     if (lora_a_override > 0.f) mcfg.lora_alpha = lora_a_override;
 
-    printf("=== [Tokamak v7.0.0 HuggingFace Pure-C Runner] ===\n");
+    printf("=== [Tokamak v7.1.0 HuggingFace Pure-C Runner] ===\n");
     printf("  Model Type : %s (%d layers, hidden=%d, ffn=%d, heads=%d/%d, hd=%d, vocab=%d)\n",
            mcfg.model_type, mcfg.num_hidden_layers, mcfg.hidden_size, mcfg.intermediate_size,
            mcfg.num_attention_heads, mcfg.num_key_value_heads, mcfg.head_dim, mcfg.vocab_size);
-    printf("  Traits     : eps=%.1e | rope_theta=%.0f (scale=%.1f) | qkv_bias=%d | tied_emb=%d | quant=%s(g=%d) | lora_r=%d\n",
-           mcfg.rms_norm_eps, mcfg.rope_theta, mcfg.rope_scale, mcfg.qkv_bias, mcfg.tie_word_embeddings,
-           mcfg.is_w4a16 ? (mcfg.quant_method[0] ? mcfg.quant_method : "w4a16") : "fp16",
-           mcfg.is_w4a16 ? mcfg.quant_group_size : 0, mcfg.lora_r);
+    const char *qstr = (mcfg.quant_mode == TKM_QUANT_W4A16) ? (mcfg.quant_method[0] ? mcfg.quant_method : "w4a16") :
+                       (mcfg.quant_mode == TKM_QUANT_W8A16 ? "w8a16" : "fp16");
+    const char *estr = (mcfg.emb_quant_mode == TKM_QUANT_W4A16) ? "w4a16" :
+                       (mcfg.emb_quant_mode == TKM_QUANT_W8A16 ? "w8a16" : "fp16");
+    const char *kstr = (mcfg.kv_quant_mode == TKM_KV_INT4) ? "int4" :
+                       (mcfg.kv_quant_mode == TKM_KV_INT8 ? "int8" : "fp16");
+    printf("  Traits     : eps=%.1e | qknorm=%d | rope=%.0f | tied=%d | w=%s(g=%d) | emb=%s | kv=%s | lora=%d\n",
+           mcfg.rms_norm_eps, mcfg.has_qk_norm, mcfg.rope_theta, mcfg.tie_word_embeddings,
+           qstr, mcfg.quant_group_size, estr, kstr, mcfg.lora_r);
 
     double t_tok0 = hf_now_ms();
     TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
@@ -813,13 +1049,13 @@ int main(int argc, char **argv) {
 
     HfWeightMap wmap = build_hf_weight_map(&mcfg);
     double t_st0 = hf_now_ms();
-    int st_ok = tkm_load_safetensors(rt, st_path, wmap.entries, wmap.count);
+    int st_ok = tkm_load_safetensors(rt, model_dir, wmap.entries, wmap.count);
     if (st_ok && lora_weights_file[0]) {
         st_ok = tkm_load_lora_safetensors(rt, lora_weights_file, wmap.entries, wmap.count);
     }
     free_hf_weight_map(&wmap);
     if (!st_ok) {
-        fprintf(stderr, "[Error] Failed to load weights from %s\n", st_path);
+        fprintf(stderr, "[Error] Failed to load weights from %s\n", model_dir);
         tkm_runtime_free(rt);
         tkm_tokenizer_free(tok);
         return 1;
@@ -828,8 +1064,8 @@ int main(int argc, char **argv) {
            hf_now_ms() - t_st0, tkm_runtime_trainable_bytes(rt));
     fflush(stdout);
 
-    if (!tkm_runtime_enable_kv_cache(rt, max_seq)) {
-        fprintf(stderr, "[Error] Failed to enable KV-Cache (max_seq=%d).\n", max_seq);
+    if (!tkm_runtime_enable_kv_cache_ex(rt, max_seq, mcfg.kv_quant_mode)) {
+        fprintf(stderr, "[Error] Failed to enable KV-Cache (max_seq=%d, kv=%s).\n", max_seq, kstr);
         tkm_runtime_free(rt);
         tkm_tokenizer_free(tok);
         return 1;
@@ -837,18 +1073,23 @@ int main(int argc, char **argv) {
     tkm_runtime_set_sample_cfg(rt, &scfg);
 
     TkmChatTemplate tmpl = raw_mode ? TKM_CHAT_RAW : tkm_tokenizer_detect_chat_template(tok);
+    int is_qwen3 = (!strcmp(mcfg.model_type, "qwen3")) ? 1 : 0;
     int32_t *prompt_ids = (int32_t*)malloc((size_t)max_seq * sizeof(int32_t));
     char *fmt_buf = (char*)malloc(65536);
 
     if (prompt) {
         tkm_chat_format_turn(tok, tmpl, sys_msg, prompt, 1, fmt_buf, 65536);
+        if (!raw_mode && is_qwen3 && no_think) {
+            size_t fl = strlen(fmt_buf);
+            snprintf(fmt_buf + fl, 65536 - fl, "<think>\n\n</think>\n\n");
+        }
         int add_bos = (raw_mode && mcfg.bos_id >= 0 && tmpl == TKM_CHAT_RAW) ? 1 : 0;
         size_t n_ids = tkm_tokenizer_encode(tok, fmt_buf, add_bos, !raw_mode, prompt_ids, (size_t)max_seq);
         if (n_ids > (size_t)(max_seq - 4)) n_ids = (size_t)(max_seq - 4);
         printf("\n");
         run_turn_generation(rt, tok, &mcfg, prompt_ids, (int)n_ids, max_tokens, TKM_CHAT_RAW);
     } else {
-        printf("\nInteractive Chat Ready (template=%s). Commands: /reset, /quit\n",
+        printf("\nInteractive Chat Ready (template=%s). Commands: /reset, /think, /nothink, /quit\n",
                tmpl == TKM_CHAT_CHATML ? "ChatML" : (tmpl == TKM_CHAT_LLAMA3 ? "Llama3" : "Raw"));
         char line[8192];
         int is_first = 1;
@@ -860,6 +1101,8 @@ int main(int argc, char **argv) {
             while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) line[--llen] = '\0';
             if (llen == 0) continue;
             if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+            if (!strcmp(line, "/think"))   { no_think = 0; printf("[Qwen3 Thinking Enabled]\n"); continue; }
+            if (!strcmp(line, "/nothink")) { no_think = 1; printf("[Qwen3 Fast Direct Mode]\n"); continue; }
             if (!strcmp(line, "/reset")) {
                 tkm_runtime_reset_kv_cache(rt);
                 is_first = 1;
@@ -868,12 +1111,20 @@ int main(int argc, char **argv) {
             }
 
             tkm_chat_format_turn(tok, tmpl, sys_msg, line, is_first, fmt_buf, 65536);
+            if (!raw_mode && is_qwen3 && no_think) {
+                size_t fl = strlen(fmt_buf);
+                snprintf(fmt_buf + fl, 65536 - fl, "<think>\n\n</think>\n\n");
+            }
             size_t n_ids = tkm_tokenizer_encode(tok, fmt_buf, 0, !raw_mode, prompt_ids, (size_t)max_seq);
             if (tkm_runtime_get_kv_cache_pos(rt) + (int)n_ids + 16 >= max_seq) {
                 printf("[Notice] Context full (%d/%d); resetting KV-Cache.\n",
                        tkm_runtime_get_kv_cache_pos(rt), max_seq);
                 tkm_runtime_reset_kv_cache(rt);
                 tkm_chat_format_turn(tok, tmpl, sys_msg, line, 1, fmt_buf, 65536);
+                if (!raw_mode && is_qwen3 && no_think) {
+                    size_t fl = strlen(fmt_buf);
+                    snprintf(fmt_buf + fl, 65536 - fl, "<think>\n\n</think>\n\n");
+                }
                 n_ids = tkm_tokenizer_encode(tok, fmt_buf, 0, !raw_mode, prompt_ids, (size_t)max_seq);
             }
             is_first = 0;

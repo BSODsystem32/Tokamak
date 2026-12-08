@@ -175,6 +175,9 @@ static void parse_args(const char **p, TkmNode *n) {
                 if (!strcmp(qmode, "w4a16") || !strcmp(qmode, "int4") || !strcmp(qmode, "q4") ||
                     !strcmp(qmode, "W4A16") || !strcmp(qmode, "INT4")) {
                     n->quant_type = TKM_QUANT_W4A16;
+                } else if (!strcmp(qmode, "w8a16") || !strcmp(qmode, "int8") || !strcmp(qmode, "q8") ||
+                           !strcmp(qmode, "W8A16") || !strcmp(qmode, "INT8")) {
+                    n->quant_type = TKM_QUANT_W8A16;
                 } else {
                     n->quant_type = TKM_QUANT_NONE;
                 }
@@ -192,6 +195,9 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "group") || !strcmp(key, "group_size")) n->quant_group_size = (int)v;
                 else if (!strcmp(key, "lora_r")) { n->lora_r = (int)v; n->lora_explicit = 1; }
                 else if (!strcmp(key, "lora_alpha")) n->lora_alpha = v;
+                else if (!strcmp(key, "softcap")) n->attn_softcap = v;
+                else if (!strcmp(key, "window") || !strcmp(key, "sliding_window")) n->sliding_window = (int)v;
+                else if (!strcmp(key, "chunk") || !strcmp(key, "chunk_rows")) n->chunk_explicit = (int)v;
                 else if (!strcmp(key, "theta")) n->rope_theta = v;
                 else if (!strcmp(key, "scale")) n->rope_scale = v;
                 else if (!strcmp(key, "low_freq_factor")) n->rope_low_freq_factor = v;
@@ -397,6 +403,9 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             if (!strcmp(qmode, "w4a16") || !strcmp(qmode, "int4") || !strcmp(qmode, "q4") ||
                 !strcmp(qmode, "W4A16") || !strcmp(qmode, "INT4")) {
                 g->default_quant = TKM_QUANT_W4A16;
+            } else if (!strcmp(qmode, "w8a16") || !strcmp(qmode, "int8") || !strcmp(qmode, "q8") ||
+                       !strcmp(qmode, "W8A16") || !strcmp(qmode, "INT8")) {
+                g->default_quant = TKM_QUANT_W8A16;
             } else {
                 g->default_quant = TKM_QUANT_NONE;
             }
@@ -467,6 +476,19 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
                     }
                     break;
                 }
+            }
+            continue;
+        }
+        if (match_kw(p, "kv_quant") || match_kw(p, "kvquant")) {
+            skip_ws(p); if (**p == ':') (*p)++;
+            char kvq[32];
+            read_label_ident(p, kvq, sizeof(kvq));
+            if (!strcmp(kvq, "int8") || !strcmp(kvq, "q8") || !strcmp(kvq, "w8") || !strcmp(kvq, "INT8")) {
+                g->default_kv_quant = TKM_KV_INT8;
+            } else if (!strcmp(kvq, "int4") || !strcmp(kvq, "q4") || !strcmp(kvq, "w4") || !strcmp(kvq, "INT4")) {
+                g->default_kv_quant = TKM_KV_INT4;
+            } else {
+                g->default_kv_quant = TKM_KV_FP16;
             }
             continue;
         }
@@ -573,7 +595,7 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
             if (!nd->quant_explicit && !is_tied && !is_term_head[i]) {
                 nd->quant_type = g->default_quant;
             }
-            if (nd->quant_type == TKM_QUANT_W4A16 && nd->quant_group_size <= 0) {
+            if ((nd->quant_type == TKM_QUANT_W4A16 || nd->quant_type == TKM_QUANT_W8A16) && nd->quant_group_size <= 0) {
                 nd->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
             }
             if (!nd->lora_explicit && !is_tied && !is_term_head[i]) {
@@ -611,6 +633,16 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->C = n->c_out;
                 break;
             case OP_EMBEDDING:
+                if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16) {
+                    if (n->quant_group_size <= 0) {
+                        n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
+                    }
+                    if (n->quant_group_size % 8 != 0 || (n->c_out % n->quant_group_size) != 0 || (n->c_out % 8) != 0) {
+                        fprintf(stderr, "[TKM Shape Error] Embedding #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and dim(%d) %% group == 0.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, n->c_out);
+                        exit(1);
+                    }
+                }
                 n->C = n->c_out;
                 break;
             case OP_MIXPOOL:
@@ -630,22 +662,34 @@ void tkm_infer_shapes(TkmGraph *g) {
                 if (n->tie_nid >= 0 && n->c_out == 0) {
                     n->c_out = g->nodes[n->tie_nid].vocab_size;
                 }
-                if (n->tie_nid >= 0 && n->quant_type == TKM_QUANT_W4A16) {
-                    fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC cannot use W4A16.\n",
-                            i, n->scope_name[0] ? n->scope_name : n->tag);
-                    exit(1);
+                if (n->tie_nid >= 0) {
+                    const TkmNode *emb_t = &g->nodes[n->tie_nid];
+                    if (emb_t->quant_type != TKM_QUANT_NONE) {
+                        if (!n->quant_explicit) {
+                            n->quant_type       = emb_t->quant_type;
+                            n->quant_group_size = emb_t->quant_group_size;
+                        } else if (n->quant_type != emb_t->quant_type) {
+                            fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC quant(%d) must match target Embedding quant(%d).\n",
+                                    i, n->scope_name[0] ? n->scope_name : n->tag, (int)n->quant_type, (int)emb_t->quant_type);
+                            exit(1);
+                        }
+                    } else if (n->quant_type != TKM_QUANT_NONE) {
+                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC cannot quantize against an FP16 Embedding.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag);
+                        exit(1);
+                    }
                 }
                 if (n->tie_nid >= 0 && n->lora_r > 0) {
                     fprintf(stderr, "[TKM Shape Error] Node #%d (%s): weight-tied FC cannot attach LoRA.\n",
                             i, n->scope_name[0] ? n->scope_name : n->tag);
                     exit(1);
                 }
-                if (n->quant_type == TKM_QUANT_W4A16) {
+                if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16) {
                     if (n->quant_group_size <= 0) {
                         n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
                     }
                     if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
-                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
+                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
                                 i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
                         exit(1);
                     }
@@ -654,12 +698,12 @@ void tkm_infer_shapes(TkmGraph *g) {
                 break;
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED:
-                if (n->quant_type == TKM_QUANT_W4A16) {
+                if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16) {
                     if (n->quant_group_size <= 0) {
                         n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
                     }
                     if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
-                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
+                        fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
                                 i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
                         exit(1);
                     }
@@ -674,6 +718,21 @@ void tkm_infer_shapes(TkmGraph *g) {
                 break;
             case OP_GQA_ATTN:
                 n->C = n->q_heads * n->head_dim;
+                if (n->head_dim > 0) {
+                    int roots[2] = { n->in0, n->in1 };
+                    for (int br = 0; br < 2; br++) {
+                        int cur = roots[br];
+                        for (int hop = 0; hop < 8 && cur > 0; hop++) {
+                            TkmNode *un = &g->nodes[cur];
+                            if (un->op == OP_FC || un->op == OP_CONV || un->op == OP_GQA_ATTN ||
+                                un->op == OP_ADD || un->op == OP_MUL) break;
+                            if ((un->op == OP_ROPE || un->op == OP_QKNORM) && un->head_dim == 0) {
+                                un->head_dim = n->head_dim;
+                            }
+                            cur = un->in0;
+                        }
+                    }
+                }
                 break;
             case OP_ADD: {
                 TkmNode *in1 = &g->nodes[n->in1];
@@ -1048,13 +1107,44 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     int last_live_id = 0;
 
     for (int i = 0; i < g->num_nodes; i++) {
+        g->nodes[i].chunk_rows = 0;
+        if (!g->nodes[i].dead) last_live_id = i;
+    }
+
+    int chunk_head_id = -1;
+    int chunk_loss_id = -1;
+    int chunk_head_rows = 0;
+    if (last_live_id > 0) {
+        const TkmNode *ln = &g->nodes[last_live_id];
+        if ((ln->op == OP_SOFTMAX_CE || ln->op == OP_SOFTMAX_FOCAL || ln->op == OP_SOFTMAX_MSE) &&
+            ln->in0 > 0 && !g->nodes[ln->in0].dead &&
+            g->nodes[ln->in0].op == OP_FC && g->nodes[ln->in0].plasma_grp < 0 &&
+            g->nodes[ln->in0].users == 1) {
+            TkmNode *hn = &g->nodes[ln->in0];
+            int total_rows = g->batch_size * hn->H * hn->W;
+            int req_chunk = (ln->chunk_explicit > 0) ? ln->chunk_explicit :
+                            ((training_enabled && hn->C >= 2048 && total_rows > 64) ? 64 : 0);
+            if (req_chunk > 0 && req_chunk < g->batch_size) req_chunk = g->batch_size;
+            if (req_chunk > 0 && req_chunk < total_rows) {
+                chunk_head_id = hn->id;
+                chunk_loss_id = last_live_id;
+                chunk_head_rows = req_chunk;
+                hn->chunk_rows = req_chunk;
+            }
+        }
+    }
+
+    for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
         n->live_birth = -1;
         n->live_death = -1;
         if (n->dead) continue;
         last_live_id = i;
 
-        size_t bytes = (size_t)g->batch_size * n->H * n->W * n->C * 2;
+        int eff_rows = (chunk_head_id >= 0 && (i == chunk_head_id || i == chunk_loss_id))
+                       ? chunk_head_rows
+                       : (g->batch_size * n->H * n->W);
+        size_t bytes = (size_t)eff_rows * n->C * 2;
         bytes = (bytes + 255) & ~(size_t)255;
         naive_bytes += bytes;
 

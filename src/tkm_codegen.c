@@ -246,15 +246,19 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     int qk_c2 = is_fused_qkv ? ((n->q_c + n->k_c) / 2) : C2;
     int has_qkn = is_fused_qkv ? n->has_qknorm : 1;
     int has_rp  = is_fused_qkv ? n->has_rope   : 0;
-    float eps_val = is_fused_qkv ? 1e-5f : n->fval;
+    float eps_val = (n->fval > 0.0f) ? n->fval : 1e-5f;
     int hd = (n->head_dim > 0) ? n->head_dim : 64;
     int hd2 = hd / 2;
     int num_qk_heads = (qk_c2 > 0 && hd2 > 0) ? (qk_c2 / hd2) : 1;
     if (num_qk_heads < 1) num_qk_heads = 1;
     int shfl_span = (hd2 <= 32) ? (hd2 / 2) : 16;
+    if (shfl_span < 1) shfl_span = 1;
     int aligned_c2 = ((C2 + 255) / 256) * 256;
 
     emit_sig(sb, &pg->fwd_sig);
+    if (has_qkn && hd2 == 64) {
+        sb_printf(sb, "    __shared__ float s_qkn_w[8];\n");
+    }
     sb_printf(sb, "    int base_row = blockIdx.x * %d;\n", TKM_ROWS_PER_CTA);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
     sb_printf(sb, "        int active_c = (tid < %d);\n", C2);
@@ -273,7 +277,16 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
         sb_printf(sb, "            v.x += b.x; v.y += b.y;\n");
     }
     if (has_qkn) {
-        sb_printf(sb, "            float sq = subwarp_reduce_sum(v.x * v.x + v.y * v.y, %d);\n", shfl_span);
+        if (hd2 == 64) {
+            sb_printf(sb, "            float local_sq = (active && tid < %d) ? (v.x * v.x + v.y * v.y) : 0.f;\n", qk_c2);
+            sb_printf(sb, "            float sq = subwarp_reduce_sum(local_sq, 16);\n");
+            sb_printf(sb, "            if ((threadIdx.x & 31) == 0) s_qkn_w[threadIdx.x >> 5] = sq;\n");
+            sb_printf(sb, "            __syncthreads();\n");
+            sb_printf(sb, "            sq = s_qkn_w[(threadIdx.x >> 5) & ~1] + s_qkn_w[(threadIdx.x >> 5) | 1];\n");
+            sb_printf(sb, "            __syncthreads();\n");
+        } else {
+            sb_printf(sb, "            float sq = subwarp_reduce_sum(v.x * v.x + v.y * v.y, %d);\n", shfl_span);
+        }
         sb_printf(sb, "            float istd = rsqrtf(sq * %.8ff + %.8ff);\n", 1.0f / (float)hd, eps_val);
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float2 xh = make_float2(v.x * istd, v.y * istd);\n");
@@ -292,6 +305,9 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "            if (active) out_0[idx2] = __float22half2_rn(v);\n        }\n    }\n}\n\n");
 
     emit_sig(sb, &pg->bwd_sig);
+    if (has_qkn && hd2 == 64) {
+        sb_printf(sb, "    __shared__ float s_qkn_w[8];\n");
+    }
     sb_printf(sb, "    int base_row = blockIdx.x * %d; (void)replay_in_0;\n", TKM_ROWS_PER_CTA);
     if (has_bias) sb_printf(sb, "    (void)b_vec_%d;\n", n->id);
     sb_printf(sb, "    for (int tid = threadIdx.x; tid < %d; tid += 256) {\n", aligned_c2);
@@ -316,7 +332,16 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
         sb_printf(sb, "            float2 xh = (active && tid < %d) ? __half22float2(__ldg(&save_xhat_%d[idx2])) : make_float2(0.f, 0.f);\n", qk_c2, n->id);
         sb_printf(sb, "            if (active && tid < %d) { acc_dw.x += dy.x * xh.x; acc_dw.y += dy.y * xh.y; }\n", qk_c2);
         sb_printf(sb, "            float2 dxh = make_float2(dy.x * gm.x, dy.y * gm.y);\n");
-        sb_printf(sb, "            float m2 = subwarp_reduce_sum(dxh.x * xh.x + dxh.y * xh.y, %d) * %.8ff;\n", shfl_span, 1.0f / (float)hd);
+        if (hd2 == 64) {
+            sb_printf(sb, "            float local_m2 = (active && tid < %d) ? (dxh.x * xh.x + dxh.y * xh.y) : 0.f;\n", qk_c2);
+            sb_printf(sb, "            float m2 = subwarp_reduce_sum(local_m2, 16);\n");
+            sb_printf(sb, "            if ((threadIdx.x & 31) == 0) s_qkn_w[threadIdx.x >> 5] = m2;\n");
+            sb_printf(sb, "            __syncthreads();\n");
+            sb_printf(sb, "            m2 = (s_qkn_w[(threadIdx.x >> 5) & ~1] + s_qkn_w[(threadIdx.x >> 5) | 1]) * %.8ff;\n", 1.0f / (float)hd);
+            sb_printf(sb, "            __syncthreads();\n");
+        } else {
+            sb_printf(sb, "            float m2 = subwarp_reduce_sum(dxh.x * xh.x + dxh.y * xh.y, %d) * %.8ff;\n", shfl_span, 1.0f / (float)hd);
+        }
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float istd = save_istd_%d[row * %d + (tid / %d)];\n", n->id, num_qk_heads, hd2);
         sb_printf(sb, "                dy = make_float2(istd * (dxh.x - xh.x * m2), istd * (dxh.y - xh.y * m2));\n            }\n");
