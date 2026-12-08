@@ -57,6 +57,7 @@ int   tkm_audit_snapshot_weights(TkmRuntime *rt, float **out_master, uint16_t **
                                  float **out_vel, size_t *out_total, uint32_t *out_seed);
 int   tkm_audit_inject_inf_on_next_step(TkmRuntime *rt, int enable);
 int   tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes);
+int   tkm_audit_inspect_kv_spec_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_has_gpu(void);
 int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);
 
@@ -88,6 +89,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose);
 /* Standalone Pure-C ByteLevel BPE Tokenizer & Grammar Audits (Run in both Headless & GPU modes) */
 int tkm_run_tokenizer_audit(int verbose);
 int tkm_run_grammar_audit(int verbose);
+int tkm_audit_grammar_bruteforce_bitmask(struct TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);
 int tkm_run_image_audit(int verbose);
 
 #ifdef __cplusplus

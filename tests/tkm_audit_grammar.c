@@ -289,6 +289,164 @@ int tkm_run_grammar_audit(int verbose) {
         }
     }
 
+    /* 5. Audit v9.0.0 TkmVocabTrie + Self-Loop Subtree Pruning vs Brute-Force PDA Oracle (4,096 tokens) */
+    {
+        size_t tcap = 512u * 1024u;
+        char *tjson = (char*)malloc(tcap);
+        size_t tlen = 0;
+        tlen += (size_t)snprintf(tjson + tlen, tcap - tlen,
+            "{\"added_tokens\":["
+            "{\"id\":4094,\"content\":\"<|im_end|>\",\"special\":true},"
+            "{\"id\":4095,\"content\":\"<tool_call>\",\"special\":true}"
+            "],\"model\":{\"type\":\"BPE\",\"vocab\":{");
+        for (int b = 0; b < 256; b++) {
+            char raw_u8[8], esc[32];
+            size_t ulen = gram_audit_utf8_cp(b2cp[b], raw_u8);
+            gram_audit_json_escape(raw_u8, ulen, esc);
+            tlen += (size_t)snprintf(tjson + tlen, tcap - tlen, "%s\"%s\":%d", b > 0 ? "," : "", esc, b);
+        }
+        const char *seed_toks[] = {
+            "{\"name\":", "\"get_weather\"", "\"calc\"", "\"arguments\":",
+            "\"city\":", "\"Taipei\"", "\"unit\":", "\"celsius\"", "\"fahrenheit\"",
+            "\"user\":", "\"role\":", "\"admin\"", "\"guest\"", "\"tags\":",
+            "\"id\":", "\"meta\":", "\"ok\":", "\"items\":",
+            "\"abc", "\"ab\\\"", "\\\"", "\\\\", "\\n", "\\u00", "\\u0041",
+            "  ", "\n  ", ": ", ", ", "\": ", "\":\"", "\", \"",
+            "null", "true", "false", "42", "-3.5", "100", "0.25",
+            "\"你好\"", "你好", "台北", "晴天", "A1", "Z9", "}", "]}", "\"}"
+        };
+        int n_seeds = (int)(sizeof(seed_toks) / sizeof(seed_toks[0]));
+        for (int tid = 256; tid < 4094; tid++) {
+            char raw[64];
+            if (tid - 256 < n_seeds) {
+                snprintf(raw, sizeof(raw), "%s", seed_toks[tid - 256]);
+            } else {
+                int k = tid - 256 - n_seeds;
+                static const char pfx_chars[] = " \"{},:[]01239aAzZ";
+                char c0 = pfx_chars[k % 17];
+                char c1 = (char)('a' + ((k / 17) % 26));
+                char c2 = (char)('0' + ((k / 442) % 10));
+                if ((k & 3) == 0) snprintf(raw, sizeof(raw), "\"%c%c%c", c0, c1, c2);
+                else if ((k & 3) == 1) snprintf(raw, sizeof(raw), "%c%c%c\"", c1, c2, c0);
+                else if ((k & 3) == 2) snprintf(raw, sizeof(raw), "%c%c_%02d", c0, c1, k % 100);
+                else snprintf(raw, sizeof(raw), "  \"%c%d", c1, k % 10);
+            }
+            char bl_u8[512], esc[1024];
+            size_t bw = 0;
+            size_t rlen = strlen(raw);
+            for (size_t bi = 0; bi < rlen && bw + 6 < sizeof(bl_u8); bi++) {
+                bw += gram_audit_utf8_cp(b2cp[(unsigned char)raw[bi]], bl_u8 + bw);
+            }
+            bl_u8[bw] = '\0';
+            gram_audit_json_escape(bl_u8, bw, esc);
+            tlen += (size_t)snprintf(tjson + tlen, tcap - tlen, ",\"%s\":%d", esc, tid);
+        }
+        tlen += (size_t)snprintf(tjson + tlen, tcap - tlen, "},\"merges\":[]}}");
+
+        TkmTokenizer *tok4k = tkm_tokenizer_load_buffer(tjson, tlen);
+        free(tjson);
+        TkmVocabTrie *trie = tok4k ? tkm_vocab_trie_build(tok4k) : NULL;
+        int V4 = tok4k ? tkm_tokenizer_vocab_size(tok4k) : 0;
+        int W4 = (V4 + 31) / 32;
+        uint32_t *got_bm = W4 > 0 ? (uint32_t*)malloc((size_t)W4 * sizeof(uint32_t)) : NULL;
+        uint32_t *ora_bm = W4 > 0 ? (uint32_t*)malloc((size_t)W4 * sizeof(uint32_t)) : NULL;
+
+        const char *complex_schema =
+            "{"
+            "\"$defs\":{\"meta\":{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\"},\"ok\":{\"type\":\"boolean\"}},\"required\":[\"note\",\"ok\"],\"additionalProperties\":false}},"
+            "\"type\":\"object\","
+            "\"properties\":{"
+              "\"id\":{\"type\":\"integer\"},"
+              "\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},"
+              "\"ver\":{\"const\":9},"
+              "\"payload\":{\"anyOf\":[{\"$ref\":\"#/$defs/meta\"},{\"type\":\"null\"}]},"
+              "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":3}"
+            "},"
+            "\"required\":[\"id\",\"role\",\"ver\",\"payload\",\"tags\"],"
+            "\"additionalProperties\":false"
+            "}";
+        const char *complex_traj =
+            "{\"id\":-35,\"role\":\"admin\",\"ver\":9,\"payload\":{\"note\":\"A\\\"B\\n台北\",\"ok\":true},\"tags\":[\"x\",\"y\"]}";
+
+        const char *tool_schema =
+            "{\"anyOf\":["
+              "{\"type\":\"object\",\"properties\":{\"name\":{\"const\":\"get_weather\"},\"arguments\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"celsius\",\"fahrenheit\"]}},\"required\":[\"city\"],\"additionalProperties\":false}},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false},"
+              "{\"type\":\"object\",\"properties\":{\"name\":{\"const\":\"calc\"},\"arguments\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"],\"additionalProperties\":false}},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}"
+            "]}";
+        const char *tool_traj =
+            "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Taipei\\u0041你好\",\"unit\":\"celsius\"}}";
+
+        struct { const char *label; const char *schema; const char *traj; } cases[2] = {
+            { "NestedSchema", complex_schema, complex_traj },
+            { "ToolAnyOf",    tool_schema,    tool_traj    }
+        };
+
+        int trie_ok = (tok4k && trie && V4 == 4096 && got_bm && ora_bm) ? 1 : 0;
+        int total_steps = 0;
+        for (int ci = 0; ci < 2 && trie_ok; ci++) {
+            TkmGrammar *gt = tkm_grammar_from_json_schema_with_trie(tok4k, trie, cases[ci].schema, strlen(cases[ci].schema));
+            if (!gt) { trie_ok = 0; break; }
+            const char *s = cases[ci].traj;
+            size_t slen = strlen(s);
+            size_t off = 0;
+            int step = 0;
+            while (off < slen) {
+                tkm_grammar_compute_bitmask(gt, got_bm, V4);
+                tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4);
+                for (int w = 0; w < W4; w++) {
+                    if (got_bm[w] != ora_bm[w]) {
+                        printf("  [Grammar Trie FAIL] %s step=%d word=%d got=0x%08x exp=0x%08x\n",
+                               cases[ci].label, step, w, got_bm[w], ora_bm[w]);
+                        trie_ok = 0;
+                        break;
+                    }
+                }
+                if (!trie_ok) break;
+                int32_t chosen = (int32_t)(unsigned char)s[off];
+                size_t advance = 1;
+                for (int cand = 256; cand < 4094; cand++) {
+                    if (!bit_is_set(ora_bm, cand)) continue;
+                    size_t blen = 0;
+                    const uint8_t *bytes = tkm_tokenizer_token_bytes(tok4k, cand, &blen);
+                    if (bytes && blen > advance && off + blen <= slen && memcmp(s + off, bytes, blen) == 0) {
+                        chosen = cand;
+                        advance = blen;
+                    }
+                }
+                if (!bit_is_set(got_bm, chosen) || !tkm_grammar_accept_token(gt, chosen)) {
+                    trie_ok = 0;
+                    break;
+                }
+                off += advance;
+                step++;
+            }
+            if (trie_ok) {
+                tkm_grammar_compute_bitmask(gt, got_bm, V4);
+                tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4);
+                if (memcmp(got_bm, ora_bm, (size_t)W4 * sizeof(uint32_t)) != 0 || !bit_is_set(got_bm, 4094) ||
+                    bit_is_set(got_bm, 4095) || !tkm_grammar_is_complete(gt)) {
+                    printf("  [Grammar Trie FAIL] %s final EOS check failed!\n", cases[ci].label);
+                    trie_ok = 0;
+                }
+            }
+            total_steps += step;
+            tkm_grammar_free(gt);
+        }
+
+        if (!trie_ok || total_steps < 50) {
+            printf("  [Grammar Trie FAIL] 4,096-vocab TkmVocabTrie vs brute-force oracle mismatch (steps=%d)\n", total_steps);
+            fails++;
+        } else if (verbose) {
+            printf("  [Grammar VocabTrie PASS] 4,096 tokens | %d trajectory steps | 0-bit mismatch vs brute-force PDA oracle\n",
+                   total_steps);
+        }
+
+        free(got_bm);
+        free(ora_bm);
+        tkm_vocab_trie_free(trie);
+        tkm_tokenizer_free(tok4k);
+    }
+
     free(bm);
     tkm_tokenizer_free(tok);
     printf("-----------------------------------------------------------------------------------------\n");

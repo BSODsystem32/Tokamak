@@ -2932,6 +2932,429 @@ static int test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(int strict_ieee,
     return fails;
 }
 
+static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Multi-Row W4A16 & W8A16 GEMV (rows = 1, 2, 6, 8, 9) vs Exact FP64 Reference */
+    {
+        const char *dsl_w4 = "input: 1x1x80\nflow:\n  x: FC(72, bias=false, quant=w4a16, group=16)\n";
+        const char *dsl_w8 = "input: 1x1x80\nflow:\n  x: FC(72, bias=false, quant=w8a16, group=16)\n";
+        enum { K = 80, N = 72, G = 16 };
+        const int K8 = K / 8, ng = K / G;
+        uint32_t h_q4[N * K8];
+        uint16_t h_sc4[N * ng], h_sc8[N * ng];
+        uint8_t  h_zp4[N * ng];
+        int8_t   h_q8[N * K];
+        double   W4_ref[K * N], W8_ref[K * N];
+
+        for (int n = 0; n < N; n++) {
+            for (int g = 0; g < ng; g++) {
+                float sc = 0.0625f * (float)(1 + ((n + g) & 3));
+                uint8_t zp = (uint8_t)(4 + ((n * 3 + g) % 7));
+                h_sc4[n * ng + g] = audit_f32_to_f16_bits(sc);
+                h_zp4[n * ng + g] = zp;
+                float sc8 = 0.015625f * (float)(1 + ((n * 2 + g) & 3));
+                h_sc8[n * ng + g] = audit_f32_to_f16_bits(sc8);
+            }
+            for (int k8 = 0; k8 < K8; k8++) {
+                uint32_t w = 0;
+                for (int q = 0; q < 8; q++) {
+                    int k = k8 * 8 + q;
+                    uint32_t nib = (uint32_t)((n * 7 + k * 3 + 5) % 15);
+                    w |= (nib << (4 * q));
+                    int g = k / G;
+                    double s4 = 0.0625 * (double)(1 + ((n + g) & 3));
+                    double z4 = (double)h_zp4[n * ng + g];
+                    W4_ref[k * N + n] = ((double)nib - z4) * s4;
+                }
+                h_q4[n * K8 + k8] = w;
+            }
+            for (int k = 0; k < K; k++) {
+                int qv = ((n * 11 + k * 5 + 3) % 121) - 60;
+                h_q8[n * K + k] = (int8_t)qv;
+                int g = k / G;
+                double s8 = 0.015625 * (double)(1 + ((n * 2 + g) & 3));
+                W8_ref[k * N + n] = (double)qv * s8;
+            }
+        }
+
+        const int rows_list[5] = { 1, 2, 6, 8, 9 };
+        for (int qmode = 0; qmode < 2; qmode++) {
+            for (int ri = 0; ri < 5; ri++) {
+                int B = rows_list[ri];
+                TkmRuntime *rt = tkm_audit_compile_dsl(qmode == 0 ? dsl_w4 : dsl_w8, B, 1, 1, 0, strict_ieee);
+                int ok_w = rt && (qmode == 0 ? tkm_st_write_w4a16_node(rt, 1, h_q4, h_sc4, h_zp4)
+                                             : tkm_st_write_w8a16_node(rt, 1, h_q8, h_sc8));
+                if (!ok_w) { fails++; if (rt) tkm_runtime_free(rt); continue; }
+                float *xin   = (float*)malloc((size_t)B * K * sizeof(float));
+                float *ygot  = (float*)malloc((size_t)B * N * sizeof(float));
+                double *ygd  = (double*)malloc((size_t)B * N * sizeof(double));
+                double *yref = (double*)calloc((size_t)B * N, sizeof(double));
+                for (int i = 0; i < B * K; i++) xin[i] = 0.25f * sinf((float)(i + 1) * 0.19f);
+                tkm_runtime_forward(rt, xin, ygot, (size_t)B * N);
+                const double *Wr = (qmode == 0) ? W4_ref : W8_ref;
+                for (int r = 0; r < B; r++) {
+                    for (int n = 0; n < N; n++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; k++) acc += (double)xin[r * K + k] * Wr[k * N + n];
+                        yref[r * N + n] = acc;
+                        ygd[r * N + n]  = (double)ygot[r * N + n];
+                    }
+                }
+                TkmDiffStats st;
+                tkm_compute_diff_stats(ygd, yref, (size_t)B * N, &st);
+                if (!tkm_stats_pass(&st, 5e-3, 5e-3, 0.99999)) {
+                    printf("  [L1.11 MultiRow %s FAIL] rows=%d MaxAbs=%.4e Cos=%.6f\n",
+                           qmode == 0 ? "W4A16" : "W8A16", B, st.max_abs_err, st.cosine_sim);
+                    fails++;
+                } else if (verbose && (B == 6 || B == 8 || B == 9)) {
+                    printf("  [L1.11 MultiRow %s PASS] rows=%d MaxAbs=%.2e Cos=%.6f\n",
+                           qmode == 0 ? "W4A16" : "W8A16", B, st.max_abs_err, st.cosine_sim);
+                }
+                free(xin); free(ygot); free(ygd); free(yref);
+                tkm_runtime_free(rt);
+            }
+        }
+    }
+
+    /* 2. Static spec_exec CUDA Graph Capture & Dynamic num_draft (1, 3, 5, 7 + fallback 9) */
+    {
+        const char *dsl_lm =
+            "input: tokens 1x16\n"
+            "quant: w4a16(group=16)\n"
+            "flow:\n"
+            "  emb: Embedding(vocab=64, dim=64)\n"
+            "  b0: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  hd: FC(64, bias=false)\n";
+        TkmRuntime *rt_ref  = tkm_audit_compile_dsl(dsl_lm, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_spec = tkm_audit_compile_dsl(dsl_lm, 1, 1, 1, 0, strict_ieee);
+        if (!rt_ref || !rt_spec) { if (rt_ref) tkm_runtime_free(rt_ref); if (rt_spec) tkm_runtime_free(rt_spec); return fails + 1; }
+        tkm_save_safetensors(rt_ref, "_v90_spec_tmp.safetensors");
+        tkm_load_safetensors(rt_spec, "_v90_spec_tmp.safetensors", NULL, 0);
+        remove("_v90_spec_tmp.safetensors");
+
+        tkm_runtime_enable_kv_cache_ex(rt_ref, 64, TKM_KV_FP16);
+        tkm_runtime_enable_kv_cache_ex(rt_spec, 64, TKM_KV_FP16);
+
+        TkmSampleCfg scfg = tkm_sample_cfg_default();
+        scfg.temperature = 0.0f;
+        scfg.repetition_penalty = 1.0f;
+        tkm_runtime_set_sample_cfg(rt_ref, &scfg);
+        tkm_runtime_set_sample_cfg(rt_spec, &scfg);
+
+        int cap0 = tkm_audit_inspect_kv_spec_graph(rt_spec, NULL);
+        const int32_t prompt[4] = { 3, 14, 27, 51 };
+        int32_t t0_r = 0, t0_s = 0;
+        tkm_runtime_prefill_sample_tokens(rt_ref, prompt, 4, &t0_r);
+        tkm_runtime_prefill_sample_tokens(rt_spec, prompt, 4, &t0_s);
+
+        int32_t G[32];
+        int32_t p = t0_r;
+        for (int i = 0; i < 32; i++) {
+            tkm_runtime_decode_sample_token(rt_ref, &p, &G[i]);
+            p = G[i];
+        }
+
+        const int draft_ks[4] = { 1, 3, 5, 7 };
+        int g_cursor = 0;
+        int32_t cur_tok = t0_s;
+        int spec_ok = (cap0 != 0 && t0_r == t0_s);
+        int gn_first = 0, gn_last = 0;
+
+        for (int di = 0; di < 4 && spec_ok; di++) {
+            int k = draft_ks[di];
+            int32_t vbuf[16], emitted[16];
+            vbuf[0] = cur_tok;
+            for (int j = 0; j < k; j++) vbuf[1 + j] = G[g_cursor + j];
+            int n_emit = 0;
+            if (!tkm_runtime_verify_speculative_tokens(rt_spec, vbuf, k, emitted, &n_emit)) { spec_ok = 0; break; }
+            int gn = 0;
+            int is_cap = tkm_audit_inspect_kv_spec_graph(rt_spec, &gn);
+            if (di == 0) gn_first = gn;
+            gn_last = gn;
+            if (is_cap != 0 || gn <= 0 || gn != gn_first || n_emit != k + 1) { spec_ok = 0; break; }
+            for (int j = 0; j < n_emit; j++) {
+                if (emitted[j] != G[g_cursor + j]) spec_ok = 0;
+            }
+            cur_tok = G[g_cursor + n_emit - 1];
+            g_cursor += n_emit;
+        }
+        /* Fallback path for num_draft=9 (> 7 static graph cap) */
+        if (spec_ok) {
+            int32_t vbuf[12], emitted[12];
+            vbuf[0] = cur_tok;
+            for (int j = 0; j < 9; j++) vbuf[1 + j] = G[g_cursor + j];
+            int n_emit = 0;
+            if (!tkm_runtime_verify_speculative_tokens(rt_spec, vbuf, 9, emitted, &n_emit) || n_emit != 10) {
+                spec_ok = 0;
+            } else {
+                for (int j = 0; j < 10; j++) if (emitted[j] != G[g_cursor + j]) spec_ok = 0;
+                int gn = 0;
+                tkm_audit_inspect_kv_spec_graph(rt_spec, &gn);
+                if (gn != gn_first) spec_ok = 0;
+            }
+        }
+        if (!spec_ok) {
+            printf("  [L1.11 SpecGraph FAIL] cap0=%d gn=(%d,%d) cursor=%d\n", cap0, gn_first, gn_last, g_cursor);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.11 SpecGraph PASS] Static spec_exec captured (%d nodes), reused k=1,3,5,7 + fallback k=9 exact match\n",
+                   gn_last);
+        }
+        tkm_runtime_free(rt_ref);
+        tkm_runtime_free(rt_spec);
+    }
+
+    /* 3. Split-KV Flash-Decoding across Long Context (pos=64, 300, 900; FP16/INT8/INT4; d=64 softcap+win & d=128) */
+    {
+        struct SplitCase { const char *name; const char *dsl_64; int kv_type; double tol_abs; double tol_cos; };
+        static const char *dsl_d64 =
+            "input: tokens 1x64\nflow:\n"
+            "  emb: Embedding(vocab=64, dim=128)\n"
+            "  a: { q: FC(256, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=4, kv=1, d=64, causal=true, softcap=30.0, window=512) -> FC(128, bias=false)\n"
+            "  hd: FC(64, bias=false)\n";
+        static const char *dsl_d128 =
+            "input: tokens 1x64\nflow:\n"
+            "  emb: Embedding(vocab=64, dim=128)\n"
+            "  a: { q: FC(256, bias=false)->RoPE, k: FC(128, bias=false)->RoPE, v: FC(128, bias=false) } -> GQA(q=2, kv=1, d=128, causal=true) -> FC(128, bias=false)\n"
+            "  hd: FC(64, bias=false)\n";
+        const struct SplitCase cases[4] = {
+            { "FP16-d64-cap-win", dsl_d64,  TKM_KV_FP16, 8e-3, 0.99995 },
+            { "INT8-d64-cap-win", dsl_d64,  TKM_KV_INT8, 8e-2, 0.998   },
+            { "INT4-d64-cap-win", dsl_d64,  TKM_KV_INT4, 3.0e-1, 0.975 },
+            { "FP16-d128",        dsl_d128, TKM_KV_FP16, 8e-3, 0.99995 }
+        };
+
+        int32_t seq_toks[901];
+        for (int i = 0; i < 901; i++) seq_toks[i] = (i * 13 + 5) % 64;
+        const int eval_pos[3] = { 64, 300, 900 };
+
+        for (int ci = 0; ci < 4; ci++) {
+            TkmRuntime *rt_kv = tkm_audit_compile_dsl(cases[ci].dsl_64, 1, 1, 1, 0, strict_ieee);
+            if (!rt_kv || !tkm_runtime_enable_kv_cache_ex(rt_kv, 1024, (TkmKvQuantType)cases[ci].kv_type)) {
+                fails++; if (rt_kv) tkm_runtime_free(rt_kv); continue;
+            }
+            const TkmGraph *gk = tkm_runtime_get_graph(rt_kv);
+            for (int nid = 1; nid < gk->num_nodes; nid++) {
+                int ind = 0, outd = 0;
+                tkm_audit_get_node_dims(rt_kv, nid, &ind, &outd);
+                if (ind * outd > 0) {
+                    int wn = ind * outd;
+                    float *w = (float*)malloc((size_t)wn * sizeof(float));
+                    for (int k = 0; k < wn; k++) w[k] = 0.75f * sinf((float)(k * 3 + nid * 11 + 1) * 0.17f);
+                    tkm_audit_write_node_weights(rt_kv, nid, w, NULL, NULL, NULL);
+                    free(w);
+                }
+            }
+
+            /* Independent FP64 CPU Reference up to max len=901 */
+            char dsl_ref[512];
+            snprintf(dsl_ref, sizeof(dsl_ref), "input: tokens 1x901\n%s", strstr(cases[ci].dsl_64, "flow:"));
+            TkmGraph *gref = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+            tkm_parse_dsl(gref, dsl_ref, 1);
+            tkm_optimize_and_bind(gref);
+            tkm_plan_memory_ex(gref, 0);
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, gref);
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_kv, 0);
+            double *xtok = (double*)malloc(901 * sizeof(double));
+            for (int i = 0; i < 901; i++) xtok[i] = (double)seq_toks[i];
+            tkm_cpu_ref_forward(&cref, xtok, NULL, 0);
+            int out_nid = gref->num_nodes - 1;
+            while (out_nid > 0 && gref->nodes[out_nid].dead) out_nid--;
+
+            int cur_pos = 0;
+            double worst_abs = 0.0, worst_cos = 1.0;
+            int split_ok = 1;
+            for (int pi = 0; pi < 3; pi++) {
+                int target_p = eval_pos[pi];
+                float dummy[64];
+                while (cur_pos < target_p) {
+                    int step = target_p - cur_pos;
+                    if (step > 64) step = 64;
+                    tkm_runtime_prefill_tokens(rt_kv, seq_toks + cur_pos, step, dummy, 64);
+                    cur_pos += step;
+                }
+                float l_got[64];
+                tkm_runtime_decode_step_token(rt_kv, &seq_toks[target_p], l_got, 64);
+                cur_pos++;
+
+                double dg[64], dr[64];
+                for (int c = 0; c < 64; c++) {
+                    dg[c] = (double)l_got[c];
+                    dr[c] = cref.acts[out_nid][(size_t)target_p * 64 + c];
+                }
+                TkmDiffStats st;
+                tkm_compute_diff_stats(dg, dr, 64, &st);
+                if (st.max_abs_err > worst_abs) worst_abs = st.max_abs_err;
+                if (st.cosine_sim < worst_cos) worst_cos = st.cosine_sim;
+                if (!tkm_stats_pass(&st, cases[ci].tol_abs, cases[ci].tol_abs, cases[ci].tol_cos)) {
+                    printf("  [L1.11 SplitKV %s FAIL] pos=%d MaxAbs=%.4e Cos=%.6f\n",
+                           cases[ci].name, target_p, st.max_abs_err, st.cosine_sim);
+                    split_ok = 0;
+                    fails++;
+                }
+            }
+            if (split_ok && verbose) {
+                printf("  [L1.11 SplitKV %-16s PASS] pos={64,300,900} worst MaxAbs=%.2e Cos=%.6f\n",
+                       cases[ci].name, worst_abs, worst_cos);
+            }
+            free(xtok);
+            tkm_cpu_ref_free(&cref);
+            free(gref);
+            tkm_runtime_free(rt_kv);
+        }
+    }
+
+    /* 4. TkmKvSnapshot A -> B -> A 0-ULP Interleaved Exact Parity (FP16, INT8, INT4) */
+    {
+        const char *dsl_snap =
+            "input: tokens 1x8\nflow:\n"
+            "  emb: Embedding(vocab=32, dim=64)\n"
+            "  a: { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  hd: FC(32, bias=false)\n";
+        const TkmKvQuantType kts[3] = { TKM_KV_FP16, TKM_KV_INT8, TKM_KV_INT4 };
+        const char *ktn[3] = { "FP16", "INT8", "INT4" };
+        for (int ki = 0; ki < 3; ki++) {
+            TkmRuntime *rt_ref  = tkm_audit_compile_dsl(dsl_snap, 1, 1, 1, 0, strict_ieee);
+            TkmRuntime *rt_slot = tkm_audit_compile_dsl(dsl_snap, 1, 1, 1, 0, strict_ieee);
+            tkm_save_safetensors(rt_ref, "_v90_snap_tmp.safetensors");
+            tkm_load_safetensors(rt_slot, "_v90_snap_tmp.safetensors", NULL, 0);
+            remove("_v90_snap_tmp.safetensors");
+
+            tkm_runtime_enable_kv_cache_ex(rt_ref, 32, kts[ki]);
+            tkm_runtime_enable_kv_cache_ex(rt_slot, 32, kts[ki]);
+            TkmKvSnapshot *snap_a = tkm_kv_snapshot_create(rt_slot, 32);
+
+            const int32_t pa[7] = { 1, 4, 7, 10, 13, 16, 19 };
+            const int32_t pb[9] = { 30, 29, 28, 27, 26, 25, 24, 23, 22 };
+            const int32_t dec_a[3] = { 5, 11, 20 };
+            float lref[3][32], lgot[3][32], ltmp[32];
+
+            tkm_runtime_prefill_tokens(rt_ref, pa, 7, ltmp, 32);
+            for (int d = 0; d < 3; d++) tkm_runtime_decode_step_token(rt_ref, &dec_a[d], lref[d], 32);
+
+            tkm_runtime_prefill_tokens(rt_slot, pa, 7, ltmp, 32);
+            int save_ok = tkm_runtime_save_kv_snapshot(rt_slot, snap_a, 7);
+            int ntok = tkm_kv_snapshot_num_tokens(snap_a);
+
+            /* Interleave unrelated Session B overwriting GPU KV cache */
+            tkm_runtime_reset_kv_cache(rt_slot);
+            tkm_runtime_prefill_tokens(rt_slot, pb, 9, ltmp, 32);
+            int32_t b_dec = 12;
+            tkm_runtime_decode_step_token(rt_slot, &b_dec, ltmp, 32);
+
+            /* Restore Session A and decode 3 steps */
+            int rest_ok = tkm_runtime_restore_kv_snapshot(rt_slot, snap_a, 7);
+            int pos_a = tkm_runtime_get_kv_cache_pos(rt_slot);
+            for (int d = 0; d < 3; d++) tkm_runtime_decode_step_token(rt_slot, &dec_a[d], lgot[d], 32);
+
+            /* Bounds checks */
+            int bad_bounds = tkm_runtime_restore_kv_snapshot(rt_slot, snap_a, 999) ||
+                             tkm_runtime_restore_kv_snapshot(rt_slot, snap_a, -1) ||
+                             tkm_runtime_save_kv_snapshot(NULL, snap_a, 1);
+
+            int bit_exact = (save_ok && ntok == 7 && rest_ok && pos_a == 7 && !bad_bounds);
+            for (int d = 0; d < 3 && bit_exact; d++) {
+                if (memcmp(lref[d], lgot[d], 32 * sizeof(float)) != 0) bit_exact = 0;
+            }
+            if (!bit_exact) {
+                printf("  [L1.11 KvSnap %s FAIL] save=%d ntok=%d rest=%d pos=%d bad=%d\n",
+                       ktn[ki], save_ok, ntok, rest_ok, pos_a, bad_bounds);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.11 KvSnap %-4s PASS] A->B->A restore & 3-step decode 0-ULP bit-exact\n", ktn[ki]);
+            }
+            tkm_kv_snapshot_free(snap_a);
+            tkm_runtime_free(rt_ref);
+            tkm_runtime_free(rt_slot);
+        }
+    }
+
+    /* 5. tkm_runtime_hidden_dim & Chunked Embedding Extraction (POOL_LAST & POOL_MEAN, L2 norm) */
+    {
+        /* Notice vocab=160 > hidden=128 to verify hidden_dim skips the LM head, with d=64 */
+        const char *dsl_emb =
+            "input: tokens 1x4\nflow:\n"
+            "  emb: Embedding(vocab=160, dim=128)\n"
+            "  blk: {\n"
+            "    branch: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false)\n"
+            "    skip: Identity\n"
+            "  } -> Add\n"
+            "  hd: RMSNorm(1e-5) -> FC(160, bias=false)\n";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_emb, 1, 1, 1, 0, strict_ieee);
+        int hdim = rt ? tkm_runtime_hidden_dim(rt) : 0;
+        if (!rt || hdim != 128) {
+            printf("  [L1.11 Embed FAIL] hidden_dim=%d expected 128\n", hdim);
+            if (rt) tkm_runtime_free(rt);
+            return fails + 1;
+        }
+        tkm_runtime_enable_kv_cache_ex(rt, 32, TKM_KV_FP16);
+
+        enum { T = 11, H = 128 };
+        const int32_t toks[T] = { 5, 19, 44, 71, 3, 88, 12, 99, 7, 63, 21 };
+
+        char dsl_ref[512];
+        snprintf(dsl_ref, sizeof(dsl_ref), "input: tokens 1x11\n%s", strstr(dsl_emb, "flow:"));
+        TkmGraph *gref = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        tkm_parse_dsl(gref, dsl_ref, 1);
+        tkm_optimize_and_bind(gref);
+        tkm_plan_memory_ex(gref, 0);
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, gref);
+        tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 0);
+        double xtok[T];
+        for (int i = 0; i < T; i++) xtok[i] = (double)toks[i];
+        tkm_cpu_ref_forward(&cref, xtok, NULL, 0);
+
+        /* Pre-LM-head hidden node is the node directly feeding hd (final node) */
+        int hd_nid = gref->num_nodes - 1;
+        while (hd_nid > 0 && gref->nodes[hd_nid].dead) hd_nid--;
+        int hid_nid = gref->nodes[hd_nid].in0;
+
+        float got_last[H], got_mean[H];
+        int ok_l = tkm_runtime_embed_tokens(rt, toks, T, TKM_EMBED_POOL_LAST, 1, got_last, H);
+        int ok_m = tkm_runtime_embed_tokens(rt, toks, T, TKM_EMBED_POOL_MEAN, 1, got_mean, H);
+
+        double gl[H], gm[H], rl[H], rm[H];
+        double n2_l = 0.0, n2_m = 0.0, sq_rl = 0.0, sq_rm = 0.0;
+        for (int d = 0; d < H; d++) {
+            gl[d] = got_last[d];
+            gm[d] = got_mean[d];
+            n2_l += gl[d] * gl[d];
+            n2_m += gm[d] * gm[d];
+            rl[d] = cref.acts[hid_nid][(size_t)(T - 1) * H + d];
+            double acc = 0.0;
+            for (int t = 0; t < T; t++) acc += cref.acts[hid_nid][(size_t)t * H + d];
+            rm[d] = acc / (double)T;
+            sq_rl += rl[d] * rl[d];
+            sq_rm += rm[d] * rm[d];
+        }
+        double inv_rl = 1.0 / sqrt(sq_rl + 1e-12), inv_rm = 1.0 / sqrt(sq_rm + 1e-12);
+        for (int d = 0; d < H; d++) { rl[d] *= inv_rl; rm[d] *= inv_rm; }
+        n2_l = sqrt(n2_l); n2_m = sqrt(n2_m);
+
+        TkmDiffStats stl, stm;
+        tkm_compute_diff_stats(gl, rl, H, &stl);
+        tkm_compute_diff_stats(gm, rm, H, &stm);
+
+        if (!ok_l || !ok_m || fabs(n2_l - 1.0) > 1e-5 || fabs(n2_m - 1.0) > 1e-5 ||
+            !tkm_stats_pass(&stl, 3e-3, 3e-3, 0.99995) || !tkm_stats_pass(&stm, 3e-3, 3e-3, 0.99995)) {
+            printf("  [L1.11 Embed FAIL] ok=(%d,%d) norm=(%.6f,%.6f) lastAbs=%.2e meanAbs=%.2e\n",
+                   ok_l, ok_m, n2_l, n2_m, stl.max_abs_err, stm.max_abs_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.11 Embed PASS] H=%d chunked(11>4) LAST/MEAN MaxAbs=(%.2e,%.2e) L2=(%.6f,%.6f)\n",
+                   hdim, stl.max_abs_err, stm.max_abs_err, n2_l, n2_m);
+        }
+        tkm_cpu_ref_free(&cref);
+        free(gref);
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -3160,6 +3583,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_8_v7_1_sharded_kv_emb_and_qwen3(strict_ieee, verbose);
     fails += test_1_9_v7_2_wmma_w4_speculative_and_bitmask(strict_ieee, verbose);
     fails += test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(strict_ieee, verbose);
+    fails += test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

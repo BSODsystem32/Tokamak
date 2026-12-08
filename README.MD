@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v8.0.0</b></p>
+  <p><b>Current release: v9.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,18 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v9.0.0 highlights
+
+Tokamak 9.0.0 accelerates **Inference & Structured Output** and upgrades **`tkm_serve` + Public C ABI** for production multi-session serving, tool calling, and embeddings—without adding any Python, PyTorch, or external runtime dependencies:
+
+* **Vocabulary Byte-Trie, TCO Self-Loop Pruning & Shared `TkmVocabTrie` (`include/tkm_grammar.h`, `src/tkm_grammar.c`)**:
+  * Builds a flat radix Byte-Trie (`tkm_vocab_trie_build` / `tkm_vocab_trie_free`) shareable across grammars (`tkm_grammar_{from_ebnf,from_json_schema,json_object}_with_trie`) with 64-slot LRU bitmask caching, zero per-step mallocs, tail-call optimization (`gram_expand_state` avoiding stack growth on `*`/`+`), and self-loop subtree pruning (`gram_trie_dfs`), boosting `152K`-vocab `--json-schema` decode on `Qwen3-0.6B` from `16.0 tok/s` to **`174.5 tok/s`** (`10.9x` speedup).
+* **Multi-Row `W4A16`/`W8A16` GEMV, Static `spec_exec` CUDA Graph & Split-KV Flash-Decoding (`src/tkm_gpu.cu`)**:
+  * Adds register-broadcast multi-row quantized GEMV kernels (`2 <= rows <= 8`, `k_w4a16_multirow_gemv_fwd_h`, `k_w8a16_multirow_gemv_fwd_h`), static `spec_exec` CUDA Graph verification (`num_draft <= 7`, `M <= 8`) with device-resident `d_spec_ctrl` (reaching **`253.3 tok/s`** at `1.79 tok/step` on `Qwen3-0.6B --spec-ngram 5`), and CUDA-Graph-safe Split-KV Flash-Decoding (`k_gqa_splitkv_part_{h,q8,q4}` + `k_gqa_splitkv_reduce_h`, up to 16 splits with 1-split fast exit for `kv_len <= 128`).
+* **Multi-Slot LRU `TkmKvSnapshot`s, `POST /v1/embeddings` & OpenAI Function Calling (`include/tkm.h`, `examples/tkm_serve.c`)**:
+  * Adds opaque host prefix KV-Cache snapshots (`tkm_kv_snapshot_{create,free,num_tokens}`, `tkm_runtime_{save,restore}_kv_snapshot`) powering `--kv-slots` (default 4, max 16) multi-session LRU caching in `tkm_serve` with `/health` `kv_slots_used`/`kv_slots_total` reporting.
+  * Adds hidden-state pooled embeddings (`tkm_runtime_hidden_dim`, `tkm_runtime_embed_tokens`, `TKM_EMBED_POOL_{LAST,MEAN}`) and `POST /v1/embeddings` (`float`/`base64`, `dimensions`, `pooling`), plus OpenAI `tools`/`tool_choice` (`none`, `auto`, `required`, forced function) with `<tools>` injection, `anyOf` JSON Schema Byte-Trie constraint, and non-streaming/SSE `tool_calls` emission.
 
 ### v8.0.0 highlights
 
@@ -458,6 +470,22 @@ hf_vlm_chat.exe --model ./SmolVLM-256M-Instruct --image ./scene.jpg --quant w4a1
 tkm_serve.exe --model-dir ./SmolVLM-256M-Instruct --quant w4a16 --port 8080
 ```
 
+### 9. Multi-Slot Serving, OpenAI Function Calling, Embeddings & Trie Structured Output (v9.0.0)
+
+Serve multiple concurrent chat sessions (`--kv-slots`), OpenAI `tools`/`tool_choice`, `POST /v1/embeddings`, or Byte-Trie constrained generation in pure C:
+```bash
+# 1. Multi-slot OpenAI server (chat + tools/tool_choice + /v1/embeddings + /health slot stats)
+tkm_serve.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --kv-slots 4 --port 18089
+
+# 2. Hidden-state pooled embeddings (float batch or base64 + truncated dimensions)
+curl http://127.0.0.1:18089/v1/embeddings -H "Content-Type: application/json" ^
+  -d "{\"model\":\"qwen3\",\"pooling\":\"mean\",\"dimensions\":256,\"encoding_format\":\"base64\",\"input\":\"Tokamak pure C embeddings\"}"
+
+# 3. Byte-Trie JSON Schema & pre-warmed SpecGraph CLI inference
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --json-schema ./schema.json --prompt "Return JSON."
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --spec-ngram 5 --prompt "Repeat: ..."
+```
+
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
 
 | Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
@@ -480,6 +508,9 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen3-0.6B** (`v8.0.0`) | Online `GRPO` (`G=4`, `max_new=24`, `INT8` KV) | `19.25 MB` LoRA | — | `1819.8 ms/step` | Live GPU group rollouts + C reward (`0.75 -> peak 1.625`, `SurrObj +0.058`) |
 | **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C ViT+PixelShuffle + LLM (`FP16`, `PNG`) | `22.50 MB` ViT Arena | **`5914.5 tok/s`** | **`350.8 tok/s`** | **`51.0 ms`** ViT+Proj (`64` img tokens); zero-Python `tkm_image` PNG decode |
 | **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C `W4A16` VLM + `tkm_serve` OpenAI Vision | `22.50 MB` + `48.69 MB` | **`5577.4 tok/s`** | **`463.5 tok/s`** | **`49.7 ms`** ViT+Proj; `tkm_serve` Base64 `cached_tokens=70/83`, hash invalidation verified |
+| **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `TkmVocabTrie` `--json-schema` | `19.92 MB` Arena | **`2054.7 tok/s`** | **`174.5 tok/s`** | `10.9x` over `16.0 tok/s` baseline; `103` JSON tokens (`>90`-char strings via TCO) |
+| **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `spec_exec` (`--spec-ngram 5`) | `19.92 MB` Arena | `1467.8 tok/s` | **`253.3 tok/s`** | Static `spec_exec` CUDA Graph (`462.0 ms` capture); `23/30` (`76.7%`, `1.79 tok/step`) |
+| **Qwen3-0.6B** (`v9.0.0`) | `tkm_serve` (`--kv-slots 4`, `tools`, `/v1/embeddings`) | — | — | — | `tools` non-stream/SSE `tool_calls`, `1024`-d/`256`-d L2=1.0, `cached_tokens=77/135` restore |
 
 ---
 

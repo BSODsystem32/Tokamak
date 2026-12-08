@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 Tokamak Authors
-// Standalone Pure-C HuggingFace LLM Runner (v7.2.0: Speculative Decoding + Constrained Grammar)
+// Standalone Pure-C HuggingFace LLM Runner (v9.0.0: Speculative Decoding + Byte-Trie Constrained Grammar)
 
 #include "hf_common.h"
 #include "tkm_grammar.h"
@@ -260,7 +260,7 @@ static int run_turn_generation(TkmRuntime *rt, const TkmTokenizer *tok, const Hf
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v7.2.0 Pure-C HuggingFace Runner (No Python / No External Libs)\n"
+    printf("Tokamak v9.0.0 Pure-C HuggingFace Runner (No Python / No External Libs)\n"
            "Usage: %s --model-dir <dir> [options]\n"
            "Options:\n"
            "  --model-dir <dir>       Path to HF folder containing config.json, tokenizer.json, .safetensors\n"
@@ -383,7 +383,7 @@ int main(int argc, char **argv) {
     if (lora_r_override > 0)   mcfg.lora_r = lora_r_override;
     if (lora_a_override > 0.f) mcfg.lora_alpha = lora_a_override;
 
-    printf("=== [Tokamak v7.2.0 HuggingFace Pure-C Runner] ===\n");
+    printf("=== [Tokamak v9.0.0 HuggingFace Pure-C Runner] ===\n");
     printf("  Model Type : %s (%d layers, hidden=%d, ffn=%d, heads=%d/%d, hd=%d, vocab=%d)\n",
            mcfg.model_type, mcfg.num_hidden_layers, mcfg.hidden_size, mcfg.intermediate_size,
            mcfg.num_attention_heads, mcfg.num_key_value_heads, mcfg.head_dim, mcfg.vocab_size);
@@ -446,6 +446,17 @@ int main(int argc, char **argv) {
         fflush(stdout);
     } else if (spec_ngram > 0) {
         printf("  Speculative: N-gram prompt-lookup enabled (k=%d)\n", spec_ngram);
+    }
+
+    if (draft_rt || spec_ngram > 0) {
+        double ts0 = hf_now_ms();
+        int32_t warm_in[2] = {0, 0}, warm_out[2] = {0, 0};
+        int warm_emit = 0;
+        tkm_runtime_verify_speculative_tokens(rt, warm_in, 1, warm_out, &warm_emit);
+        tkm_runtime_reset_kv_cache(rt);
+        tkm_runtime_set_sample_cfg(rt, &scfg);
+        printf("  SpecGraph  : static CUDA Graph captured in %.1f ms\n", hf_now_ms() - ts0);
+        fflush(stdout);
     }
 
     TkmGrammar *gram = NULL;

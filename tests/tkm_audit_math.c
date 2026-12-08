@@ -1756,6 +1756,63 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
     return fails;
 }
 
+static int test_2_9_v9_0_embedding_pooling_invariants(int strict_ieee, int verbose) {
+    int fails = 0;
+    const char *dsl =
+        "input: tokens 1x4\nflow:\n"
+        "  emb: Embedding(vocab=64, dim=128)\n"
+        "  blk: {\n"
+        "    branch: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false)\n"
+        "    skip: Identity\n"
+        "  } -> Add\n"
+        "  hd: RMSNorm(1e-5) -> FC(64, bias=false)\n";
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+    if (!rt) return 1;
+    tkm_runtime_enable_kv_cache_ex(rt, 32, TKM_KV_FP16);
+
+    int H = tkm_runtime_hidden_dim(rt);
+    const int32_t seq[9] = { 4, 15, 22, 31, 8, 45, 19, 60, 12 };
+    const int32_t single[1] = { 27 };
+    float raw_mean[128], norm_mean[128], one_mean[128], one_last[128];
+
+    int ok = (H == 128) &&
+             tkm_runtime_embed_tokens(rt, seq, 9, TKM_EMBED_POOL_MEAN, 0, raw_mean, 128) &&
+             tkm_runtime_embed_tokens(rt, seq, 9, TKM_EMBED_POOL_MEAN, 1, norm_mean, 128) &&
+             tkm_runtime_embed_tokens(rt, single, 1, TKM_EMBED_POOL_MEAN, 1, one_mean, 128) &&
+             tkm_runtime_embed_tokens(rt, single, 1, TKM_EMBED_POOL_LAST, 1, one_last, 128);
+
+    double sq_raw = 0.0, sq_norm = 0.0;
+    for (int d = 0; d < 128; d++) {
+        sq_raw  += (double)raw_mean[d] * (double)raw_mean[d];
+        sq_norm += (double)norm_mean[d] * (double)norm_mean[d];
+    }
+    double l2_raw = sqrt(sq_raw), l2_norm = sqrt(sq_norm);
+    double max_scale_err = 0.0, max_single_err = 0.0;
+    for (int d = 0; d < 128; d++) {
+        double exp_n = (double)raw_mean[d] / sqrt(sq_raw + 1e-12);
+        double es = fabs((double)norm_mean[d] - exp_n);
+        double e1 = fabs((double)one_mean[d] - (double)one_last[d]);
+        if (es > max_scale_err) max_scale_err = es;
+        if (e1 > max_single_err) max_single_err = e1;
+    }
+
+    int bad_cap = tkm_runtime_embed_tokens(rt, seq, 9, TKM_EMBED_POOL_LAST, 1, raw_mean, 32) ||
+                  tkm_runtime_embed_tokens(rt, seq, 0, TKM_EMBED_POOL_LAST, 1, raw_mean, 128) ||
+                  (tkm_kv_snapshot_num_tokens(NULL) != 0);
+
+    if (!ok || bad_cap || fabs(l2_norm - 1.0) > 1e-5 || max_scale_err > 1e-5 || max_single_err > 1e-5) {
+        printf("  [L2.9 Embed Invariants FAIL] ok=%d bad=%d l2=(%.6f->%.6f) scaleErr=%.2e singleErr=%.2e\n",
+               ok, bad_cap, l2_raw, l2_norm, max_scale_err, max_single_err);
+        fails++;
+    } else if (verbose) {
+        printf("  [L2.9 Embed Invariants PASS] ||mean||=%.6f -> ||L2||=%.6f | 1-tok MEAN==LAST (diff=%.2e)\n",
+               l2_raw, l2_norm, max_single_err);
+    }
+
+    tkm_runtime_free(rt);
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
@@ -1865,6 +1922,27 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
         free(g);
     }
 
+    /* Verify L2-normalized CPU mean-pool scale invariance */
+    {
+        double a[8] = { 1.25, -0.5, 2.0, 0.75, -1.5, 0.25, 3.0, -2.5 };
+        double sq1 = 0.0, sq2 = 0.0;
+        for (int i = 0; i < 8; i++) {
+            sq1 += a[i] * a[i];
+            sq2 += (7.5 * a[i]) * (7.5 * a[i]);
+        }
+        double n1 = sqrt(sq1), n2 = sqrt(sq2), diff = 0.0;
+        for (int i = 0; i < 8; i++) {
+            double e = fabs((a[i] / n1) - ((7.5 * a[i]) / n2));
+            if (e > diff) diff = e;
+        }
+        if (diff > 1e-14) {
+            printf("  [Headless Embed L2 FAIL] scale invariance diff=%.2e\n", diff);
+            fails++;
+        } else if (verbose) {
+            printf("  [Headless Embed L2 PASS] Positive-homogeneous L2 normalization verified (diff=%.2e)\n", diff);
+        }
+    }
+
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 (Headless) Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -1884,6 +1962,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
     fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
     fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
+    fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

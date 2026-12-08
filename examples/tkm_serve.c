@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 Tokamak Authors
-// Pure-C OpenAI-Compatible Inference Server (v7.2.0: SSE, JSON Schema, Prefix KV, Hot LoRA, Speculative)
+// Pure-C OpenAI-Compatible Inference Server (v9.0.0: Multi-Slot KV, Embeddings, Tools, Vision, Trie Grammar)
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -28,6 +28,7 @@ typedef int tkm_sock_t;
 #endif
 
 #include <time.h>
+#include <math.h>
 #include "hf_vlm_common.h"
 #include "tkm_grammar.h"
 
@@ -237,8 +238,23 @@ static const char *find_top_key(const char *obj, const char *key) {
 /* =========================================================================
    Server State & Request Queue
    ========================================================================= */
-#define SRV_QUEUE_CAP 32
-#define SRV_MAX_LORAS 16
+#define SRV_QUEUE_CAP    32
+#define SRV_MAX_LORAS    16
+#define SRV_MAX_KV_SLOTS 16
+#define SRV_MAX_TOOLS    16
+#define SRV_MAX_TCALLS   8
+
+enum {
+    SRV_JOB_CHAT       = 0,
+    SRV_JOB_EMBEDDINGS = 1
+};
+
+enum {
+    SRV_TOOL_NONE      = 0,
+    SRV_TOOL_AUTO      = 1,
+    SRV_TOOL_REQUIRED  = 2,
+    SRV_TOOL_FORCED_FN = 3
+};
 
 typedef struct {
     char name[64];
@@ -246,9 +262,22 @@ typedef struct {
 } SrvLoraEntry;
 
 typedef struct {
+    int            used;
+    int            dirty_on_gpu;
+    uint64_t       lru_tick;
+    char           lora_name[64];
+    uint64_t       img_hash;
+    int32_t       *tokens;
+    int            len;
+    TkmKvSnapshot *snap;
+    TkmKvSnapshot *draft_snap;
+} SrvKvSlot;
+
+typedef struct {
     tkm_sock_t sock;
     char      *body;
     size_t     body_len;
+    int        job_kind;
 } SrvJob;
 
 typedef struct {
@@ -268,6 +297,7 @@ typedef struct {
     char             model_id[128];
     HfModelConfig    mcfg;
     TkmTokenizer    *tok;
+    TkmVocabTrie    *vocab_trie;
     TkmRuntime      *rt;
     TkmRuntime      *draft_rt;
     TkmChatTemplate  tmpl;
@@ -278,6 +308,8 @@ typedef struct {
     int              spec_k;
     int              spec_ngram;
     TkmSampleCfg     def_scfg;
+    int32_t          tool_open_id;
+    int32_t          tool_close_id;
 
     /* Named Hot LoRA adapters */
     SrvLoraEntry     loras[SRV_MAX_LORAS];
@@ -289,11 +321,12 @@ typedef struct {
     HfVisionConfig   vcfg;
     TkmRuntime      *vision_rt;
     int              do_img_split;
-    uint64_t         cached_img_hash;
 
-    /* Automatic Prefix KV-Cache tracking */
-    int32_t         *cached_tokens;
-    int              cached_len;
+    /* Multi-Slot LRU Prefix KV-Cache */
+    SrvKvSlot        slots[SRV_MAX_KV_SLOTS];
+    int              num_kv_slots;
+    int              active_slot;
+    uint64_t         slot_clock;
 
     SrvQueue         queue;
 } SrvEngine;
@@ -330,6 +363,21 @@ static void send_http_json(tkm_sock_t sock, int status_code, const char *status_
     if (blen > 0) send_all(sock, json_body, blen);
 }
 
+static void srv_base64_encode(const uint8_t *in, size_t len, SrvBuf *out) {
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)in[i + 2];
+        char q[4];
+        q[0] = b64[(v >> 18) & 0x3Fu];
+        q[1] = b64[(v >> 12) & 0x3Fu];
+        q[2] = (i + 1 < len) ? b64[(v >> 6) & 0x3Fu] : '=';
+        q[3] = (i + 2 < len) ? b64[v & 0x3Fu] : '=';
+        sbuf_append_n(out, q, 4);
+    }
+}
+
 static void send_sse_chunk(tkm_sock_t sock, const char *req_id, long created, const char *model,
                            int is_first, const char *delta_text, const char *finish_reason) {
     SrvBuf b = {NULL, 0, 0};
@@ -357,6 +405,44 @@ static void send_sse_chunk(tkm_sock_t sock, const char *req_id, long created, co
     }
 }
 
+typedef struct {
+    char *name;
+    char *description;
+    char *params_json;
+    char *raw_def_json;
+} SrvToolDef;
+
+typedef struct {
+    char  id[80];
+    char *name;
+    char *arguments_json;
+} SrvEmittedToolCall;
+
+static void send_sse_tool_call_chunk(tkm_sock_t sock, const char *req_id, long created, const char *model,
+                                     int tc_idx, const SrvEmittedToolCall *tc) {
+    SrvBuf b = {NULL, 0, 0};
+    char pfx[256];
+    snprintf(pfx, sizeof(pfx),
+        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":",
+        req_id, created);
+    sbuf_append(&b, pfx);
+    sbuf_append_json_str(&b, model, strlen(model));
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":", tc_idx);
+    sbuf_append(&b, hdr);
+    sbuf_append_json_str(&b, tc->id, strlen(tc->id));
+    sbuf_append(&b, ",\"type\":\"function\",\"function\":{\"name\":");
+    sbuf_append_json_str(&b, tc->name ? tc->name : "", tc->name ? strlen(tc->name) : 0);
+    sbuf_append(&b, ",\"arguments\":");
+    const char *args = tc->arguments_json ? tc->arguments_json : "{}";
+    sbuf_append_json_str(&b, args, strlen(args));
+    sbuf_append(&b, "}}]},\"finish_reason\":null}]}\n\n");
+    if (b.data) {
+        send_all(sock, b.data, b.len);
+        free(b.data);
+    }
+}
+
 /* =========================================================================
    Chat Request Parser & Prompt Builder
    ========================================================================= */
@@ -373,6 +459,12 @@ typedef struct {
     float       *vision_embeds;
     int          num_vis_tokens;
     uint64_t     img_hash;
+    SrvToolDef   tools[SRV_MAX_TOOLS];
+    int          num_tools;
+    int          tool_mode;
+    int          forced_tool_idx;
+    char        *tool_schema_json;
+    size_t       tool_schema_len;
 } ParsedChatReq;
 
 static uint64_t srv_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
@@ -408,7 +500,49 @@ static void free_parsed_chat_req(ParsedChatReq *r) {
     free(r->gram_spec);
     free(r->prompt_text);
     free(r->vision_embeds);
+    free(r->tool_schema_json);
+    for (int i = 0; i < r->num_tools; i++) {
+        free(r->tools[i].name);
+        free(r->tools[i].description);
+        free(r->tools[i].params_json);
+        free(r->tools[i].raw_def_json);
+    }
     memset(r, 0, sizeof(*r));
+}
+
+static char *srv_strdup_n(const char *s, size_t n) {
+    char *p = (char*)malloc(n + 1);
+    if (!p) return NULL;
+    if (n > 0) memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static void append_tool_schema_branch(SrvBuf *sb, const SrvToolDef *td) {
+    sbuf_append(sb, "{\"type\":\"object\",\"properties\":{\"name\":{\"const\":");
+    sbuf_append_json_str(sb, td->name ? td->name : "", td->name ? strlen(td->name) : 0);
+    sbuf_append(sb, "},\"arguments\":");
+    sbuf_append(sb, (td->params_json && td->params_json[0]) ? td->params_json : "{\"type\":\"object\"}");
+    sbuf_append(sb, "},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}");
+}
+
+static void build_tools_system_block(const ParsedChatReq *req, SrvBuf *out) {
+    sbuf_append(out,
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n");
+    for (int i = 0; i < req->num_tools; i++) {
+        if (req->tool_mode == SRV_TOOL_FORCED_FN && i != req->forced_tool_idx) continue;
+        sbuf_append(out, req->tools[i].raw_def_json ? req->tools[i].raw_def_json : "{}");
+        sbuf_append(out, "\n");
+    }
+    sbuf_append(out,
+        "</tools>\n\n"
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "<tool_call>\n"
+        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        "</tool_call>");
 }
 
 static void append_chat_message(SrvBuf *pb, TkmChatTemplate tmpl, const char *role, const char *content) {
@@ -539,6 +673,115 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
         }
     }
 
+    if ((v = find_top_key(body, "tools")) != NULL && *v == '[') {
+        const char *tp = skip_ws(v + 1);
+        while (tp && *tp && *tp != ']' && out->num_tools < SRV_MAX_TOOLS) {
+            if (*tp == ',') { tp = skip_ws(tp + 1); continue; }
+            if (*tp != '{') break;
+            const char *t_end = hf_find_json_obj_end(tp);
+            if (!t_end) break;
+            size_t tlen = (size_t)(t_end - tp + 1);
+            char *tobj = srv_strdup_n(tp, tlen);
+            if (!tobj) break;
+
+            const char *fn_v = find_top_key(tobj, "function");
+            if (fn_v && *fn_v == '{') {
+                const char *fn_end = hf_find_json_obj_end(fn_v);
+                if (fn_end) {
+                    char *fobj = srv_strdup_n(fn_v, (size_t)(fn_end - fn_v + 1));
+                    if (fobj) {
+                        char *tname = NULL;
+                        const char *nv = find_top_key(fobj, "name");
+                        if (nv && *nv == '"') parse_json_str_alloc(nv, &tname, NULL);
+                        if (tname && tname[0]) {
+                            SrvToolDef *td = &out->tools[out->num_tools++];
+                            td->name = tname;
+                            const char *dv = find_top_key(fobj, "description");
+                            if (dv && *dv == '"') parse_json_str_alloc(dv, &td->description, NULL);
+                            const char *pv = find_top_key(fobj, "parameters");
+                            if (pv && *pv == '{') {
+                                const char *pend = hf_find_json_obj_end(pv);
+                                if (pend) td->params_json = srv_strdup_n(pv, (size_t)(pend - pv + 1));
+                            }
+                            if (!td->params_json) td->params_json = srv_strdup_n("{\"type\":\"object\"}", 17);
+                            td->raw_def_json = srv_strdup_n(tobj, tlen);
+                        } else {
+                            free(tname);
+                        }
+                        free(fobj);
+                    }
+                }
+            }
+            free(tobj);
+            tp = skip_ws(t_end + 1);
+        }
+    }
+    if (out->num_tools > 0) {
+        out->tool_mode = SRV_TOOL_AUTO;
+        if ((v = find_top_key(body, "tool_choice")) != NULL) {
+            if (*v == '"') {
+                char *tc = NULL;
+                if (parse_json_str_alloc(v, &tc, NULL)) {
+                    if (!strcmp(tc, "none")) out->tool_mode = SRV_TOOL_NONE;
+                    else if (!strcmp(tc, "required")) out->tool_mode = SRV_TOOL_REQUIRED;
+                    else out->tool_mode = SRV_TOOL_AUTO;
+                    free(tc);
+                }
+            } else if (*v == '{') {
+                const char *tc_end = hf_find_json_obj_end(v);
+                if (tc_end) {
+                    char *tcobj = srv_strdup_n(v, (size_t)(tc_end - v + 1));
+                    char *wanted = NULL;
+                    if (tcobj) {
+                        const char *fn_v = find_top_key(tcobj, "function");
+                        if (fn_v && *fn_v == '{') {
+                            const char *fn_end = hf_find_json_obj_end(fn_v);
+                            if (fn_end) {
+                                char *fobj = srv_strdup_n(fn_v, (size_t)(fn_end - fn_v + 1));
+                                if (fobj) {
+                                    const char *nv = find_top_key(fobj, "name");
+                                    if (nv && *nv == '"') parse_json_str_alloc(nv, &wanted, NULL);
+                                    free(fobj);
+                                }
+                            }
+                        }
+                        free(tcobj);
+                    }
+                    int found_idx = -1;
+                    if (wanted) {
+                        for (int i = 0; i < out->num_tools; i++) {
+                            if (!strcmp(out->tools[i].name, wanted)) { found_idx = i; break; }
+                        }
+                        free(wanted);
+                    }
+                    if (found_idx < 0) {
+                        free_parsed_chat_req(out);
+                        return 0;
+                    }
+                    out->tool_mode = SRV_TOOL_FORCED_FN;
+                    out->forced_tool_idx = found_idx;
+                }
+            }
+        }
+        if (out->tool_mode != SRV_TOOL_NONE) {
+            SrvBuf sb = {NULL, 0, 0};
+            if (out->tool_mode == SRV_TOOL_FORCED_FN) {
+                append_tool_schema_branch(&sb, &out->tools[out->forced_tool_idx]);
+            } else if (out->num_tools == 1) {
+                append_tool_schema_branch(&sb, &out->tools[0]);
+            } else {
+                sbuf_append(&sb, "{\"anyOf\":[");
+                for (int i = 0; i < out->num_tools; i++) {
+                    if (i > 0) sbuf_append(&sb, ",");
+                    append_tool_schema_branch(&sb, &out->tools[i]);
+                }
+                sbuf_append(&sb, "]}");
+            }
+            out->tool_schema_json = sb.data;
+            out->tool_schema_len  = sb.len;
+        }
+    }
+
     const char *msgs = find_top_key(body, "messages");
     if (!msgs || *msgs != '[') {
         const char *pr = find_top_key(body, "prompt");
@@ -546,11 +789,19 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
             parse_json_str_alloc(pr, &out->prompt_text, NULL);
             return out->prompt_text != NULL;
         }
+        free_parsed_chat_req(out);
         return 0;
+    }
+
+    SrvBuf tsb = {NULL, 0, 0};
+    if (out->num_tools > 0 && out->tool_mode != SRV_TOOL_NONE) {
+        build_tools_system_block(out, &tsb);
     }
 
     SrvBuf pb = {NULL, 0, 0};
     const char *p = skip_ws(msgs + 1);
+    int msg_idx = 0;
+    int tools_injected = 0;
     while (p && *p && *p != ']') {
         if (*p == ',') { p = skip_ws(p + 1); continue; }
         if (*p != '{') break;
@@ -671,21 +922,107 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
                 free(role);
                 free(mobj);
                 free(pb.data);
+                free(tsb.data);
                 free_parsed_chat_req(out);
                 return 0;
             }
             content = cb.data;
         }
-        append_chat_message(&pb, eng->tmpl, role ? role : "user", content ? content : "");
+
+        const char *emit_role = role ? role : "user";
+        SrvBuf final_content = {NULL, 0, 0};
+        if (content && content[0]) sbuf_append(&final_content, content);
+
+        if (!strcmp(emit_role, "assistant")) {
+            const char *tcv = find_top_key(mobj, "tool_calls");
+            if (tcv && *tcv == '[') {
+                const char *tp = skip_ws(tcv + 1);
+                while (tp && *tp && *tp != ']') {
+                    if (*tp == ',') { tp = skip_ws(tp + 1); continue; }
+                    if (*tp != '{') break;
+                    const char *t_end = hf_find_json_obj_end(tp);
+                    if (!t_end) break;
+                    char *tcobj = srv_strdup_n(tp, (size_t)(t_end - tp + 1));
+                    if (tcobj) {
+                        const char *fn_v = find_top_key(tcobj, "function");
+                        if (fn_v && *fn_v == '{') {
+                            const char *fn_end = hf_find_json_obj_end(fn_v);
+                            if (fn_end) {
+                                char *fobj = srv_strdup_n(fn_v, (size_t)(fn_end - fn_v + 1));
+                                if (fobj) {
+                                    char *fn_name = NULL;
+                                    const char *nv = find_top_key(fobj, "name");
+                                    if (nv && *nv == '"') parse_json_str_alloc(nv, &fn_name, NULL);
+                                    const char *av = find_top_key(fobj, "arguments");
+                                    char *args_raw = NULL;
+                                    if (av && *av == '"') {
+                                        parse_json_str_alloc(av, &args_raw, NULL);
+                                    } else if (av) {
+                                        const char *ae = skip_json_value(av);
+                                        if (ae) args_raw = srv_strdup_n(av, (size_t)(ae - av));
+                                    }
+                                    if (fn_name) {
+                                        if (final_content.len > 0) sbuf_append(&final_content, "\n");
+                                        sbuf_append(&final_content, "<tool_call>\n{\"name\": ");
+                                        sbuf_append_json_str(&final_content, fn_name, strlen(fn_name));
+                                        sbuf_append(&final_content, ", \"arguments\": ");
+                                        const char *atrim = args_raw ? skip_ws(args_raw) : "{}";
+                                        if (atrim[0] == '{' || atrim[0] == '[') sbuf_append(&final_content, atrim);
+                                        else sbuf_append_json_str(&final_content, atrim, strlen(atrim));
+                                        sbuf_append(&final_content, "}\n</tool_call>");
+                                    }
+                                    free(fn_name);
+                                    free(args_raw);
+                                    free(fobj);
+                                }
+                            }
+                        }
+                        free(tcobj);
+                    }
+                    tp = skip_ws(t_end + 1);
+                }
+            }
+        } else if (!strcmp(emit_role, "tool")) {
+            SrvBuf tb = {NULL, 0, 0};
+            sbuf_append(&tb, "<tool_response>\n");
+            if (final_content.data) sbuf_append(&tb, final_content.data);
+            sbuf_append(&tb, "\n</tool_response>");
+            free(final_content.data);
+            final_content = tb;
+            emit_role = "user";
+        }
+
+        if (msg_idx == 0 && tsb.len > 0) {
+            if (!strcmp(emit_role, "system")) {
+                if (final_content.len > 0) sbuf_append(&final_content, "\n\n");
+                sbuf_append(&final_content, tsb.data);
+                tools_injected = 1;
+            } else {
+                append_chat_message(&pb, eng->tmpl, "system", tsb.data);
+                tools_injected = 1;
+            }
+        }
+
+        append_chat_message(&pb, eng->tmpl, emit_role, final_content.data ? final_content.data : "");
+        free(final_content.data);
         free(role);
         free(content);
         free(mobj);
+        msg_idx++;
         p = skip_ws(m_end + 1);
     }
+    if (tsb.len > 0 && !tools_injected) {
+        append_chat_message(&pb, eng->tmpl, "system", tsb.data);
+    }
+    free(tsb.data);
+
     if (eng->tmpl == TKM_CHAT_CHATML) sbuf_append(&pb, "<|im_start|>assistant\n");
     else if (eng->tmpl == TKM_CHAT_LLAMA3) sbuf_append(&pb, "<|start_header_id|>assistant<|end_header_id|>\n\n");
     else if (eng->tmpl == TKM_CHAT_IDEFICS3) sbuf_append(&pb, "Assistant:");
     if (eng->is_qwen3 && eng->no_think) sbuf_append(&pb, "<think>\n\n</think>\n\n");
+    if (out->num_tools > 0 && (out->tool_mode == SRV_TOOL_REQUIRED || out->tool_mode == SRV_TOOL_FORCED_FN)) {
+        sbuf_append(&pb, "<tool_call>\n");
+    }
 
     out->prompt_text = pb.data ? pb.data : (char*)calloc(1, 1);
     return 1;
@@ -694,10 +1031,97 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
 /* =========================================================================
    GPU Execution + Prefix KV-Cache Reuse + Hot LoRA Swap + Grammar / Spec
    ========================================================================= */
-static void append_cached_tok(SrvEngine *eng, int32_t id) {
-    if (eng->cached_len < eng->max_seq) {
-        eng->cached_tokens[eng->cached_len++] = id;
+static void srv_flush_active_kv_slot(SrvEngine *eng) {
+    if (!eng || eng->active_slot < 0 || eng->active_slot >= eng->num_kv_slots) return;
+    SrvKvSlot *s = &eng->slots[eng->active_slot];
+    if (!s->used || !s->dirty_on_gpu) return;
+    int valid = tkm_runtime_get_kv_cache_pos(eng->rt);
+    if (eng->draft_rt) {
+        int dv = tkm_runtime_get_kv_cache_pos(eng->draft_rt);
+        if (dv < valid) valid = dv;
     }
+    if (valid < 0) valid = 0;
+    if (s->len > valid) s->len = valid;
+    if (s->len > 0 && s->snap) {
+        tkm_runtime_save_kv_snapshot(eng->rt, s->snap, s->len);
+        if (eng->draft_rt && s->draft_snap) {
+            tkm_runtime_save_kv_snapshot(eng->draft_rt, s->draft_snap, s->len);
+        }
+    }
+    s->dirty_on_gpu = 0;
+}
+
+static void srv_acquire_kv_slot(SrvEngine *eng, const int32_t *prompt_ids, int n_prompt,
+                                uint64_t img_hash, int *out_lcp) {
+    int best_idx = -1;
+    int best_lcp = 0;
+    for (int i = 0; i < eng->num_kv_slots; i++) {
+        SrvKvSlot *s = &eng->slots[i];
+        if (!s->used) continue;
+        if (strcmp(s->lora_name, eng->active_lora) != 0) continue;
+        if (s->img_hash != img_hash) continue;
+        int lcp = 0;
+        while (lcp < s->len && lcp + 1 < n_prompt && s->tokens[lcp] == prompt_ids[lcp]) {
+            lcp++;
+        }
+        if (lcp > best_lcp || (lcp == best_lcp && lcp > 0 && i == eng->active_slot)) {
+            best_lcp = lcp;
+            best_idx = i;
+        }
+    }
+
+    int has_empty = 0;
+    for (int i = 0; i < eng->num_kv_slots; i++) {
+        if (!eng->slots[i].used) { has_empty = 1; break; }
+    }
+    if (best_idx >= 0 && (!has_empty || best_lcp >= 16)) {
+        if (best_idx != eng->active_slot) {
+            srv_flush_active_kv_slot(eng);
+            tkm_runtime_restore_kv_snapshot(eng->rt, eng->slots[best_idx].snap, best_lcp);
+            if (eng->draft_rt && eng->slots[best_idx].draft_snap) {
+                tkm_runtime_restore_kv_snapshot(eng->draft_rt, eng->slots[best_idx].draft_snap, best_lcp);
+            }
+            eng->active_slot = best_idx;
+        } else {
+            tkm_runtime_set_kv_cache_pos(eng->rt, best_lcp);
+            if (eng->draft_rt) tkm_runtime_set_kv_cache_pos(eng->draft_rt, best_lcp);
+        }
+        SrvKvSlot *s = &eng->slots[best_idx];
+        s->len = best_lcp;
+        s->dirty_on_gpu = 1;
+        s->lru_tick = ++eng->slot_clock;
+        *out_lcp = best_lcp;
+        return;
+    }
+
+    srv_flush_active_kv_slot(eng);
+    int victim = -1;
+    for (int i = 0; i < eng->num_kv_slots; i++) {
+        if (!eng->slots[i].used) { victim = i; break; }
+    }
+    if (victim < 0) {
+        victim = 0;
+        for (int i = 1; i < eng->num_kv_slots; i++) {
+            if (eng->slots[i].lru_tick < eng->slots[victim].lru_tick) victim = i;
+        }
+    }
+    SrvKvSlot *v = &eng->slots[victim];
+    v->used = 1;
+    v->dirty_on_gpu = 1;
+    v->lru_tick = ++eng->slot_clock;
+    snprintf(v->lora_name, sizeof(v->lora_name), "%s", eng->active_lora);
+    v->img_hash = img_hash;
+    v->len = 0;
+    tkm_runtime_set_kv_cache_pos(eng->rt, 0);
+    if (eng->draft_rt) tkm_runtime_set_kv_cache_pos(eng->draft_rt, 0);
+    eng->active_slot = victim;
+    *out_lcp = 0;
+}
+
+static void srv_append_active_tok(SrvEngine *eng, int32_t id) {
+    if (eng->active_slot < 0 || eng->active_slot >= eng->num_kv_slots) return;
+    SrvKvSlot *s = &eng->slots[eng->active_slot];
+    if (s->len < eng->max_seq) s->tokens[s->len++] = id;
 }
 
 static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
@@ -706,10 +1130,10 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
     if (req_lora && req_lora[0] &&
         (!strcmp(req_lora, "none") || !strcmp(req_lora, "off") || !strcmp(req_lora, "base"))) {
         if (strcmp(eng->active_lora, "__none__") != 0) {
+            srv_flush_active_kv_slot(eng);
+            eng->active_slot = -1;
             tkm_runtime_set_lora_scale(eng->rt, 0.0f);
             snprintf(eng->active_lora, sizeof(eng->active_lora), "__none__");
-            eng->cached_len = 0;
-            eng->cached_img_hash = 0;
         }
         return;
     }
@@ -718,12 +1142,12 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
         for (int i = 0; i < eng->num_loras; i++) {
             if (!strcmp(eng->loras[i].name, req_lora)) {
                 if (strcmp(eng->active_lora, req_lora) != 0) {
+                    srv_flush_active_kv_slot(eng);
+                    eng->active_slot = -1;
                     HfWeightMap wmap = hf_build_weight_map(&eng->mcfg);
                     if (tkm_load_lora_safetensors(eng->rt, eng->loras[i].weights_file, wmap.entries, wmap.count)) {
                         tkm_runtime_set_lora_scale(eng->rt, 1.0f);
                         snprintf(eng->active_lora, sizeof(eng->active_lora), "%s", req_lora);
-                        eng->cached_len = 0;
-                        eng->cached_img_hash = 0;
                     }
                     hf_free_weight_map(&wmap);
                 }
@@ -733,6 +1157,8 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
     }
 
     if (eng->has_default_lora && strcmp(eng->active_lora, "default") != 0) {
+        srv_flush_active_kv_slot(eng);
+        eng->active_slot = -1;
         if (eng->num_loras > 0) {
             HfWeightMap wmap = hf_build_weight_map(&eng->mcfg);
             tkm_load_lora_safetensors(eng->rt, eng->loras[0].weights_file, wmap.entries, wmap.count);
@@ -740,9 +1166,243 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
         }
         tkm_runtime_set_lora_scale(eng->rt, 1.0f);
         snprintf(eng->active_lora, sizeof(eng->active_lora), "default");
-        eng->cached_len = 0;
-        eng->cached_img_hash = 0;
     }
+}
+
+static int parse_emitted_tool_call_json(const char *json_txt, const char *req_id, int idx, SrvEmittedToolCall *out) {
+    memset(out, 0, sizeof(*out));
+    const char *obj = skip_ws(json_txt);
+    if (!obj || *obj != '{') return 0;
+    const char *nv = find_top_key(obj, "name");
+    if (!nv || *nv != '"') return 0;
+    if (!parse_json_str_alloc(nv, &out->name, NULL)) return 0;
+
+    const char *av = find_top_key(obj, "arguments");
+    if (av) {
+        if (*av == '"') {
+            parse_json_str_alloc(av, &out->arguments_json, NULL);
+        } else {
+            const char *ae = skip_json_value(av);
+            if (ae && ae > av) {
+                size_t len = (size_t)(ae - av);
+                while (len > 0 && isspace((unsigned char)av[len - 1])) len--;
+                out->arguments_json = srv_strdup_n(av, len);
+            }
+        }
+    }
+    if (!out->arguments_json) out->arguments_json = srv_strdup_n("{}", 2);
+    snprintf(out->id, sizeof(out->id), "call_%.48s_%d", req_id, idx);
+    return 1;
+}
+
+static void srv_emit_text(const ParsedChatReq *req, tkm_sock_t sock, const char *req_id,
+                          long created, SrvBuf *full_out, const char *txt, size_t len) {
+    if (!txt || len == 0) return;
+    if (req->stream) {
+        char *tmp = srv_strdup_n(txt, len);
+        if (tmp) {
+            send_sse_chunk(sock, req_id, created, req->model, 0, tmp, NULL);
+            free(tmp);
+        }
+    } else {
+        sbuf_append_n(full_out, txt, len);
+    }
+}
+
+typedef struct {
+    SrvEngine          *eng;
+    const ParsedChatReq *req;
+    tkm_sock_t          sock;
+    const char         *req_id;
+    long                created;
+    TkmGrammar         *gram;
+    TkmGrammar         *tool_gram;
+    uint32_t           *bitmask;
+    TkmUtf8Stream      *utf8;
+    SrvBuf             *full_out;
+    SrvBuf             *pending_text;
+    SrvBuf             *tool_json_buf;
+    SrvEmittedToolCall *tcalls;
+    int                *n_tcalls;
+    int                *in_tool_call;
+    int                *gen_cnt;
+    const char        **finish_reason;
+} SrvToolExecCtx;
+
+static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
+    if (hf_is_stop_token(&c->eng->mcfg, tok)) {
+        *c->finish_reason = (*c->n_tcalls > 0) ? "tool_calls" : "stop";
+        return 1;
+    }
+
+    srv_append_active_tok(c->eng, tok);
+    (*c->gen_cnt)++;
+
+    if (c->gram) {
+        char piece[512];
+        int pn = (int)tkm_tokenizer_decode_stream(c->eng->tok, c->utf8, tok, 1, piece, sizeof(piece));
+        if ((pn) > 0 && piece[0]) srv_emit_text(c->req, c->sock, c->req_id, c->created, c->full_out, piece, (size_t)pn);
+        tkm_grammar_accept_token(c->gram, tok);
+        if (tkm_grammar_is_complete(c->gram)) { *c->finish_reason = "stop"; return 1; }
+        tkm_grammar_compute_bitmask(c->gram, c->bitmask, c->eng->mcfg.vocab_size);
+        tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        return 0;
+    }
+
+    if (*c->in_tool_call == 1 && c->tool_gram) {
+        char piece[512];
+        int pn = (int)tkm_tokenizer_decode_stream(c->eng->tok, c->utf8, tok, 1, piece, sizeof(piece));
+        if (pn > 0 && piece[0]) sbuf_append_n(c->tool_json_buf, piece, (size_t)pn);
+        tkm_grammar_accept_token(c->tool_gram, tok);
+        if (tkm_grammar_is_complete(c->tool_gram)) {
+            char tail[512];
+            int tn = (int)tkm_utf8_stream_flush(c->utf8, tail, sizeof(tail));
+            if (tn > 0 && tail[0]) sbuf_append_n(c->tool_json_buf, tail, (size_t)tn);
+            tkm_utf8_stream_init(c->utf8);
+            if (*c->n_tcalls < SRV_MAX_TCALLS && c->tool_json_buf->data) {
+                SrvEmittedToolCall tc;
+                if (parse_emitted_tool_call_json(c->tool_json_buf->data, c->req_id, *c->n_tcalls, &tc)) {
+                    c->tcalls[*c->n_tcalls] = tc;
+                    if (c->req->stream) send_sse_tool_call_chunk(c->sock, c->req_id, c->created, c->req->model, *c->n_tcalls, &tc);
+                    (*c->n_tcalls)++;
+                }
+            }
+            c->tool_json_buf->len = 0;
+            if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+            tkm_runtime_set_vocab_bitmask(c->eng->rt, NULL, 0);
+            if (c->req->tool_mode == SRV_TOOL_REQUIRED || c->req->tool_mode == SRV_TOOL_FORCED_FN) {
+                *c->finish_reason = "tool_calls";
+                return 1;
+            }
+            tkm_grammar_reset(c->tool_gram);
+            *c->in_tool_call = 2;
+        } else {
+            tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
+            tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        }
+        return 0;
+    }
+
+    if (*c->in_tool_call == 2) {
+        if (c->eng->tool_open_id >= 0 && tok == c->eng->tool_open_id && *c->n_tcalls < SRV_MAX_TCALLS && c->tool_gram) {
+            *c->in_tool_call = 1;
+            c->tool_json_buf->len = 0;
+            if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+            tkm_utf8_stream_init(c->utf8);
+            tkm_grammar_reset(c->tool_gram);
+            tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
+            tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+            return 0;
+        }
+        if (c->eng->tool_close_id >= 0 && tok == c->eng->tool_close_id) {
+            *c->in_tool_call = 0;
+            c->tool_json_buf->len = 0;
+            if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+            return 0;
+        }
+        char piece[512];
+        int pn = (int)tkm_tokenizer_decode_stream(c->eng->tok, c->utf8, tok, 1, piece, sizeof(piece));
+        if (pn > 0 && piece[0]) {
+            sbuf_append_n(c->tool_json_buf, piece, (size_t)pn);
+            const char *close_tag = c->tool_json_buf->data ? strstr(c->tool_json_buf->data, "</tool_call>") : NULL;
+            if (close_tag) {
+                *c->in_tool_call = 0;
+                c->tool_json_buf->len = 0;
+                if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+            }
+        }
+        return 0;
+    }
+
+    if (*c->in_tool_call == 3) {
+        char piece[512];
+        int pn = (int)tkm_tokenizer_decode_stream(c->eng->tok, c->utf8, tok, 1, piece, sizeof(piece));
+        if (pn > 0 && piece[0]) sbuf_append_n(c->tool_json_buf, piece, (size_t)pn);
+        char *close_tag = c->tool_json_buf->data ? strstr(c->tool_json_buf->data, "</tool_call>") : NULL;
+        if (close_tag) {
+            *close_tag = '\0';
+            if (*c->n_tcalls < SRV_MAX_TCALLS) {
+                SrvEmittedToolCall tc;
+                if (parse_emitted_tool_call_json(c->tool_json_buf->data, c->req_id, *c->n_tcalls, &tc)) {
+                    c->tcalls[*c->n_tcalls] = tc;
+                    if (c->req->stream) send_sse_tool_call_chunk(c->sock, c->req_id, c->created, c->req->model, *c->n_tcalls, &tc);
+                    (*c->n_tcalls)++;
+                }
+            }
+            c->tool_json_buf->len = 0;
+            c->tool_json_buf->data[0] = '\0';
+            *c->in_tool_call = 0;
+        }
+        return 0;
+    }
+
+    /* *in_tool_call == 0 */
+    if (c->tool_gram && c->eng->tool_open_id >= 0 && tok == c->eng->tool_open_id && *c->n_tcalls < SRV_MAX_TCALLS) {
+        char tail[512];
+        int tn = (int)tkm_utf8_stream_flush(c->utf8, tail, sizeof(tail));
+        if (tn > 0 && tail[0]) sbuf_append_n(c->pending_text, tail, (size_t)tn);
+        tkm_utf8_stream_init(c->utf8);
+        if (c->pending_text->len > 0) {
+            srv_emit_text(c->req, c->sock, c->req_id, c->created, c->full_out, c->pending_text->data, c->pending_text->len);
+            c->pending_text->len = 0;
+            c->pending_text->data[0] = '\0';
+        }
+        *c->in_tool_call = 1;
+        c->tool_json_buf->len = 0;
+        if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+        tkm_grammar_reset(c->tool_gram);
+        tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
+        tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        return 0;
+    }
+
+    char piece[512];
+    int pn = (int)tkm_tokenizer_decode_stream(c->eng->tok, c->utf8, tok, 1, piece, sizeof(piece));
+    if (pn > 0 && piece[0]) {
+        if (!c->tool_gram) {
+            srv_emit_text(c->req, c->sock, c->req_id, c->created, c->full_out, piece, (size_t)pn);
+        } else {
+            sbuf_append_n(c->pending_text, piece, (size_t)pn);
+            const char *tag = "<tool_call>";
+            const char *found = c->pending_text->data ? strstr(c->pending_text->data, tag) : NULL;
+            if (found) {
+                size_t pos = (size_t)(found - c->pending_text->data);
+                if (pos > 0) srv_emit_text(c->req, c->sock, c->req_id, c->created, c->full_out, c->pending_text->data, pos);
+                const char *after = found + 11;
+                const char *after_trim = skip_ws(after);
+                c->tool_json_buf->len = 0;
+                if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
+                if (*c->n_tcalls < SRV_MAX_TCALLS && *after_trim == '\0') {
+                    *c->in_tool_call = 1;
+                    tkm_grammar_reset(c->tool_gram);
+                    tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
+                    tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+                } else {
+                    sbuf_append(c->tool_json_buf, after);
+                    *c->in_tool_call = 3;
+                }
+                c->pending_text->len = 0;
+                c->pending_text->data[0] = '\0';
+            } else if (c->pending_text->len > 0) {
+                size_t keep = 0;
+                size_t max_k = c->pending_text->len < 10 ? c->pending_text->len : 10;
+                for (size_t k = max_k; k >= 1; k--) {
+                    if (strncmp(c->pending_text->data + c->pending_text->len - k, tag, k) == 0) {
+                        keep = k;
+                        break;
+                    }
+                }
+                size_t flush_n = c->pending_text->len - keep;
+                if (flush_n > 0) {
+                    srv_emit_text(c->req, c->sock, c->req_id, c->created, c->full_out, c->pending_text->data, flush_n);
+                    if (keep > 0) memmove(c->pending_text->data, c->pending_text->data + flush_n, keep);
+                    c->pending_text->len = keep;
+                    c->pending_text->data[keep] = '\0';
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 static void process_chat_job(SrvEngine *eng, SrvJob *job) {
@@ -768,12 +1428,13 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     }
     if ((int)n_prompt > eng->max_seq - 8) n_prompt = (size_t)(eng->max_seq - 8);
 
-    /* Optional grammar compilation */
+    /* Optional grammar compilation (Trie-accelerated!) */
     TkmGrammar *gram = NULL;
+    TkmGrammar *tool_gram = NULL;
     uint32_t *bitmask = NULL;
-    if (req.gram_kind == 1) gram = tkm_grammar_json_object(eng->tok);
-    else if (req.gram_kind == 2 && req.gram_spec) gram = tkm_grammar_from_json_schema(eng->tok, req.gram_spec, req.gram_len);
-    else if (req.gram_kind == 3 && req.gram_spec) gram = tkm_grammar_from_ebnf(eng->tok, req.gram_spec);
+    if (req.gram_kind == 1) gram = tkm_grammar_json_object_with_trie(eng->tok, eng->vocab_trie);
+    else if (req.gram_kind == 2 && req.gram_spec) gram = tkm_grammar_from_json_schema_with_trie(eng->tok, eng->vocab_trie, req.gram_spec, req.gram_len);
+    else if (req.gram_kind == 3 && req.gram_spec) gram = tkm_grammar_from_ebnf_with_trie(eng->tok, eng->vocab_trie, req.gram_spec);
 
     if (req.gram_kind != 0 && !gram) {
         free(prompt_ids);
@@ -782,25 +1443,36 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         tkm_close_sock(job->sock);
         return;
     }
-    if (gram) {
+    if (req.num_tools > 0 && req.tool_mode != SRV_TOOL_NONE && req.tool_schema_json) {
+        tool_gram = tkm_grammar_from_json_schema_with_trie(eng->tok, eng->vocab_trie, req.tool_schema_json, req.tool_schema_len);
+        if (!tool_gram) {
+            if (gram) tkm_grammar_free(gram);
+            free(prompt_ids);
+            free_parsed_chat_req(&req);
+            send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Failed to compile tools JSON schema\"}}");
+            tkm_close_sock(job->sock);
+            return;
+        }
+    }
+    if (gram || tool_gram) {
         int words = (eng->mcfg.vocab_size + 31) / 32;
         bitmask = (uint32_t*)calloc((size_t)words, sizeof(uint32_t));
+    }
+
+    int in_tool_call = 0;
+    if (gram) {
         tkm_grammar_compute_bitmask(gram, bitmask, eng->mcfg.vocab_size);
+        tkm_runtime_set_vocab_bitmask(eng->rt, bitmask, eng->mcfg.vocab_size);
+    } else if (tool_gram && (req.tool_mode == SRV_TOOL_REQUIRED || req.tool_mode == SRV_TOOL_FORCED_FN)) {
+        in_tool_call = 1;
+        tkm_grammar_compute_bitmask(tool_gram, bitmask, eng->mcfg.vocab_size);
         tkm_runtime_set_vocab_bitmask(eng->rt, bitmask, eng->mcfg.vocab_size);
     }
 
-    /* Automatic Prefix KV-Cache reuse + Vision image-hash validation */
+    /* Multi-Slot LRU Prefix KV-Cache reuse + Vision image-hash validation */
     int lcp = 0;
     int vis_prefix = 0;
-    if (req.img_hash != eng->cached_img_hash) {
-        eng->cached_len = 0;
-        eng->cached_img_hash = req.img_hash;
-    } else {
-        while (lcp < eng->cached_len && lcp + 1 < (int)n_prompt &&
-               eng->cached_tokens[lcp] == prompt_ids[lcp]) {
-            lcp++;
-        }
-    }
+    srv_acquire_kv_slot(eng, prompt_ids, (int)n_prompt, req.img_hash, &lcp);
     if (req.num_vis_tokens > 0) {
         for (int i = 0; i < lcp; i++) {
             if (prompt_ids[i] == eng->vcfg.image_token_id) vis_prefix++;
@@ -808,13 +1480,12 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         if (vis_prefix > req.num_vis_tokens) {
             lcp = 0;
             vis_prefix = 0;
-            eng->cached_len = 0;
+            if (eng->active_slot >= 0) eng->slots[eng->active_slot].len = 0;
+            tkm_runtime_set_kv_cache_pos(eng->rt, 0);
+            if (eng->draft_rt) tkm_runtime_set_kv_cache_pos(eng->draft_rt, 0);
         }
     }
-    tkm_runtime_set_kv_cache_pos(eng->rt, lcp);
-    if (eng->draft_rt) tkm_runtime_set_kv_cache_pos(eng->draft_rt, lcp);
-    eng->cached_len = lcp;
-    for (int i = lcp; i < (int)n_prompt; i++) append_cached_tok(eng, prompt_ids[i]);
+    for (int i = lcp; i < (int)n_prompt; i++) srv_append_active_tok(eng, prompt_ids[i]);
 
     char req_id[48];
     long created = (long)time(NULL);
@@ -849,43 +1520,28 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     TkmUtf8Stream utf8;
     tkm_utf8_stream_init(&utf8);
     SrvBuf full_out = {NULL, 0, 0};
+    SrvBuf pending_text = {NULL, 0, 0};
+    SrvBuf tool_json_buf = {NULL, 0, 0};
+    SrvEmittedToolCall tcalls[SRV_MAX_TCALLS];
+    memset(tcalls, 0, sizeof(tcalls));
+    int n_tcalls = 0;
     int gen_cnt = 0;
     const char *finish_reason = "length";
-    int use_spec = (!gram && (eng->draft_rt != NULL || eng->spec_ngram > 0)) ? 1 : 0;
+    int use_spec = (!gram && !tool_gram && (eng->draft_rt != NULL || eng->spec_ngram > 0)) ? 1 : 0;
 
-    if (pre_ok && req.max_tokens > 0 && !hf_is_stop_token(&eng->mcfg, next_tok)) {
-        char piece[512];
-        if (tkm_tokenizer_decode_stream(eng->tok, &utf8, next_tok, 1, piece, sizeof(piece)) > 0 && piece[0]) {
-            if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, piece, NULL);
-            else            sbuf_append(&full_out, piece);
-        }
-        append_cached_tok(eng, next_tok);
-        gen_cnt = 1;
+    SrvToolExecCtx tctx = {
+        eng, &req, job->sock, req_id, created, gram, tool_gram, bitmask,
+        &utf8, &full_out, &pending_text, &tool_json_buf, tcalls, &n_tcalls,
+        &in_tool_call, &gen_cnt, &finish_reason
+    };
 
-        int gram_done = 0;
-        if (gram) {
-            tkm_grammar_accept_token(gram, next_tok);
-            if (tkm_grammar_is_complete(gram)) { gram_done = 1; finish_reason = "stop"; }
-        }
+    if (pre_ok && req.max_tokens > 0) {
+        int stop_now = srv_process_sampled_token(&tctx, next_tok);
 
-        while (!gram_done && gen_cnt < req.max_tokens) {
+        while (!stop_now && gen_cnt < req.max_tokens) {
             if (tkm_runtime_get_kv_cache_pos(eng->rt) >= eng->max_seq - 2) break;
 
-            if (gram) {
-                tkm_grammar_compute_bitmask(gram, bitmask, eng->mcfg.vocab_size);
-                tkm_runtime_set_vocab_bitmask(eng->rt, bitmask, eng->mcfg.vocab_size);
-                int32_t prev_tok = next_tok;
-                if (!tkm_runtime_decode_sample_token(eng->rt, &prev_tok, &next_tok)) break;
-                if (hf_is_stop_token(&eng->mcfg, next_tok)) { finish_reason = "stop"; break; }
-                if (tkm_tokenizer_decode_stream(eng->tok, &utf8, next_tok, 1, piece, sizeof(piece)) > 0 && piece[0]) {
-                    if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, piece, NULL);
-                    else            sbuf_append(&full_out, piece);
-                }
-                append_cached_tok(eng, next_tok);
-                gen_cnt++;
-                tkm_grammar_accept_token(gram, next_tok);
-                if (tkm_grammar_is_complete(gram)) { finish_reason = "stop"; break; }
-            } else if (use_spec) {
+            if (use_spec) {
                 int cur_kv = tkm_runtime_get_kv_cache_pos(eng->rt);
                 int avail  = eng->max_seq - cur_kv - 2;
                 int k_req  = eng->draft_rt ? eng->spec_k : eng->spec_ngram;
@@ -904,21 +1560,16 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
                             if (hf_is_stop_token(&eng->mcfg, d_out)) break;
                             d_in = d_out;
                         }
-                    } else {
-                        k = tkm_speculative_ngram_propose(eng->cached_tokens, eng->cached_len, 2, 5, k_req, draft);
+                    } else if (eng->active_slot >= 0) {
+                        SrvKvSlot *cur_s = &eng->slots[eng->active_slot];
+                        k = tkm_speculative_ngram_propose(cur_s->tokens, cur_s->len, 2, 5, k_req, draft);
                     }
                 }
 
                 if (k <= 0) {
                     int32_t prev_tok = next_tok;
                     if (!tkm_runtime_decode_sample_token(eng->rt, &prev_tok, &next_tok)) break;
-                    if (hf_is_stop_token(&eng->mcfg, next_tok)) { finish_reason = "stop"; break; }
-                    if (tkm_tokenizer_decode_stream(eng->tok, &utf8, next_tok, 1, piece, sizeof(piece)) > 0 && piece[0]) {
-                        if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, piece, NULL);
-                        else            sbuf_append(&full_out, piece);
-                    }
-                    append_cached_tok(eng, next_tok);
-                    gen_cnt++;
+                    if (srv_process_sampled_token(&tctx, next_tok)) break;
                     if (eng->draft_rt) {
                         int tpos = tkm_runtime_get_kv_cache_pos(eng->rt);
                         int dpos = tkm_runtime_get_kv_cache_pos(eng->draft_rt);
@@ -954,12 +1605,7 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
                             stopped = 1;
                             break;
                         }
-                        if (tkm_tokenizer_decode_stream(eng->tok, &utf8, te, 1, piece, sizeof(piece)) > 0 && piece[0]) {
-                            if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, piece, NULL);
-                            else            sbuf_append(&full_out, piece);
-                        }
-                        append_cached_tok(eng, te);
-                        gen_cnt++;
+                        srv_process_sampled_token(&tctx, te);
                         next_tok = te;
                         if (gen_cnt >= req.max_tokens) {
                             if (e + 1 < n_emit) tkm_runtime_set_kv_cache_pos(eng->rt, cur_kv + 1 + e);
@@ -981,22 +1627,15 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
             } else {
                 int32_t prev_tok = next_tok;
                 if (!tkm_runtime_decode_sample_token(eng->rt, &prev_tok, &next_tok)) break;
-                if (hf_is_stop_token(&eng->mcfg, next_tok)) { finish_reason = "stop"; break; }
-                if (tkm_tokenizer_decode_stream(eng->tok, &utf8, next_tok, 1, piece, sizeof(piece)) > 0 && piece[0]) {
-                    if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, piece, NULL);
-                    else            sbuf_append(&full_out, piece);
-                }
-                append_cached_tok(eng, next_tok);
-                gen_cnt++;
+                stop_now = srv_process_sampled_token(&tctx, next_tok);
             }
         }
-    } else if (pre_ok && hf_is_stop_token(&eng->mcfg, next_tok)) {
-        finish_reason = "stop";
     }
 
-    if (gram) {
+    if (gram || tool_gram) {
         tkm_runtime_set_vocab_bitmask(eng->rt, NULL, 0);
-        tkm_grammar_free(gram);
+        if (gram) tkm_grammar_free(gram);
+        if (tool_gram) tkm_grammar_free(tool_gram);
         free(bitmask);
     }
 
@@ -1005,13 +1644,20 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         int d_kv = tkm_runtime_get_kv_cache_pos(eng->draft_rt);
         if (d_kv < valid_kv) valid_kv = d_kv;
     }
-    if (eng->cached_len > valid_kv) eng->cached_len = valid_kv;
-
-    char tail[512];
-    if (tkm_utf8_stream_flush(&utf8, tail, sizeof(tail)) > 0 && tail[0]) {
-        if (req.stream) send_sse_chunk(job->sock, req_id, created, req.model, 0, tail, NULL);
-        else            sbuf_append(&full_out, tail);
+    if (eng->active_slot >= 0 && eng->slots[eng->active_slot].len > valid_kv) {
+        eng->slots[eng->active_slot].len = valid_kv;
     }
+
+    if (in_tool_call == 0) {
+        if (pending_text.len > 0) {
+            srv_emit_text(&req, job->sock, req_id, created, &full_out, pending_text.data, pending_text.len);
+        }
+        char tail[512];
+        if (tkm_utf8_stream_flush(&utf8, tail, sizeof(tail)) > 0 && tail[0]) {
+            srv_emit_text(&req, job->sock, req_id, created, &full_out, tail, strlen(tail));
+        }
+    }
+    if (n_tcalls > 0) finish_reason = "tool_calls";
 
     if (req.stream) {
         send_sse_chunk(job->sock, req_id, created, req.model, 0, NULL, finish_reason);
@@ -1024,7 +1670,23 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         sbuf_append(&resp, head);
         sbuf_append_json_str(&resp, req.model, strlen(req.model));
         sbuf_append(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        sbuf_append_json_str(&resp, full_out.data ? full_out.data : "", full_out.len);
+        if (n_tcalls > 0 && full_out.len == 0) sbuf_append(&resp, "null");
+        else sbuf_append_json_str(&resp, full_out.data ? full_out.data : "", full_out.len);
+        if (n_tcalls > 0) {
+            sbuf_append(&resp, ",\"tool_calls\":[");
+            for (int ti = 0; ti < n_tcalls; ti++) {
+                if (ti > 0) sbuf_append(&resp, ",");
+                sbuf_append(&resp, "{\"id\":");
+                sbuf_append_json_str(&resp, tcalls[ti].id, strlen(tcalls[ti].id));
+                sbuf_append(&resp, ",\"type\":\"function\",\"function\":{\"name\":");
+                sbuf_append_json_str(&resp, tcalls[ti].name ? tcalls[ti].name : "", tcalls[ti].name ? strlen(tcalls[ti].name) : 0);
+                sbuf_append(&resp, ",\"arguments\":");
+                const char *args = tcalls[ti].arguments_json ? tcalls[ti].arguments_json : "{}";
+                sbuf_append_json_str(&resp, args, strlen(args));
+                sbuf_append(&resp, "}}");
+            }
+            sbuf_append(&resp, "]");
+        }
         sbuf_append(&resp, "},\"finish_reason\":");
         sbuf_append_json_str(&resp, finish_reason, strlen(finish_reason));
         char usage[256];
@@ -1037,9 +1699,250 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         free(resp.data);
     }
 
+    for (int ti = 0; ti < n_tcalls; ti++) {
+        free(tcalls[ti].name);
+        free(tcalls[ti].arguments_json);
+    }
+    free(pending_text.data);
+    free(tool_json_buf.data);
     free(full_out.data);
     free(prompt_ids);
     free_parsed_chat_req(&req);
+    tkm_close_sock(job->sock);
+}
+
+static void process_embeddings_job(SrvEngine *eng, SrvJob *job) {
+    int hidden = tkm_runtime_hidden_dim(eng->rt);
+    if (hidden <= 0) {
+        send_http_json(job->sock, 500, "Internal Server Error", "{\"error\":{\"message\":\"Model runtime does not expose hidden_dim\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    /* Flush any active chat slot before re-using GPU scratch buffers for embeddings */
+    srv_flush_active_kv_slot(eng);
+    eng->active_slot = -1;
+
+    char model_name[128];
+    char lora_req[64] = "";
+    snprintf(model_name, sizeof(model_name), "%s", eng->model_id);
+    const char *v = NULL;
+    if ((v = find_top_key(job->body, "model")) != NULL && *v == '"') {
+        char *ms = NULL;
+        if (parse_json_str_alloc(v, &ms, NULL)) {
+            snprintf(model_name, sizeof(model_name), "%s", ms);
+            const char *colon = strchr(ms, ':');
+            if (colon && colon[1]) snprintf(lora_req, sizeof(lora_req), "%s", colon + 1);
+            free(ms);
+        }
+    }
+    if ((v = find_top_key(job->body, "lora")) != NULL && *v == '"') {
+        char *ls = NULL;
+        if (parse_json_str_alloc(v, &ls, NULL)) {
+            snprintf(lora_req, sizeof(lora_req), "%s", ls);
+            free(ls);
+        }
+    }
+    apply_hot_lora(eng, lora_req);
+
+    int use_b64 = 0;
+    if ((v = find_top_key(job->body, "encoding_format")) != NULL && *v == '"') {
+        char *ef = NULL;
+        if (parse_json_str_alloc(v, &ef, NULL)) {
+            if (!strcmp(ef, "base64")) use_b64 = 1;
+            else if (strcmp(ef, "float") != 0) {
+                free(ef);
+                send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Unsupported encoding_format\"}}");
+                tkm_close_sock(job->sock);
+                return;
+            }
+            free(ef);
+        }
+    }
+
+    TkmEmbedPoolMode pool_mode = TKM_EMBED_POOL_LAST;
+    if ((v = find_top_key(job->body, "pooling")) != NULL && *v == '"') {
+        char *pm = NULL;
+        if (parse_json_str_alloc(v, &pm, NULL)) {
+            if (!strcmp(pm, "mean")) pool_mode = TKM_EMBED_POOL_MEAN;
+            else if (strcmp(pm, "last") != 0) {
+                free(pm);
+                send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Unsupported pooling mode\"}}");
+                tkm_close_sock(job->sock);
+                return;
+            }
+            free(pm);
+        }
+    }
+
+    int out_dims = hidden;
+    if ((v = find_top_key(job->body, "dimensions")) != NULL && (isdigit((unsigned char)*v) || *v == '-')) {
+        long d = strtol(v, NULL, 10);
+        if (d <= 0 || d > hidden) {
+            send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid dimensions parameter\"}}");
+            tkm_close_sock(job->sock);
+            return;
+        }
+        out_dims = (int)d;
+    }
+
+    const char *inp = find_top_key(job->body, "input");
+    if (!inp) {
+        send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Missing input field\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    #define SRV_MAX_EMB_BATCH 128
+    typedef struct {
+        int32_t *ids;
+        int      len;
+    } EmbItem;
+    EmbItem items[SRV_MAX_EMB_BATCH];
+    memset(items, 0, sizeof(items));
+    int n_items = 0;
+    int parse_ok = 1;
+
+    if (*inp == '"') {
+        char *txt = NULL;
+        if (!parse_json_str_alloc(inp, &txt, NULL)) {
+            parse_ok = 0;
+        } else {
+            int32_t *ids = (int32_t*)malloc((size_t)eng->max_seq * sizeof(int32_t));
+            size_t n = ids ? tkm_tokenizer_encode(eng->tok, txt, (eng->mcfg.bos_id >= 0) ? 1 : 0, 0, ids, (size_t)eng->max_seq) : 0;
+            if (ids && n == 0) { ids[0] = (eng->mcfg.bos_id >= 0) ? eng->mcfg.bos_id : 0; n = 1; }
+            items[0].ids = ids;
+            items[0].len = (int)n;
+            n_items = ids ? 1 : 0;
+            free(txt);
+        }
+    } else if (*inp == '[') {
+        const char *p = skip_ws(inp + 1);
+        if (p && (isdigit((unsigned char)*p) || *p == '-')) {
+            /* Single token-ID array */
+            int32_t *ids = (int32_t*)malloc((size_t)eng->max_seq * sizeof(int32_t));
+            int cnt = 0;
+            while (p && *p && *p != ']') {
+                if (*p == ',') { p = skip_ws(p + 1); continue; }
+                char *endp = NULL;
+                long tid = strtol(p, &endp, 10);
+                if (endp == p) { parse_ok = 0; break; }
+                if (ids && cnt < eng->max_seq) ids[cnt++] = (int32_t)tid;
+                p = skip_ws(endp);
+            }
+            if (!parse_ok || cnt == 0) { free(ids); parse_ok = 0; }
+            else { items[0].ids = ids; items[0].len = cnt; n_items = 1; }
+        } else {
+            while (p && *p && *p != ']' && n_items < SRV_MAX_EMB_BATCH) {
+                if (*p == ',') { p = skip_ws(p + 1); continue; }
+                if (*p == '"') {
+                    char *txt = NULL;
+                    const char *next = parse_json_str_alloc(p, &txt, NULL);
+                    if (!next) { parse_ok = 0; break; }
+                    int32_t *ids = (int32_t*)malloc((size_t)eng->max_seq * sizeof(int32_t));
+                    size_t n = ids ? tkm_tokenizer_encode(eng->tok, txt, (eng->mcfg.bos_id >= 0) ? 1 : 0, 0, ids, (size_t)eng->max_seq) : 0;
+                    if (ids && n == 0) { ids[0] = (eng->mcfg.bos_id >= 0) ? eng->mcfg.bos_id : 0; n = 1; }
+                    free(txt);
+                    items[n_items].ids = ids;
+                    items[n_items].len = (int)n;
+                    n_items++;
+                    p = skip_ws(next);
+                } else if (*p == '[') {
+                    const char *q = skip_ws(p + 1);
+                    int32_t *ids = (int32_t*)malloc((size_t)eng->max_seq * sizeof(int32_t));
+                    int cnt = 0;
+                    while (q && *q && *q != ']') {
+                        if (*q == ',') { q = skip_ws(q + 1); continue; }
+                        char *endp = NULL;
+                        long tid = strtol(q, &endp, 10);
+                        if (endp == q) { parse_ok = 0; break; }
+                        if (ids && cnt < eng->max_seq) ids[cnt++] = (int32_t)tid;
+                        q = skip_ws(endp);
+                    }
+                    if (!parse_ok || !q || *q != ']' || cnt == 0) { free(ids); parse_ok = 0; break; }
+                    items[n_items].ids = ids;
+                    items[n_items].len = cnt;
+                    n_items++;
+                    p = skip_ws(q + 1);
+                } else {
+                    parse_ok = 0;
+                    break;
+                }
+            }
+        }
+    } else {
+        parse_ok = 0;
+    }
+
+    if (!parse_ok || n_items <= 0) {
+        for (int i = 0; i < n_items; i++) free(items[i].ids);
+        send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid input for /v1/embeddings\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    float *emb = (float*)malloc((size_t)hidden * sizeof(float));
+    if (!emb) {
+        for (int i = 0; i < n_items; i++) free(items[i].ids);
+        send_http_json(job->sock, 500, "Internal Server Error", "{\"error\":{\"message\":\"Out of memory\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    SrvBuf resp = {NULL, 0, 0};
+    sbuf_append(&resp, "{\"object\":\"list\",\"data\":[");
+    int total_tokens = 0;
+    int run_ok = 1;
+
+    for (int i = 0; i < n_items; i++) {
+        if (!tkm_runtime_embed_tokens(eng->rt, items[i].ids, items[i].len, pool_mode, 1, emb, (size_t)hidden)) {
+            run_ok = 0;
+            break;
+        }
+        total_tokens += items[i].len;
+        if (out_dims < hidden) {
+            double sq = 0.0;
+            for (int d = 0; d < out_dims; d++) sq += (double)emb[d] * (double)emb[d];
+            float inv = 1.0f / (float)sqrt(sq + 1e-12);
+            for (int d = 0; d < out_dims; d++) emb[d] *= inv;
+        }
+        char item_hdr[96];
+        snprintf(item_hdr, sizeof(item_hdr), "%s{\"object\":\"embedding\",\"index\":%d,\"embedding\":",
+                 (i > 0) ? "," : "", i);
+        sbuf_append(&resp, item_hdr);
+        if (use_b64) {
+            sbuf_append(&resp, "\"");
+            srv_base64_encode((const uint8_t*)emb, (size_t)out_dims * sizeof(float), &resp);
+            sbuf_append(&resp, "\"");
+        } else {
+            sbuf_append(&resp, "[");
+            for (int d = 0; d < out_dims; d++) {
+                char num[32];
+                snprintf(num, sizeof(num), "%s%.7g", (d > 0) ? "," : "", (double)emb[d]);
+                sbuf_append(&resp, num);
+            }
+            sbuf_append(&resp, "]");
+        }
+        sbuf_append(&resp, "}");
+    }
+
+    for (int i = 0; i < n_items; i++) free(items[i].ids);
+    free(emb);
+
+    if (!run_ok) {
+        free(resp.data);
+        send_http_json(job->sock, 500, "Internal Server Error", "{\"error\":{\"message\":\"Embedding execution failed\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    sbuf_append(&resp, "],\"model\":");
+    sbuf_append_json_str(&resp, model_name, strlen(model_name));
+    char usage[128];
+    snprintf(usage, sizeof(usage), ",\"usage\":{\"prompt_tokens\":%d,\"total_tokens\":%d}}", total_tokens, total_tokens);
+    sbuf_append(&resp, usage);
+    send_http_json(job->sock, 200, "OK", resp.data ? resp.data : "{}");
+    free(resp.data);
     tkm_close_sock(job->sock);
 }
 
@@ -1066,7 +1969,8 @@ static void *worker_thread_main(void *arg)
         eng->queue.count--;
         srv_mutex_unlock(&eng->queue.mu);
 
-        process_chat_job(eng, &job);
+        if (job.job_kind == SRV_JOB_EMBEDDINGS) process_embeddings_job(eng, &job);
+        else process_chat_job(eng, &job);
         free(job.body);
 
         srv_mutex_lock(&eng->queue.mu);
@@ -1170,7 +2074,7 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v8.0.0 Pure-C OpenAI Vision & Text Server\n"
+    printf("Tokamak v9.0.0 Pure-C OpenAI Server (Multi-Slot KV, Embeddings, Tools, Vision, Trie)\n"
            "Usage: %s --model-dir <dir> [options]\n"
            "Options:\n"
            "  --model-dir <dir>         Base HuggingFace model/VLM folder\n"
@@ -1184,6 +2088,7 @@ static void print_usage(const char *prog) {
            "  --split                   Enable dynamic VLM high-res tile splitting\n"
            "  --no-split                Force fast 1-crop global VLM encoding (default)\n"
            "  --max-seq <N>             KV-Cache context capacity (default 2048)\n"
+           "  --kv-slots <N>            LRU prefix KV-Cache session slots (default 4, max 16)\n"
            "  --chunk-seq <N>           Prefill chunk window (default 64)\n"
            "  --lora <path>             Default LoRA adapter folder\n"
            "  --lora-named <name=path>  Register named adapter for hot-swapping\n"
@@ -1192,7 +2097,7 @@ static void print_usage(const char *prog) {
            "  --spec-k <N>              Draft lookahead steps (default 5)\n"
            "  --spec-ngram [N]          N-gram prompt-lookup speculation (default N=5)\n"
            "  --no-think                Default Qwen3 fast direct mode\n"
-           "  --max-requests <N>        Exit cleanly after serving N chat completions\n",
+           "  --max-requests <N>        Exit cleanly after serving N requests\n",
            prog);
 }
 
@@ -1213,6 +2118,7 @@ int main(int argc, char **argv) {
     int         port            = 8080;
     int         group_override  = 0;
     int         max_seq         = 2048;
+    int         kv_slots        = 4;
     int         chunk_seq       = 64;
     int         spec_k          = 5;
     int         spec_ngram      = 0;
@@ -1232,6 +2138,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kv-quant") && i + 1 < argc)    kv_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)  group_override = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc)     max_seq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kv-slots") && i + 1 < argc)    kv_slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chunk-seq") && i + 1 < argc)   chunk_seq = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc)        lora_def_arg = argv[++i];
         else if (!strcmp(argv[i], "--lora-named") && i + 1 < argc) {
@@ -1266,8 +2173,13 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 #endif
 
+    if (kv_slots < 1) kv_slots = 1;
+    if (kv_slots > SRV_MAX_KV_SLOTS) kv_slots = SRV_MAX_KV_SLOTS;
+
     SrvEngine *eng = (SrvEngine*)calloc(1, sizeof(SrvEngine));
-    eng->max_seq    = max_seq;
+    eng->max_seq      = max_seq;
+    eng->num_kv_slots = kv_slots;
+    eng->active_slot  = -1;
     eng->chunk_seq  = chunk_seq;
     eng->spec_k     = spec_k;
     eng->spec_ngram = spec_ngram;
@@ -1328,10 +2240,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     hf_register_stop_tokens(eng->tok, &eng->mcfg);
-    eng->tmpl     = tkm_tokenizer_detect_chat_template(eng->tok);
-    eng->is_qwen3 = (!strcmp(eng->mcfg.model_type, "qwen3")) ? 1 : 0;
+    eng->tmpl          = tkm_tokenizer_detect_chat_template(eng->tok);
+    eng->is_qwen3      = (!strcmp(eng->mcfg.model_type, "qwen3")) ? 1 : 0;
+    eng->vocab_trie    = tkm_vocab_trie_build(eng->tok);
+    eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
+    eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
 
-    printf("=== [Tokamak v8.0.0 Pure-C OpenAI Vision & Text Server] ===\n");
+    printf("=== [Tokamak v9.0.0 Pure-C OpenAI Server (KV Slots=%d)] ===\n", kv_slots);
     printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
            eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
            eng->mcfg.hidden_size, eng->mcfg.vocab_size);
@@ -1352,7 +2267,8 @@ int main(int argc, char **argv) {
                eng->vcfg.vision_layers, eng->vcfg.image_size, eng->vcfg.image_size,
                eng->vcfg.patch_size, eng->vcfg.scale_factor, eng->vcfg.image_seq_len);
     }
-    printf("  Ready in   : %.1f ms | Endpoint: http://%s:%d/v1/chat/completions\n", hf_now_ms() - t0, host, port);
+    printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings}\n",
+           hf_now_ms() - t0, host, port);
     fflush(stdout);
 
     if (draft_dir) {
@@ -1365,8 +2281,18 @@ int main(int argc, char **argv) {
             eng->draft_rt = hf_compile_and_load_runtime(draft_dir, &dcfg, chunk_seq, max_seq, NULL, NULL);
         }
     }
+    if (eng->draft_rt || eng->spec_ngram > 0) {
+        int32_t warm_in[2] = {0, 0}, warm_out[2] = {0, 0};
+        int warm_emit = 0;
+        tkm_runtime_verify_speculative_tokens(eng->rt, warm_in, 1, warm_out, &warm_emit);
+        tkm_runtime_reset_kv_cache(eng->rt);
+    }
 
-    eng->cached_tokens = (int32_t*)malloc((size_t)max_seq * sizeof(int32_t));
+    for (int i = 0; i < eng->num_kv_slots; i++) {
+        eng->slots[i].tokens = (int32_t*)malloc((size_t)max_seq * sizeof(int32_t));
+        eng->slots[i].snap   = tkm_kv_snapshot_create(eng->rt, max_seq);
+        if (eng->draft_rt) eng->slots[i].draft_snap = tkm_kv_snapshot_create(eng->draft_rt, max_seq);
+    }
 
 #ifdef _WIN32
     HANDLE worker_thr = (HANDLE)_beginthreadex(NULL, 0, worker_thread_main, eng, 0, NULL);
@@ -1435,9 +2361,14 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
-            char hbuf[256];
-            snprintf(hbuf, sizeof(hbuf), "{\"status\":\"ok\",\"model\":\"%s\",\"kv_pos\":%d}",
-                     eng->model_id, tkm_runtime_get_kv_cache_pos(eng->rt));
+            int slots_used = 0;
+            for (int i = 0; i < eng->num_kv_slots; i++) {
+                if (eng->slots[i].used) slots_used++;
+            }
+            char hbuf[320];
+            snprintf(hbuf, sizeof(hbuf),
+                     "{\"status\":\"ok\",\"model\":\"%s\",\"kv_pos\":%d,\"kv_slots_used\":%d,\"kv_slots_total\":%d}",
+                     eng->model_id, tkm_runtime_get_kv_cache_pos(eng->rt), slots_used, eng->num_kv_slots);
             send_http_json(csock, 200, "OK", hbuf);
             free(body);
             tkm_close_sock(csock);
@@ -1462,7 +2393,8 @@ int main(int argc, char **argv) {
             tkm_close_sock(csock);
             continue;
         }
-        if (!strcmp(method, "POST") && !strcmp(path, "/v1/chat/completions")) {
+        if (!strcmp(method, "POST") && (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/embeddings"))) {
+            int jkind = !strcmp(path, "/v1/embeddings") ? SRV_JOB_EMBEDDINGS : SRV_JOB_CHAT;
             srv_mutex_lock(&eng->queue.mu);
             if (eng->queue.count >= SRV_QUEUE_CAP) {
                 srv_mutex_unlock(&eng->queue.mu);
@@ -1474,6 +2406,7 @@ int main(int argc, char **argv) {
             eng->queue.items[eng->queue.tail].sock     = csock;
             eng->queue.items[eng->queue.tail].body     = body;
             eng->queue.items[eng->queue.tail].body_len = blen;
+            eng->queue.items[eng->queue.tail].job_kind = jkind;
             eng->queue.tail = (eng->queue.tail + 1) % SRV_QUEUE_CAP;
             eng->queue.count++;
             srv_cond_signal(&eng->queue.not_empty);
@@ -1500,7 +2433,12 @@ int main(int argc, char **argv) {
     pthread_join(worker_thr, NULL);
 #endif
 
-    free(eng->cached_tokens);
+    for (int i = 0; i < eng->num_kv_slots; i++) {
+        free(eng->slots[i].tokens);
+        tkm_kv_snapshot_free(eng->slots[i].snap);
+        tkm_kv_snapshot_free(eng->slots[i].draft_snap);
+    }
+    tkm_vocab_trie_free(eng->vocab_trie);
     if (eng->vision_rt) tkm_runtime_free(eng->vision_rt);
     if (eng->draft_rt) tkm_runtime_free(eng->draft_rt);
     tkm_runtime_free(eng->rt);
