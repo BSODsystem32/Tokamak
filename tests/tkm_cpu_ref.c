@@ -413,6 +413,12 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             p->out_dim = C;
             p->W  = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
             p->dW = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
+        } else if (n->op == OP_POS_EMBED_2D) {
+            int G = n->k > 0 ? n->k : 1;
+            p->in_dim = G * G;
+            p->out_dim = C;
+            p->W  = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+            p->dW = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
         } else if (n->op == OP_CONV) {
             int in_c = ref->graph->nodes[n->in0].C;
             int kh = n->k > 0 ? n->k : 3;
@@ -470,11 +476,50 @@ void tkm_cpu_ref_free(TkmCpuRef *ref) {
             }
         }
     }
+    free(ref->mrope_pos);
     free(ref->graph);
     free(ref->params);
     free(ref->acts);
     free(ref->grads);
     memset(ref, 0, sizeof(*ref));
+}
+
+void tkm_cpu_ref_set_mrope_positions(TkmCpuRef *ref, const int32_t *t_h_w_coords, int seq_len) {
+    if (!ref || !ref->graph) return;
+    free(ref->mrope_pos);
+    ref->mrope_pos = NULL;
+    ref->mrope_stride = 0;
+    ref->mrope_len = 0;
+    if (!t_h_w_coords || seq_len <= 0) return;
+    int B = ref->graph->batch_size > 0 ? ref->graph->batch_size : 1;
+    size_t elems = (size_t)B * (size_t)seq_len * 3u;
+    ref->mrope_pos = (int32_t*)malloc(elems * sizeof(int32_t));
+    if (ref->mrope_pos) {
+        memcpy(ref->mrope_pos, t_h_w_coords, elems * sizeof(int32_t));
+        ref->mrope_stride = seq_len;
+        ref->mrope_len = seq_len;
+    }
+}
+
+static int cpu_resolve_rope_pos(const TkmCpuRef *ref, const TkmNode *n, int row, int seq_len, int lane) {
+    int rseq = (seq_len > 0) ? seq_len : 1;
+    int s_local = row % rseq;
+    int b_idx = row / rseq;
+    int pos = s_local;
+    if (n->mrope_sections[0] > 0 && ref->mrope_pos && ref->mrope_len > 0) {
+        int t0 = n->mrope_sections[0];
+        int t1 = t0 + n->mrope_sections[1];
+        if (s_local < ref->mrope_len) {
+            const int32_t *thw = &ref->mrope_pos[((size_t)b_idx * (size_t)ref->mrope_stride + (size_t)s_local) * 3u];
+            pos = (lane < t0) ? (int)thw[0] : ((lane < t1) ? (int)thw[1] : (int)thw[2]);
+        } else {
+            const int32_t *last = &ref->mrope_pos[((size_t)b_idx * (size_t)ref->mrope_stride + (size_t)(ref->mrope_len - 1)) * 3u];
+            int mx = (last[0] > last[1]) ? (int)last[0] : (int)last[1];
+            if ((int)last[2] > mx) mx = (int)last[2];
+            pos = mx + (s_local - ref->mrope_len + 1);
+        }
+    }
+    return pos;
 }
 
 void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
@@ -591,8 +636,9 @@ static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const doub
                 for (int h = 0; h < num_heads; h++) {
                     for (int lane = 0; lane < hd / 2; lane++) {
                         int c0 = h * hd + 2 * lane;
+                        int mpos = cpu_resolve_rope_pos(ref, n, r, seq_len, lane);
                         double u0, u1;
-                        tkm_cpu_rope_pair(n, pos, lane, hd, yr[c0], yr[c0 + 1], 0, &u0, &u1);
+                        tkm_cpu_rope_pair(n, mpos, lane, hd, yr[c0], yr[c0 + 1], 0, &u0, &u1);
                         yr[c0]     = u0;
                         yr[c0 + 1] = u1;
                     }
@@ -631,13 +677,13 @@ static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const doub
         int hd = n->head_dim > 0 ? n->head_dim : (C <= 128 ? C : 64);
         int num_heads = C / hd;
         for (int r = 0; r < rows; r++) {
-            int pos = r % seq_len;
             const double *xr = in_buf + (size_t)r * C;
             double *yr = out_buf + (size_t)r * C;
             for (int h = 0; h < num_heads; h++) {
                 for (int lane = 0; lane < hd / 2; lane++) {
                     int c0 = h * hd + 2 * lane;
-                    tkm_cpu_rope_pair(n, pos, lane, hd, xr[c0], xr[c0 + 1], 0, &yr[c0], &yr[c0 + 1]);
+                    int mpos = cpu_resolve_rope_pos(ref, n, r, seq_len, lane);
+                    tkm_cpu_rope_pair(n, mpos, lane, hd, xr[c0], xr[c0 + 1], 0, &yr[c0], &yr[c0 + 1]);
                 }
             }
         }
@@ -784,8 +830,9 @@ static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
                 for (int h = 0; h < num_heads; h++) {
                     for (int lane = 0; lane < hd / 2; lane++) {
                         int c0 = h * hd + 2 * lane;
+                        int mpos = cpu_resolve_rope_pos(ref, n, r, seq_len, lane);
                         double u0, u1;
-                        tkm_cpu_rope_pair(n, pos, lane, hd, tmp_dy[c0], tmp_dy[c0 + 1], 1, &u0, &u1);
+                        tkm_cpu_rope_pair(n, mpos, lane, hd, tmp_dy[c0], tmp_dy[c0 + 1], 1, &u0, &u1);
                         tmp_dy[c0]     = u0;
                         tmp_dy[c0 + 1] = u1;
                     }
@@ -869,14 +916,14 @@ static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
         int hd = n->head_dim > 0 ? n->head_dim : (C <= 128 ? C : 64);
         int num_heads = C / hd;
         for (int r = 0; r < rows; r++) {
-            int pos = r % seq_len;
             const double *dy = dout_buf + (size_t)r * C;
             double       *dx = din_buf  + (size_t)r * C;
             for (int h = 0; h < num_heads; h++) {
                 for (int lane = 0; lane < hd / 2; lane++) {
                     int c0 = h * hd + 2 * lane;
+                    int mpos = cpu_resolve_rope_pos(ref, n, r, seq_len, lane);
                     double g0, g1;
-                    tkm_cpu_rope_pair(n, pos, lane, hd, dy[c0], dy[c0 + 1], 1, &g0, &g1);
+                    tkm_cpu_rope_pair(n, mpos, lane, hd, dy[c0], dy[c0 + 1], 1, &g0, &g1);
                     dx[c0]     += g0;
                     dx[c0 + 1] += g1;
                 }
@@ -1097,6 +1144,68 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
             }
             case OP_FLATTEN: {
                 memcpy(out, in0, (size_t)rows * C * sizeof(double));
+                break;
+            }
+            case OP_POS_EMBED_2D: {
+                int H = n->H, W = n->W, G = n->k > 0 ? n->k : 1, mode = n->pos2d_mode;
+                for (int b = 0; b < B; b++) {
+                    for (int py = 0; py < H; py++) {
+                        for (int px = 0; px < W; px++) {
+                            size_t r = ((size_t)b * H + py) * W + px;
+                            const double *xr = in0 + r * C;
+                            double *yr = out + r * C;
+                            if (H == G && W == G) {
+                                const double *pw = p->W + (size_t)(py * G + px) * C;
+                                for (int c = 0; c < C; c++) yr[c] = xr[c] + pw[c];
+                            } else if (mode == 1) {
+                                float fh = fminf((float)py / (float)H, 1.0f - 1e-6f) * (float)G;
+                                float fw = fminf((float)px / (float)W, 1.0f - 1e-6f) * (float)G;
+                                int gh = (int)floorf(fh); if (gh < 0) gh = 0; if (gh >= G) gh = G - 1;
+                                int gw = (int)floorf(fw); if (gw < 0) gw = 0; if (gw >= G) gw = G - 1;
+                                const double *pw = p->W + (size_t)(gh * G + gw) * C;
+                                for (int c = 0; c < C; c++) yr[c] = xr[c] + pw[c];
+                            } else {
+                                float fy = (H > 1 && G > 1) ? ((float)py * (float)(G - 1) / (float)(H - 1)) : 0.0f;
+                                float fx = (W > 1 && G > 1) ? ((float)px * (float)(G - 1) / (float)(W - 1)) : 0.0f;
+                                int y0 = (int)floorf(fy); if (y0 < 0) y0 = 0; if (y0 >= G) y0 = G - 1;
+                                int x0 = (int)floorf(fx); if (x0 < 0) x0 = 0; if (x0 >= G) x0 = G - 1;
+                                int y1 = (y0 + 1 < G) ? (y0 + 1) : y0;
+                                int x1 = (x0 + 1 < G) ? (x0 + 1) : x0;
+                                double wy = (double)(fy - (float)y0), wx = (double)(fx - (float)x0);
+                                double w00 = (1.0 - wy) * (1.0 - wx), w01 = (1.0 - wy) * wx;
+                                double w10 = wy * (1.0 - wx),         w11 = wy * wx;
+                                const double *p00 = p->W + (size_t)(y0 * G + x0) * C;
+                                const double *p01 = p->W + (size_t)(y0 * G + x1) * C;
+                                const double *p10 = p->W + (size_t)(y1 * G + x0) * C;
+                                const double *p11 = p->W + (size_t)(y1 * G + x1) * C;
+                                for (int c = 0; c < C; c++) {
+                                    yr[c] = xr[c] + w00 * p00[c] + w01 * p01[c] + w10 * p10[c] + w11 * p11[c];
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_PIXEL_SHUFFLE: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W, C_in = in_node->C;
+                int H_out = n->H, W_out = n->W, C_out = n->C;
+                int r = n->k > 0 ? n->k : 1;
+                for (int b = 0; b < B; b++) {
+                    for (int oh = 0; oh < H_out; oh++) {
+                        for (int ow = 0; ow < W_out; ow++) {
+                            for (int oc = 0; oc < C_out; oc++) {
+                                int tap = oc / C_in, ic = oc % C_in;
+                                int kh = tap / r, kw = tap % r;
+                                int ih = oh * r + kh, iw = ow * r + kw;
+                                size_t in_idx  = (((size_t)b * H_in  + ih) * W_in  + iw) * C_in  + ic;
+                                size_t out_idx = (((size_t)b * H_out + oh) * W_out + ow) * C_out + oc;
+                                out[out_idx] = in0[in_idx];
+                            }
+                        }
+                    }
+                }
                 break;
             }
             case OP_MUL: {
@@ -1557,6 +1666,67 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                 for (size_t e = 0; e < elems; e++) din0[e] += dout[e];
                 break;
             }
+            case OP_POS_EMBED_2D: {
+                int H = n->H, W = n->W, G = n->k > 0 ? n->k : 1, mode = n->pos2d_mode;
+                for (int b = 0; b < B; b++) {
+                    for (int py = 0; py < H; py++) {
+                        for (int px = 0; px < W; px++) {
+                            size_t r = ((size_t)b * H + py) * W + px;
+                            const double *dy = dout + r * C;
+                            double *dx = din0 + r * C;
+                            for (int c = 0; c < C; c++) dx[c] += dy[c];
+                            if (H == G && W == G) {
+                                double *dw = p->dW + (size_t)(py * G + px) * C;
+                                for (int c = 0; c < C; c++) dw[c] += dy[c];
+                            } else if (mode == 1) {
+                                float fh = fminf((float)py / (float)H, 1.0f - 1e-6f) * (float)G;
+                                float fw = fminf((float)px / (float)W, 1.0f - 1e-6f) * (float)G;
+                                int gh = (int)floorf(fh); if (gh < 0) gh = 0; if (gh >= G) gh = G - 1;
+                                int gw = (int)floorf(fw); if (gw < 0) gw = 0; if (gw >= G) gw = G - 1;
+                                double *dw = p->dW + (size_t)(gh * G + gw) * C;
+                                for (int c = 0; c < C; c++) dw[c] += dy[c];
+                            } else {
+                                float fy = (H > 1 && G > 1) ? ((float)py * (float)(G - 1) / (float)(H - 1)) : 0.0f;
+                                float fx = (W > 1 && G > 1) ? ((float)px * (float)(G - 1) / (float)(W - 1)) : 0.0f;
+                                int y0 = (int)floorf(fy); if (y0 < 0) y0 = 0; if (y0 >= G) y0 = G - 1;
+                                int x0 = (int)floorf(fx); if (x0 < 0) x0 = 0; if (x0 >= G) x0 = G - 1;
+                                int y1 = (y0 + 1 < G) ? (y0 + 1) : y0;
+                                int x1 = (x0 + 1 < G) ? (x0 + 1) : x0;
+                                double wy = (double)(fy - (float)y0), wx = (double)(fx - (float)x0);
+                                double ws[4] = { (1.0 - wy) * (1.0 - wx), (1.0 - wy) * wx, wy * (1.0 - wx), wy * wx };
+                                int ys[4] = { y0, y0, y1, y1 }, xs[4] = { x0, x1, x0, x1 };
+                                for (int t = 0; t < 4; t++) {
+                                    if (ws[t] == 0.0) continue;
+                                    double *dw = p->dW + (size_t)(ys[t] * G + xs[t]) * C;
+                                    for (int c = 0; c < C; c++) dw[c] += dy[c] * ws[t];
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_PIXEL_SHUFFLE: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int H_in = in_node->H, W_in = in_node->W, C_in = in_node->C;
+                int H_out = n->H, W_out = n->W, C_out = n->C;
+                int r = n->k > 0 ? n->k : 1;
+                for (int b = 0; b < B; b++) {
+                    for (int oh = 0; oh < H_out; oh++) {
+                        for (int ow = 0; ow < W_out; ow++) {
+                            for (int oc = 0; oc < C_out; oc++) {
+                                int tap = oc / C_in, ic = oc % C_in;
+                                int kh = tap / r, kw = tap % r;
+                                int ih = oh * r + kh, iw = ow * r + kw;
+                                size_t in_idx  = (((size_t)b * H_in  + ih) * W_in  + iw) * C_in  + ic;
+                                size_t out_idx = (((size_t)b * H_out + oh) * W_out + ow) * C_out + oc;
+                                din0[in_idx] += dout[out_idx];
+                            }
+                        }
+                    }
+                }
+                break;
+            }
             case OP_MUL: {
                 if (n->in1 < 0 && g->nodes[n->in0].op == OP_FC_TWIN_FUSED) {
                     size_t elems = (size_t)rows * C;
@@ -1922,6 +2092,10 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         { "SoftmaxFocal(2.0)",  "input: 1x2x6\nflow:\n  s: SoftmaxFocal(2.0)", 0, 1 },
         { "SoftmaxMSE Sink",    "input: 1x2x6\nflow:\n  s: SoftmaxMSE", 0, 1 },
         { "Embedding + TiedFC", "input: tokens 1x4\nflow:\n  emb: Embedding(vocab=10, c=8) -> RMSNorm -> SiLU\n  hd: FC(tie=emb) -> SoftmaxCE", 1, 1 },
+        { "PosEmbed2D(bilinear)", "input: 5x5x4\nflow:\n  p: PosEmbed2D(grid=3, mode=bilinear) -> FC(4)", 0, 0 },
+        { "PosEmbed2D(bucket)",   "input: 5x5x4\nflow:\n  p: PosEmbed2D(grid=3, mode=bucket) -> FC(4)", 0, 0 },
+        { "PixelShuffle(2)",      "input: 4x4x4\nflow:\n  p: PixelShuffle(2) -> FC(8)", 0, 0 },
+        { "GQA 3D M-RoPE",        "input: 1x4x64\nflow:\n  a: { q: FC(64)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), k: FC(64)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, 0 },
         { "QLoRA Fused QKV+Twin",
           "input: 1x2x64\nquant: w4a16(group=8)\nlora: r=4, alpha=12\nflow:\n"
           "  a: { q: FC(64)->RoPE, k: FC(64)->RoPE, v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)\n"

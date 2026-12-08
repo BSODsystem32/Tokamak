@@ -25,7 +25,8 @@ typedef enum {
     TKM_CHAT_AUTO = 0,
     TKM_CHAT_RAW,
     TKM_CHAT_CHATML,   /* Qwen2.5 / SmolLM2: <|im_start|>role\ncontent<|im_end|>\n */
-    TKM_CHAT_LLAMA3    /* Llama-3 / 3.2: <|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\n... */
+    TKM_CHAT_LLAMA3,   /* Llama-3 / 3.2: <|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\n... */
+    TKM_CHAT_IDEFICS3  /* SmolVLM / Idefics3: <|im_start|>User: ...<end_of_utterance>\nAssistant: */
 } TkmChatTemplate;
 
 typedef struct {

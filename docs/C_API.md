@@ -470,9 +470,76 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   * `tkm_runtime_verify_speculative_tokens`: Evaluates `M = num_draft + 1` tokens in one parallel forward pass (`M <= S_cap` and `M <= chunk_rows` if chunked head active), runs deterministic greedy or Leviathan et al. stochastic rejection sampling + bonus token in `k_speculative_verify_f16`, updates `d_kv_pos`/`cur_pos`, and writes `1..num_draft+1` emitted tokens.
   * `tkm_runtime_set_vocab_bitmask`: Uploads a packed `(vocab_size + 31) / 32` `uint32_t` bitmask to VRAM (or pass `NULL` to disable) enforced inside both `k_sample_logits_f32` and `k_speculative_verify_f16`.
   * `tkm_runtime_set_lora_scale`: Dynamically scales `(lora_alpha / lora_r) * scale_multiplier` on device without recapturing `decode_exec` (e.g., `0.0f` disables active LoRA).
-- **Companion Standalone Modules (`tkm_tokenizer` & `tkm_grammar`)**: Optional pure-C modules outside `libtkm`:
-  * `include/tkm_tokenizer.h` / `src/tkm_tokenizer.c`: `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, `tkm_tokenizer_decode_stream`, `tkm_tokenizer_token_bytes`, and `tkm_chat_format_turn`.
-  * `include/tkm_grammar.h` / `src/tkm_grammar.c`: `tkm_grammar_from_ebnf`, `tkm_grammar_from_json_schema`, `tkm_grammar_json_object`, `tkm_grammar_compute_bitmask`, `tkm_grammar_accept_token`, `tkm_grammar_is_complete`, `tkm_grammar_reset`, `tkm_grammar_free`. See `examples/hf_llm_chat.c` and `examples/tkm_serve.c`.
+- **Single-Base Post-Training Alignment (`v8.0.0`: `DPO`, `SimPO`, Online `GRPO`)**:
+  ```c
+  typedef struct {
+      float beta;
+      float label_smoothing;
+      int   reference_free; /* 0 = DPO (single-base toggle), 1 = SimPO */
+      float simpo_gamma;
+  } TkmDpoCfg;
+
+  typedef float (*TkmRewardFn)(
+      void *user_ctx, const int32_t *prompt_tokens, int prompt_len,
+      const int32_t *completion_tokens, int completion_len, int rollout_idx);
+
+  typedef struct {
+      int          group_size;
+      int          max_new_tokens;
+      int          ppo_epochs;
+      float        clip_eps;
+      float        kl_beta;
+      int32_t      eos_token_id;
+      TkmSampleCfg rollout_sample;
+  } TkmGrpoCfg;
+
+  TkmDpoCfg  tkm_dpo_cfg_default(void);
+  TkmGrpoCfg tkm_grpo_cfg_default(void);
+
+  int tkm_runtime_eval_logprobs_tokens(
+      TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels,
+      float *out_seq_logprobs, int *out_valid_counts, float *out_token_logprobs);
+
+  int tkm_runtime_backward_weighted_tokens(
+      TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels,
+      const float *h_token_weights, int zero_grads_first, int apply_optimizer, float lr);
+
+  float tkm_runtime_step_dpo_tokens(
+      TkmRuntime *rt, const int32_t *h_chosen_tokens, const int32_t *h_chosen_labels,
+      const int32_t *h_rejected_tokens, const int32_t *h_rejected_labels,
+      const TkmDpoCfg *cfg, float lr, float *out_reward_margin);
+
+  float tkm_runtime_step_grpo_tokens(
+      TkmRuntime *rt, const int32_t *h_prompt_tokens, int prompt_len,
+      const TkmGrpoCfg *cfg, TkmRewardFn reward_fn, void *reward_ctx,
+      float lr, float *out_mean_reward);
+  ```
+  * `tkm_runtime_eval_logprobs_tokens`: Computes per-token log-softmax scores (`labels < 0` masked to `0`) and sequence sums (`out_seq_logprobs[b]`) without modifying weights or optimizer state.
+  * `tkm_runtime_backward_weighted_tokens`: Accumulates policy/weighted gradients `-w[r] * log p(y_r)` (`dA`/`dB` on LoRA nodes), supporting multi-pass gradient accumulation across chosen/rejected or group rollouts before calling AdamW when `apply_optimizer != 0`.
+  * `tkm_runtime_step_dpo_tokens`: When `reference_free == 0`, switches `tkm_runtime_set_lora_scale(0.0f)` to evaluate frozen-base reference log-probabilities (`W4A16` / `W8A16` / `FP16`) in place without duplicating weights in VRAM, toggles back to `1.0f` for policy log-probs, and executes chosen/rejected weighted updates.
+  * `tkm_runtime_step_grpo_tokens`: Requires `batch_size == 1`; runs `G` GPU-sampled completions (`rollout_sample`), invokes the pure-C `reward_fn` callback, normalizes group advantages, and executes clipped PPO + Schulman KL updates.
+- **Multimodal `VLM` & 3D `M-RoPE` Primitives (`v8.0.0`)**:
+  ```c
+  int tkm_runtime_set_mrope_positions(
+      TkmRuntime *rt, const int32_t *h_pos_thw, int seq_len);
+
+  size_t tkm_runtime_prefill_multimodal(
+      TkmRuntime *rt, const int32_t *h_tokens, int prompt_len,
+      int32_t image_token_id, const float *h_vision_embeds,
+      int num_vision_tokens, float *h_logits, size_t logits_cap);
+
+  int tkm_runtime_prefill_multimodal_sample(
+      TkmRuntime *rt, const int32_t *h_tokens, int prompt_len,
+      int32_t image_token_id, const float *h_vision_embeds,
+      int num_vision_tokens, int32_t *h_next_tokens);
+  ```
+  * `tkm_runtime_set_mrope_positions`: Uploads interleaved `[t, h, w]` 3D positions (`B * seq_len * 3` ints) into pre-allocated device VRAM (`d_mrope_pos`) consumed by `RoPE(mrope_t=..., mrope_h=..., mrope_w=...)`, preserving captured `decode_exec` CUDA Graphs across coordinate updates and monotonically advancing past `max(t, h, w)` during autoregressive generation. Pass `NULL` or `seq_len <= 0` to revert to standard 1D positions.
+  * `tkm_runtime_prefill_multimodal[_sample]`: Runs chunked KV-Cache prefill while device-scattering `h_vision_embeds` (`num_vision_tokens * hidden_size` floats) into every `h_tokens[r] == image_token_id` slot between `OP_EMBEDDING` and downstream Transformer blocks.
+  * `TKM_ST_PERMUTE_CONV_OIHW`: `TkmSafetensorMapEntry` flag decoding 4D `[C_out, C_in, kH, kW]` convolution filters (e.g., ViT patch embeddings) into Tokamak's `[kH * kW * C_in, C_out]` kernel layout.
+- **Companion Standalone Modules (`tkm_tokenizer`, `tkm_grammar`, `tkm_image`)**: Optional pure-C modules outside `libtkm`:
+  * `include/tkm_tokenizer.h` / `src/tkm_tokenizer.c`: `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, `tkm_tokenizer_decode_stream`, `tkm_tokenizer_token_bytes`, `tkm_tokenizer_detect_chat_template` (`ChatML`, `Llama3`, `Idefics3`), and `tkm_chat_format_turn`.
+  * `include/tkm_grammar.h` / `src/tkm_grammar.c`: `tkm_grammar_from_ebnf`, `tkm_grammar_from_json_schema`, `tkm_grammar_json_object`, `tkm_grammar_compute_bitmask`, `tkm_grammar_accept_token`, `tkm_grammar_is_complete`, `tkm_grammar_reset`, `tkm_grammar_free`.
+  * `include/tkm_image.h` / `src/tkm_image.c`: `tkm_image_load_memory`, `tkm_image_load_file`, `tkm_image_load_base64`, `tkm_image_free`, `tkm_image_save_ppm`, `tkm_image_save_png`, `tkm_image_resize_rgb`, `tkm_image_to_float_nhwc`, and `tkm_image_preprocess_smolvlm`. See `examples/hf_vlm_chat.c` and `examples/tkm_serve.c`.
 
 ### 6.3 Runtime size queries
 

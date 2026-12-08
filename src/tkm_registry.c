@@ -49,12 +49,14 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_CONV,          "Conv",       CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC,            "FC",         CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_EMBEDDING,     "Embedding",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_POS_EMBED_2D,  "PosEmbed2D", CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC_TWIN_FUSED, "FC_Twin2x",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_FC_QKV_FUSED,  "FC_QKV3x",   CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_GQA_ATTN,      "GQA",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_MIXPOOL,       "MixPool",    CAT_SPATIAL, RES_NONE, 0.85f, NULL, NULL },
     { OP_AVGPOOL,       "AvgPool",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
     { OP_FLATTEN,       "Flatten",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
+    { OP_PIXEL_SHUFFLE, "PixelShuffle", CAT_SPATIAL, RES_NONE, 0.0f, NULL, NULL },
 
     /* --- Resolution-Independent 2D Coordinate & Pixel Bricks (CAT_COORD, 0 Shared Memory!) --- */
     { OP_BORDER_REFLECT, "BorderReflect", CAT_COORD, RES_NONE, 0.0f, NULL, NULL },
@@ -761,7 +763,10 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
                         q_rope_cfg->rope_scale != k_rope_cfg->rope_scale ||
                         q_rope_cfg->rope_low_freq_factor != k_rope_cfg->rope_low_freq_factor ||
                         q_rope_cfg->rope_high_freq_factor != k_rope_cfg->rope_high_freq_factor ||
-                        q_rope_cfg->rope_original_context_length != k_rope_cfg->rope_original_context_length))) {
+                        q_rope_cfg->rope_original_context_length != k_rope_cfg->rope_original_context_length ||
+                        q_rope_cfg->mrope_sections[0] != k_rope_cfg->mrope_sections[0] ||
+                        q_rope_cfg->mrope_sections[1] != k_rope_cfg->mrope_sections[1] ||
+                        q_rope_cfg->mrope_sections[2] != k_rope_cfg->mrope_sections[2]))) {
         fprintf(stderr, "[TKM Shape Error] Fused GQA requires matching Q/K QKNorm and RoPE configurations.\n");
         exit(1);
     }
@@ -770,7 +775,9 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         exit(1);
     }
     int has_qkn = q_has_qkn, has_rp = q_rope_cfg != NULL;
-    const TkmNode *rope_cfg = q_rope_cfg;
+    TkmNode rope_cfg_copy;
+    if (q_rope_cfg) rope_cfg_copy = *q_rope_cfg;
+    const TkmNode *rope_cfg = has_rp ? &rope_cfg_copy : NULL;
 
     TkmNode *fq = &g->nodes[qf], *fk = &g->nodes[kf], *fv = &g->nodes[vf];
     int tot = fq->c_out + fk->c_out + fv->c_out;
@@ -844,6 +851,9 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         prep->rope_low_freq_factor = rope_cfg->rope_low_freq_factor;
         prep->rope_high_freq_factor = rope_cfg->rope_high_freq_factor;
         prep->rope_original_context_length = rope_cfg->rope_original_context_length;
+        prep->mrope_sections[0] = rope_cfg->mrope_sections[0];
+        prep->mrope_sections[1] = rope_cfg->mrope_sections[1];
+        prep->mrope_sections[2] = rope_cfg->mrope_sections[2];
     }
     snprintf(prep->scope_name, sizeof(prep->scope_name), "%.54s.qkv_prep",
              fq->scope_name[0] ? fq->scope_name : "qkv");

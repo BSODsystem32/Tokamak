@@ -102,12 +102,14 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | Category | Operator | Arguments & Defaults | Description |
 | :--- | :--- | :--- | :--- |
 | **Compute Anchors** | `Embedding` | `vocab, c, quant=fp16\|w8a16\|w4a16, group=128` | Token-ID Lookup Table `[vocab, c]` (`c` even; consumes `input: tokens ...`; supports quantized storage & vocab-tiled sharing with `FC(..., tie=emb)`) |
+| | `PosEmbed2D` | `grid` (or positional `G`), `mode=bilinear\|bucket` | Learnable `G x G x C` 2D visual positional embedding table added to `[B, H, W, C]` via direct lookup (`H=W=G`), bilinear interpolation, or floor-bucketed sampling |
 | | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
 | | `FC` | `c`, `bias=true/false`, `tie=<scope>`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Fully Connected Linear Layer (`FP16` Tensor Core GEMM, group-wise `W4A16`/`W8A16` with optional parallel LoRA adapter). `W4A16` requires `group % 8 == 0`, `c_in % group == 0`, `c_in % 8 == 0`; `tie=emb` aliases `Embedding` `[vocab, dim]` in zero extra VRAM (and tiles dequantization when quantized) |
 | | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`, optional `Gemma-2` logit soft-capping & sliding-window mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and `FP16`/`INT8`/`INT4` KV-Cache decoding) |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
+| | `PixelShuffle` | `r` (or `scale=`, `scale_factor=`) | Spatial-to-channel packing $[B, H, W, C] \to [B, H/r, W/r, C \cdot r^2]$ (`H, W` divisible by `r`) |
 | **2D Augmentation** | `RandShift` | `fval=2` (max shift pixels) | Random spatial translation $(dx, dy)$ |
 | *(Fused, 0 SMEM)* | `RandRotate` | `fval=10.0` (max angle deg) | Random rotation around image center $(cx, cy)$ |
 | | `BorderReflect` | None | Reflective bilinear sampling for natural-image borders |
@@ -159,7 +161,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `PReLU` | `init=0.25` | Learnable per-channel parametric negative slope |
 | | `xATLU` | `init=0.5` | Learnable gated interpolation between Linear and SiLU initialized to `fval` |
 | | `Drop` | `p=0.1` | In-Register Dropout with bitmask storage |
-| | `RoPE` | `theta=10000`, `scale=1` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation (`low_freq_factor=1`, `high_freq_factor=4`, `original_context_length=8192`) |
+| | `RoPE` | `theta=10000`, `scale=1`, `mrope_t/h/w` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation (`low_freq_factor=1`, `high_freq_factor=4`, `original_context_length=8192`); optional 3D `M-RoPE` (`mrope_t + mrope_h + mrope_w == d/2`) reads runtime `[t, h, w]` coordinates |
 | | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); works both inside fused Twin-GLU / Plasma groups and standalone |
 
 `SoftmaxCE`, `SoftmaxFocal`, and `SoftmaxMSE` are terminal training-loss operators

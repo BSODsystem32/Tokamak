@@ -2675,6 +2675,263 @@ static int test_1_9_v7_2_wmma_w4_speculative_and_bitmask(int strict_ieee, int ve
     return fails;
 }
 
+static int test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. TKM_ST_PERMUTE_CONV_OIHW 4D [C_out, C_in, kH, kW] Safetensors Patch-Conv Load */
+    {
+        const char *dsl_conv =
+            "input: 4x4x3\n"
+            "flow:\n"
+            "  patch: Conv(c=4, k=2, s=2, p=0, bias=false)\n";
+        enum { H = 4, W = 4, CI = 3, CO = 4, KH = 2, KW = 2 };
+        float w_oihw[CO * CI * KH * KW];
+        for (int i = 0; i < CO * CI * KH * KW; i++) {
+            w_oihw[i] = 0.35f * sinf((float)(i + 1) * 0.41f);
+        }
+        const char *st_path = "tkm_audit_v8_conv.safetensors";
+        {
+            const char *hdr = "{\"vit.patch.weight\":{\"dtype\":\"F32\",\"shape\":[4,3,2,2],\"data_offsets\":[0,192]}}";
+            FILE *fp = fopen(st_path, "wb");
+            uint64_t hlen = (uint64_t)strlen(hdr);
+            uint8_t le[8];
+            for (int b = 0; b < 8; b++) le[b] = (uint8_t)((hlen >> (b * 8)) & 0xFFu);
+            fwrite(le, 1, 8, fp);
+            fwrite(hdr, 1, (size_t)hlen, fp);
+            fwrite(w_oihw, sizeof(float), CO * CI * KH * KW, fp);
+            fclose(fp);
+        }
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_conv, 1, 1, 1, 0, strict_ieee);
+        const TkmSafetensorMapEntry cmap[] = {
+            { "vit.patch.weight", "patch.weight", TKM_ST_PERMUTE_CONV_OIHW }
+        };
+        int st_ok = tkm_load_safetensors(rt, st_path, cmap, 1);
+        remove(st_path);
+
+        float x_in[H * W * CI], y_gpu[2 * 2 * CO];
+        double y_got[2 * 2 * CO], y_ref[2 * 2 * CO];
+        for (int i = 0; i < H * W * CI; i++) x_in[i] = 0.5f * cosf((float)(i + 2) * 0.27f);
+        tkm_runtime_forward(rt, x_in, y_gpu, 2 * 2 * CO);
+        for (int oy = 0; oy < 2; oy++) {
+            for (int ox = 0; ox < 2; ox++) {
+                for (int co = 0; co < CO; co++) {
+                    double acc = 0.0;
+                    for (int ky = 0; ky < KH; ky++) {
+                        for (int kx = 0; kx < KW; kx++) {
+                            for (int ci = 0; ci < CI; ci++) {
+                                float xv = x_in[((oy * 2 + ky) * W + (ox * 2 + kx)) * CI + ci];
+                                float wv = w_oihw[((co * CI + ci) * KH + ky) * KW + kx];
+                                acc += (double)xv * (double)wv;
+                            }
+                        }
+                    }
+                    int idx = (oy * 2 + ox) * CO + co;
+                    y_ref[idx] = acc;
+                    y_got[idx] = (double)y_gpu[idx];
+                }
+            }
+        }
+        TkmDiffStats st;
+        tkm_compute_diff_stats(y_got, y_ref, 2 * 2 * CO, &st);
+        if (!st_ok || !tkm_stats_pass(&st, 2e-3, 1e-2, 0.9999)) {
+            printf("  [L1.10 Conv OIHW Safetensors FAIL] ok=%d MaxAbs=%.3e Cos=%.6f\n",
+                   st_ok, st.max_abs_err, st.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.10 Conv OIHW Safetensors PASS] 4D [O,I,H,W] -> PatchConv match (MaxAbs=%.2e, Cos=%.6f)\n",
+                   st.max_abs_err, st.cosine_sim);
+        }
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. Chunked Multimodal Prefill Vision Scatter + Multimodal Greedy Sample Exactness */
+    {
+        const char *dsl_mm =
+            "input: tokens 1x4\nflow:\n"
+            "  emb: Embedding(32, 64)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(32, bias=false)\n";
+        enum { V = 32, C = 64, PRE_LEN = 10, NUM_VIS = 5 };
+        TkmRuntime *rt_mm  = tkm_audit_compile_dsl(dsl_mm, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_ref = tkm_audit_compile_dsl(dsl_mm, 1, 1, 1, 0, strict_ieee);
+        /* Copy all node weights from rt_mm to rt_ref so both have identical random seed init */
+        const TkmGraph *gm = tkm_runtime_get_graph(rt_mm);
+        for (int nid = 1; nid < gm->num_nodes; nid++) {
+            int in_d = 0, out_d = 0;
+            tkm_audit_get_node_dims(rt_mm, nid, &in_d, &out_d);
+            int wn = in_d * out_d;
+            float *hW  = wn > 0 ? (float*)malloc((size_t)wn * sizeof(float)) : NULL;
+            float *hb  = gm->nodes[nid].C > 0 ? (float*)malloc((size_t)gm->nodes[nid].C * sizeof(float)) : NULL;
+            float *hw  = gm->nodes[nid].C > 0 ? (float*)malloc((size_t)gm->nodes[nid].C * sizeof(float)) : NULL;
+            float *hbt = gm->nodes[nid].C > 0 ? (float*)malloc((size_t)gm->nodes[nid].C * sizeof(float)) : NULL;
+            tkm_audit_read_node_weights(rt_mm, nid, hW, hb, hw, hbt, 1);
+            tkm_audit_write_node_weights(rt_ref, nid, hW, hb, hw, hbt);
+            free(hW); free(hb); free(hw); free(hbt);
+        }
+
+        /* Overwrite embedding rows 20..24 in rt_ref with synthetic vision embeddings */
+        float emb_ref_W[V * C];
+        tkm_audit_read_node_weights(rt_ref, 1, emb_ref_W, NULL, NULL, NULL, 1);
+        float vis_embeds[NUM_VIS * C];
+        for (int s = 0; s < NUM_VIS; s++) {
+            for (int c = 0; c < C; c++) {
+                float v = __half2float(__float2half(0.45f * sinf((float)(s * 17 + c + 1) * 0.23f)));
+                vis_embeds[s * C + c] = v;
+                emb_ref_W[(20 + s) * C + c] = v;
+            }
+        }
+        tkm_audit_write_node_weights(rt_ref, 1, emb_ref_W, NULL, NULL, NULL);
+
+        tkm_runtime_enable_kv_cache(rt_mm, 32);
+        tkm_runtime_enable_kv_cache(rt_ref, 32);
+
+        /* Cross-chunk prompt (chunk=4, len=10): <image>=31 appears 5 times at positions 1,2,3, 5,6 */
+        int32_t prompt_mm[PRE_LEN]  = { 1, 31, 31, 31, 2, 31, 31, 3, 4, 5 };
+        int32_t prompt_ref[PRE_LEN] = { 1, 20, 21, 22, 2, 23, 24, 3, 4, 5 };
+        float logits_mm[V], logits_ref[V];
+        size_t ok1 = tkm_runtime_prefill_multimodal(rt_mm, prompt_mm, PRE_LEN, 31, vis_embeds, NUM_VIS, logits_mm, V);
+        size_t ok2 = tkm_runtime_prefill_tokens(rt_ref, prompt_ref, PRE_LEN, logits_ref, V);
+
+        double l_got[V], l_exp[V];
+        int32_t cpu_argmax = 0;
+        for (int c = 0; c < V; c++) {
+            l_got[c] = (double)logits_mm[c];
+            l_exp[c] = (double)logits_ref[c];
+            if (logits_ref[c] > logits_ref[cpu_argmax]) cpu_argmax = c;
+        }
+        TkmDiffStats st_mm;
+        tkm_compute_diff_stats(l_got, l_exp, V, &st_mm);
+
+        /* Also test tkm_runtime_prefill_multimodal_sample + decode step */
+        tkm_runtime_reset_kv_cache(rt_mm);
+        int32_t samp_tok = -1;
+        int ok3 = tkm_runtime_prefill_multimodal_sample(rt_mm, prompt_mm, PRE_LEN, 31, vis_embeds, NUM_VIS, &samp_tok);
+        float dec_mm[V], dec_ref[V];
+        int32_t step_in = samp_tok;
+        tkm_runtime_decode_step_token(rt_mm, &step_in, dec_mm, V);
+        tkm_runtime_decode_step_token(rt_ref, &step_in, dec_ref, V);
+        double d_got[V], d_exp[V];
+        for (int c = 0; c < V; c++) { d_got[c] = dec_mm[c]; d_exp[c] = dec_ref[c]; }
+        TkmDiffStats st_dec;
+        tkm_compute_diff_stats(d_got, d_exp, V, &st_dec);
+
+        if (!ok1 || !ok2 || !ok3 || samp_tok != cpu_argmax ||
+            !tkm_stats_pass(&st_mm, 1e-3, 1e-3, 0.99999) ||
+            !tkm_stats_pass(&st_dec, 1e-3, 1e-3, 0.99999)) {
+            printf("  [L1.10 Multimodal Prefill FAIL] ok=(%zu,%zu,%d) tok=(%d vs %d) preAbs=%.2e decAbs=%.2e\n",
+                   ok1, ok2, ok3, samp_tok, cpu_argmax, st_mm.max_abs_err, st_dec.max_abs_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.10 Multimodal Prefill PASS] Cross-chunk scatter (5 vis tokens) + Sample match (MaxAbs=%.2e)\n",
+                   st_mm.max_abs_err);
+        }
+        tkm_runtime_free(rt_mm);
+        tkm_runtime_free(rt_ref);
+    }
+
+    /* 3. 3D M-RoPE Equivalence (t==h==w vs 1D RoPE) + Spatial Coords + Decode Monotonicity Graph Reuse */
+    {
+        const char *dsl_1d =
+            "input: tokens 1x4\nflow:\n"
+            "  emb: Embedding(32, 64)\n"
+            "  a: { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  hd: FC(32, bias=false)\n";
+        const char *dsl_3d =
+            "input: tokens 1x4\nflow:\n"
+            "  emb: Embedding(32, 64)\n"
+            "  a: { q: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12),"
+            " k: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  hd: FC(32, bias=false)\n";
+        TkmRuntime *rt_1d = tkm_audit_compile_dsl(dsl_1d, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_3d = tkm_audit_compile_dsl(dsl_3d, 1, 1, 1, 0, strict_ieee);
+        const TkmGraph *g1 = tkm_runtime_get_graph(rt_1d);
+        for (int nid = 1; nid < g1->num_nodes; nid++) {
+            int in_d = 0, out_d = 0;
+            tkm_audit_get_node_dims(rt_1d, nid, &in_d, &out_d);
+            int wn = in_d * out_d;
+            if (wn > 0) {
+                float *hW = (float*)malloc((size_t)wn * sizeof(float));
+                for (int k = 0; k < wn; k++) hW[k] = 0.4f * sinf((float)(k + nid * 7) * 0.29f);
+                tkm_audit_write_node_weights(rt_1d, nid, hW, NULL, NULL, NULL);
+                tkm_audit_write_node_weights(rt_3d, nid, hW, NULL, NULL, NULL);
+                free(hW);
+            }
+        }
+        tkm_runtime_enable_kv_cache(rt_1d, 32);
+        tkm_runtime_enable_kv_cache(rt_3d, 32);
+
+        enum { V = 32, P = 6 };
+        int32_t prompt[P] = { 2, 5, 7, 11, 13, 17 };
+        int32_t coords_1d[P * 3];
+        for (int s = 0; s < P; s++) {
+            coords_1d[s * 3 + 0] = s;
+            coords_1d[s * 3 + 1] = s;
+            coords_1d[s * 3 + 2] = s;
+        }
+        tkm_runtime_set_mrope_positions(rt_3d, coords_1d, P);
+
+        float l1[V], l3[V];
+        tkm_runtime_prefill_tokens(rt_1d, prompt, P, l1, V);
+        tkm_runtime_prefill_tokens(rt_3d, prompt, P, l3, V);
+        double d1[V], d3[V];
+        for (int c = 0; c < V; c++) { d1[c] = l1[c]; d3[c] = l3[c]; }
+        TkmDiffStats st_id;
+        tkm_compute_diff_stats(d3, d1, V, &st_id);
+
+        /* Decode continuation past m_len=6 -> max_thw + (pos - 6 + 1) = 6 == 1D pos 6! */
+        int32_t dec_tok = 9;
+        tkm_runtime_decode_step_token(rt_1d, &dec_tok, l1, V);
+        tkm_runtime_decode_step_token(rt_3d, &dec_tok, l3, V);
+        for (int c = 0; c < V; c++) { d1[c] = l1[c]; d3[c] = l3[c]; }
+        TkmDiffStats st_cont;
+        tkm_compute_diff_stats(d3, d1, V, &st_cont);
+
+        int gnodes_before = 0, gnodes_after = 0;
+        tkm_audit_inspect_kv_decode_graph(rt_3d, &gnodes_before);
+
+        /* Now switch M-RoPE coords to asymmetric 2D grid without re-capturing decode CUDA graph */
+        int32_t coords_2d[P * 3] = {
+            0,  0,  0,
+            10, 25, 40,
+            20, 50, 15,
+            30, 75, 60,
+            40, 10, 90,
+            50, 35, 70
+        };
+        tkm_runtime_reset_kv_cache(rt_3d);
+        tkm_runtime_set_mrope_positions(rt_3d, coords_2d, P);
+        tkm_runtime_prefill_tokens(rt_3d, prompt, P, l3, V);
+        tkm_runtime_decode_step_token(rt_3d, &dec_tok, l3, V);
+        tkm_audit_inspect_kv_decode_graph(rt_3d, &gnodes_after);
+
+        double max_asym_diff = 0.0;
+        for (int c = 0; c < V; c++) {
+            double df = fabs((double)l3[c] - d1[c]);
+            if (df > max_asym_diff) max_asym_diff = df;
+        }
+
+        if (!tkm_stats_pass(&st_id, 5e-4, 5e-4, 0.99999) ||
+            !tkm_stats_pass(&st_cont, 5e-4, 5e-4, 0.99999) ||
+            gnodes_before <= 0 || gnodes_before != gnodes_after ||
+            max_asym_diff < 1e-3) {
+            printf("  [L1.10 3D M-RoPE FAIL] idAbs=%.2e contAbs=%.2e gnodes=(%d,%d) asymDiff=%.2e\n",
+                   st_id.max_abs_err, st_cont.max_abs_err, gnodes_before, gnodes_after, max_asym_diff);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.10 3D M-RoPE PASS] (t=h=w)==1D (Abs=%.2e, cont=%.2e) | 2D spatial diff=%.2e | Static Graph (%d nodes)\n",
+                   st_id.max_abs_err, st_cont.max_abs_err, max_asym_diff, gnodes_after);
+        }
+
+        tkm_runtime_free(rt_1d);
+        tkm_runtime_free(rt_3d);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -2866,7 +3123,17 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "  embed: Embedding(256, 128)\n"
           "  attn: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE, k: FC(128, bias=false)->RoPE, v: FC(128, bias=false) } -> GQA(q=2, kv=2, d=64, causal=true, softcap=50.0, window=16) -> FC(128, bias=false), s: Identity } -> Add\n"
           "  head: FC(256, tie=embed, bias=false)\n"
-          "  loss: SoftmaxCE(chunk=16)", 2, 1, 1 }
+          "  loss: SoftmaxCE(chunk=16)", 2, 1, 1 },
+        { "ViT PosEmbed2D+PixelShuffle",
+          "input: 32x32x3\nflow:\n"
+          "  patch: Conv(c=64, k=8, s=8, p=0, bias=true) -> PosEmbed2D(grid=4, mode=bucket)\n"
+          "  attn: { b: LN(1e-6) -> { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false) -> FC(64), s: Identity } -> Add\n"
+          "  proj: LN(1e-6) -> PixelShuffle(2) -> FC(128, bias=false)", 1, 1, 1 },
+        { "Qwen2-VL 3D M-RoPE GQA",
+          "input: tokens 1x16\nflow:\n"
+          "  emb: Embedding(256, 128)\n"
+          "  attn: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), k: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+          "  head: FC(256, tie=emb, bias=false)", 1, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2892,6 +3159,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_7_v7_w4a16_awq_gptq_and_qlora(strict_ieee, verbose);
     fails += test_1_8_v7_1_sharded_kv_emb_and_qwen3(strict_ieee, verbose);
     fails += test_1_9_v7_2_wmma_w4_speculative_and_bitmask(strict_ieee, verbose);
+    fails += test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
