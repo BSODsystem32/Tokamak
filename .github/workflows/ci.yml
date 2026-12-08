@@ -82,6 +82,7 @@ jobs:
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/align_finetune_static_sdk
           ./hf_vlm_chat --help > /dev/null
+          ./tkm_serve --help > /dev/null
           ./align_finetune --help > /dev/null
 
           ./tkm verify-registry
@@ -167,6 +168,8 @@ jobs:
           tkm.exe inspect models\tiny_vlm_encoder.tkm --batch 1 --emit generated_tiny_vlm.cu
           if %ERRORLEVEL% neq 0 exit /b 1
           hf_vlm_chat.exe --help >nul
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm_serve.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
           align_finetune.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1

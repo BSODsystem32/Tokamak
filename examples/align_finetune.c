@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * examples/align_finetune.c -- Single-Base Zero-Extra-VRAM Post-Training Alignment CLI (v8.0.0)
+ * examples/align_finetune.c -- Single-Base Zero-Extra-VRAM Post-Training Alignment CLI (v9.0.0)
  *   Supports:
  *     - DPO   (Direct Preference Optimization: single frozen W4A16 base toggled via lora_scale=0 vs 1)
  *     - SimPO (Reference-free length-normalized Simple Preference Optimization)
@@ -246,7 +246,7 @@ static char *synthesize_train_tkm_dsl(const HfModelConfig *mcfg, int seq_len, in
 }
 
 static void print_align_usage(const char *argv0) {
-    printf("Tokamak Pure-C Post-Training Alignment CLI (v8.0.0)\n"
+    printf("Tokamak Pure-C Post-Training Alignment CLI (v9.0.0)\n"
            "Usage: %s --model <hf_dir> --algo dpo|simpo|grpo [options]\n\n"
            "Options:\n"
            "  --model <dir>      HuggingFace LLM directory\n"
@@ -343,7 +343,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[Tokamak Align v8.0.0] algo=%s | model=%s | base_vram=%.1f MB | trainable_lora=%.2f MB | seq=%d | steps=%d\n",
+    printf("[Tokamak Align v9.0.0] algo=%s | model=%s | base_vram=%.1f MB | trainable_lora=%.2f MB | seq=%d | steps=%d\n",
            algo, mcfg.model_type,
            (double)tkm_runtime_weight_bytes(rt) / (1024.0 * 1024.0),
            (double)tkm_runtime_trainable_bytes(rt) / (1024.0 * 1024.0),

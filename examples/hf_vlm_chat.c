@@ -9,7 +9,7 @@
 #include "tkm_grammar.h"
 
 static void print_vlm_usage(const char *argv0) {
-    printf("Tokamak Pure-C Multimodal VLM Runner (v8.0.0)\n"
+    printf("Tokamak Pure-C Multimodal VLM Runner (v9.0.0)\n"
            "Usage: %s --model <hf_dir> --image <img_path> [options]\n\n"
            "Options:\n"
            "  --model <dir>        HuggingFace VLM directory (config.json, tokenizer.json, model.safetensors)\n"

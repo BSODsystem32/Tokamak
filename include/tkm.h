@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v8.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v9.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
- *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Zero-Host-Update Decode & Sampling
+ *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Split-KV Flash-Decode & Zero-Host-Update Graph
  *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE & Multi-Shard .safetensors I/O
- *   7. Register-Level W4A16 WMMA, LoRA/QLoRA, DPO/SimPO/GRPO Alignment & Multimodal VLM
+ *   7. Multi-Row W4A16/W8A16 GEMV, Static SpecVerify Graph, KV Snapshots & Pooled Embeddings
  */
 #ifndef TKM_H
 #define TKM_H
@@ -439,6 +439,30 @@ TKM_API float        tkm_runtime_step_grpo_tokens(
     void             *reward_ctx,
     float             lr,
     float            *out_mean_reward);
+
+/* v9.0.0 Multi-Slot Prefix KV-Cache Snapshot & Hidden-State Embedding APIs */
+typedef struct TkmKvSnapshot TkmKvSnapshot;
+
+typedef enum {
+    TKM_EMBED_POOL_LAST = 0, /* Final non-padding token hidden state before LM-Head */
+    TKM_EMBED_POOL_MEAN = 1  /* Mean-pooled hidden states across input tokens */
+} TkmEmbedPoolMode;
+
+TKM_API TkmKvSnapshot *tkm_kv_snapshot_create(const TkmRuntime *rt, int max_tokens);
+TKM_API void           tkm_kv_snapshot_free(TkmKvSnapshot *snap);
+TKM_API int            tkm_kv_snapshot_num_tokens(const TkmKvSnapshot *snap);
+TKM_API int            tkm_runtime_save_kv_snapshot(TkmRuntime *rt, TkmKvSnapshot *snap, int num_tokens);
+TKM_API int            tkm_runtime_restore_kv_snapshot(TkmRuntime *rt, const TkmKvSnapshot *snap, int num_tokens);
+
+TKM_API int            tkm_runtime_hidden_dim(const TkmRuntime *rt);
+TKM_API int            tkm_runtime_embed_tokens(
+    TkmRuntime      *rt,
+    const int32_t   *h_tokens,
+    int              num_tokens,
+    TkmEmbedPoolMode pool_mode,
+    int              l2_normalize,
+    float           *h_out_embedding,
+    size_t           out_capacity);
 
 TKM_API size_t      tkm_runtime_input_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_output_elements(const TkmRuntime *rt);

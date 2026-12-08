@@ -10,7 +10,7 @@
  *     - OpenAI response_format compiler: json_object and json_schema (object, properties,
  *       required, additionalProperties, array, items, minItems/maxItems, string, integer,
  *       number, boolean, null, enum, const, anyOf/oneOf, $defs/$ref)
- *     - First-byte vocabulary bucketing + 16-entry state-hash LRU cache
+ *     - Vocabulary Byte-Trie + Self-Loop Subtree Pruning + 64-entry state-hash LRU cache
  */
 #include "tkm_grammar.h"
 #include <ctype.h>
@@ -90,7 +90,7 @@ static int gsb_appendf(GramStrBuf *b, const char *fmt, ...) {
    ========================================================================= */
 #define TKM_GRAM_MAX_FRAMES  48
 #define TKM_GRAM_MAX_STACKS  256
-#define TKM_GRAM_LRU_SLOTS   16
+#define TKM_GRAM_LRU_SLOTS   64
 
 typedef enum {
     GELEM_BYTE_CLASS = 0,
@@ -135,10 +135,30 @@ typedef struct {
 } GramState;
 
 typedef struct {
-    int32_t *ids;
-    int      count;
-    int      cap;
-} TokBucket;
+    uint8_t  byte;
+    uint32_t child;
+} TrieEdge;
+
+typedef struct {
+    uint32_t child_mask[8];
+    uint32_t subtree_byte_union[8];
+    uint32_t edge_off;
+    uint32_t sub_off;
+    uint32_t sub_cnt;
+    uint16_t edge_cnt;
+    uint16_t leaf_cnt;
+} TrieNode;
+
+struct TkmVocabTrie {
+    int       vocab_size;
+    int       max_tok_bytes;
+    TrieNode *nodes;
+    uint32_t  num_nodes;
+    TrieEdge *edges;
+    uint32_t  num_edges;
+    int32_t  *subtree_toks;
+    uint32_t  num_toks;
+};
 
 typedef struct {
     uint64_t  state_hash;
@@ -149,6 +169,8 @@ typedef struct {
 
 struct TkmGrammar {
     const TkmTokenizer *tok;
+    const TkmVocabTrie *trie;
+    TkmVocabTrie       *owned_trie;
     int                 vocab_size;
     int                 mask_words;
 
@@ -158,9 +180,8 @@ struct TkmGrammar {
     int                 next_aux_id;
 
     GramState           cur_state;
-
-    TokBucket           buckets[256];
-    int                 has_built_buckets;
+    GramState          *depth_states;
+    int                 depth_cap;
     int32_t             eos_id;
 
     GramLruSlot         lru[TKM_GRAM_LRU_SLOTS];
@@ -636,7 +657,8 @@ static void gram_expand_state(const TkmGrammar *g, GramState *s) {
         if (el->kind == GELEM_NONTERM) {
             int sub_rid = el->rule_id;
             const GramRule *sr = &g->rules[sub_rid];
-            if (st.len >= TKM_GRAM_MAX_FRAMES) continue;
+            int is_tail = ((int)top.elem_id + 1 == a->num_elems);
+            if (!is_tail && st.len >= TKM_GRAM_MAX_FRAMES) continue;
             /* Guard direct left-recursive epsilon loops */
             int self_cnt = 0;
             for (int k = 0; k < st.len; k++) {
@@ -645,13 +667,19 @@ static void gram_expand_state(const TkmGrammar *g, GramState *s) {
                     self_cnt++;
                 }
             }
-            if (self_cnt >= 2) continue;
+            if (!is_tail && self_cnt >= 2) continue;
             for (int ai = 0; ai < sr->num_alts; ai++) {
                 GramStack nst = st;
-                nst.frames[nst.len].rule_id = (uint16_t)sub_rid;
-                nst.frames[nst.len].alt_id  = (uint16_t)ai;
-                nst.frames[nst.len].elem_id = 0;
-                nst.len++;
+                if (is_tail) {
+                    nst.frames[nst.len - 1].rule_id = (uint16_t)sub_rid;
+                    nst.frames[nst.len - 1].alt_id  = (uint16_t)ai;
+                    nst.frames[nst.len - 1].elem_id = 0;
+                } else {
+                    nst.frames[nst.len].rule_id = (uint16_t)sub_rid;
+                    nst.frames[nst.len].alt_id  = (uint16_t)ai;
+                    nst.frames[nst.len].elem_id = 0;
+                    nst.len++;
+                }
                 gram_wq_push(&wq, &nst);
             }
         } else {
@@ -683,25 +711,336 @@ static void gram_step_byte(const TkmGrammar *g, const GramState *src, uint8_t b,
     else dst->hash = 0;
 }
 
-static int gram_build_buckets(TkmGrammar *g) {
-    if (g->has_built_buckets) return 1;
-    for (int32_t id = 0; id < g->vocab_size; id++) {
-        if (tkm_tokenizer_is_special(g->tok, id)) continue;
-        size_t blen = 0;
-        const uint8_t *bytes = tkm_tokenizer_token_bytes(g->tok, id, &blen);
-        if (!bytes || blen == 0) continue;
-        TokBucket *bk = &g->buckets[bytes[0]];
-        if (bk->count >= bk->cap) {
-            int ncap = bk->cap ? bk->cap * 2 : 64;
-            int32_t *ni = (int32_t*)realloc(bk->ids, (size_t)ncap * sizeof(int32_t));
-            if (!ni) return 0;
-            bk->ids = ni;
-            bk->cap = ncap;
-        }
-        bk->ids[bk->count++] = id;
+static int gram_state_eq(const GramState *a, const GramState *b) {
+    if (a->n_stacks != b->n_stacks || a->complete != b->complete || a->hash != b->hash) return 0;
+    for (int i = 0; i < a->n_stacks; i++) {
+        if (!gram_stack_eq(&a->stacks[i], &b->stacks[i])) return 0;
     }
-    g->has_built_buckets = 1;
     return 1;
+}
+
+static void gram_state_allowed_bytes(const TkmGrammar *g, const GramState *s, uint32_t out_mask[8]) {
+    memset(out_mask, 0, 8 * sizeof(uint32_t));
+    for (int i = 0; i < s->n_stacks; i++) {
+        const GramStack *st = &s->stacks[i];
+        if (st->len == 0) continue;
+        GramFrame top = st->frames[st->len - 1];
+        const GramElem *el = &g->rules[top.rule_id].alts[top.alt_id].elems[top.elem_id];
+        if (el->kind == GELEM_BYTE_CLASS) {
+            for (int w = 0; w < 8; w++) out_mask[w] |= el->char_bits[w];
+        }
+    }
+}
+
+/* =========================================================================
+   Vocabulary Byte-Trie Builder & Self-Loop Pruning DFS (v9.0.0)
+   ========================================================================= */
+typedef struct {
+    uint32_t child;
+    uint32_t next_edge;
+    uint8_t  byte;
+} TrieBuildEdge;
+
+typedef struct {
+    int32_t  tok_id;
+    uint32_t next_tok;
+} TrieBuildLeaf;
+
+typedef struct {
+    uint32_t first_edge;
+    uint32_t first_leaf;
+    uint16_t edge_cnt;
+    uint16_t leaf_cnt;
+} TrieBuildNode;
+
+typedef struct {
+    TrieBuildNode *nodes;
+    uint32_t       n_nodes, cap_nodes;
+    TrieBuildEdge *edges;
+    uint32_t       n_edges, cap_edges;
+    TrieBuildLeaf *leaves;
+    uint32_t       n_leaves, cap_leaves;
+} TrieBuildCtx;
+
+static uint32_t tbc_new_node(TrieBuildCtx *ctx) {
+    if (ctx->n_nodes >= ctx->cap_nodes) {
+        uint32_t nc = ctx->cap_nodes ? ctx->cap_nodes * 2u : 4096u;
+        TrieBuildNode *nn = (TrieBuildNode*)realloc(ctx->nodes, (size_t)nc * sizeof(TrieBuildNode));
+        if (!nn) return UINT32_MAX;
+        ctx->nodes = nn;
+        ctx->cap_nodes = nc;
+    }
+    uint32_t id = ctx->n_nodes++;
+    ctx->nodes[id].first_edge = UINT32_MAX;
+    ctx->nodes[id].first_leaf = UINT32_MAX;
+    ctx->nodes[id].edge_cnt   = 0;
+    ctx->nodes[id].leaf_cnt   = 0;
+    return id;
+}
+
+static uint32_t tbc_find_or_add_child(TrieBuildCtx *ctx, uint32_t u, uint8_t b) {
+    for (uint32_t ei = ctx->nodes[u].first_edge; ei != UINT32_MAX; ei = ctx->edges[ei].next_edge) {
+        if (ctx->edges[ei].byte == b) return ctx->edges[ei].child;
+    }
+    uint32_t ch = tbc_new_node(ctx);
+    if (ch == UINT32_MAX) return UINT32_MAX;
+    if (ctx->n_edges >= ctx->cap_edges) {
+        uint32_t nc = ctx->cap_edges ? ctx->cap_edges * 2u : 4096u;
+        TrieBuildEdge *ne = (TrieBuildEdge*)realloc(ctx->edges, (size_t)nc * sizeof(TrieBuildEdge));
+        if (!ne) return UINT32_MAX;
+        ctx->edges = ne;
+        ctx->cap_edges = nc;
+    }
+    uint32_t ei = ctx->n_edges++;
+    ctx->edges[ei].byte      = b;
+    ctx->edges[ei].child     = ch;
+    ctx->edges[ei].next_edge = ctx->nodes[u].first_edge;
+    ctx->nodes[u].first_edge = ei;
+    ctx->nodes[u].edge_cnt++;
+    return ch;
+}
+
+static int tbc_add_leaf(TrieBuildCtx *ctx, uint32_t u, int32_t tok_id) {
+    if (ctx->n_leaves >= ctx->cap_leaves) {
+        uint32_t nc = ctx->cap_leaves ? ctx->cap_leaves * 2u : 4096u;
+        TrieBuildLeaf *nl = (TrieBuildLeaf*)realloc(ctx->leaves, (size_t)nc * sizeof(TrieBuildLeaf));
+        if (!nl) return 0;
+        ctx->leaves = nl;
+        ctx->cap_leaves = nc;
+    }
+    uint32_t li = ctx->n_leaves++;
+    ctx->leaves[li].tok_id   = tok_id;
+    ctx->leaves[li].next_tok = ctx->nodes[u].first_leaf;
+    ctx->nodes[u].first_leaf = li;
+    ctx->nodes[u].leaf_cnt++;
+    return 1;
+}
+
+static int trie_edge_cmp(const void *a, const void *b) {
+    const TrieEdge *ea = (const TrieEdge*)a;
+    const TrieEdge *eb = (const TrieEdge*)b;
+    return (int)ea->byte - (int)eb->byte;
+}
+
+static void trie_flatten_dfs(const TrieBuildCtx *ctx, TkmVocabTrie *t, uint32_t src_u, uint32_t dst_u) {
+    const TrieBuildNode *bn = &ctx->nodes[src_u];
+    TrieNode *tn = &t->nodes[dst_u];
+    memset(tn, 0, sizeof(*tn));
+
+    tn->sub_off  = t->num_toks;
+    tn->leaf_cnt = bn->leaf_cnt;
+    for (uint32_t li = bn->first_leaf; li != UINT32_MAX; li = ctx->leaves[li].next_tok) {
+        t->subtree_toks[t->num_toks++] = ctx->leaves[li].tok_id;
+    }
+
+    tn->edge_off = t->num_edges;
+    tn->edge_cnt = bn->edge_cnt;
+    t->num_edges += bn->edge_cnt;
+
+    uint32_t e_idx = tn->edge_off;
+    for (uint32_t ei = bn->first_edge; ei != UINT32_MAX; ei = ctx->edges[ei].next_edge) {
+        uint8_t b = ctx->edges[ei].byte;
+        t->edges[e_idx].byte  = b;
+        t->edges[e_idx].child = ctx->edges[ei].child; /* Temporarily store src child id */
+        tn->child_mask[b >> 5] |= (1u << (b & 31));
+        tn->subtree_byte_union[b >> 5] |= (1u << (b & 31));
+        e_idx++;
+    }
+    if (tn->edge_cnt > 1) {
+        qsort(&t->edges[tn->edge_off], tn->edge_cnt, sizeof(TrieEdge), trie_edge_cmp);
+    }
+    for (uint16_t k = 0; k < tn->edge_cnt; k++) {
+        uint32_t src_c = t->edges[tn->edge_off + k].child;
+        uint32_t dst_c = t->num_nodes++;
+        t->edges[tn->edge_off + k].child = dst_c;
+        trie_flatten_dfs(ctx, t, src_c, dst_c);
+        for (int w = 0; w < 8; w++) {
+            tn->subtree_byte_union[w] |= t->nodes[dst_c].subtree_byte_union[w];
+        }
+    }
+    tn->sub_cnt = t->num_toks - tn->sub_off;
+}
+
+TkmVocabTrie *tkm_vocab_trie_build(const TkmTokenizer *tok) {
+    if (!tok) return NULL;
+    int V = tkm_tokenizer_vocab_size(tok);
+    if (V <= 0) return NULL;
+
+    TrieBuildCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    if (tbc_new_node(&ctx) == UINT32_MAX) return NULL; /* Root = 0 */
+
+    int max_len = 1;
+    int32_t tok_total = 0;
+    for (int32_t id = 0; id < V; id++) {
+        if (tkm_tokenizer_is_special(tok, id)) continue;
+        size_t blen = 0;
+        const uint8_t *bytes = tkm_tokenizer_token_bytes(tok, id, &blen);
+        if (!bytes || blen == 0) continue;
+        if ((int)blen > max_len) max_len = (int)blen;
+        uint32_t u = 0;
+        for (size_t k = 0; k < blen; k++) {
+            u = tbc_find_or_add_child(&ctx, u, bytes[k]);
+            if (u == UINT32_MAX) {
+                free(ctx.nodes); free(ctx.edges); free(ctx.leaves);
+                return NULL;
+            }
+        }
+        if (!tbc_add_leaf(&ctx, u, id)) {
+            free(ctx.nodes); free(ctx.edges); free(ctx.leaves);
+            return NULL;
+        }
+        tok_total++;
+    }
+
+    TkmVocabTrie *t = (TkmVocabTrie*)calloc(1, sizeof(TkmVocabTrie));
+    if (!t) {
+        free(ctx.nodes); free(ctx.edges); free(ctx.leaves);
+        return NULL;
+    }
+    t->vocab_size    = V;
+    t->max_tok_bytes = max_len;
+    t->nodes         = (TrieNode*)malloc((size_t)ctx.n_nodes * sizeof(TrieNode));
+    t->edges         = (TrieEdge*)malloc((size_t)(ctx.n_edges > 0 ? ctx.n_edges : 1u) * sizeof(TrieEdge));
+    t->subtree_toks  = (int32_t*)malloc((size_t)(tok_total > 0 ? tok_total : 1) * sizeof(int32_t));
+    if (!t->nodes || !t->edges || !t->subtree_toks) {
+        free(ctx.nodes); free(ctx.edges); free(ctx.leaves);
+        tkm_vocab_trie_free(t);
+        return NULL;
+    }
+
+    t->num_nodes = 1; /* Root at 0 */
+    t->num_edges = 0;
+    t->num_toks  = 0;
+    trie_flatten_dfs(&ctx, t, 0, 0);
+
+    free(ctx.nodes);
+    free(ctx.edges);
+    free(ctx.leaves);
+    return t;
+}
+
+void tkm_vocab_trie_free(TkmVocabTrie *trie) {
+    if (!trie) return;
+    free(trie->nodes);
+    free(trie->edges);
+    free(trie->subtree_toks);
+    free(trie);
+}
+
+static void gram_trie_dfs(const TkmGrammar *g, uint32_t node_id, int depth,
+                          const GramState *st, const uint32_t *active_self_mask,
+                          uint32_t *lbits) {
+    const TkmVocabTrie *t = g->trie;
+    const TrieNode *u = &t->nodes[node_id];
+
+    if (st->n_stacks == 0) {
+        if (st->complete && node_id != 0) {
+            const int32_t *lt = &t->subtree_toks[u->sub_off];
+            for (uint16_t k = 0; k < u->leaf_cnt; k++) {
+                int32_t id = lt[k];
+                lbits[id >> 5] |= (1u << (id & 31));
+            }
+        }
+        return;
+    }
+
+    if (active_self_mask) {
+        int covered = 1;
+        for (int w = 0; w < 8; w++) {
+            if ((u->subtree_byte_union[w] & ~active_self_mask[w]) != 0u) {
+                covered = 0;
+                break;
+            }
+        }
+        if (covered) {
+            const int32_t *stoks = &t->subtree_toks[u->sub_off];
+            for (uint32_t k = 0; k < u->sub_cnt; k++) {
+                int32_t id = stoks[k];
+                lbits[id >> 5] |= (1u << (id & 31));
+            }
+            return;
+        }
+    }
+
+    if (node_id != 0 && u->leaf_cnt > 0) {
+        const int32_t *lt = &t->subtree_toks[u->sub_off];
+        for (uint16_t k = 0; k < u->leaf_cnt; k++) {
+            int32_t id = lt[k];
+            lbits[id >> 5] |= (1u << (id & 31));
+        }
+    }
+
+    if (u->edge_cnt == 0 || depth >= g->trie->max_tok_bytes) return;
+
+    uint32_t st_allowed[8];
+    gram_state_allowed_bytes(g, st, st_allowed);
+
+    uint32_t local_self[8];
+    const uint32_t *self_mask = active_self_mask;
+    if (!self_mask && u->sub_cnt >= 128u) {
+        int cand_cnt = 0;
+        for (int w = 0; w < 8; w++) {
+            uint32_t x = u->subtree_byte_union[w] & st_allowed[w];
+            while (x) { cand_cnt++; x &= x - 1u; }
+        }
+        if (cand_cnt >= 4) {
+            memset(local_self, 0, sizeof(local_self));
+            int any_self = 0;
+            GramState *probe = &g->depth_states[g->trie->max_tok_bytes + 2];
+            for (int w = 0; w < 8; w++) {
+                uint32_t cand = u->subtree_byte_union[w] & st_allowed[w];
+                while (cand) {
+                    int bit = 0;
+                    uint32_t tmp = cand;
+                    while ((tmp & 1u) == 0u) { tmp >>= 1; bit++; }
+                    uint8_t b = (uint8_t)((w << 5) | bit);
+                    gram_step_byte(g, st, b, probe);
+                    if (gram_state_eq(probe, st)) {
+                        local_self[w] |= (1u << bit);
+                        any_self = 1;
+                    }
+                    cand &= cand - 1u;
+                }
+            }
+            if (any_self) {
+                self_mask = local_self;
+                int covered = 1;
+                for (int w = 0; w < 8; w++) {
+                    if ((u->subtree_byte_union[w] & ~self_mask[w]) != 0u) {
+                        covered = 0;
+                        break;
+                    }
+                }
+                if (covered) {
+                    const int32_t *stoks = &t->subtree_toks[u->sub_off];
+                    for (uint32_t k = 0; k < u->sub_cnt; k++) {
+                        int32_t id = stoks[k];
+                        lbits[id >> 5] |= (1u << (id & 31));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    GramState *nxt = &g->depth_states[depth + 1];
+    const TrieEdge *edges = &t->edges[u->edge_off];
+    for (uint16_t ei = 0; ei < u->edge_cnt; ei++) {
+        uint8_t b = edges[ei].byte;
+        int w = b >> 5;
+        uint32_t bm = 1u << (b & 31);
+        if ((st_allowed[w] & bm) == 0u) continue;
+        if (self_mask && (self_mask[w] & bm) != 0u) {
+            gram_trie_dfs(g, edges[ei].child, depth + 1, st, self_mask, lbits);
+            continue;
+        }
+        gram_step_byte(g, st, b, nxt);
+        if (nxt->n_stacks > 0 || nxt->complete) {
+            const uint32_t *child_self = (self_mask && gram_state_eq(nxt, st)) ? self_mask : NULL;
+            gram_trie_dfs(g, edges[ei].child, depth + 1, nxt, child_self, lbits);
+        }
+    }
 }
 
 void tkm_grammar_reset(TkmGrammar *g) {
@@ -731,20 +1070,45 @@ void tkm_grammar_free(TkmGrammar *g) {
         free(g->rules[i].alts);
     }
     free(g->rules);
-    for (int b = 0; b < 256; b++) free(g->buckets[b].ids);
+    tkm_vocab_trie_free(g->owned_trie);
+    free(g->depth_states);
     for (int s = 0; s < TKM_GRAM_LRU_SLOTS; s++) free(g->lru[s].bits);
     free(g);
 }
 
-TkmGrammar *tkm_grammar_from_ebnf(const TkmTokenizer *tok, const char *ebnf_text) {
+TkmGrammar *tkm_grammar_from_ebnf_with_trie(const TkmTokenizer *tok,
+                                            const TkmVocabTrie *shared_trie,
+                                            const char *ebnf_text) {
     if (!tok || !ebnf_text || !ebnf_text[0]) return NULL;
+    if ((unsigned char)ebnf_text[0] == 0xEF &&
+        (unsigned char)ebnf_text[1] == 0xBB &&
+        (unsigned char)ebnf_text[2] == 0xBF) {
+        ebnf_text += 3;
+        if (!ebnf_text[0]) return NULL;
+    }
     TkmGrammar *g = (TkmGrammar*)calloc(1, sizeof(TkmGrammar));
     if (!g) return NULL;
     g->tok = tok;
     g->vocab_size = tkm_tokenizer_vocab_size(tok);
     g->mask_words = (g->vocab_size + 31) / 32;
     g->eos_id = tkm_tokenizer_eos_id(tok);
-    if (g->vocab_size <= 0 || !ebnf_parse_all(g, ebnf_text) || !gram_build_buckets(g)) {
+    if (g->vocab_size <= 0 || !ebnf_parse_all(g, ebnf_text)) {
+        tkm_grammar_free(g);
+        return NULL;
+    }
+    if (shared_trie && shared_trie->vocab_size == g->vocab_size) {
+        g->trie = shared_trie;
+    } else {
+        g->owned_trie = tkm_vocab_trie_build(tok);
+        g->trie = g->owned_trie;
+    }
+    if (!g->trie) {
+        tkm_grammar_free(g);
+        return NULL;
+    }
+    g->depth_cap = g->trie->max_tok_bytes + 4;
+    g->depth_states = (GramState*)calloc((size_t)g->depth_cap, sizeof(GramState));
+    if (!g->depth_states) {
         tkm_grammar_free(g);
         return NULL;
     }
@@ -754,6 +1118,10 @@ TkmGrammar *tkm_grammar_from_ebnf(const TkmTokenizer *tok, const char *ebnf_text
         return NULL;
     }
     return g;
+}
+
+TkmGrammar *tkm_grammar_from_ebnf(const TkmTokenizer *tok, const char *ebnf_text) {
+    return tkm_grammar_from_ebnf_with_trie(tok, NULL, ebnf_text);
 }
 
 int tkm_grammar_is_complete(const TkmGrammar *g) {
@@ -799,39 +1167,9 @@ int tkm_grammar_compute_bitmask(TkmGrammar *g, uint32_t *out_bitmask, int vocab_
     uint32_t *lbits = g->lru[vic].bits;
     memset(lbits, 0, (size_t)g->mask_words * sizeof(uint32_t));
 
-    GramState *first_st = (GramState*)malloc(3 * sizeof(GramState));
-    if (!first_st) return 0;
-    GramState *cur_tok_st = &first_st[1];
-    GramState *nxt_tok_st = &first_st[2];
-
-    for (int b = 0; b < 256; b++) {
-        gram_step_byte(g, &g->cur_state, (uint8_t)b, first_st);
-        if (first_st->n_stacks == 0 && !first_st->complete) continue;
-        const TokBucket *bk = &g->buckets[b];
-        for (int i = 0; i < bk->count; i++) {
-            int32_t id = bk->ids[i];
-            size_t blen = 0;
-            const uint8_t *bytes = tkm_tokenizer_token_bytes(g->tok, id, &blen);
-            if (!bytes || blen == 0) continue;
-            if (blen == 1) {
-                lbits[id >> 5] |= (1u << (id & 31));
-                continue;
-            }
-            gram_state_copy(cur_tok_st, first_st);
-            int ok = 1;
-            for (size_t k = 1; k < blen; k++) {
-                if (cur_tok_st->n_stacks == 0) { ok = 0; break; }
-                gram_step_byte(g, cur_tok_st, bytes[k], nxt_tok_st);
-                gram_state_copy(cur_tok_st, nxt_tok_st);
-                if (cur_tok_st->n_stacks == 0 && !cur_tok_st->complete) { ok = 0; break; }
-                if (k + 1 < blen && cur_tok_st->n_stacks == 0) { ok = 0; break; }
-            }
-            if (ok && (cur_tok_st->n_stacks > 0 || cur_tok_st->complete)) {
-                lbits[id >> 5] |= (1u << (id & 31));
-            }
-        }
+    if (g->trie && g->trie->num_nodes > 0) {
+        gram_trie_dfs(g, 0u, 0, &g->cur_state, NULL, lbits);
     }
-    free(first_st);
 
     if (g->cur_state.complete && g->eos_id >= 0 && g->eos_id < g->vocab_size) {
         lbits[g->eos_id >> 5] |= (1u << (g->eos_id & 31));
@@ -841,6 +1179,43 @@ int tkm_grammar_compute_bitmask(TkmGrammar *g, uint32_t *out_bitmask, int vocab_
     g->lru[vic].complete   = g->cur_state.complete;
     g->lru[vic].last_use   = ++g->lru_clock;
     gram_copy_bitmask_to_out(lbits, g->vocab_size, g->mask_words, out_bitmask, vocab_size);
+    return 1;
+}
+
+int tkm_audit_grammar_bruteforce_bitmask(TkmGrammar *g, uint32_t *out_bitmask, int vocab_size) {
+    if (!g || !out_bitmask || vocab_size <= 0) return 0;
+    int words = (vocab_size + 31) / 32;
+    memset(out_bitmask, 0, (size_t)words * sizeof(uint32_t));
+
+    GramState *st  = (GramState*)malloc(sizeof(GramState));
+    GramState *nxt = (GramState*)malloc(sizeof(GramState));
+    if (!st || !nxt) { free(st); free(nxt); return 0; }
+
+    int V = g->vocab_size < vocab_size ? g->vocab_size : vocab_size;
+    for (int tid = 0; tid < V; tid++) {
+        if (tid == g->eos_id) {
+            if (g->cur_state.complete) out_bitmask[tid >> 5] |= (1u << (tid & 31));
+            continue;
+        }
+        if (tkm_tokenizer_is_special(g->tok, tid)) continue;
+        size_t blen = 0;
+        const uint8_t *bytes = tkm_tokenizer_token_bytes(g->tok, tid, &blen);
+        if (!bytes || blen == 0) continue;
+
+        gram_state_copy(st, &g->cur_state);
+        int ok = 1;
+        for (size_t k = 0; k < blen; k++) {
+            if (st->n_stacks == 0) { ok = 0; break; }
+            gram_step_byte(g, st, bytes[k], nxt);
+            gram_state_copy(st, nxt);
+            if (st->n_stacks == 0 && !st->complete) { ok = 0; break; }
+            if (k + 1 < blen && st->n_stacks == 0) { ok = 0; break; }
+        }
+        if (ok) out_bitmask[tid >> 5] |= (1u << (tid & 31));
+    }
+
+    free(st);
+    free(nxt);
     return 1;
 }
 
@@ -858,19 +1233,17 @@ int tkm_grammar_accept_token(TkmGrammar *g, int32_t token_id) {
     const uint8_t *bytes = tkm_tokenizer_token_bytes(g->tok, token_id, &blen);
     if (!bytes || blen == 0) return 0;
 
-    GramState *tmp = (GramState*)malloc(2 * sizeof(GramState));
-    if (!tmp) return 0;
-    GramState *st = &tmp[0], *nxt = &tmp[1];
+    GramState *st  = &g->depth_states[0];
+    GramState *nxt = &g->depth_states[1];
     gram_state_copy(st, &g->cur_state);
     for (size_t k = 0; k < blen; k++) {
-        if (st->n_stacks == 0) { free(tmp); return 0; }
+        if (st->n_stacks == 0) return 0;
         gram_step_byte(g, st, bytes[k], nxt);
         gram_state_copy(st, nxt);
-        if (st->n_stacks == 0 && !st->complete) { free(tmp); return 0; }
-        if (k + 1 < blen && st->n_stacks == 0) { free(tmp); return 0; }
+        if (st->n_stacks == 0 && !st->complete) return 0;
+        if (k + 1 < blen && st->n_stacks == 0) return 0;
     }
     gram_state_copy(&g->cur_state, st);
-    free(tmp);
     return 1;
 }
 
@@ -1338,21 +1711,34 @@ static int compile_schema_node(SchemaGenCtx *ctx, const JVal *sch, const char *r
     return gsb_appendf(&ctx->rules_sb, "%s ::= jval\n", rule_name);
 }
 
-TkmGrammar *tkm_grammar_json_object(const TkmTokenizer *tok) {
+TkmGrammar *tkm_grammar_json_object_with_trie(const TkmTokenizer *tok,
+                                              const TkmVocabTrie *shared_trie) {
     if (!tok) return NULL;
     GramStrBuf sb;
     if (!gsb_init(&sb, 1024)) return NULL;
     gsb_append(&sb, JSON_BASE_EBNF);
     gsb_append(&sb, "root ::= ws jobj ws\n");
-    TkmGrammar *g = tkm_grammar_from_ebnf(tok, sb.data);
+    TkmGrammar *g = tkm_grammar_from_ebnf_with_trie(tok, shared_trie, sb.data);
     gsb_free(&sb);
     return g;
 }
 
-TkmGrammar *tkm_grammar_from_json_schema(const TkmTokenizer *tok,
-                                         const char *schema_json, size_t schema_len) {
+TkmGrammar *tkm_grammar_json_object(const TkmTokenizer *tok) {
+    return tkm_grammar_json_object_with_trie(tok, NULL);
+}
+
+TkmGrammar *tkm_grammar_from_json_schema_with_trie(const TkmTokenizer *tok,
+                                                   const TkmVocabTrie *shared_trie,
+                                                   const char *schema_json, size_t schema_len) {
     if (!tok || !schema_json) return NULL;
     if (schema_len == 0) schema_len = strlen(schema_json);
+    if (schema_len >= 3 &&
+        (unsigned char)schema_json[0] == 0xEF &&
+        (unsigned char)schema_json[1] == 0xBB &&
+        (unsigned char)schema_json[2] == 0xBF) {
+        schema_json += 3;
+        schema_len  -= 3;
+    }
     JCur jc = { schema_json, schema_json + schema_len };
     JVal *doc = jcur_parse_val(&jc, 0);
     if (!doc) return NULL;
@@ -1374,8 +1760,13 @@ TkmGrammar *tkm_grammar_from_json_schema(const TkmTokenizer *tok,
     int ok = compile_schema_node(&ctx, target, "schema_root", 0);
     gsb_append(&ctx.rules_sb, "root ::= ws schema_root ws\n");
 
-    TkmGrammar *g = ok ? tkm_grammar_from_ebnf(tok, ctx.rules_sb.data) : NULL;
+    TkmGrammar *g = ok ? tkm_grammar_from_ebnf_with_trie(tok, shared_trie, ctx.rules_sb.data) : NULL;
     gsb_free(&ctx.rules_sb);
     jval_free(doc);
     return g;
+}
+
+TkmGrammar *tkm_grammar_from_json_schema(const TkmTokenizer *tok,
+                                         const char *schema_json, size_t schema_len) {
+    return tkm_grammar_from_json_schema_with_trie(tok, NULL, schema_json, schema_len);
 }

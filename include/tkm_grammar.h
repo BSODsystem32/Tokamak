@@ -20,12 +20,25 @@
 extern "C" {
 #endif
 
-typedef struct TkmGrammar TkmGrammar;
+typedef struct TkmGrammar   TkmGrammar;
+typedef struct TkmVocabTrie TkmVocabTrie;
+
+TkmVocabTrie *tkm_vocab_trie_build(const TkmTokenizer *tok);
+void          tkm_vocab_trie_free(TkmVocabTrie *trie);
 
 TkmGrammar *tkm_grammar_from_ebnf(const TkmTokenizer *tok, const char *ebnf_text);
 TkmGrammar *tkm_grammar_from_json_schema(const TkmTokenizer *tok,
                                          const char *schema_json, size_t schema_len);
 TkmGrammar *tkm_grammar_json_object(const TkmTokenizer *tok);
+
+TkmGrammar *tkm_grammar_from_ebnf_with_trie(const TkmTokenizer *tok,
+                                            const TkmVocabTrie *shared_trie,
+                                            const char *ebnf_text);
+TkmGrammar *tkm_grammar_from_json_schema_with_trie(const TkmTokenizer *tok,
+                                                   const TkmVocabTrie *shared_trie,
+                                                   const char *schema_json, size_t schema_len);
+TkmGrammar *tkm_grammar_json_object_with_trie(const TkmTokenizer *tok,
+                                              const TkmVocabTrie *shared_trie);
 
 void        tkm_grammar_free(TkmGrammar *g);
 void        tkm_grammar_reset(TkmGrammar *g);
