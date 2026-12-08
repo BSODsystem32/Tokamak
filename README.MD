@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v7.2.0</b></p>
+  <p><b>Current release: v8.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,20 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v8.0.0 highlights
+
+Tokamak 8.0.0 introduces **Single-Base Post-Training Alignment (`DPO` / `SimPO` / Online `GRPO`) and a Pure-C Multimodal `VLM` & OpenAI Vision Server Engine**, expanding the operator registry to 68 verified operators with zero Python, PyTorch, or external image-library dependencies:
+
+* **Zero-Extra-VRAM Single-Base Alignment (`DPO` / `SimPO` / Online `GRPO`)**:
+  * Adds sequence/per-token log-probability evaluation (`tkm_runtime_eval_logprobs_tokens`), signed sequence-weighted backward (`tkm_runtime_backward_weighted_tokens` accumulating exact LoRA gradients across chunks and passes), single-base DPO/SimPO (`tkm_runtime_step_dpo_tokens`, toggling `tkm_runtime_set_lora_scale(0.0f)` for frozen W4A16 reference log-probs vs `1.0f` for policy—zero extra base model copy in VRAM), and live GPU-rollout online GRPO (`tkm_runtime_step_grpo_tokens` with C `TkmRewardFn`, group advantage normalization, PPO clipping, and Schulman KL penalty).
+  * Standalone CLI (`examples/align_finetune.c`): aligns HuggingFace models in `--algo dpo|simpo|grpo` and exports HuggingFace PEFT `adapter_model.safetensors` + `adapter_config.json` directly reloadable by `hf_llm_chat` and `tkm_serve`.
+* **Universal Pure-C Multimodal `VLM` Primitives (`PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`)**:
+  * Adds learnable 2D grid positional embeddings (`OP_POS_EMBED_2D` supporting `mode=bilinear` and Idefics3/SigLIP `mode=bucket`), spatial channel-packing `OP_PIXEL_SHUFFLE` (`PixelShuffle(r)`), 3D Multimodal RoPE (`mrope_t`, `mrope_h`, `mrope_w` + runtime device-resident `tkm_runtime_set_mrope_positions` with monotonic decode continuation past `m_len`), 4D `[C_out, C_in, kH, kW]` `.safetensors` patch-conv loading (`TKM_ST_PERMUTE_CONV_OIHW`), and cross-chunk device vision scattering (`tkm_runtime_prefill_multimodal[_sample]`).
+  * Standalone pure-C companion image codec (`include/tkm_image.h`, `src/tkm_image.c`—strictly outside `libtkm` core): native decoders for **PNG** (RFC 1950/1951 Uncompressed/Fixed/Dynamic DEFLATE + all 5 scanline filters), **Baseline JPEG** (`SOF0` 1-ch/3-ch YCbCr `4:4:4`/`4:2:2`/`4:2:0` + byte unstuffing + IDCT), **BMP** (24/32-bit), **PPM/PGM**, Base64/`data:image/...` Data URIs, bilinear RGB resize, and SmolVLM crop splitting, paired with `TKM_CHAT_IDEFICS3` auto-detection in `tkm_tokenizer`.
+* **Pure-C Multimodal VLM CLI & OpenAI Vision HTTP/SSE Server (`examples/hf_vlm_chat.c`, `examples/tkm_serve.c`)**:
+  * `hf_vlm_chat` ignites dual ViT+Connector and LLM `TkmRuntime`s directly from `<hf_dir>` (e.g., `SmolVLM-256M-Instruct` in `FP16` or `W4A16`, single global crop or `--split` tiling, with `--json`/`--json-schema`/`--ebnf` constraints), hitting **`51.0 ms` ViT+Proj**, **`5,914.5 tok/s` prefill**, and **`463.5 tok/s` W4A16 decode** on an `RTX 3060 Laptop GPU`.
+  * `tkm_serve` natively accepts OpenAI Vision `content: [{"type":"image_url","image_url":{"url":...}}, {"type":"text","text":...}]` payloads (Data URIs and local paths), preserves Prefix KV-Cache across follow-up turns on the same image (`cached_tokens` hit covering vision tokens), and automatically invalidates stale KV prefixes via FNV-1a image pixel hashing when the visual input changes.
 
 ### v7.2.0 highlights
 
@@ -246,20 +260,24 @@ tkm/
 ├── include/
 │   ├── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
 │   ├── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel BPE Tokenizer API
-│   └── tkm_grammar.h       # Optional Standalone Pure-C EBNF & JSON Schema Grammar API
+│   ├── tkm_grammar.h       # Optional Standalone Pure-C EBNF & JSON Schema Grammar API
+│   └── tkm_image.h         # Optional Standalone Pure-C PNG/JPEG/BMP/PPM Codec & VLM API
 ├── examples/
-│   ├── hf_common.h         # Shared HF config, safetensors inspector & DSL synthesizer
+│   ├── hf_common.h         # Shared HF LLM config, safetensors inspector & DSL synthesizer
+│   ├── hf_vlm_common.h     # Shared HF ViT/PixelShuffle config & multimodal encoder helpers
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
 │   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace runner (+ Speculative & Grammar)
-│   ├── tkm_serve.c         # Pure-C OpenAI HTTP/SSE server (Prefix KV, Hot LoRA, JSON Schema)
+│   ├── hf_vlm_chat.c       # Zero-Python Multimodal VLM runner (PNG/JPEG/BMP/PPM + ViT + LLM)
+│   ├── tkm_serve.c         # Pure-C OpenAI Vision & Text Server (image_url, Prefix KV, Hot LoRA)
 │   ├── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
-│   └── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
+│   ├── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
+│   └── align_finetune.c    # Zero-extra-VRAM Single-Base DPO / SimPO / Online GRPO aligner
 ├── docs/
 │   ├── ARCHITECTURE.md     # Compiler passes, Liveness Arena, KV-Cache & Two-Tier Audit
-│   ├── C_API.md            # Host-side C ABI, Token LM, KV-Cache, Sampler & Safetensors
+│   ├── C_API.md            # Host-side C ABI, Alignment, Multimodal, KV-Cache & Safetensors
 │   ├── CONTRIBUTING_OP.md  # Formula-only & learnable w operator authoring guide
-│   ├── SPEC_DSL.md         # Complete .tkm language & 66-operator specification
+│   ├── SPEC_DSL.md         # Complete .tkm language & 68-operator specification
 │   └── TRADEMARK.md        # Branding and redistribution policy
 ├── src/
 │   ├── tkm_registry.c      # [Contributor Hub] Operator Specs & Fusion Rules
@@ -268,14 +286,16 @@ tkm/
 │   ├── tkm_safetensors.c   # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
 │   ├── tkm_tokenizer.c     # Standalone Pure-C HuggingFace tokenizer.json BPE Engine
 │   ├── tkm_grammar.c       # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
-│   ├── tkm_gpu.cu          # WMMA W4A16 & FlashAttention-2, KV-Cache, SpecVerify & Graph Engine
+│   ├── tkm_image.c         # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
+│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, M-RoPE, VLM, DPO/GRPO & Graph Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
-│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, WMMA, SpecVerify & Graph Audit
+│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, VLM, M-RoPE & Graph Audit
 │   ├── tkm_cpu_ref.c       # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
-│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Invariants, Stress & Tokenizer Audit
+│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Alignment (DPO/SimPO/GRPO), VLM & Tokenizer
 │   ├── tkm_audit_grammar.c # Standalone Constrained EBNF & JSON Schema PDA Audit
+│   ├── tkm_audit_image.c   # Standalone PNG/JPEG/BMP/PPM/Base64/SmolVLM Codec Audit
 │   └── audit_main.c        # Unified CLI runner (tkm_audit.exe / tkm_audit)
 ├── models/
 │   ├── resnet_mnist.tkm    # ResNet-CNN markup for MNIST
@@ -283,6 +303,7 @@ tkm/
 │   ├── exotic_llama.tkm    # 4-Layer experimental GQA + SwiGLU transformer
 │   ├── tiny_llama_lm.tkm   # 4-Layer Token-LM with AdamW, Tied Embeddings & SoftmaxCE
 │   ├── tiny_qlora_lm.tkm   # 2-Layer W4A16+LoRA Token-LM for standalone QLoRA fine-tuning
+│   ├── tiny_vlm_encoder.tkm # Reference SigLIP/SmolVLM ViT + PosEmbed2D + PixelShuffle encoder
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
@@ -298,13 +319,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `hf_vlm_chat`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, `align_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static`.
 
 ---
 
@@ -420,6 +441,23 @@ qlora_finetune.exe --model-dir ./Qwen3-0.6B --emb-quant w8a16 --seq 256 --steps 
 hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --kv-quant int8 --lora ./qwen3_lora --no-think --prompt "Explain CUDA Graphs."
 ```
 
+### 8. Single-Base Alignment (`DPO` / `SimPO` / Online `GRPO`) & Pure-C Multimodal `VLM` (`v8.0.0`)
+Align HuggingFace LLMs using a single frozen `W4A16` base in VRAM (`lora_scale=0` vs `1`) or live online group rollouts, or run multimodal Vision-Language models (PNG, Baseline JPEG, BMP, PPM/PGM) locally and over OpenAI Vision HTTP/SSE without Python:
+```bash
+# 1. Single-base DPO, reference-free SimPO, and live online GRPO alignment (+ PEFT export)
+align_finetune.exe --model ./Qwen3-0.6B --algo dpo --steps 12 --lr 5e-4 --out ./dpo_out
+align_finetune.exe --model ./Qwen3-0.6B --algo simpo --steps 12 --lr 5e-4 --beta 2.0 --gamma 0.5 --out ./simpo_out
+align_finetune.exe --model ./Qwen3-0.6B --algo grpo --data ./prompts.jsonl --group 4 --max-new 24 --out ./grpo_out
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --lora ./dpo_out --no-think --prompt "What is 7 + 8?"
+
+# 2. Pure-C Multimodal VLM inference (PNG/JPEG + optional W4A16 / --json-schema / --split tiling)
+hf_vlm_chat.exe --model ./SmolVLM-256M-Instruct --image ./scene.png --quant fp16 --prompt "Describe the colors in this image."
+hf_vlm_chat.exe --model ./SmolVLM-256M-Instruct --image ./scene.jpg --quant w4a16 --json --prompt "Return JSON colors."
+
+# 3. Auto-enabled OpenAI Vision endpoint in tkm_serve (handles Base64 image_url + KV prefix reuse + image-hash invalidation)
+tkm_serve.exe --model-dir ./SmolVLM-256M-Instruct --quant w4a16 --port 8080
+```
+
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
 
 | Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
@@ -437,6 +475,11 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen3-1.7B** (`v7.2.0`) | Multi-Shard `W4A16 + INT8 KV` (WMMA Baseline) | — | **`1328.3 tok/s`** | **`112.5 tok/s`** | `19.30 MB` Arena; `250 tok` prefill at `1271.9 tok/s` (`196.6 ms`) |
 | **Qwen3-1.7B** (`v7.2.0`) | `--spec-ngram 5` / `--draft-model Qwen3-0.6B` | — | `1258.9 tok/s` | `77.2` / `34.9 tok/s` | N-gram `1.29 tok/step` (exact match, `26.7%` acc); Draft-Target `2.27 tok/step` (`25.4%` acc) |
 | **Qwen3-1.7B** (`v7.2.0`) | Constrained `--json-schema` (`V=151936`) | — | `1328.3 tok/s` | `25.5 tok/s` | `$defs/$ref`, `enum`, `minItems`/`maxItems`, `additionalProperties: false` validated |
+| **Qwen3-0.6B** (`v8.0.0`) | Single-Base `DPO` (`W4A16 + W8A16 Emb`, `seq=96`) | `19.25 MB` LoRA | — | `313.9 ms/step` | `392` LoRA tensors (`5.05M` params); Loss `0.69315 -> 0.00654`, Margin `+5.03` |
+| **Qwen3-0.6B** (`v8.0.0`) | Reference-Free `SimPO` (`W4A16 + W8A16 Emb`) | `19.25 MB` LoRA | — | `240.1 ms/step` | Loss `0.00140 -> 0.00000`, Margin `+20.26`; PEFT reload verified (`171.2 tok/s`) |
+| **Qwen3-0.6B** (`v8.0.0`) | Online `GRPO` (`G=4`, `max_new=24`, `INT8` KV) | `19.25 MB` LoRA | — | `1819.8 ms/step` | Live GPU group rollouts + C reward (`0.75 -> peak 1.625`, `SurrObj +0.058`) |
+| **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C ViT+PixelShuffle + LLM (`FP16`, `PNG`) | `22.50 MB` ViT Arena | **`5914.5 tok/s`** | **`350.8 tok/s`** | **`51.0 ms`** ViT+Proj (`64` img tokens); zero-Python `tkm_image` PNG decode |
+| **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C `W4A16` VLM + `tkm_serve` OpenAI Vision | `22.50 MB` + `48.69 MB` | **`5577.4 tok/s`** | **`463.5 tok/s`** | **`49.7 ms`** ViT+Proj; `tkm_serve` Base64 `cached_tokens=70/83`, hash invalidation verified |
 
 ---
 

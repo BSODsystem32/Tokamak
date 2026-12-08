@@ -28,7 +28,7 @@ typedef int tkm_sock_t;
 #endif
 
 #include <time.h>
-#include "hf_common.h"
+#include "hf_vlm_common.h"
 #include "tkm_grammar.h"
 
 /* =========================================================================
@@ -285,6 +285,12 @@ typedef struct {
     int              has_default_lora;
     char             active_lora[64];
 
+    /* Optional Vision Encoder (VLM OpenAI image_url) */
+    HfVisionConfig   vcfg;
+    TkmRuntime      *vision_rt;
+    int              do_img_split;
+    uint64_t         cached_img_hash;
+
     /* Automatic Prefix KV-Cache tracking */
     int32_t         *cached_tokens;
     int              cached_len;
@@ -364,11 +370,44 @@ typedef struct {
     char        *gram_spec;
     size_t       gram_len;
     char        *prompt_text;
+    float       *vision_embeds;
+    int          num_vis_tokens;
+    uint64_t     img_hash;
 } ParsedChatReq;
+
+static uint64_t srv_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t*)data;
+    if (h == 0) h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int decode_vision_url(const char *url, size_t url_len, TkmImage *out_img) {
+    if (!url || url_len == 0 || !out_img) return 0;
+    if (url_len >= 5 && strncmp(url, "data:", 5) == 0) {
+        return tkm_image_load_base64(url, url_len, out_img);
+    }
+    if ((url_len >= 7 && strncmp(url, "http://", 7) == 0) ||
+        (url_len >= 8 && strncmp(url, "https://", 8) == 0)) {
+        return 0;
+    }
+    const char *path = url;
+    if (url_len >= 7 && strncmp(url, "file://", 7) == 0) {
+        path = url + 7;
+#ifdef _WIN32
+        if (path[0] == '/' && isalpha((unsigned char)path[1]) && path[2] == ':') path++;
+#endif
+    }
+    return tkm_image_load_file(path, out_img);
+}
 
 static void free_parsed_chat_req(ParsedChatReq *r) {
     free(r->gram_spec);
     free(r->prompt_text);
+    free(r->vision_embeds);
     memset(r, 0, sizeof(*r));
 }
 
@@ -386,6 +425,24 @@ static void append_chat_message(SrvBuf *pb, TkmChatTemplate tmpl, const char *ro
         sbuf_append(pb, "<|end_header_id|>\n\n");
         sbuf_append(pb, content ? content : "");
         sbuf_append(pb, "<|eot_id|>");
+    } else if (tmpl == TKM_CHAT_IDEFICS3) {
+        if (pb->len == 0) sbuf_append(pb, "<|im_start|>");
+        if (role && !strcmp(role, "system")) {
+            sbuf_append(pb, "System: ");
+            sbuf_append(pb, content ? content : "");
+            sbuf_append(pb, "<end_of_utterance>\n");
+        } else if (role && !strcmp(role, "assistant")) {
+            sbuf_append(pb, "Assistant: ");
+            sbuf_append(pb, content ? content : "");
+            sbuf_append(pb, "<end_of_utterance>\n");
+        } else {
+            sbuf_append(pb, "User:");
+            if (content && content[0] && content[0] != '<' && !isspace((unsigned char)content[0])) {
+                sbuf_append(pb, " ");
+            }
+            sbuf_append(pb, content ? content : "");
+            sbuf_append(pb, "<end_of_utterance>\n");
+        }
     } else {
         if (role && strcmp(role, "user") != 0) {
             sbuf_append(pb, "[");
@@ -509,7 +566,116 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
         const char *rv = find_top_key(mobj, "role");
         const char *cv = find_top_key(mobj, "content");
         if (rv && *rv == '"') parse_json_str_alloc(rv, &role, NULL);
-        if (cv && *cv == '"') parse_json_str_alloc(cv, &content, NULL);
+        if (cv && *cv == '"') {
+            parse_json_str_alloc(cv, &content, NULL);
+        } else if (cv && *cv == '[') {
+            SrvBuf cb = {NULL, 0, 0};
+            const char *cp = skip_ws(cv + 1);
+            int part_err = 0;
+            while (cp && *cp && *cp != ']') {
+                if (*cp == ',') { cp = skip_ws(cp + 1); continue; }
+                if (*cp != '{') break;
+                const char *pend = hf_find_json_obj_end(cp);
+                if (!pend) { part_err = 1; break; }
+                size_t plen = (size_t)(pend - cp + 1);
+                char *pobj = (char*)malloc(plen + 1);
+                if (!pobj) { part_err = 1; break; }
+                memcpy(pobj, cp, plen);
+                pobj[plen] = '\0';
+
+                char *ptype = NULL;
+                const char *ptv = find_top_key(pobj, "type");
+                if (ptv && *ptv == '"') parse_json_str_alloc(ptv, &ptype, NULL);
+                if (ptype && !strcmp(ptype, "text")) {
+                    const char *tv = find_top_key(pobj, "text");
+                    if (tv && *tv == '"') {
+                        char *tstr = NULL;
+                        parse_json_str_alloc(tv, &tstr, NULL);
+                        if (tstr) {
+                            sbuf_append(&cb, tstr);
+                            free(tstr);
+                        }
+                    }
+                } else if (ptype && (!strcmp(ptype, "image_url") || !strcmp(ptype, "input_image"))) {
+                    if (!eng->vision_rt || !eng->vcfg.has_vision) {
+                        free(ptype); free(pobj); part_err = 1; break;
+                    }
+                    char *iurl = NULL;
+                    size_t iurl_len = 0;
+                    const char *iv = find_top_key(pobj, "image_url");
+                    if (iv && *iv == '{') {
+                        const char *iend = hf_find_json_obj_end(iv);
+                        if (iend) {
+                            size_t ilen = (size_t)(iend - iv + 1);
+                            char *iobj = (char*)malloc(ilen + 1);
+                            if (iobj) {
+                                memcpy(iobj, iv, ilen);
+                                iobj[ilen] = '\0';
+                                const char *uv = find_top_key(iobj, "url");
+                                if (uv && *uv == '"') parse_json_str_alloc(uv, &iurl, &iurl_len);
+                                free(iobj);
+                            }
+                        }
+                    } else if (iv && *iv == '"') {
+                        parse_json_str_alloc(iv, &iurl, &iurl_len);
+                    } else {
+                        const char *uv = find_top_key(pobj, "url");
+                        if (uv && *uv == '"') parse_json_str_alloc(uv, &iurl, &iurl_len);
+                    }
+                    TkmImage img;
+                    memset(&img, 0, sizeof(img));
+                    if (!iurl || !decode_vision_url(iurl, iurl_len, &img)) {
+                        free(iurl); free(ptype); free(pobj); part_err = 1; break;
+                    }
+                    free(iurl);
+
+                    int dims[3] = { img.width, img.height, img.channels };
+                    out->img_hash = srv_fnv1a_bytes(out->img_hash, dims, sizeof(dims));
+                    out->img_hash = srv_fnv1a_bytes(out->img_hash, img.pixels,
+                                                    (size_t)img.width * (size_t)img.height * (size_t)img.channels);
+
+                    float *v_emb = NULL;
+                    int n_vis = 0, irows = 0, icols = 0;
+                    int enc_ok = hf_vlm_encode_image(eng->vision_rt, &eng->vcfg, &img, eng->do_img_split,
+                                                     &v_emb, &n_vis, &irows, &icols);
+                    tkm_image_free(&img);
+                    if (!enc_ok || n_vis <= 0 || !v_emb) {
+                        free(v_emb); free(ptype); free(pobj); part_err = 1; break;
+                    }
+
+                    size_t hidden = (size_t)eng->mcfg.hidden_size;
+                    size_t new_elems = (size_t)(out->num_vis_tokens + n_vis) * hidden;
+                    float *grown = (float*)realloc(out->vision_embeds, new_elems * sizeof(float));
+                    if (!grown) {
+                        free(v_emb); free(ptype); free(pobj); part_err = 1; break;
+                    }
+                    memcpy(grown + (size_t)out->num_vis_tokens * hidden, v_emb, (size_t)n_vis * hidden * sizeof(float));
+                    out->vision_embeds = grown;
+                    out->num_vis_tokens += n_vis;
+                    free(v_emb);
+
+                    size_t tag_cap = (size_t)n_vis * 16u + 4096u;
+                    char *tag_buf = (char*)malloc(tag_cap);
+                    if (tag_buf) {
+                        hf_vlm_format_image_tag(&eng->vcfg, irows, icols, tag_buf, tag_cap);
+                        sbuf_append(&cb, tag_buf);
+                        free(tag_buf);
+                    }
+                }
+                free(ptype);
+                free(pobj);
+                cp = skip_ws(pend + 1);
+            }
+            if (part_err) {
+                free(cb.data);
+                free(role);
+                free(mobj);
+                free(pb.data);
+                free_parsed_chat_req(out);
+                return 0;
+            }
+            content = cb.data;
+        }
         append_chat_message(&pb, eng->tmpl, role ? role : "user", content ? content : "");
         free(role);
         free(content);
@@ -518,6 +684,7 @@ static int parse_openai_chat_request(const SrvEngine *eng, const char *body, Par
     }
     if (eng->tmpl == TKM_CHAT_CHATML) sbuf_append(&pb, "<|im_start|>assistant\n");
     else if (eng->tmpl == TKM_CHAT_LLAMA3) sbuf_append(&pb, "<|start_header_id|>assistant<|end_header_id|>\n\n");
+    else if (eng->tmpl == TKM_CHAT_IDEFICS3) sbuf_append(&pb, "Assistant:");
     if (eng->is_qwen3 && eng->no_think) sbuf_append(&pb, "<think>\n\n</think>\n\n");
 
     out->prompt_text = pb.data ? pb.data : (char*)calloc(1, 1);
@@ -542,6 +709,7 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
             tkm_runtime_set_lora_scale(eng->rt, 0.0f);
             snprintf(eng->active_lora, sizeof(eng->active_lora), "__none__");
             eng->cached_len = 0;
+            eng->cached_img_hash = 0;
         }
         return;
     }
@@ -555,6 +723,7 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
                         tkm_runtime_set_lora_scale(eng->rt, 1.0f);
                         snprintf(eng->active_lora, sizeof(eng->active_lora), "%s", req_lora);
                         eng->cached_len = 0;
+                        eng->cached_img_hash = 0;
                     }
                     hf_free_weight_map(&wmap);
                 }
@@ -572,6 +741,7 @@ static void apply_hot_lora(SrvEngine *eng, const char *req_lora) {
         tkm_runtime_set_lora_scale(eng->rt, 1.0f);
         snprintf(eng->active_lora, sizeof(eng->active_lora), "default");
         eng->cached_len = 0;
+        eng->cached_img_hash = 0;
     }
 }
 
@@ -619,11 +789,27 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         tkm_runtime_set_vocab_bitmask(eng->rt, bitmask, eng->mcfg.vocab_size);
     }
 
-    /* Automatic Prefix KV-Cache reuse */
+    /* Automatic Prefix KV-Cache reuse + Vision image-hash validation */
     int lcp = 0;
-    while (lcp < eng->cached_len && lcp + 1 < (int)n_prompt &&
-           eng->cached_tokens[lcp] == prompt_ids[lcp]) {
-        lcp++;
+    int vis_prefix = 0;
+    if (req.img_hash != eng->cached_img_hash) {
+        eng->cached_len = 0;
+        eng->cached_img_hash = req.img_hash;
+    } else {
+        while (lcp < eng->cached_len && lcp + 1 < (int)n_prompt &&
+               eng->cached_tokens[lcp] == prompt_ids[lcp]) {
+            lcp++;
+        }
+    }
+    if (req.num_vis_tokens > 0) {
+        for (int i = 0; i < lcp; i++) {
+            if (prompt_ids[i] == eng->vcfg.image_token_id) vis_prefix++;
+        }
+        if (vis_prefix > req.num_vis_tokens) {
+            lcp = 0;
+            vis_prefix = 0;
+            eng->cached_len = 0;
+        }
     }
     tkm_runtime_set_kv_cache_pos(eng->rt, lcp);
     if (eng->draft_rt) tkm_runtime_set_kv_cache_pos(eng->draft_rt, lcp);
@@ -646,7 +832,15 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     }
 
     int32_t next_tok = 0;
-    int pre_ok = tkm_runtime_prefill_sample_tokens(eng->rt, prompt_ids + lcp, (int)n_prompt - lcp, &next_tok);
+    int pre_ok = 0;
+    if (req.num_vis_tokens > vis_prefix && req.vision_embeds) {
+        const float *vis_ptr = req.vision_embeds + (size_t)vis_prefix * (size_t)eng->mcfg.hidden_size;
+        pre_ok = tkm_runtime_prefill_multimodal_sample(
+            eng->rt, prompt_ids + lcp, (int)n_prompt - lcp,
+            eng->vcfg.image_token_id, vis_ptr, req.num_vis_tokens - vis_prefix, &next_tok);
+    } else {
+        pre_ok = tkm_runtime_prefill_sample_tokens(eng->rt, prompt_ids + lcp, (int)n_prompt - lcp, &next_tok);
+    }
     if (pre_ok && eng->draft_rt) {
         int32_t dummy_d = 0;
         tkm_runtime_prefill_sample_tokens(eng->draft_rt, prompt_ids + lcp, (int)n_prompt - lcp, &dummy_d);
@@ -976,10 +1170,10 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v7.2.0 Pure-C OpenAI Server\n"
+    printf("Tokamak v8.0.0 Pure-C OpenAI Vision & Text Server\n"
            "Usage: %s --model-dir <dir> [options]\n"
            "Options:\n"
-           "  --model-dir <dir>         Base HuggingFace model folder\n"
+           "  --model-dir <dir>         Base HuggingFace model/VLM folder\n"
            "  --host <ip>               Bind host IP (default 127.0.0.1)\n"
            "  --port <port>             Listen TCP port (default 8080)\n"
            "  --model-id <name>         Model identifier exposed in /v1/models\n"
@@ -987,6 +1181,8 @@ static void print_usage(const char *prog) {
            "  --emb-quant <mode>        Embedding quant: fp16|w8a16|w4a16\n"
            "  --kv-quant <mode>         KV-Cache quant: fp16|int8|int4\n"
            "  --group-size <N>          Quantization group size (default 128)\n"
+           "  --split                   Enable dynamic VLM high-res tile splitting\n"
+           "  --no-split                Force fast 1-crop global VLM encoding (default)\n"
            "  --max-seq <N>             KV-Cache context capacity (default 2048)\n"
            "  --chunk-seq <N>           Prefill chunk window (default 64)\n"
            "  --lora <path>             Default LoRA adapter folder\n"
@@ -1021,6 +1217,7 @@ int main(int argc, char **argv) {
     int         spec_k          = 5;
     int         spec_ngram      = 0;
     int         no_think        = 0;
+    int         do_split        = 0;
     int         max_requests    = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -1046,6 +1243,8 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) spec_ngram = atoi(argv[++i]);
         }
         else if (!strcmp(argv[i], "--no-think"))                    no_think = 1;
+        else if (!strcmp(argv[i], "--split"))                       do_split = 1;
+        else if (!strcmp(argv[i], "--no-split"))                    do_split = 0;
         else if (!strcmp(argv[i], "--max-requests") && i + 1 < argc) max_requests = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]);
@@ -1132,7 +1331,7 @@ int main(int argc, char **argv) {
     eng->tmpl     = tkm_tokenizer_detect_chat_template(eng->tok);
     eng->is_qwen3 = (!strcmp(eng->mcfg.model_type, "qwen3")) ? 1 : 0;
 
-    printf("=== [Tokamak v7.2.0 Pure-C OpenAI Server] ===\n");
+    printf("=== [Tokamak v8.0.0 Pure-C OpenAI Vision & Text Server] ===\n");
     printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
            eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
            eng->mcfg.hidden_size, eng->mcfg.vocab_size);
@@ -1141,6 +1340,17 @@ int main(int argc, char **argv) {
     if (!eng->rt) {
         fprintf(stderr, "[Error] Failed to ignite Tokamak runtime.\n");
         return 1;
+    }
+    if (hf_parse_vision_config(cfg_path, &eng->mcfg, &eng->vcfg)) {
+        eng->vision_rt = hf_compile_and_load_vision_runtime(model_dir, &eng->vcfg, NULL);
+        if (!eng->vision_rt) {
+            fprintf(stderr, "[Error] Failed to ignite vision runtime.\n");
+            return 1;
+        }
+        eng->do_img_split = do_split;
+        printf("  Vision     : ViT+PixelShuffle (%dL, %dx%d, patch=%d, sf=%d, %d vis-tok/crop)\n",
+               eng->vcfg.vision_layers, eng->vcfg.image_size, eng->vcfg.image_size,
+               eng->vcfg.patch_size, eng->vcfg.scale_factor, eng->vcfg.image_seq_len);
     }
     printf("  Ready in   : %.1f ms | Endpoint: http://%s:%d/v1/chat/completions\n", hf_now_ms() - t0, host, port);
     fflush(stdout);
@@ -1291,6 +1501,7 @@ int main(int argc, char **argv) {
 #endif
 
     free(eng->cached_tokens);
+    if (eng->vision_rt) tkm_runtime_free(eng->vision_rt);
     if (eng->draft_rt) tkm_runtime_free(eng->draft_rt);
     tkm_runtime_free(eng->rt);
     tkm_tokenizer_free(eng->tok);

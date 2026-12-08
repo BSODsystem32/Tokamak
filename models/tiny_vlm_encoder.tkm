@@ -1,0 +1,26 @@
+# Tokamak v8.0.0 Reference Pure-C Vision Encoder + PixelShuffle Connector
+# SigLIP / SmolVLM architecture: Patch Conv -> 2D PosEmbed -> Bidirectional ViT Blocks -> PixelShuffle -> Projector
+
+input: 64x64x3
+prng: pcg32
+
+flow:
+  patch: Conv(c=128, k=16, s=16, p=0, bias=true)
+  pos: PosEmbed2D(grid=4, mode=bucket)
+  enc x 2: {
+    attn: {
+      branch: LN(1e-6) -> {
+        q: FC(128, bias=true)
+        k: FC(128, bias=true)
+        v: FC(128, bias=true)
+      } -> GQA(q=2, kv=2, d=64, causal=false) -> FC(128, bias=true)
+      skip: Identity
+    } -> Add
+    ffn: {
+      branch: LN(1e-6) -> FC(256, bias=true) -> GELU -> FC(128, bias=true)
+      skip: Identity
+    } -> Add
+  }
+  norm: LN(1e-6)
+  shuf: PixelShuffle(2)
+  proj: FC(256, bias=false)

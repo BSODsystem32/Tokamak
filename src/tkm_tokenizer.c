@@ -1014,6 +1014,10 @@ int tkm_tokenizer_is_special(const TkmTokenizer *tok, int32_t id) {
 
 TkmChatTemplate tkm_tokenizer_detect_chat_template(const TkmTokenizer *tok) {
     if (!tok) return TKM_CHAT_RAW;
+    if (tkm_tokenizer_token_to_id(tok, "<end_of_utterance>") >= 0 &&
+        tkm_tokenizer_token_to_id(tok, "<|im_start|>") >= 0) {
+        return TKM_CHAT_IDEFICS3;
+    }
     if (tkm_tokenizer_token_to_id(tok, "<|im_start|>") >= 0 &&
         tkm_tokenizer_token_to_id(tok, "<|im_end|>") >= 0) {
         return TKM_CHAT_CHATML;
@@ -1426,6 +1430,23 @@ size_t tkm_chat_format_turn(const TkmTokenizer *tok, TkmChatTemplate tmpl,
             written = snprintf(out_buf, out_cap,
                                "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
                                user_prompt);
+        }
+    } else if (tmpl == TKM_CHAT_IDEFICS3) {
+        int starts_img = (!strncmp(user_prompt, "<fake_token_around_image>", 25) ||
+                          !strncmp(user_prompt, "<image>", 7));
+        const char *sep = starts_img ? "" : " ";
+        if (is_first_turn && system_prompt && system_prompt[0]) {
+            written = snprintf(out_buf, out_cap,
+                               "<|im_start|>System: %s<end_of_utterance>\nUser:%s%s<end_of_utterance>\nAssistant:",
+                               system_prompt, sep, user_prompt);
+        } else if (is_first_turn) {
+            written = snprintf(out_buf, out_cap,
+                               "<|im_start|>User:%s%s<end_of_utterance>\nAssistant:",
+                               sep, user_prompt);
+        } else {
+            written = snprintf(out_buf, out_cap,
+                               "\nUser:%s%s<end_of_utterance>\nAssistant:",
+                               sep, user_prompt);
         }
     } else if (tmpl == TKM_CHAT_LLAMA3) {
         if (is_first_turn && system_prompt && system_prompt[0]) {

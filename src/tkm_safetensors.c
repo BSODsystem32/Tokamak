@@ -776,6 +776,33 @@ static int decode_tensor_to_f32_slice(const StTensorEntry *ent, const uint8_t *d
     }
 
     size_t expected_numel = (size_t)expected_rows * (size_t)expected_cols;
+    if (!is_2d && (flags & TKM_ST_PERMUTE_CONV_OIHW) && ent->ndims == 4) {
+        int C_out = (int)ent->shape[0];
+        int C_in  = (int)ent->shape[1];
+        int kH    = (int)ent->shape[2];
+        int kW    = (int)ent->shape[3];
+        if (has_slice || C_out != expected_cols ||
+            (size_t)C_in * (size_t)kH * (size_t)kW != (size_t)expected_rows) {
+            return 0;
+        }
+        float *raw = (float*)malloc(expected_numel * sizeof(float));
+        if (expected_numel > 0 && !raw) return 0;
+        decode_raw_slice_f32(ent, data_base, 0, expected_numel, raw);
+        for (int co = 0; co < C_out; co++) {
+            for (int ci = 0; ci < C_in; ci++) {
+                for (int ky = 0; ky < kH; ky++) {
+                    for (int kx = 0; kx < kW; kx++) {
+                        size_t src_idx = (((size_t)co * (size_t)C_in + (size_t)ci) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
+                        size_t dst_idx = ((size_t)(ky * kW + kx) * (size_t)C_in + (size_t)ci) * (size_t)C_out + (size_t)co;
+                        dst[dst_idx] = raw[src_idx];
+                    }
+                }
+            }
+        }
+        free(raw);
+        return 1;
+    }
+
     size_t elem_offset = 0;
     if (has_slice) {
         if (!is_2d || ent->ndims != 2 || slice_r0 < 0 || slice_r1 <= slice_r0 || slice_r1 > ent->shape[0])

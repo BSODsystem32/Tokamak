@@ -42,6 +42,46 @@ static void sb_printf(StrBuf *sb, const char *fmt, ...) {
     sb->len += (size_t)need;
 }
 
+static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int seq_len, const char *indent) {
+    int rseq = (seq_len > 0) ? seq_len : 1;
+    sb_printf(sb, "%sint s_local = row %% %d;\n", indent, rseq);
+    sb_printf(sb, "%sint b_idx = row / %d;\n", indent, rseq);
+    sb_printf(sb, "%sint pos = (*pos_off_%d) + s_local; (void)b_idx;\n", indent, n->id);
+    if (n->mrope_sections[0] > 0) {
+        int t0 = n->mrope_sections[0];
+        int t1 = t0 + n->mrope_sections[1];
+        sb_printf(sb,
+            "%sif (mrope_pos_%d[0] != 0) {\n"
+            "%s    int m_stride = mrope_pos_%d[1];\n"
+            "%s    int m_len    = mrope_pos_%d[2];\n"
+            "%s    int t_idx    = pos;\n"
+            "%s    if (t_idx < m_len) {\n"
+            "%s        const int *thw = &mrope_pos_%d[4 + (b_idx * m_stride + t_idx) * 3];\n"
+            "%s        pos = (lane < %d) ? thw[0] : ((lane < %d) ? thw[1] : thw[2]);\n"
+            "%s    } else if (m_len > 0) {\n"
+            "%s        const int *last = &mrope_pos_%d[4 + (b_idx * m_stride + (m_len - 1)) * 3];\n"
+            "%s        int mx = (last[0] > last[1]) ? last[0] : last[1];\n"
+            "%s        if (last[2] > mx) mx = last[2];\n"
+            "%s        pos = mx + (t_idx - m_len + 1);\n"
+            "%s    }\n"
+            "%s}\n",
+            indent, n->id,
+            indent, n->id,
+            indent, n->id,
+            indent,
+            indent,
+            indent, n->id,
+            indent, t0, t1,
+            indent,
+            indent, n->id,
+            indent,
+            indent,
+            indent,
+            indent,
+            indent);
+    }
+}
+
 static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int hd_override,
                                const char *dst_var, const char *src_var, int inverse) {
     int hd = hd_override > 0 ? hd_override : (n->head_dim > 0 ? n->head_dim : 64);
@@ -297,8 +337,8 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     }
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
-        sb_printf(sb, "                int pos = (*pos_off_%d) + (row %% %d);\n", n->id, seq_len > 0 ? seq_len : 1);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
+        emit_compute_rope_pos(sb, n, seq_len, "                ");
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "            }\n");
     }
@@ -323,8 +363,8 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "            float2 dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
-        sb_printf(sb, "                int pos = (*pos_off_%d) + (row %% %d);\n", n->id, seq_len > 0 ? seq_len : 1);
         sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
+        emit_compute_rope_pos(sb, n, seq_len, "                ");
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "            }\n");
     }
@@ -419,9 +459,9 @@ static void emit_node_fwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
         int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
         int hd2 = hd / 2 > 0 ? hd / 2 : 1;
         int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
-        sb_printf(sb, "              if (active) {\n"
-                      "                int pos = (*pos_off_%d) + (row %% %d);\n"
-                      "                int lane = tid %% %d;\n", n->id, rseq, hd2);
+        sb_printf(sb, "              if (active) {\n");
+        sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
+        emit_compute_rope_pos(sb, n, rseq, "                ");
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "              }\n");
     } else if (n->op == OP_MUL && n->in1 >= 0) {
@@ -590,9 +630,9 @@ static void emit_node_bwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
         int hd = n->head_dim > 0 ? n->head_dim : (pg_C <= 128 ? pg_C : 64);
         int hd2 = hd / 2 > 0 ? hd / 2 : 1;
         int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
-        sb_printf(sb, "              if (active) {\n"
-                      "                int pos = (*pos_off_%d) + (row %% %d);\n"
-                      "                int lane = tid %% %d;\n", n->id, rseq, hd2);
+        sb_printf(sb, "              if (active) {\n");
+        sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
+        emit_compute_rope_pos(sb, n, rseq, "                ");
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "              }\n");
     } else if (spec->bwd_expr) {

@@ -42,12 +42,16 @@ typedef struct {
     TkmCpuNodeParams *params;
     double          **acts;    /* [B * H * W * C] per node */
     double          **grads;   /* [B * H * W * C] per node */
+    int32_t          *mrope_pos; /* [B * mrope_stride * 3] optional 3D M-RoPE coordinates */
+    int               mrope_stride;
+    int               mrope_len;
 } TkmCpuRef;
 
 /* Lifecycle */
 void   tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g);
 void   tkm_cpu_ref_free(TkmCpuRef *ref);
 void   tkm_cpu_ref_zero_grads(TkmCpuRef *ref);
+void   tkm_cpu_ref_set_mrope_positions(TkmCpuRef *ref, const int32_t *t_h_w_coords, int seq_len);
 
 /* Sync weights / masks / activations / gradients from a live GPU TkmRuntime */
 int    tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantize_w_fp16);

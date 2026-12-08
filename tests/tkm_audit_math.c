@@ -1371,6 +1371,391 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
     return fails;
 }
 
+typedef struct {
+    int32_t target_tok;
+} AuditGrpoRewardCtx;
+
+static float audit_grpo_target_reward(void *ctx,
+                                      const int32_t *prompt_ids, int prompt_len,
+                                      const int32_t *comp_ids, int comp_len,
+                                      int rollout_idx) {
+    (void)prompt_ids; (void)prompt_len; (void)rollout_idx;
+    const AuditGrpoRewardCtx *rc = (const AuditGrpoRewardCtx*)ctx;
+    if (!comp_ids || comp_len <= 0) return -1.0f;
+    int hits = 0;
+    for (int i = 0; i < comp_len; i++) {
+        if (comp_ids[i] == rc->target_tok) hits++;
+    }
+    return ((float)hits / (float)comp_len) * 2.0f - 0.5f;
+}
+
+static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. VLM Primitives GPU vs FP64 (PosEmbed2D bilinear & bucket, PixelShuffle) */
+    fails += verify_dsl_against_cpu_ref(
+        "PosEmbed2D(bilinear)->FC",
+        "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bilinear) -> FC(8)",
+        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+    fails += verify_dsl_against_cpu_ref(
+        "PosEmbed2D(bucket)->FC",
+        "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bucket) -> FC(8)",
+        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+    fails += verify_dsl_against_cpu_ref(
+        "PixelShuffle(2)->FC",
+        "input: 4x4x8\nflow:\n  p: PixelShuffle(2) -> FC(16)",
+        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+
+    /* 2. 3D M-RoPE Explicit Spatial (t,h,w) GPU Fwd+Bwd vs FP64 CPU Reference */
+    {
+        const char *dsl_mrope =
+            "input: 1x4x64\n"
+            "flow:\n"
+            "  a: { q: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12),"
+            " k: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n";
+        enum { B = 2, S = 4, C = 64 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_mrope, B, 1, 1, 1, strict_ieee);
+        if (!rt) return fails + 1;
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+
+        int32_t coords[B * S * 3] = {
+            0,0,0,  1,0,2,  1,1,0,  2,3,1,
+            0,1,1,  1,2,0,  2,0,3,  3,1,2
+        };
+        tkm_runtime_set_mrope_positions(rt, coords, S);
+        tkm_cpu_ref_set_mrope_positions(&ref, coords, S);
+
+        float x_f[B * S * C], dout_f[B * S * C];
+        double x_d[B * S * C], dout_d[B * S * C];
+        for (int i = 0; i < B * S * C; i++) {
+            float xv = round_to_fp16_as_f32(0.55f * sinf((float)(i + 1) * 0.31f));
+            float dv = round_to_fp16_as_f32(0.45f * cosf((float)(i + 3) * 0.27f));
+            x_f[i] = xv; x_d[i] = (double)xv;
+            dout_f[i] = dv; dout_d[i] = (double)dv;
+        }
+        float gl = 0.0f;
+        tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 0x2026u, &gl);
+        tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
+        tkm_cpu_ref_backward(&ref, NULL, dout_d);
+
+        int last_id = g->num_nodes - 1;
+        while (last_id > 0 && g->nodes[last_id].dead) last_id--;
+        double y_got[B * S * C], dx_got[B * S * C];
+        tkm_audit_pull_arena_tensor(rt, last_id, 0, y_got, (size_t)B * S * C);
+        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)B * S * C);
+        TkmDiffStats sy, sdx;
+        tkm_compute_diff_stats(y_got, ref.acts[last_id], (size_t)B * S * C, &sy);
+        tkm_compute_diff_stats(dx_got, ref.grads[0], (size_t)B * S * C, &sdx);
+        if (!tkm_stats_pass(&sy, 2e-2, 2e-2, 0.999) || !tkm_stats_pass(&sdx, 2e-2, 2e-2, 0.999)) {
+            printf("  [L2.8 3D M-RoPE GPU vs FP64 FAIL] y(abs=%.3e cos=%.5f) dx(abs=%.3e cos=%.5f)\n",
+                   sy.max_abs_err, sy.cosine_sim, sdx.max_abs_err, sdx.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.8 3D M-RoPE GPU vs FP64 PASS] yCos=%.6f dxCos=%.6f (MaxAbs=%.2e)\n",
+                   sy.cosine_sim, sdx.cosine_sim, sy.max_abs_err > sdx.max_abs_err ? sy.max_abs_err : sdx.max_abs_err);
+        }
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 3. Per-Token LogProbs & Weighted LoRA Backward vs FP64 Reference */
+    {
+        const char *dsl_lp =
+            "input: tokens 1x8\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=4, alpha=16\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  emb: Embedding(32, 64)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  hd: FC(32, bias=false)\n";
+        enum { B = 2, S = 8, V = 32 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_lp, B, 1, 1, 1, strict_ieee);
+        if (!rt) return fails + 1;
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        int head_nid = g->num_nodes - 1;
+        while (head_nid > 0 && g->nodes[head_nid].dead) head_nid--;
+
+        for (int nid = 1; nid < g->num_nodes; nid++) {
+            const TkmNode *n = &g->nodes[nid];
+            if (n->dead || n->lora_r <= 0) continue;
+            int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
+            float alpha = 0.0f;
+            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            for (int s = 0; s < ns; s++) {
+                size_t nA = (size_t)in_d * (size_t)r;
+                size_t nB = (size_t)r * (size_t)sn[s];
+                float *fA = (float*)malloc(nA * sizeof(float));
+                float *fB = (float*)malloc(nB * sizeof(float));
+                for (size_t k = 0; k < nA; k++) fA[k] = 0.22f * sinf((float)(k + nid * 5 + s) * 0.37f);
+                for (size_t k = 0; k < nB; k++) fB[k] = 0.18f * cosf((float)(k + nid * 3 + s) * 0.41f);
+                tkm_st_write_lora_slice(rt, nid, s, fA, fB);
+                free(fA); free(fB);
+            }
+        }
+
+        int32_t toks[B * S], lbls[B * S];
+        float tok_w[B * S];
+        double toks_d[B * S];
+        for (int b = 0; b < B; b++) {
+            float w = (b == 0) ? 0.7f : -0.4f;
+            for (int s = 0; s < S; s++) {
+                int idx = b * S + s;
+                toks[idx] = (b * 7 + s * 3 + 1) % V;
+                toks_d[idx] = (double)toks[idx];
+                lbls[idx] = (s < 3) ? -1 : ((toks[idx] + 5) % V);
+                tok_w[idx] = (s < 3) ? 0.0f : w;
+            }
+        }
+
+        float gpu_seq_lp[B], gpu_tok_lp[B * S];
+        int gpu_cnt[B];
+        int lp_ok = tkm_runtime_eval_logprobs_tokens(rt, toks, lbls, gpu_seq_lp, gpu_cnt, gpu_tok_lp);
+
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+        tkm_cpu_ref_forward_i32(&ref, toks_d, NULL, 1);
+
+        double cpu_tok_lp[B * S], got_tok_lp[B * S];
+        double cpu_seq_lp[B] = {0.0, 0.0}, got_seq_lp[B];
+        double dlogits_cpu[B * S * V];
+        memset(dlogits_cpu, 0, sizeof(dlogits_cpu));
+
+        for (int r = 0; r < B * S; r++) {
+            got_tok_lp[r] = (double)gpu_tok_lp[r];
+            if (lbls[r] < 0) {
+                cpu_tok_lp[r] = 0.0;
+                continue;
+            }
+            const double *zr = ref.acts[head_nid] + (size_t)r * V;
+            double mx = zr[0];
+            for (int c = 1; c < V; c++) if (zr[c] > mx) mx = zr[c];
+            double sum = 0.0;
+            for (int c = 0; c < V; c++) sum += exp(zr[c] - mx);
+            double lp = (zr[lbls[r]] - mx) - log(sum);
+            cpu_tok_lp[r] = lp;
+            cpu_seq_lp[r / S] += lp;
+            for (int c = 0; c < V; c++) {
+                double p_c = exp(zr[c] - mx) / sum;
+                dlogits_cpu[r * V + c] = (p_c - (c == lbls[r] ? 1.0 : 0.0)) * (double)tok_w[r];
+            }
+        }
+        for (int b = 0; b < B; b++) got_seq_lp[b] = (double)gpu_seq_lp[b];
+
+        TkmDiffStats st_tlp, st_slp;
+        tkm_compute_diff_stats(got_tok_lp, cpu_tok_lp, B * S, &st_tlp);
+        tkm_compute_diff_stats(got_seq_lp, cpu_seq_lp, B, &st_slp);
+
+        tkm_cpu_ref_backward_i32(&ref, NULL, dlogits_cpu);
+        int bw_ok = tkm_runtime_backward_weighted_tokens(rt, toks, lbls, tok_w, 1, 0, 0.0f);
+
+        int head_r = 0, head_ns = 0, head_sn[3] = {0}, head_in = 0;
+        float head_alpha = 0.0f;
+        tkm_st_node_lora_info(rt, head_nid, &head_r, &head_alpha, &head_ns, head_sn, &head_in);
+        size_t nA = (size_t)head_in * (size_t)head_r;
+        size_t nB = (size_t)head_r * (size_t)head_sn[0];
+        float *gdA = (float*)malloc(nA * sizeof(float));
+        float *gdB = (float*)malloc(nB * sizeof(float));
+        double *gdAd = (double*)malloc(nA * sizeof(double));
+        double *gdBd = (double*)malloc(nB * sizeof(double));
+        tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB);
+        for (size_t i = 0; i < nA; i++) gdAd[i] = gdA[i];
+        for (size_t i = 0; i < nB; i++) gdBd[i] = gdB[i];
+        TkmDiffStats stA, stB;
+        tkm_compute_diff_stats(gdAd, ref.params[head_nid].lora_dA[0], nA, &stA);
+        tkm_compute_diff_stats(gdBd, ref.params[head_nid].lora_dB[0], nB, &stB);
+        free(gdA); free(gdB); free(gdAd); free(gdBd);
+
+        if (!lp_ok || !bw_ok || gpu_cnt[0] != 5 || gpu_cnt[1] != 5 ||
+            !tkm_stats_pass(&st_tlp, 3e-2, 2e-2, 0.9999) ||
+            !tkm_stats_pass(&st_slp, 1e-1, 2e-2, 0.9999) ||
+            !tkm_stats_pass(&stA, 2e-2, 2e-2, 0.999) ||
+            !tkm_stats_pass(&stB, 2e-2, 2e-2, 0.999)) {
+            printf("  [L2.8 LogProb/WeightedBwd FAIL] lp=(%d,%d) tlpAbs=%.2e slpAbs=%.2e dA=%.5f dB=%.5f\n",
+                   lp_ok, bw_ok, st_tlp.max_abs_err, st_slp.max_abs_err, stA.cosine_sim, stB.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.8 LogProb+WeightedBwd PASS] LogP MaxAbs=%.2e | Signed (+/-) LoRA dA=%.6f dB=%.6f\n",
+                   st_tlp.max_abs_err, stA.cosine_sim, stB.cosine_sim);
+        }
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 4. Single-Base DPO (log2 step0 + margin growth + 0-bit W4A16 Freeze) & SimPO Convergence */
+    {
+        const char *dsl_align =
+            "input: tokens 1x10\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=4, alpha=16\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  emb: Embedding(32, 64)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  norm: RMSNorm(1e-5)\n"
+            "  hd: FC(32, tie=emb, bias=false)\n";
+        enum { B = 2, S = 10 };
+        int32_t c_toks[B * S] = {
+            1, 2, 3, 4,  5,  6,  7,  8,  9,  0,
+            2, 3, 4, 5, 10, 11, 12, 13, 14,  0
+        };
+        int32_t c_lbls[B * S] = {
+           -1,-1,-1, 5,  6,  7,  8,  9, -1, -1,
+           -1,-1,-1,10, 11, 12, 13, 14, -1, -1
+        };
+        int32_t r_toks[B * S] = {
+            1, 2, 3, 4, 20, 21, 22, 23, 24,  0,
+            2, 3, 4, 5, 25, 26, 27, 28, 29,  0
+        };
+        int32_t r_lbls[B * S] = {
+           -1,-1,-1,20, 21, 22, 23, 24, -1, -1,
+           -1,-1,-1,25, 26, 27, 28, 29, -1, -1
+        };
+
+        /* DPO test */
+        TkmRuntime *rt_dpo = tkm_audit_compile_dsl(dsl_align, B, 1, 1, 1, strict_ieee);
+        const TkmGraph *gd = tkm_runtime_get_graph(rt_dpo);
+        int w4_nid = -1;
+        for (int i = 1; i < gd->num_nodes; i++) {
+            int qt = 0, gs = 0, id = 0, od = 0;
+            if (!gd->nodes[i].dead && tkm_st_node_quant_info(rt_dpo, i, &qt, &gs, &id, &od) && qt == TKM_QUANT_W4A16) {
+                w4_nid = i; break;
+            }
+        }
+        int qt = 0, gs = 0, qin = 0, qout = 0;
+        tkm_st_node_quant_info(rt_dpo, w4_nid, &qt, &gs, &qin, &qout);
+        size_t nw = (size_t)qout * (size_t)(qin / 8), ng = (size_t)qout * (size_t)(qin / gs);
+        uint32_t *q4_b = (uint32_t*)malloc(nw * sizeof(uint32_t)), *q4_a = (uint32_t*)malloc(nw * sizeof(uint32_t));
+        uint16_t *sc_b = (uint16_t*)malloc(ng * sizeof(uint16_t)), *sc_a = (uint16_t*)malloc(ng * sizeof(uint16_t));
+        uint8_t  *zp_b = (uint8_t*)malloc(ng), *zp_a = (uint8_t*)malloc(ng);
+        tkm_st_read_w4a16_node(rt_dpo, w4_nid, q4_b, sc_b, zp_b);
+
+        TkmDpoCfg dcfg = tkm_dpo_cfg_default();
+        dcfg.beta = 0.2f;
+        float m0 = 0.0f, m_last = 0.0f;
+        float l0 = tkm_runtime_step_dpo_tokens(rt_dpo, c_toks, c_lbls, r_toks, r_lbls, &dcfg, 8e-3f, &m0);
+        float l_last = l0;
+        for (int st = 1; st < 20; st++) {
+            l_last = tkm_runtime_step_dpo_tokens(rt_dpo, c_toks, c_lbls, r_toks, r_lbls, &dcfg, 8e-3f, &m_last);
+        }
+        tkm_st_read_w4a16_node(rt_dpo, w4_nid, q4_a, sc_a, zp_a);
+        int base_frozen = (memcmp(q4_b, q4_a, nw * sizeof(uint32_t)) == 0) &&
+                          (memcmp(sc_b, sc_a, ng * sizeof(uint16_t)) == 0) &&
+                          (memcmp(zp_b, zp_a, ng) == 0);
+        double log2_err = fabs((double)l0 - log(2.0));
+        if (!base_frozen || log2_err > 2e-2 || fabs((double)m0) > 2e-2 ||
+            !isfinite(l_last) || l_last >= l0 * 0.5f || m_last <= m0 + 0.5f) {
+            printf("  [L2.8 Single-Base DPO FAIL] l0=%.5f(err=%.2e) m0=%.4f -> l=%.5f m=%.4f frozen=%d\n",
+                   l0, log2_err, m0, l_last, m_last, base_frozen);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.8 Single-Base DPO PASS] Step0=log(2) (%.5f, err=%.1e) | 20-step loss->%.4f margin->+%.3f | W4A16 0-bit frozen\n",
+                   l0, log2_err, l_last, m_last);
+        }
+        free(q4_b); free(q4_a); free(sc_b); free(sc_a); free(zp_b); free(zp_a);
+        tkm_runtime_free(rt_dpo);
+
+        /* SimPO test (reference_free=1) */
+        TkmRuntime *rt_simpo = tkm_audit_compile_dsl(dsl_align, B, 1, 1, 1, strict_ieee);
+        TkmDpoCfg scfg = tkm_dpo_cfg_default();
+        scfg.reference_free = 1;
+        scfg.beta = 2.0f;
+        scfg.simpo_gamma = 0.5f;
+        float sm0 = 0.0f, sm_last = 0.0f;
+        float sl0 = tkm_runtime_step_dpo_tokens(rt_simpo, c_toks, c_lbls, r_toks, r_lbls, &scfg, 5e-3f, &sm0);
+        float sl_last = sl0;
+        for (int st = 1; st < 20; st++) {
+            sl_last = tkm_runtime_step_dpo_tokens(rt_simpo, c_toks, c_lbls, r_toks, r_lbls, &scfg, 5e-3f, &sm_last);
+        }
+        if (!isfinite(sl0) || !isfinite(sl_last) || sl_last >= sl0 * 0.6f || sm_last <= sm0 + 0.3f) {
+            printf("  [L2.8 SimPO Convergence FAIL] loss %.4f -> %.4f | margin %.4f -> %.4f\n",
+                   sl0, sl_last, sm0, sm_last);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.8 SimPO Ref-Free PASS] 20-step loss %.4f -> %.4f | margin %.3f -> +%.3f\n",
+                   sl0, sl_last, sm0, sm_last);
+        }
+        tkm_runtime_free(rt_simpo);
+    }
+
+    /* 5. Online GRPO Group Rollout + Reward Callback + LogProb Shift + W4A16 Immutability */
+    {
+        const char *dsl_grpo =
+            "input: tokens 1x8\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=4, alpha=16\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  emb: Embedding(8, 64)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  norm: RMSNorm(1e-5)\n"
+            "  hd: FC(8, tie=emb, bias=false)\n";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_grpo, 1, 1, 1, 1, strict_ieee);
+        const TkmGraph *gg = tkm_runtime_get_graph(rt);
+        int w4_nid = -1;
+        for (int i = 1; i < gg->num_nodes; i++) {
+            int qt = 0, gs = 0, id = 0, od = 0;
+            if (!gg->nodes[i].dead && tkm_st_node_quant_info(rt, i, &qt, &gs, &id, &od) && qt == TKM_QUANT_W4A16) {
+                w4_nid = i; break;
+            }
+        }
+        int qt = 0, gs = 0, qin = 0, qout = 0;
+        tkm_st_node_quant_info(rt, w4_nid, &qt, &gs, &qin, &qout);
+        size_t nw = (size_t)qout * (size_t)(qin / 8);
+        uint32_t *q4_b = (uint32_t*)malloc(nw * sizeof(uint32_t)), *q4_a = (uint32_t*)malloc(nw * sizeof(uint32_t));
+        tkm_st_read_w4a16_node(rt, w4_nid, q4_b, NULL, NULL);
+
+        int32_t prompt[4] = { 1, 2, 3, 4 };
+        int32_t target_probe_toks[8] = { 1, 2, 3, 4, 7, 7, 0, 0 };
+        int32_t target_probe_lbls[8] = { -1, -1, -1, 7, 7, -1, -1, -1 };
+        float lp_before = 0.0f, lp_after = 0.0f;
+        tkm_runtime_eval_logprobs_tokens(rt, target_probe_toks, target_probe_lbls, &lp_before, NULL, NULL);
+
+        TkmGrpoCfg gcfg = tkm_grpo_cfg_default();
+        gcfg.group_size = 8;
+        gcfg.max_new_tokens = 2;
+        gcfg.ppo_epochs = 2;
+        gcfg.kl_beta = 0.01f;
+        gcfg.rollout_sample.temperature = 1.1f;
+        gcfg.rollout_sample.top_k = 8;
+        gcfg.rollout_sample.top_p = 1.0f;
+        gcfg.rollout_sample.seed = 2026ULL;
+        AuditGrpoRewardCtx rctx = { 7 };
+
+        float r0 = 0.0f, r_max = -1e9f, obj_last = 0.0f;
+        for (int st = 0; st < 24; st++) {
+            float mr = 0.0f;
+            obj_last = tkm_runtime_step_grpo_tokens(rt, prompt, 4, &gcfg, audit_grpo_target_reward, &rctx, 1.0e-2f, &mr);
+            if (st == 0) r0 = mr;
+            if (mr > r_max) r_max = mr;
+        }
+        tkm_runtime_eval_logprobs_tokens(rt, target_probe_toks, target_probe_lbls, &lp_after, NULL, NULL);
+        tkm_st_read_w4a16_node(rt, w4_nid, q4_a, NULL, NULL);
+        int frozen_ok = (memcmp(q4_b, q4_a, nw * sizeof(uint32_t)) == 0);
+
+        if (!frozen_ok || !isfinite(obj_last) || !isfinite(lp_after) || lp_after <= lp_before) {
+            printf("  [L2.8 Online GRPO FAIL] frozen=%d obj=%.4f r0=%.3f rmax=%.3f target_lp %.3f->%.3f\n",
+                   frozen_ok, obj_last, r0, r_max, lp_before, lp_after);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.8 Online GRPO PASS] G=8 PPO+KL rollout reward %.3f->peak %.3f | target logP %.2f->%.2f | W4A16 frozen\n",
+                   r0, r_max, lp_before, lp_after);
+        }
+        free(q4_b); free(q4_a);
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
@@ -1382,7 +1767,67 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
         printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
         fails += stage_a;
     } else {
-        printf("  [Stage A PASS] All 66 operators & fused/GQA/Conv/Loss/Embedding FP64 formulas verified (< 1e-9).\n");
+        printf("  [Stage A PASS] All %d operators & fused/GQA/Conv/Loss/Embedding/VLM/M-RoPE FP64 formulas verified (< 1e-9).\n",
+               tkm_get_spec_count());
+    }
+
+    /* Headless FP64 3D M-RoPE Equivalence (t==h==w vs 1D RoPE) + Spatial Coords Richardson FD */
+    {
+        TkmGraph *g1 = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        TkmGraph *g3 = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        tkm_parse_dsl(g1, "input: 1x4x64\nflow:\n  r: RoPE", 1);
+        tkm_parse_dsl(g3, "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=12, mrope_w=12)", 1);
+        tkm_infer_shapes(g1);
+        tkm_infer_shapes(g3);
+        TkmCpuRef r1, r3;
+        tkm_cpu_ref_init(&r1, g1);
+        tkm_cpu_ref_init(&r3, g3);
+        int32_t eq_c[12] = { 0,0,0, 1,1,1, 2,2,2, 3,3,3 };
+        tkm_cpu_ref_set_mrope_positions(&r3, eq_c, 4);
+        double xin[256], cot[256];
+        for (int i = 0; i < 256; i++) {
+            xin[i] = 0.6 * sin((double)(i + 1) * 0.37);
+            cot[i] = 0.5 * cos((double)(i + 2) * 0.29);
+        }
+        tkm_cpu_ref_forward(&r1, xin, NULL, 0);
+        tkm_cpu_ref_forward(&r3, xin, NULL, 0);
+        tkm_cpu_ref_backward(&r1, NULL, cot);
+        tkm_cpu_ref_backward(&r3, NULL, cot);
+        TkmDiffStats smf, smb;
+        tkm_compute_diff_stats(r3.acts[1], r1.acts[1], 256, &smf);
+        tkm_compute_diff_stats(r3.grads[0], r1.grads[0], 256, &smb);
+
+        /* Distinct (t, h, w) coordinates 4th-order Richardson FD on FP64 CPU ref */
+        int32_t sp_c[12] = { 0,0,0, 1,0,2, 1,1,1, 2,3,2 };
+        tkm_cpu_ref_set_mrope_positions(&r3, sp_c, 4);
+        tkm_cpu_ref_forward(&r3, xin, NULL, 0);
+        tkm_cpu_ref_backward(&r3, NULL, cot);
+        double max_fd = 0.0, h = 1e-5;
+        for (int idx = 0; idx < 256; idx += 13) {
+            double orig = xin[idx], ana = r3.grads[0][idx], vals[4];
+            double shifts[4] = { 2.0 * h, h, -h, -2.0 * h };
+            for (int k = 0; k < 4; k++) {
+                xin[idx] = orig + shifts[k];
+                tkm_cpu_ref_forward(&r3, xin, NULL, 0);
+                double dot = 0.0;
+                for (int j = 0; j < 256; j++) dot += r3.acts[1][j] * cot[j];
+                vals[k] = dot;
+            }
+            xin[idx] = orig;
+            double num = (-vals[0] + 8.0 * vals[1] - 8.0 * vals[2] + vals[3]) / (12.0 * h);
+            double rel = fabs(ana - num) / fmax(1.0, fmax(fabs(ana), fabs(num)));
+            if (rel > max_fd) max_fd = rel;
+        }
+        if (smf.max_abs_err > 1e-12 || smb.max_abs_err > 1e-12 || max_fd >= 1e-9) {
+            printf("  [Headless M-RoPE FAIL] eq_fwd=%.2e eq_bwd=%.2e fd=%.2e\n",
+                   smf.max_abs_err, smb.max_abs_err, max_fd);
+            fails++;
+        } else if (verbose) {
+            printf("  [Headless M-RoPE PASS] (t=h=w)==1D (%.1e) | Spatial 3D FD64 RelErr=%.2e\n",
+                   smf.max_abs_err, max_fd);
+        }
+        tkm_cpu_ref_free(&r1); tkm_cpu_ref_free(&r3);
+        free(g1); free(g3);
     }
 
     /* Verify LN null-space, RMSNorm Euler homogeneity, and SoftmaxFocal saturation on pure CPU reference */
@@ -1438,6 +1883,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
     fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
     fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
+    fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -1524,7 +1970,31 @@ int tkm_run_tokenizer_audit(int verbose) {
     free(json);
     if (!tok || tkm_tokenizer_vocab_size(tok) != 264) {
         printf("  [Tokenizer FAIL] Failed to parse synthetic ByteLevel tokenizer.json!\n");
-        tkm_tokenizer_free(tok);
+        /* 4. Verify Idefics3 / SmolVLM Auto-Detection & Multimodal Prompt Formatting */
+    {
+        const char *ij =
+            "{\"added_tokens\":["
+            "{\"id\":0,\"content\":\"<|im_start|>\",\"special\":true},"
+            "{\"id\":1,\"content\":\"<end_of_utterance>\",\"special\":true},"
+            "{\"id\":2,\"content\":\"<fake_token_around_image>\",\"special\":true},"
+            "{\"id\":3,\"content\":\"<image>\",\"special\":true}"
+            "],\"pre_tokenizer\":{\"type\":\"Split\"},"
+            "\"model\":{\"type\":\"BPE\",\"vocab\":{\"S\":4,\"y\":5,\"s\":6,\"L\":7,\"o\":8,\"k\":9},\"merges\":[]}}";
+        TkmTokenizer *itok = tkm_tokenizer_load_buffer(ij, strlen(ij));
+        TkmChatTemplate itmpl = itok ? tkm_tokenizer_detect_chat_template(itok) : TKM_CHAT_RAW;
+        char ibuf[512] = "";
+        if (itok) tkm_chat_format_turn(itok, TKM_CHAT_AUTO, "Sys", "Look", 1, ibuf, sizeof(ibuf));
+        const char *exp_i = "<|im_start|>System: Sys<end_of_utterance>\nUser: Look<end_of_utterance>\nAssistant:";
+        if (!itok || itmpl != TKM_CHAT_IDEFICS3 || strcmp(ibuf, exp_i) != 0) {
+            printf("  [Tokenizer Idefics3 FAIL] tmpl=%d got='%s'\n", (int)itmpl, ibuf);
+            fails++;
+        } else if (verbose) {
+            printf("  [Tokenizer Idefics3 PASS] Auto-detected Idefics3/SmolVLM & formatted <end_of_utterance> turn\n");
+        }
+        tkm_tokenizer_free(itok);
+    }
+
+    tkm_tokenizer_free(tok);
         return 1;
     }
 
@@ -1581,6 +2051,30 @@ int tkm_run_tokenizer_audit(int verbose) {
         } else if (verbose) {
             printf("  [Tokenizer ChatML PASS] Auto-detected ChatML & formatted system+user+assistant turn\n");
         }
+    }
+
+    /* 4. Verify Idefics3 / SmolVLM Auto-Detection & Multimodal Prompt Formatting */
+    {
+        const char *ij =
+            "{\"added_tokens\":["
+            "{\"id\":0,\"content\":\"<|im_start|>\",\"special\":true},"
+            "{\"id\":1,\"content\":\"<end_of_utterance>\",\"special\":true},"
+            "{\"id\":2,\"content\":\"<fake_token_around_image>\",\"special\":true},"
+            "{\"id\":3,\"content\":\"<image>\",\"special\":true}"
+            "],\"pre_tokenizer\":{\"type\":\"Split\"},"
+            "\"model\":{\"type\":\"BPE\",\"vocab\":{\"S\":4,\"y\":5,\"s\":6,\"L\":7,\"o\":8,\"k\":9},\"merges\":[]}}";
+        TkmTokenizer *itok = tkm_tokenizer_load_buffer(ij, strlen(ij));
+        TkmChatTemplate itmpl = itok ? tkm_tokenizer_detect_chat_template(itok) : TKM_CHAT_RAW;
+        char ibuf[512] = "";
+        if (itok) tkm_chat_format_turn(itok, TKM_CHAT_AUTO, "Sys", "Look", 1, ibuf, sizeof(ibuf));
+        const char *exp_i = "<|im_start|>System: Sys<end_of_utterance>\nUser: Look<end_of_utterance>\nAssistant:";
+        if (!itok || itmpl != TKM_CHAT_IDEFICS3 || strcmp(ibuf, exp_i) != 0) {
+            printf("  [Tokenizer Idefics3 FAIL] tmpl=%d got='%s'\n", (int)itmpl, ibuf);
+            fails++;
+        } else if (verbose) {
+            printf("  [Tokenizer Idefics3 PASS] Auto-detected Idefics3/SmolVLM & formatted <end_of_utterance> turn\n");
+        }
+        tkm_tokenizer_free(itok);
     }
 
     tkm_tokenizer_free(tok);

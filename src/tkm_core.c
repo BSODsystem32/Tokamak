@@ -62,6 +62,7 @@ static void join_scope(char *dst, size_t cap, const char *parent, const char *ch
 
 static int node_is_learnable(const TkmNode *n) {
     if (n->op == OP_CONV || n->op == OP_FC || n->op == OP_EMBEDDING ||
+        n->op == OP_POS_EMBED_2D ||
         n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) return 1;
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return 0;
@@ -182,11 +183,15 @@ static void parse_args(const char **p, TkmNode *n) {
                     n->quant_type = TKM_QUANT_NONE;
                 }
                 n->quant_explicit = 1;
+            } else if (!strcmp(key, "mode")) {
+                char mv[32];
+                read_label_ident(p, mv, sizeof(mv));
+                n->pos2d_mode = (!strcmp(mv, "bucket") || !strcmp(mv, "navit")) ? 1 : 0;
             } else {
                 float v = read_num(p);
                 if (!strcmp(key, "c") || !strcmp(key, "out") || !strcmp(key, "dim")) n->c_out = (int)v;
                 else if (!strcmp(key, "vocab") || !strcmp(key, "v")) n->vocab_size = (int)v;
-                else if (!strcmp(key, "k")) n->k = (int)v;
+                else if (!strcmp(key, "k") || !strcmp(key, "grid") || !strcmp(key, "grid_size") || !strcmp(key, "scale_factor")) n->k = (int)v;
                 else if (!strcmp(key, "s")) n->s = (int)v;
                 else if (!strcmp(key, "p")) n->p = (int)v;
                 else if (!strcmp(key, "q")) n->q_heads = (int)v;
@@ -199,7 +204,13 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "window") || !strcmp(key, "sliding_window")) n->sliding_window = (int)v;
                 else if (!strcmp(key, "chunk") || !strcmp(key, "chunk_rows")) n->chunk_explicit = (int)v;
                 else if (!strcmp(key, "theta")) n->rope_theta = v;
-                else if (!strcmp(key, "scale")) n->rope_scale = v;
+                else if (!strcmp(key, "scale")) {
+                    if (n->op == OP_PIXEL_SHUFFLE) n->k = (int)v;
+                    else n->rope_scale = v;
+                }
+                else if (!strcmp(key, "mrope_t")) n->mrope_sections[0] = (int)v;
+                else if (!strcmp(key, "mrope_h")) n->mrope_sections[1] = (int)v;
+                else if (!strcmp(key, "mrope_w")) n->mrope_sections[2] = (int)v;
                 else if (!strcmp(key, "low_freq_factor")) n->rope_low_freq_factor = v;
                 else if (!strcmp(key, "high_freq_factor")) n->rope_high_freq_factor = v;
                 else if (!strcmp(key, "original_context_length")) n->rope_original_context_length = v;
@@ -212,7 +223,8 @@ static void parse_args(const char **p, TkmNode *n) {
             if (pos == 0) {
                 if (n->op == OP_FC || n->op == OP_CONV) n->c_out = (int)v;
                 else if (n->op == OP_EMBEDDING) n->vocab_size = (int)v;
-                else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL) n->k = (int)v;
+                else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL ||
+                         n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE) n->k = (int)v;
                 else n->fval = v;
             } else if (pos == 1) {
                 if (n->op == OP_EMBEDDING) n->c_out = (int)v;
@@ -650,6 +662,19 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->H = in0->H / n->k;
                 n->W = in0->W / n->k;
                 break;
+            case OP_POS_EMBED_2D:
+                n->H = in0->H;
+                n->W = in0->W;
+                n->C = in0->C;
+                break;
+            case OP_PIXEL_SHUFFLE: {
+                int r = (n->k > 0) ? n->k : 2;
+                n->k = r;
+                n->H = (r > 0) ? (in0->H / r) : 0;
+                n->W = (r > 0) ? (in0->W / r) : 0;
+                n->C = in0->C * r * r;
+                break;
+            }
             case OP_FLATTEN:
                 n->C = in0->H * in0->W * in0->C;
                 n->H = 1;
@@ -775,8 +800,12 @@ static void bind_node_fwd_resources(TkmKernelSig *fs, const TkmNode *n) {
         add_karg(fs, KARG_SAVE_XHAT,  n->id,  1, "__half2* __restrict__",      "save_xhat");
     if (f & RES_SAVE_MASK)    add_karg(fs, KARG_SAVE_MASK,   n->id,  1, "uint16_t* __restrict__",     "save_mask");
     if (f & RES_RNG_SEED)     add_karg(fs, KARG_STEP_SEED,   n->id,  1, "const uint32_t* __restrict__","d_seed");
-    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope))
+    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope)) {
         add_karg(fs, KARG_POS_OFFSET, n->id,  1, "const int* __restrict__",    "pos_off");
+        if (n->mrope_sections[0] > 0) {
+            add_karg(fs, KARG_MROPE_POS, n->id, 1, "const int* __restrict__", "mrope_pos");
+        }
+    }
     if ((f & RES_BRANCH_IN) && n->in1 >= 0)
         add_karg(fs, KARG_BRANCH_IN,  n->in1, 1, "const __half2* __restrict__", "branch_in");
 }
@@ -806,8 +835,12 @@ static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
         add_karg(bs, KARG_BIAS,  n->id, 1, "const float2* __restrict__", "b_vec");
         add_karg(bs, KARG_DBIAS, n->id, 1, "float* __restrict__",        "db_vec");
     }
-    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope))
+    if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope)) {
         add_karg(bs, KARG_POS_OFFSET,  n->id, 1, "const int* __restrict__",    "pos_off");
+        if (n->mrope_sections[0] > 0) {
+            add_karg(bs, KARG_MROPE_POS, n->id, 1, "const int* __restrict__", "mrope_pos");
+        }
+    }
 }
 
 static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
@@ -919,6 +952,36 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                     "[TKM Shape Error] RoPE node #%d (%s) requires theta>0, scale>=1, 0<low_freq_factor<high_freq_factor, and original_context_length>0.\n",
                     i, n->tag);
             exit(1);
+        }
+        if (!n->dead && n->op == OP_ROPE &&
+            ((n->mrope_sections[0] | n->mrope_sections[1] | n->mrope_sections[2]) != 0)) {
+            int sum_sec = n->mrope_sections[0] + n->mrope_sections[1] + n->mrope_sections[2];
+            if (n->mrope_sections[0] <= 0 || n->mrope_sections[1] <= 0 || n->mrope_sections[2] <= 0 ||
+                (n->head_dim > 0 && sum_sec != n->head_dim / 2)) {
+                fprintf(stderr,
+                        "[TKM Shape Error] M-RoPE node #%d (%s) requires positive mrope_t/mrope_h/mrope_w summing to head_dim/2.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_POS_EMBED_2D) {
+            if (n->k <= 0 || n->H <= 0 || n->W <= 0 || n->C <= 0 || (n->C % 2 != 0)) {
+                fprintf(stderr,
+                        "[TKM Shape Error] PosEmbed2D node #%d (%s) requires grid>0, positive H/W, and even C>0 (got %dx%dx%d, grid=%d).\n",
+                        i, n->tag, n->H, n->W, n->C, n->k);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_PIXEL_SHUFFLE) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            if (n->k < 1 || in0->H < n->k || in0->W < n->k ||
+                (in0->H % n->k) != 0 || (in0->W % n->k) != 0 ||
+                in0->C <= 0 || (in0->C % 2 != 0)) {
+                fprintf(stderr,
+                        "[TKM Shape Error] PixelShuffle node #%d (%s) requires divisible H/W (%dx%d by scale=%d) and even in_C (%d).\n",
+                        i, n->tag, in0->H, in0->W, n->k, in0->C);
+                exit(1);
+            }
         }
         if (!n->dead && n->op == OP_MIXPOOL && n->C % 2 != 0) {
             fprintf(stderr, "[TKM Shape Error] MixPool node #%d (%s) has odd channel count %d; CUDA half2 kernels require an even channel count.\n",
@@ -1208,6 +1271,8 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
                     case OP_FC_TWIN_FUSED:
                     case OP_FC_QKV_FUSED:
                     case OP_CONV:
+                    case OP_POS_EMBED_2D:
+                    case OP_PIXEL_SHUFFLE:
                     case OP_EMBEDDING:
                         extend_death(g, n->in0, bwd_t);
                         break;

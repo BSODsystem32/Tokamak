@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v7.2.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v8.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
- *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
+ *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
  *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Zero-Host-Update Decode & Sampling
  *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE & Multi-Shard .safetensors I/O
- *   7. Register-Level W4A16 WMMA, LoRA/QLoRA, Vocab Bitmask, Hot LoRA & Speculative Verify
+ *   7. Register-Level W4A16 WMMA, LoRA/QLoRA, DPO/SimPO/GRPO Alignment & Multimodal VLM
  */
 #ifndef TKM_H
 #define TKM_H
@@ -104,9 +104,9 @@ typedef enum {
     OP_NONE = 0,
     OP_INPUT,
     /* Anchors */
-    OP_CONV, OP_FC, OP_EMBEDDING, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN,
+    OP_CONV, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN,
     /* Spatial */
-    OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN,
+    OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN, OP_PIXEL_SHUFFLE,
     /* Fusable 2D Coordinate & Pixel Augmentation Bricks */
     OP_BORDER_REFLECT,
     OP_RAND_SHIFT, OP_RAND_ROTATE, OP_RAND_SCALE, OP_RAND_FLIPX, OP_RAND_FLIPY,
@@ -144,7 +144,7 @@ typedef enum {
     KARG_BRANCH_IN, KARG_DBRANCH_OUT,
     KARG_BIAS, KARG_DBIAS, KARG_WEIGHT_VEC, KARG_DWEIGHT_VEC, KARG_BETA, KARG_DBETA,
     KARG_SAVE_ISTD, KARG_SAVE_XHAT, KARG_SAVE_MASK, KARG_STEP_SEED,
-    KARG_POS_OFFSET
+    KARG_POS_OFFSET, KARG_MROPE_POS
 } TkmArgKind;
 
 typedef struct {
@@ -202,6 +202,8 @@ typedef struct {
     int        sliding_window;
     int        chunk_rows;
     int        chunk_explicit;
+    int        pos2d_mode;
+    int        mrope_sections[3];
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -352,6 +354,92 @@ TKM_API int          tkm_speculative_ngram_propose(
     int ngram_min, int ngram_max, int max_draft,
     int32_t *out_draft);
 
+/* v8.0.0 Universal Multimodal VLM & 3D M-RoPE APIs */
+TKM_API int          tkm_runtime_set_mrope_positions(
+    TkmRuntime    *rt,
+    const int32_t *h_pos_thw,
+    int            seq_len);
+TKM_API size_t       tkm_runtime_prefill_multimodal(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    int            prompt_len,
+    int32_t        image_token_id,
+    const float   *h_vision_embeds,
+    int            num_vision_tokens,
+    float         *h_last_logits,
+    size_t         output_capacity);
+TKM_API int          tkm_runtime_prefill_multimodal_sample(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    int            prompt_len,
+    int32_t        image_token_id,
+    const float   *h_vision_embeds,
+    int            num_vision_tokens,
+    int32_t       *h_next_tokens);
+
+/* v8.0.0 Single-Base Post-Training Alignment APIs (DPO / SimPO / Online GRPO) */
+typedef struct {
+    float beta;             /* Inverse-temperature scale (default 0.1f for DPO, 2.0f for SimPO) */
+    float simpo_gamma;      /* Target reward margin gamma for SimPO (default 0.0f) */
+    int   reference_free;   /* 0 = Single-Base DPO (uses lora_scale=0 ref pass); 1 = SimPO */
+    float label_smoothing;  /* Conservative DPO label smoothing in [0, 0.5) (default 0.0f) */
+} TkmDpoCfg;
+
+typedef float (*TkmRewardFn)(void          *user_ctx,
+                             const int32_t *prompt_tokens, int prompt_len,
+                             const int32_t *completion_tokens, int completion_len,
+                             int            rollout_idx);
+
+typedef struct {
+    int          group_size;      /* Number of rollouts G per prompt (default 4, max 16) */
+    int          max_new_tokens;  /* Max completion tokens per rollout (default 64) */
+    float        clip_eps;        /* PPO/GRPO probability ratio clip epsilon (default 0.2f) */
+    float        kl_beta;         /* Per-token KL penalty vs lora_scale=0 ref (default 0.04f) */
+    int          ppo_epochs;      /* Policy update epochs per rollout group (default 1) */
+    int32_t      eos_token_id;    /* Primary EOS stop token (-1 disables early stop) */
+    TkmSampleCfg rollout_sample;  /* Sampling config for group rollouts (default temperature=0.8) */
+} TkmGrpoCfg;
+
+TKM_API TkmDpoCfg    tkm_dpo_cfg_default(void);
+TKM_API TkmGrpoCfg   tkm_grpo_cfg_default(void);
+
+TKM_API int          tkm_runtime_eval_logprobs_tokens(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    const int32_t *h_labels,
+    float         *out_seq_logprobs,
+    int           *out_valid_counts,
+    float         *out_token_logprobs);
+
+TKM_API int          tkm_runtime_backward_weighted_tokens(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    const int32_t *h_labels,
+    const float   *h_token_weights,
+    int            zero_grads_first,
+    int            apply_optimizer,
+    float          lr);
+
+TKM_API float        tkm_runtime_step_dpo_tokens(
+    TkmRuntime      *rt,
+    const int32_t   *h_chosen_tokens,
+    const int32_t   *h_chosen_labels,
+    const int32_t   *h_rejected_tokens,
+    const int32_t   *h_rejected_labels,
+    const TkmDpoCfg *cfg,
+    float            lr,
+    float           *out_reward_margin);
+
+TKM_API float        tkm_runtime_step_grpo_tokens(
+    TkmRuntime       *rt,
+    const int32_t    *h_prompt_tokens,
+    int               prompt_len,
+    const TkmGrpoCfg *cfg,
+    TkmRewardFn       reward_fn,
+    void             *reward_ctx,
+    float             lr,
+    float            *out_mean_reward);
+
 TKM_API size_t      tkm_runtime_input_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_output_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_weight_bytes(const TkmRuntime *rt);
@@ -388,7 +476,8 @@ typedef enum {
     TKM_ST_TRANSPOSE_2D            = (1 << 0),
     TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1),
     TKM_ST_ADD_ONE                 = (1 << 2),
-    TKM_ST_TILE_HEADS              = (1 << 3)
+    TKM_ST_TILE_HEADS              = (1 << 3),
+    TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4)
 } TkmSafetensorFlags;
 
 typedef struct {
