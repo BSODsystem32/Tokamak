@@ -38,15 +38,16 @@ optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_s
 ```
 `loss_scale` accepts either `dynamic` (starts at `1024.0`, halves on Inf/NaN while skipping the weight update inside the CUDA Graph, doubles every 2000 clean steps up to `65536.0`) or a fixed positive float (e.g., `loss_scale=128.0`). Decoupled weight decay (`wd`) is automatically applied only to 2D/4D weight matrices (`Embedding`, `FC`, `Conv`), never to 1D biases or normalization scales.
 
-### 1.4 Weight Quantization & LoRA / QLoRA Directives (`quant:`, `lora:`) (`v7.0.0`)
-Enables group-wise 4-bit weight quantization (`W4A16`: 8 packed INT4 nibbles per `uint32_t`, per-group FP16 scales and zero-points) and low-rank LoRA fine-tuning across transformer trunk `FC` layers:
+### 1.4 Weight & KV-Cache Quantization and LoRA / QLoRA Directives (`quant:`, `kv_quant:`, `lora:`) (`v7.0.0` / `v7.1.0`)
+Enables group-wise 4-bit (`W4A16`: 8 packed INT4 nibbles per `uint32_t`, per-group FP16 scales and zero-points) or 8-bit (`W8A16`: symmetric `int8_t` weights with per-group FP16 scales) weight quantization, quantized autoregressive KV-caches (`kv_quant:`), and low-rank LoRA fine-tuning across transformer trunk `FC` layers:
 ```yaml
-quant: w4a16(group=128)  # Aliases: int4, q4, W4A16, INT4; or fp16 / none (default group=128)
-lora: r=16, alpha=32     # Or lora: (r=16, alpha=32)
+quant: w4a16(group=128)     # Weight modes: w4a16/int4/q4, w8a16/int8/q8, fp16/none (default group=128)
+kv_quant: int8              # Autoregressive KV-Cache precision: fp16 (default), int8 (q8), int4 (q4)
+lora: r=16, alpha=32        # Or lora: (r=16, alpha=32)
 ```
-* **Trunk Propagation**: Top-level `quant:` and `lora:` propagate automatically to non-tied, non-terminal trunk `FC` layers (skipping `FC(..., tie=...)` and terminal output/loss heads with no downstream `FC`, `Conv`, `GQA`, `Add`, `Mul`, or normalization consumer). Any individual `FC` can override the global setting inline with `quant=w4a16|fp16`, `group=<G>`, `lora_r=<R>`, or `lora_alpha=<A>`.
+* **Trunk & Embedding Quantization**: Top-level `quant:` propagates automatically to non-tied, non-terminal trunk `FC` layers (skipping `FC(..., tie=...)` and terminal output/loss heads). `Embedding(vocab, dim, quant=w8a16|w4a16|fp16, group=128)` enables quantized lookup tables that automatically share vocab-tiled dequantized weights with any tied `FC(vocab, tie=emb)`. Any individual `FC` can also override `quant=w4a16|w8a16|fp16`, `group=<G>`, `lora_r=<R>`, or `lora_alpha=<A>` inline.
 * **Automatic `freeze_base` Mode**: Whenever any layer in the graph has `lora_r > 0`, the runtime sets `freeze_base = 1`, freezing all base `FC` weights/biases, norms, and `Embedding` tables (allocating zero gradients and zero optimizer states for frozen base parameters) while training only the FP32-mastered LoRA adapters ($A \in \mathbb{R}^{r \times d_{\text{in}}}$, $B \in \mathbb{R}^{d_{\text{out}} \times r}$ scaled by $\alpha / r$).
-* **Alignment Constraints**: `W4A16` requires `group % 8 == 0`, `in_dim % group == 0`, and `in_dim % 8 == 0`. Weight-tied `FC(..., tie=...)` layers cannot use `W4A16` or attach LoRA adapters.
+* **Alignment Constraints**: `W4A16` requires `group % 8 == 0`, `in_dim % group == 0`, and `in_dim % 8 == 0` (`W8A16` requires `in_dim % group == 0`). Weight-tied `FC(..., tie=...)` shares quantization from its target `Embedding` and cannot attach LoRA adapters directly.
 
 ---
 
@@ -100,10 +101,10 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 
 | Category | Operator | Arguments & Defaults | Description |
 | :--- | :--- | :--- | :--- |
-| **Compute Anchors** | `Embedding` | `vocab, c` (or `vocab=V, c=C`) | Token-ID Lookup Table `[vocab, c]` (`c` even; consumes `input: tokens ...` and accumulates atomic `dW` gradients) |
+| **Compute Anchors** | `Embedding` | `vocab, c, quant=fp16\|w8a16\|w4a16, group=128` | Token-ID Lookup Table `[vocab, c]` (`c` even; consumes `input: tokens ...`; supports quantized storage & vocab-tiled sharing with `FC(..., tie=emb)`) |
 | | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
-| | `FC` | `c`, `bias=true/false`, `tie=<scope>`, `quant=w4a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Fully Connected Linear Layer (`FP16` Tensor Core GEMM or group-wise `W4A16` 4-bit GEMV/Dequant+GEMM with optional parallel LoRA adapter). `W4A16` requires `group % 8 == 0`, `c_in % group == 0`, `c_in % 8 == 0`; `tie=emb` aliases the `Embedding` weight matrix `[vocab, dim]` in zero extra VRAM (and cannot combine with `W4A16` or LoRA) |
-| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and stateful `KV-Cache` autoregressive decoding) |
+| | `FC` | `c`, `bias=true/false`, `tie=<scope>`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Fully Connected Linear Layer (`FP16` Tensor Core GEMM, group-wise `W4A16`/`W8A16` with optional parallel LoRA adapter). `W4A16` requires `group % 8 == 0`, `c_in % group == 0`, `c_in % 8 == 0`; `tie=emb` aliases `Embedding` `[vocab, dim]` in zero extra VRAM (and tiles dequantization when quantized) |
+| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`, optional `Gemma-2` logit soft-capping & sliding-window mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and `FP16`/`INT8`/`INT4` KV-Cache decoding) |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
@@ -128,11 +129,11 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `LN` | `eps=1e-5` | Two-Pass Centered LayerNorm: $\frac{x - \mu}{\sqrt{\mathbb{E}[(x-\mu)^2] + \epsilon}} \cdot \gamma + \beta$ |
 | | `BN` | `eps=1e-2` | Fast Two-Pass Centered Channel-wise Group Normalization |
 | | `L2Norm` | `eps=1e-5` | Parameter-free unit hypersphere projection: $x / \sqrt{\frac{1}{C}\|x\|_2^2 + \epsilon}$ |
-| | `QKNorm` | `eps=1e-5` | Sub-Warp per-head RMSNorm with isolated per-head `save_istd` (fused or standalone, $d_{\text{head}}=64$) |
+| | `QKNorm` | `eps=1e-5`, `d=64\|128` | Sub-Warp / 2-Warp per-head RMSNorm with isolated per-head `save_istd` and preserved `eps` (fused or standalone, $d_{\text{head}}=64$ or $128$) |
 | **Probability & Loss** | `Softmax` | None | Stable row-wise softmax activation; differentiable and usable as an intermediate operator |
-| | `SoftmaxCE` | None | Softmax cross-entropy loss sink for integer class labels |
-| | `SoftmaxFocal` | `gamma=2.0` | Softmax focal loss for class-imbalanced classification |
-| | `SoftmaxMSE` | None | Brier score: mean squared error between softmax probabilities and one-hot class labels |
+| | `SoftmaxCE` | `chunk=0` (auto/rows) | Softmax cross-entropy loss sink for integer class labels (transparently chunks `FC -> SoftmaxCE` into `chunk`-row slices to cap logits VRAM) |
+| | `SoftmaxFocal` | `gamma=2.0`, `chunk=0` | Softmax focal loss for class-imbalanced classification (supports `chunk`-row fusion) |
+| | `SoftmaxMSE` | `chunk=0` | Brier score: mean squared error between softmax probabilities and one-hot class labels (supports `chunk`-row fusion) |
 | | `Softplus` | None | Smooth pointwise activation, registered as a math expression without CUDA snippets |
 | **Pointwise Fluid** | `SiLU` | None | Sigmoid Linear Unit: $x \cdot \sigma(x)$ |
 | | `ReLU` | None | Rectified Linear Unit: $\max(0, x)$ |

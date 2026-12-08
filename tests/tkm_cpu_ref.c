@@ -571,13 +571,14 @@ static void cpu_exec_fluid_or_norm_fwd(const TkmCpuRef *ref, int nid, const doub
             }
             if (n->has_qknorm) {
                 int num_heads = qk_c / hd;
+                double eps = (n->fval > 0.0f) ? (double)n->fval : 1e-5;
                 for (int h = 0; h < num_heads; h++) {
                     double sq = 0.0;
                     for (int d = 0; d < hd; d++) {
                         double v = yr[h * hd + d];
                         sq += v * v;
                     }
-                    double istd = 1.0 / sqrt(sq / (double)hd + 1e-5);
+                    double istd = 1.0 / sqrt(sq / (double)hd + eps);
                     for (int d = 0; d < hd; d++) {
                         int c = h * hd + d;
                         double gm = p->w_vec ? p->w_vec[c] : 1.0;
@@ -792,13 +793,14 @@ static void cpu_exec_fluid_or_norm_bwd(TkmCpuRef *ref, int nid,
             }
             if (n->has_qknorm) {
                 int num_heads = qk_c / hd;
+                double eps = (n->fval > 0.0f) ? (double)n->fval : 1e-5;
                 for (int h = 0; h < num_heads; h++) {
                     double sq = 0.0;
                     for (int d = 0; d < hd; d++) {
                         double v = tmp_x[h * hd + d];
                         sq += v * v;
                     }
-                    double istd = 1.0 / sqrt(sq / (double)hd + 1e-5);
+                    double istd = 1.0 / sqrt(sq / (double)hd + eps);
                     double m2 = 0.0;
                     for (int d = 0; d < hd; d++) {
                         int c = h * hd + d;
@@ -1132,6 +1134,8 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                 int Q_H = n->q_heads, KV_H = n->kv_heads, hd = n->head_dim;
                 int group_g = Q_H / KV_H;
                 double scale = 1.0 / sqrt((double)hd);
+                double cap = (double)n->attn_softcap;
+                int win = n->sliding_window;
                 int fused_qkv = (n->in1 < 0);
                 int qkv_stride = (Q_H + 2 * KV_H) * hd;
                 int q_stride = Q_H * hd, kv_stride = KV_H * hd;
@@ -1148,7 +1152,7 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                                 : (in0 + ((size_t)b * Seq + qi) * q_stride   + qh * hd);
                             double mx = -1e300;
                             for (int kj = 0; kj < Seq; kj++) {
-                                if (n->causal && kj > qi) {
+                                if ((n->causal && kj > qi) || (n->causal && win > 0 && (qi - kj) >= win)) {
                                     scores[kj] = -1e300;
                                     continue;
                                 }
@@ -1157,12 +1161,14 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                                     : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
                                 double dot = 0.0;
                                 for (int d = 0; d < hd; d++) dot += q_vec[d] * k_vec[d];
-                                scores[kj] = dot * scale;
-                                if (scores[kj] > mx) mx = scores[kj];
+                                double s = dot * scale;
+                                if (cap > 0.0) s = tanh(s / cap) * cap;
+                                scores[kj] = s;
+                                if (s > mx) mx = s;
                             }
                             double sum = 0.0;
                             for (int kj = 0; kj < Seq; kj++) {
-                                if (n->causal && kj > qi) scores[kj] = 0.0;
+                                if ((n->causal && kj > qi) || (n->causal && win > 0 && (qi - kj) >= win)) scores[kj] = 0.0;
                                 else {
                                     scores[kj] = exp(scores[kj] - mx);
                                     sum += scores[kj];
@@ -1604,6 +1610,8 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                 int Q_H = n->q_heads, KV_H = n->kv_heads, hd = n->head_dim;
                 int group_g = Q_H / KV_H;
                 double scale = 1.0 / sqrt((double)hd);
+                double cap = (double)n->attn_softcap;
+                int win = n->sliding_window;
                 int fused_qkv = (n->in1 < 0);
                 int qkv_stride = (Q_H + 2 * KV_H) * hd;
                 int q_stride = Q_H * hd, kv_stride = KV_H * hd;
@@ -1615,6 +1623,7 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
 
                 double *probs = (double*)malloc((size_t)Seq * sizeof(double));
                 double *dp    = (double*)malloc((size_t)Seq * sizeof(double));
+                double *raw_t = (double*)malloc((size_t)Seq * sizeof(double));
 
                 for (int b = 0; b < B; b++) {
                     for (int qh = 0; qh < Q_H; qh++) {
@@ -1630,18 +1639,28 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
 
                             double mx = -1e300;
                             for (int kj = 0; kj < Seq; kj++) {
-                                if (n->causal && kj > qi) { probs[kj] = -1e300; continue; }
+                                if ((n->causal && kj > qi) || (n->causal && win > 0 && (qi - kj) >= win)) {
+                                    probs[kj] = -1e300; raw_t[kj] = 0.0; continue;
+                                }
                                 const double *k_vec = fused_qkv
                                     ? (K_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
                                     : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
                                 double dot = 0.0;
                                 for (int d = 0; d < hd; d++) dot += q_vec[d] * k_vec[d];
-                                probs[kj] = dot * scale;
-                                if (probs[kj] > mx) mx = probs[kj];
+                                double s = dot * scale;
+                                if (cap > 0.0) {
+                                    double th = tanh(s / cap);
+                                    raw_t[kj] = th;
+                                    s = th * cap;
+                                } else {
+                                    raw_t[kj] = 0.0;
+                                }
+                                probs[kj] = s;
+                                if (s > mx) mx = s;
                             }
                             double sum = 0.0;
                             for (int kj = 0; kj < Seq; kj++) {
-                                if (n->causal && kj > qi) probs[kj] = 0.0;
+                                if ((n->causal && kj > qi) || (n->causal && win > 0 && (qi - kj) >= win)) probs[kj] = 0.0;
                                 else { probs[kj] = exp(probs[kj] - mx); sum += probs[kj]; }
                             }
                             for (int kj = 0; kj < Seq; kj++) probs[kj] /= sum;
@@ -1664,8 +1683,9 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                             }
 
                             for (int kj = 0; kj < Seq; kj++) {
-                                if (n->causal && kj > qi) continue;
-                                double ds_ij = probs[kj] * (dp[kj] - D_i) * scale;
+                                if ((n->causal && kj > qi) || (n->causal && win > 0 && (qi - kj) >= win)) continue;
+                                double sc_d = (cap > 0.0) ? (1.0 - raw_t[kj] * raw_t[kj]) : 1.0;
+                                double ds_ij = probs[kj] * (dp[kj] - D_i) * sc_d * scale;
                                 const double *k_vec = fused_qkv
                                     ? (K_base + ((size_t)b * Seq + kj) * qkv_stride + (Q_H + kvh) * hd)
                                     : (K_base + ((size_t)b * Seq + kj) * kv_stride  + kvh * hd);
@@ -1682,6 +1702,7 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                 }
                 free(probs);
                 free(dp);
+                free(raw_t);
                 break;
             }
             default:
@@ -1895,6 +1916,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         { "Add +Mul Branches",  "input: 1x1x6\nflow:\n  a: { l: SiLU, r: Tanh } -> Add -> { g: GELU, u: Sin(1.3) } -> Mul", 0, 0 },
         { "Twin-FC Fused GLU",  "input: 1x1x6\nflow:\n  m: { g: FC(6) -> SiLU -> LayerScale(0.3), u: FC(6) -> DyT(0.5) } -> Mul", 1, 0 },
         { "GQA + QKNorm + RoPE","input: 1x4x128\nflow:\n  a: { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true)", 1, 0 },
+        { "GQA SoftCap+Win+QK1e-6","input: 1x6x128\nflow:\n  a: { q: FC(128)->QKNorm(1e-6, d=64)->RoPE, k: FC(64)->QKNorm(1e-6, d=64)->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true, softcap=30.0, window=4)", 1, 0 },
         { "Softmax (Standalone)","input: 1x2x6\nflow:\n  s: Softmax", 0, 0 },
         { "SoftmaxCE Sink",     "input: 1x2x6\nflow:\n  s: SoftmaxCE", 0, 1 },
         { "SoftmaxFocal(2.0)",  "input: 1x2x6\nflow:\n  s: SoftmaxFocal(2.0)", 0, 1 },

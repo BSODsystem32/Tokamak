@@ -1196,6 +1196,181 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
     return fails;
 }
 
+static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. GQA Attention SoftCap + Sliding Window (hd=64 & hd=128) GPU vs FP64 Reference (Fwd + Bwd) */
+    {
+        static const struct { const char *tag; const char *dsl; int d_in; int d_out; } gqa_cases[2] = {
+            { "hd=64 SoftCap+Window",
+              "input: 1x8x128\nflow:\n"
+              "  a: RMSNorm(1e-6) -> { q: FC(128, bias=false)->QKNorm(1e-6, d=64)->RoPE, k: FC(64, bias=false)->QKNorm(1e-6, d=64)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true, softcap=30.0, window=4) -> FC(128, bias=false)",
+              128, 128 },
+            { "hd=128 SoftCap+Window",
+              "input: 1x8x256\nflow:\n"
+              "  a: RMSNorm(1e-6) -> { q: FC(256, bias=false)->QKNorm(1e-6, d=128)->RoPE, k: FC(128, bias=false)->QKNorm(1e-6, d=128)->RoPE, v: FC(128, bias=false) } -> GQA(q=2, kv=1, d=128, causal=true, softcap=25.0, window=5) -> FC(128, bias=false)",
+              256, 128 }
+        };
+        for (int c = 0; c < 2; c++) {
+            enum { B = 2, S = 8 };
+            TkmRuntime *rt = tkm_audit_compile_dsl(gqa_cases[c].dsl, B, 1, 1, 1, strict_ieee);
+            if (!rt) return fails + 1;
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TkmCpuRef ref;
+            tkm_cpu_ref_init(&ref, g);
+            tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+
+            int in_n  = B * S * gqa_cases[c].d_in;
+            int out_n = B * S * gqa_cases[c].d_out;
+            float *x_f = (float*)malloc((size_t)in_n * sizeof(float));
+            float *dy_f = (float*)malloc((size_t)out_n * sizeof(float));
+            double *x_d = (double*)malloc((size_t)in_n * sizeof(double));
+            double *dy_d = (double*)malloc((size_t)out_n * sizeof(double));
+            for (int i = 0; i < in_n; i++)  { x_f[i]  = 0.5f * sinf((float)(i + 1) * 0.27f); x_d[i] = x_f[i]; }
+            for (int i = 0; i < out_n; i++) { dy_f[i] = 0.4f * cosf((float)(i + 1) * 0.19f); dy_d[i] = dy_f[i]; }
+
+            float loss_dummy = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dy_f, 1, 0x5555u, &loss_dummy);
+            tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
+            tkm_cpu_ref_backward(&ref, NULL, dy_d);
+
+            int out_nid = g->num_nodes - 1;
+            while (out_nid > 0 && g->nodes[out_nid].dead) out_nid--;
+            double *y_g = (double*)malloc((size_t)out_n * sizeof(double));
+            double *dx_g = (double*)malloc((size_t)in_n * sizeof(double));
+            tkm_audit_pull_arena_tensor(rt, out_nid, 0, y_g, (size_t)out_n);
+            tkm_audit_pull_arena_tensor(rt, 0, 1, dx_g, (size_t)in_n);
+
+            TkmDiffStats sy, sdx;
+            tkm_compute_diff_stats(y_g, ref.acts[out_nid], (size_t)out_n, &sy);
+            tkm_compute_diff_stats(dx_g, ref.grads[0], (size_t)in_n, &sdx);
+            if (!tkm_stats_pass(&sy, 2e-2, 2e-2, 0.999) || !tkm_stats_pass(&sdx, 2e-2, 2e-2, 0.999)) {
+                printf("  [L2.7 %s FAIL] fwd(abs=%.2e cos=%.5f) dx(abs=%.2e cos=%.5f)\n",
+                       gqa_cases[c].tag, sy.max_abs_err, sy.cosine_sim, sdx.max_abs_err, sdx.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.7 %-22s PASS] Fwd cos=%.6f | Bwd dX cos=%.6f (max_rel=%.2e)\n",
+                       gqa_cases[c].tag, sy.cosine_sim, sdx.cosine_sim, sdx.max_rel_err);
+            }
+            free(x_f); free(dy_f); free(x_d); free(dy_d); free(y_g); free(dx_g);
+            tkm_cpu_ref_free(&ref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Fused Chunked LM-Head + SoftmaxCE Parity (Dense FP16 & QLoRA W4A16+LoRA vs Unchunked & FP64 Ref) */
+    {
+        static const char *dsl_unchunk_fp16 =
+            "input: tokens 1x12\nflow:\n  e: Embedding(64, 32)\n  h: FC(64, tie=e, bias=false)\n  l: SoftmaxCE(chunk=999)\n";
+        static const char *dsl_chunk_fp16 =
+            "input: tokens 1x12\nflow:\n  e: Embedding(64, 32)\n  h: FC(64, tie=e, bias=false)\n  l: SoftmaxCE(chunk=4)\n";
+        enum { B = 2, S = 12, ROWS = 24 };
+        TkmRuntime *rt_u = tkm_audit_compile_dsl(dsl_unchunk_fp16, B, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_c = tkm_audit_compile_dsl(dsl_chunk_fp16, B, 1, 1, 1, strict_ieee);
+        if (!rt_u || !rt_c) return fails + 1;
+
+        tkm_save_safetensors(rt_u, "_v71_chk_fp16.safetensors");
+        tkm_load_safetensors(rt_c, "_v71_chk_fp16.safetensors", NULL, 0);
+        remove("_v71_chk_fp16.safetensors");
+
+        int arena_reduced = (tkm_runtime_get_graph(rt_c)->nodes[2].out_bytes < tkm_runtime_get_graph(rt_u)->nodes[2].out_bytes);
+        int32_t toks[ROWS], lbls[ROWS];
+        for (int i = 0; i < ROWS; i++) {
+            toks[i] = (i * 5 + 1) % 64;
+            lbls[i] = (i % 7 == 6) ? -100 : ((i * 3 + 7) % 64);
+        }
+
+        float lu = 0.0f, lc = 0.0f;
+        tkm_audit_exec_fwd_bwd_i32(rt_u, NULL, toks, lbls, &lu);
+        tkm_audit_exec_fwd_bwd_i32(rt_c, NULL, toks, lbls, &lc);
+
+        float *dEu = (float*)calloc(64 * 32, sizeof(float));
+        float *dEc = (float*)calloc(64 * 32, sizeof(float));
+        double *dEud = (double*)calloc(64 * 32, sizeof(double));
+        double *dEcd = (double*)calloc(64 * 32, sizeof(double));
+        tkm_audit_read_node_grads(rt_u, 1, dEu, NULL, NULL, NULL);
+        tkm_audit_read_node_grads(rt_c, 1, dEc, NULL, NULL, NULL);
+        for (int i = 0; i < 64 * 32; i++) { dEud[i] = dEu[i]; dEcd[i] = dEc[i]; }
+
+        TkmDiffStats st_de;
+        tkm_compute_diff_stats(dEcd, dEud, 64 * 32, &st_de);
+        double l_diff = fabs((double)lc - (double)lu);
+        if (!arena_reduced || l_diff > 1e-3 || !tkm_stats_pass(&st_de, 5e-3, 5e-3, 0.9999)) {
+            printf("  [L2.7 ChunkCE TiedFP16 FAIL] red=%d loss(u=%.5f c=%.5f) dE(abs=%.2e cos=%.6f)\n",
+                   arena_reduced, lu, lc, st_de.max_abs_err, st_de.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.7 ChunkCE TiedFP16 PASS] loss=%.5f (diff=%.1e) | dE cos=%.6f | logits %zuB->%zuB\n",
+                   lc, l_diff, st_de.cosine_sim,
+                   tkm_runtime_get_graph(rt_u)->nodes[2].out_bytes,
+                   tkm_runtime_get_graph(rt_c)->nodes[2].out_bytes);
+        }
+        free(dEu); free(dEc); free(dEud); free(dEcd);
+        tkm_runtime_free(rt_u); tkm_runtime_free(rt_c);
+    }
+
+    /* 3. Chunked W4A16+LoRA Untied LM-Head + SoftmaxCE Gradient Parity (dX, dA, dB vs FP64) */
+    {
+        const char *dsl_ql_chk =
+            "input: tokens 1x8\nquant: w4a16(group=32)\nlora: r=4, alpha=16\n"
+            "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  e: Embedding(64, 32) -> RMSNorm(1e-6)\n"
+            "  h: FC(64, quant=w4a16, group=32, lora_r=4, lora_alpha=16, bias=false)\n"
+            "  l: SoftmaxCE(chunk=4)\n";
+        enum { B = 2, S = 8, ROWS = 16 };
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl_ql_chk, B, 1, 1, 1, strict_ieee);
+        if (!rt) return fails + 1;
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        int head_nid = 3;
+        float *fA = (float*)malloc(32 * 4 * sizeof(float));
+        float *fB = (float*)malloc(4 * 64 * sizeof(float));
+        for (int i = 0; i < 32 * 4; i++) fA[i] = 0.25f * sinf((float)i * 0.31f);
+        for (int i = 0; i < 4 * 64; i++) fB[i] = 0.20f * cosf((float)i * 0.41f);
+        tkm_st_write_lora_slice(rt, head_nid, 0, fA, fB);
+        free(fA); free(fB);
+
+        TkmCpuRef ref;
+        tkm_cpu_ref_init(&ref, g);
+        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+
+        int32_t toks[ROWS], lbls[ROWS];
+        double tok_d[ROWS];
+        for (int i = 0; i < ROWS; i++) {
+            toks[i] = (i * 3 + 2) % 64;
+            tok_d[i] = (double)toks[i];
+            lbls[i] = (i == 5 || i == 13) ? -100 : ((i * 7 + 1) % 64);
+        }
+        float loss_gpu = 0.0f;
+        tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &loss_gpu);
+        double loss_cpu = tkm_cpu_ref_forward_i32(&ref, tok_d, lbls, 0);
+        tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
+
+        float gdA[32 * 4], gdB[4 * 64];
+        double gdAd[32 * 4], gdBd[4 * 64];
+        tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB);
+        for (int i = 0; i < 32 * 4; i++) gdAd[i] = gdA[i];
+        for (int i = 0; i < 4 * 64; i++) gdBd[i] = gdB[i];
+
+        TkmDiffStats stA, stB;
+        tkm_compute_diff_stats(gdAd, ref.params[head_nid].lora_dA[0], 32 * 4, &stA);
+        tkm_compute_diff_stats(gdBd, ref.params[head_nid].lora_dB[0], 4 * 64, &stB);
+        double l_err = fabs((double)loss_gpu - loss_cpu);
+        if (l_err > 2e-2 || !tkm_stats_pass(&stA, 2e-2, 2e-2, 0.999) || !tkm_stats_pass(&stB, 2e-2, 2e-2, 0.999)) {
+            printf("  [L2.7 ChunkCE QLoRA vs FP64 FAIL] loss(gpu=%.5f cpu=%.5f) dA(cos=%.5f) dB(cos=%.5f)\n",
+                   loss_gpu, loss_cpu, stA.cosine_sim, stB.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.7 ChunkCE QLoRA+Pad PASS] loss=%.5f (vs FP64 %.5f) | dA cos=%.6f | dB cos=%.6f\n",
+                   loss_gpu, loss_cpu, stA.cosine_sim, stB.cosine_sim);
+        }
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+    }
+
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
@@ -1262,6 +1437,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_4_extreme_values_and_cancellation_stress(strict_ieee, verbose);
     fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
     fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
+    fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

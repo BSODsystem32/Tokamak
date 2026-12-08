@@ -67,12 +67,15 @@ int   tkm_st_read_w4a16_node(TkmRuntime *rt, int nid,
                              uint32_t *h_q4, uint16_t *h_scales, uint8_t *h_zeros);
 int   tkm_st_write_w4a16_node(TkmRuntime *rt, int nid,
                               const uint32_t *h_q4, const uint16_t *h_scales, const uint8_t *h_zeros);
+int   tkm_st_read_w8a16_node(TkmRuntime *rt, int nid, int8_t *h_q8, uint16_t *h_scales);
+int   tkm_st_write_w8a16_node(TkmRuntime *rt, int nid, const int8_t *h_q8, const uint16_t *h_scales);
 int   tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
                             int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
 int   tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
 int   tkm_st_write_lora_slice(TkmRuntime *rt, int nid, int slice_idx, const float *h_A, const float *h_B);
 int   tkm_audit_read_lora_grads(TkmRuntime *rt, int nid, int slice_idx, float *h_dA, float *h_dB);
 int   tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
+int   tkm_audit_dequant_w8a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 
 /* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);

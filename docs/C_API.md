@@ -384,10 +384,12 @@ float  tkm_runtime_get_loss_scale(const TkmRuntime *rt);
   scale (`1.0f` unless `loss_scale=dynamic` or a custom `loss_scale` is set in
   `optimizer:`).
 
-#### Stateful `KV-Cache` autoregressive inference (`v6.0.0+`)
+#### Stateful `KV-Cache` autoregressive inference (`v6.0.0+` / `v7.1.0+`)
 
 ```c
 int    tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len);
+int    tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len,
+                                      TkmKvQuantType kv_quant);
 void   tkm_runtime_reset_kv_cache(TkmRuntime *rt);
 int    tkm_runtime_get_kv_cache_pos(const TkmRuntime *rt);
 size_t tkm_runtime_prefill(TkmRuntime *rt, const float *h_input,
@@ -403,11 +405,13 @@ size_t tkm_runtime_decode_step_token(TkmRuntime *rt,
                                      float *h_logits, size_t output_capacity);
 ```
 
-- `tkm_runtime_enable_kv_cache` allocates per-layer FP16 `K`/`V` caches for up
-  to `max_seq_len` tokens, compiles a dedicated `Seq = 1` NVRTC module, and
-  instantiates a static `cudaGraphExec_t` decode graph reading device-side
-  `*d_kv_pos` (`0` host graph updates per generated token). Works on both
-  tensor-output and loss-sink Transformer graphs.
+- `tkm_runtime_enable_kv_cache` allocates per-layer `K`/`V` caches using the
+  graph's `default_kv_quant` (`TKM_KV_FP16` by default; `tkm_runtime_enable_kv_cache_ex`
+  selects `TKM_KV_FP16`, `TKM_KV_INT8`, or outlier-protected `TKM_KV_INT4` explicitly),
+  compiles a dedicated `Seq = 1` NVRTC module, and instantiates a static `cudaGraphExec_t`
+  decode graph reading device-side `*d_kv_pos` (`0` host graph updates per generated token).
+  Works on both tensor-output and loss-sink Transformer graphs. (`TKM_KV_INT8` /
+  `TKM_KV_INT4` require `GQA` `head_dim` to be `64` or `128`.)
 - `tkm_runtime_prefill` / `tkm_runtime_prefill_tokens` populate the KV cache
   with `prompt_len` tokens per batch item (chunked automatically if
   `prompt_len` exceeds the DSL compile-time sequence chunk, and appendable across
@@ -469,17 +473,24 @@ These queries return allocation sizes in **elements or bytes**, as named:
 
 The queries do not allocate memory and remain valid until the runtime is freed.
 
-#### Quantization & LoRA IR enums (`v7.0.0`)
+#### Quantization & KV-Cache IR enums (`v7.0.0` / `v7.1.0`)
 
 ```c
 typedef enum {
     TKM_QUANT_NONE  = 0,
     TKM_QUANT_FP16  = 0,
-    TKM_QUANT_W4A16 = 1
+    TKM_QUANT_W4A16 = 1,
+    TKM_QUANT_W8A16 = 2
 } TkmQuantType;
+
+typedef enum {
+    TKM_KV_FP16 = 0,
+    TKM_KV_INT8 = 1,
+    TKM_KV_INT4 = 2
+} TkmKvQuantType;
 ```
 
-`TkmGraph` exposes `default_quant`, `default_quant_group`, `default_lora_r`, `default_lora_alpha`, and `freeze_base`; individual `TkmNode` entries carry `quant_type`, `quant_group_size`, `lora_r`, and `lora_alpha`.
+`TkmGraph` exposes `default_quant`, `default_kv_quant`, `default_quant_group`, `default_lora_r`, `default_lora_alpha`, and `freeze_base`; individual `TkmNode` entries carry `quant_type`, `quant_group_size`, `lora_r`, `lora_alpha`, `attn_softcap`, `sliding_window`, `chunk_rows`, and `chunk_explicit`.
 
 ### 6.4 Weight checkpoints
 
@@ -593,13 +604,15 @@ in the host application's own metadata if exact job resumption is required.
 Do not load a checkpoint from one graph into another graph with a different
 learnable tensor count or shape. The runtime rejects those mismatches.
 
-#### Zero-dependency `.safetensors` & PEFT LoRA file I/O (`v6.0.0+` / `v7.0.0+`)
+#### Zero-dependency `.safetensors` & PEFT LoRA file I/O (`v6.0.0+` / `v7.1.0+`)
 
 ```c
 typedef enum {
     TKM_ST_NONE                    = 0,
     TKM_ST_TRANSPOSE_2D            = (1 << 0),
-    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1)
+    TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1),
+    TKM_ST_ADD_ONE                 = (1 << 2),
+    TKM_ST_TILE_HEADS              = (1 << 3)
 } TkmSafetensorFlags;
 
 typedef struct {
@@ -629,15 +642,11 @@ int tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
   unpacking horizontally fused `FC_Twin2x`, `FC_QKV3x`, and `QKV-Prep` tensors
   back into their canonical `.tkm` hierarchical `<scope_name>.*` keys (and
   skipping weight-tied aliases).
-- `tkm_load_safetensors` maps the `.safetensors` file via OS virtual memory
-  (`MapViewOfFile` / `mmap`), validates the 8-byte header size, JSON schema,
-  shapes, and `data_offsets`, decodes `F32`, `F16`, `BF16`, `I32`, and `U8`
-  tensors, and automatically packs Q/K/V or Twin-GLU slices into Tokamak's fused
-  GPU buffers. When loading into `W4A16` layers, it transparently supports:
-  - **Native Tokamak `W4A16`**: `.qweight` + `.scales` + `.qzeros`.
+- `tkm_load_safetensors` accepts either a single `.safetensors` file path **or** a checkpoint directory (opening `model.safetensors` directly or streaming multi-shard checkpoints sequentially via `model.safetensors.index.json` one shard `mmap` at a time). It validates each 8-byte header size, JSON schema, shapes, and `data_offsets`, decodes `F32`, `F16`, `BF16`, `I32`, `I8`, and `U8` tensors, supports `[row0:row1]` 2D projection slices in `file_tensor_name` (plus `TKM_ST_ADD_ONE` for `(1+w)` RMSNorms and `TKM_ST_TILE_HEADS` for QK-Norm head replication), and packs Q/K/V or Twin-GLU slices directly into GPU buffers. When loading into `W4A16` or `W8A16` layers (including `Embedding`), it transparently supports:
+  - **Native Tokamak `W4A16` / `W8A16`**: `.qweight` + `.scales` + `.qzeros` (`I8` weight + `F16` scales for `W8A16`).
   - **AutoAWQ (`I32`)**: automatically un-shuffles AWQ's `{0, 2, 4, 6, 1, 3, 5, 7}` nibble order into Tokamak's sequential `[0..7]` nibble layout (`TKM_ST_PERMUTE_ROPE_SPLIT_HALF` supported on Q/K output rows).
   - **AutoGPTQ (`I32`)**: automatically applies GPTQ `qzeros + 1` offset correction and optional `g_idx` row permutation into group-wise sequential `[in/8, out]` INT4 layout.
-  - **On-the-Fly INT4 Quantization**: quantizes standard `F16`/`BF16`/`F32` checkpoint weights directly into group-wise `W4A16` (`q4`, `scales`, `qzeros`) in host memory during load.
+  - **On-the-Fly `W4A16` / `W8A16` Quantization**: quantizes standard `F16`/`BF16`/`F32` weights (`FC` and `Embedding`) directly in streaming rows during load.
 - `tkm_save_lora_safetensors` and `tkm_load_lora_safetensors` read and write
   PEFT-compatible `adapter_model.safetensors` files (`F32` `lora_A.weight`
   `[r, in]` and `lora_B.weight` `[out, r]`). When `custom_map` is supplied, keys

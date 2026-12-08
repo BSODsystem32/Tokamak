@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v7.0.0</b></p>
+  <p><b>Current release: v7.1.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,22 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v7.1.0 highlights
+
+Tokamak 7.1.0 adds **Multi-Shard Checkpoints, Quantized Embeddings & KV-Caches, Chunked LM-Head Loss, and `Qwen3` / `Gemma-2` / `Phi-3` Architecture Support**—fitting 28-layer `152K`-vocab Transformers cleanly into `< 600 MiB` VRAM delta on consumer 6 GB GPUs:
+
+* **Multi-Shard `.safetensors` & HuggingFace Architecture Flags (`src/tkm_safetensors.c`)**:
+  * `tkm_load_safetensors` accepts either a single `.safetensors` path or a HuggingFace checkpoint directory (reading single-file `model.safetensors` or sequential shards from `model.safetensors.index.json` via OS `mmap`, keeping peak host RAM to one shard at a time).
+  * Adds `[row0:row1]` 2D projection slicing (for packed `qkv_proj` / `gate_up_proj` in `Phi-3`), `TKM_ST_ADD_ONE` (for `Gemma-2` `(1 + w)` RMSNorm weights), and `TKM_ST_TILE_HEADS` (with split-half permutation for `GQA` QK-Norm weights).
+* **Full-Matrix Quantized `KV-Cache` (`TKM_KV_INT8`, `TKM_KV_INT4`)**:
+  * Adds `kv_quant: fp16|int8|int4` in `.tkm` DSLs and `tkm_runtime_enable_kv_cache_ex(rt, max_seq_len, kv_quant)` in C: per-token symmetric `INT8` and outlier-protected group-32 asymmetric `INT4` (preserving the top-2 largest-magnitude RoPE `half2` pairs per 32-channel `K` group in exact `FP16` alongside `INT4` `V`, achieving `2.61x` KV-Cache compression without attention-logit collapse on outlier `QKNorm` models).
+* **Quantized `Embedding` & Vocab-Tiled Weight-Tied `FC` (`W8A16` / `W4A16`)**:
+  * `Embedding(vocab, dim, quant=w8a16|w4a16, group=128)` and tied `FC(vocab, tie=emb, bias=false)` now store 8-bit (`W8A16`) or 4-bit (`W4A16`) quantized weights on-device and dequantize in `16384`-column vocabulary tiles (`TKM_DEQUANT_N_TILE = 16384`) during tied `FC` forward and backward passes, eliminating multi-hundred-megabyte full-vocab FP16 scratch buffers.
+* **Transparent Fused Chunked `LM-Head + SoftmaxCE`**:
+  * Automatically slices terminal `FC -> SoftmaxCE/SoftmaxFocal/SoftmaxMSE` sequences along rows (`chunk=64` default when `vocab * batch * seq` is large, or explicit `SoftmaxCE(chunk=N)`), capping logits and logit-gradient arena allocations to `chunk_rows * vocab * 2B` while preserving exact cross-entropy loss (`log_py = (z_y - mx) - log(sum)`), gradient scaling, and `dX` / `dW` / LoRA `dA`/`dB` accumulation across chunks.
+* **`Qwen3` / `Gemma-2` / `Phi-3` Primitives & Runner Support (`examples/hf_llm_chat.c`, `examples/qlora_finetune.c`)**:
+  * Extends `QKNorm` + 3-way fused `QKV-Prep` to `head_dim = 128` via a 2-warp shared-memory reduction while honoring arbitrary norm `eps`, adds `softcap=` and `sliding_window=`/`window=` to `GQA`, adds `--emb-quant`, `--kv-quant`, and `Qwen3` `--no-think` / `/think` / `/nothink` controls, and fixes `QKNorm` / `RoPE` `head_dim` inference when `head_dim != hidden / heads`.
 
 ### v7.0.0 highlights
 
@@ -354,10 +370,10 @@ tkm.exe demo
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu
 ```
 
-### 6. End-to-End Pure-C HuggingFace Chat & Tiny-Llama Pre-Training (`v6.1.0`)
-Run any downloaded single-shard HuggingFace Llama / Qwen2.5 / SmolLM2 directory (`config.json`, `tokenizer.json`, `model.safetensors`) directly in pure C with zero Python:
+### 6. End-to-End Pure-C HuggingFace Chat & Tiny-Llama Pre-Training (`v6.1.0` / `v7.1.0`)
+Run any downloaded single-shard or multi-shard (`model.safetensors.index.json`) HuggingFace Llama / Qwen2.5 / Qwen3 / SmolLM2 / Gemma-2 / Phi-3 directory (`config.json`, `tokenizer.json`, `.safetensors`) directly in pure C with zero Python:
 ```bash
-# Single-shot benchmark or omit --prompt for interactive multi-turn REPL (/reset, /quit)
+# Single-shot benchmark or omit --prompt for interactive multi-turn REPL (/reset, /think, /nothink, /quit)
 hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --prompt "Explain CUDA Graphs briefly." --max-tokens 200
 ```
 Or pre-train, checkpoint (`.safetensors`), and live-generate from a 4-layer Tiny-Llama in pure C:
@@ -366,19 +382,20 @@ tiny_llm_train.exe --steps 100 --batch 8 --save tiny_ckpt.safetensors --prompt "
 tiny_llm_train.exe --resume tiny_ckpt.safetensors --eval-only --batch 1 --prompt "TOKAMAK "
 ```
 
-### 7. Zero-Python `W4A16` 4-Bit Inference & `QLoRA` PEFT Fine-Tuning (`v7.0.0`)
-Run pre-quantized **AutoAWQ** / **AutoGPTQ** checkpoints automatically (`--quant auto`), quantize `FP16`/`BF16` models on the fly (`--quant w4a16 --group-size 128`), or fine-tune PEFT LoRA adapters in pure C and attach them directly at inference time:
+### 7. Zero-Python `W4A16` / `W8A16` Inference, Quantized KV-Cache & `QLoRA` Fine-Tuning (`v7.0.0` / `v7.1.0`)
+Run pre-quantized **AutoAWQ** / **AutoGPTQ** checkpoints automatically (`--quant auto`), quantize `FP16`/`BF16` models on the fly (`--quant w4a16|w8a16`, `--emb-quant fp16|w8a16|w4a16`, `--kv-quant fp16|int8|int4`), or fine-tune PEFT LoRA adapters in pure C and attach them directly at inference time:
 ```bash
-# 1. Load native AutoAWQ / AutoGPTQ or on-the-fly W4A16 inference
+# 1. Load native AutoAWQ / AutoGPTQ or extreme-compression W4A16 + W4A16 Emb + INT4 KV-Cache inference
 hf_llm_chat.exe --model-dir ./Qwen2.5-1.5B-Instruct-AWQ --max-seq 1024 --temp 0 --prompt "Explain Tokamak."
-hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --quant w4a16 --group-size 128 --prompt "Explain Tokamak."
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --kv-quant int8 --no-think --max-seq 2048 --prompt "Explain CUDA Graphs."
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w4a16 --kv-quant int4 --max-seq 2048 --prompt "Explain CUDA Graphs."
 
 # 2. Standalone synthetic QLoRA convergence + PEFT export/reload verification
 qlora_finetune.exe --steps 50
 
-# 3. Fine-tune a HuggingFace model with W4A16+LoRA, export PEFT adapter, then chat with it
-qlora_finetune.exe --model-dir ./Qwen2.5-0.5B-Instruct --text ./corpus.txt --out-dir ./qwen_lora --lora-r 16 --lora-alpha 32 --steps 45 --lr 5e-4
-hf_llm_chat.exe --model-dir ./Qwen2.5-0.5B-Instruct --quant w4a16 --lora ./qwen_lora --prompt "Your prompt"
+# 3. Fine-tune a HuggingFace model with W4A16+W8A16 Emb+LoRA (chunked SoftmaxCE), export PEFT adapter, then chat with it
+qlora_finetune.exe --model-dir ./Qwen3-0.6B --emb-quant w8a16 --seq 256 --steps 15 --out-dir ./qwen3_lora
+hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --kv-quant int8 --lora ./qwen3_lora --no-think --prompt "Explain CUDA Graphs."
 ```
 
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
@@ -390,6 +407,11 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen2.5-0.5B-Instruct** | Live `QLoRA (r=16, alpha=32)` | `2920 MiB` (`+954 MiB`) | — | `187.5 tok/s`* | `33.56 MB` trainable FP32 (`45.9 ms/step`); `*`PEFT reload |
 | **Qwen2.5-1.5B-Instruct-AWQ** | Native `AWQ (g=128)` (`28L, H=1536`) | `4509 MiB` (`+2458 MiB`) | `817.1 tok/s` | `114.4 tok/s` | `22.61 MB` activation arena |
 | **Qwen2.5-1.5B-Instruct-GPTQ-Int4** | Native `GPTQ (g=128)` (`28L, H=1536`) | `4174 MiB` (`+2178 MiB`) | `732.9 tok/s` | **`123.2 tok/s`** | `22.61 MB` activation arena |
+| **Qwen3-0.6B** (`v7.1.0`) | `FP16` (`28L, H=1024, hd=128, V=152K`) | `3906 MiB` (`+1910 MiB`) | `2984.6 tok/s` | `135.8 tok/s` | `max-seq 2048`, `--no-think`, `19.92 MB` Arena |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W8A16 Emb + INT8 KV` | `2681 MiB` (`+677 MiB`) | `1707.5 tok/s` | **`224.0 tok/s`** | `-1233 MiB` delta vs `FP16`, **`+64.9%`** decode |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`--no-think`) | `2519 MiB` (**`+570 MiB`**) | `1804.9 tok/s` | **`227.8 tok/s`** | `-1340 MiB` (`3.35x` delta savings), outlier-protected `INT4` KV |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`<think>`) | `2541 MiB` (`+697 MiB`) | `1608.6 tok/s` | **`234.3 tok/s`** | `<think>` chain-of-thought reasoning trace |
+| **Qwen3-0.6B** (`v7.1.0`) | Live `QLoRA (r=16, W4A16+W8A16 Emb)` | `3608 MiB` (`+1689 MiB`) | — | `130.7 tok/s`* | `38.50 MB` FP32 LoRA, loss `5.3239 -> 0.0908` (`152.4 ms/step`); `*`PEFT reload (`+918 MiB`) |
 
 ---
 
