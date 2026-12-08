@@ -448,7 +448,31 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
 - `tkm_runtime_prefill_sample_tokens` runs chunked token prefill, records prompt history for `repetition_penalty`, executes the GPU sampler on the final prompt position, and copies only `B * sizeof(int32_t)` (**4 bytes** for `B=1`) back to `h_next_tokens`.
 - `tkm_runtime_decode_sample_token` launches the static `Seq = 1` `decode_exec` CUDA Graph (which includes `k_sample_logits_f32` at the tail) and copies `B * sizeof(int32_t)` back to `h_next_tokens`. Passing `h_step_tokens == NULL` chains the previously sampled GPU token directly on-device (`D2D`) with zero host-to-device copy.
 - `repetition_penalty` operates on a dedicated workspace buffer (`d_sample_ws_f32`), leaving `d_decode_logits_f32` completely unmutated for `tkm_runtime_decode_step_token` callers.
-- **Companion Standalone Tokenizer (`include/tkm_tokenizer.h`, `src/tkm_tokenizer.c`)**: Optional pure-C module (not linked into `libtkm` core) providing `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, stateful multi-byte UTF-8 streaming `tkm_tokenizer_decode_stream`, and `tkm_chat_format_turn` (`TKM_CHAT_CHATML`, `TKM_CHAT_LLAMA3`). See `examples/hf_llm_chat.c`, `examples/tiny_llm_train.c`, and `examples/qlora_finetune.c` (`models/tiny_qlora_lm.tkm`).
+- **KV-Cache Rollback, Speculative Decoding, Bitmask & Hot LoRA (`v7.2.0+`)**:
+  ```c
+  #define TKM_MAX_SPEC_DRAFT 16
+
+  int tkm_runtime_set_kv_cache_pos(TkmRuntime *rt, int new_pos);
+  int tkm_runtime_set_vocab_bitmask(TkmRuntime *rt, const uint32_t *h_bitmask, int vocab_size);
+  int tkm_runtime_set_lora_scale(TkmRuntime *rt, float scale_multiplier);
+  int tkm_runtime_verify_speculative_tokens(
+      TkmRuntime    *target_rt,
+      const int32_t *h_verify_tokens,
+      int            num_draft,
+      int32_t       *h_accepted_tokens,
+      int           *out_num_emitted);
+  int tkm_speculative_ngram_propose(
+      const int32_t *history, int hist_len,
+      int ngram_min, int ngram_max, int max_draft,
+      int32_t *out_draft);
+  ```
+  * `tkm_runtime_set_kv_cache_pos`: Moves both host `cur_pos` and device `d_kv_pos` to `new_pos` (`0 <= new_pos <= max_seq_len`) in constant time for Prefix KV-Cache reuse and speculative rejection rollback.
+  * `tkm_runtime_verify_speculative_tokens`: Evaluates `M = num_draft + 1` tokens in one parallel forward pass (`M <= S_cap` and `M <= chunk_rows` if chunked head active), runs deterministic greedy or Leviathan et al. stochastic rejection sampling + bonus token in `k_speculative_verify_f16`, updates `d_kv_pos`/`cur_pos`, and writes `1..num_draft+1` emitted tokens.
+  * `tkm_runtime_set_vocab_bitmask`: Uploads a packed `(vocab_size + 31) / 32` `uint32_t` bitmask to VRAM (or pass `NULL` to disable) enforced inside both `k_sample_logits_f32` and `k_speculative_verify_f16`.
+  * `tkm_runtime_set_lora_scale`: Dynamically scales `(lora_alpha / lora_r) * scale_multiplier` on device without recapturing `decode_exec` (e.g., `0.0f` disables active LoRA).
+- **Companion Standalone Modules (`tkm_tokenizer` & `tkm_grammar`)**: Optional pure-C modules outside `libtkm`:
+  * `include/tkm_tokenizer.h` / `src/tkm_tokenizer.c`: `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, `tkm_tokenizer_decode_stream`, `tkm_tokenizer_token_bytes`, and `tkm_chat_format_turn`.
+  * `include/tkm_grammar.h` / `src/tkm_grammar.c`: `tkm_grammar_from_ebnf`, `tkm_grammar_from_json_schema`, `tkm_grammar_json_object`, `tkm_grammar_compute_bitmask`, `tkm_grammar_accept_token`, `tkm_grammar_is_complete`, `tkm_grammar_reset`, `tkm_grammar_free`. See `examples/hf_llm_chat.c` and `examples/tkm_serve.c`.
 
 ### 6.3 Runtime size queries
 

@@ -1332,6 +1332,13 @@ size_t tkm_tokenizer_decode(const TkmTokenizer *tok, const int32_t *ids, size_t 
     return written;
 }
 
+const uint8_t *tkm_tokenizer_token_bytes(const TkmTokenizer *tok, int32_t id, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!tok || id < 0 || id > tok->max_id || !tok->id_table[id].present) return NULL;
+    if (out_len) *out_len = (size_t)tok->id_table[id].raw_len;
+    return (const uint8_t*)(tok->raw_pool.buf + tok->id_table[id].raw_off);
+}
+
 void tkm_utf8_stream_init(TkmUtf8Stream *st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));

@@ -43,6 +43,7 @@ int32_t         tkm_tokenizer_bos_id(const TkmTokenizer *tok);
 int32_t         tkm_tokenizer_eos_id(const TkmTokenizer *tok);
 int32_t         tkm_tokenizer_token_to_id(const TkmTokenizer *tok, const char *literal_str);
 int             tkm_tokenizer_is_special(const TkmTokenizer *tok, int32_t id);
+const uint8_t  *tkm_tokenizer_token_bytes(const TkmTokenizer *tok, int32_t id, size_t *out_len);
 TkmChatTemplate tkm_tokenizer_detect_chat_template(const TkmTokenizer *tok);
 
 /* Encoding & Decoding */

@@ -85,8 +85,9 @@ int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose);
 int tkm_run_headless_math_audit(int strict_ieee, int verbose);
 
-/* Standalone Pure-C ByteLevel BPE Tokenizer Audit (Runs in both Headless & GPU modes) */
+/* Standalone Pure-C ByteLevel BPE Tokenizer & Grammar Audits (Run in both Headless & GPU modes) */
 int tkm_run_tokenizer_audit(int verbose);
+int tkm_run_grammar_audit(int verbose);
 
 #ifdef __cplusplus
 }

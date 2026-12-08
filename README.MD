@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v7.1.0</b></p>
+  <p><b>Current release: v7.2.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,20 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v7.2.0 highlights
+
+Tokamak 7.2.0 turns Tokamak into a **Zero-Dependency Local Serving & Structured Generation Runtime**, combining custom Tensor Core `W4A16` WMMA kernels, dual-mode speculative decoding, standalone constrained JSON Schema / EBNF decoding, and a pure-C OpenAI-compatible HTTP/SSE server:
+
+* **Shared-Tile Tensor Core `W4A16` WMMA GEMM (`k_w4a16_wmma_gemm_fwd_h`, `src/tkm_gpu.cu`)**:
+  * Replaces `k_w4a16_dequant_to_f16` + full-tile cuBLAS scratch materialization in the prefill/speculative-verify regime (`5 <= rows <= 256`) with a custom `BM=32, BN=64, BK=16` `nvcuda::wmma` kernel (`#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700`) using a unified `5,120 B` shared-memory tile and bank-conflict-free `col_major` `W` staging, reaching **`2,382.6 tok/s`** prefill on `Qwen3-0.6B` and **`1,328.3 tok/s`** prefill on multi-shard `Qwen3-1.7B` (`RTX 3060 Laptop GPU`, `sm_86`).
+* **Dual-Mode Speculative Decoding & KV-Cache Rollback (`tkm_runtime_verify_speculative_tokens`, `tkm_speculative_ngram_propose`)**:
+  * Adds `tkm_runtime_set_kv_cache_pos` (`O(1)` device prefix/rollback pointer update) and single-pass `M = num_draft + 1` verification (`k_speculative_verify_f16` supporting both deterministic greedy and Leviathan et al. stochastic rejection sampling + bonus token).
+  * Supports both **Dual-Model Draft-Target** (`--draft-model`, `--draft-quant`, `--spec-k`) and training-free **N-gram Prompt Lookup** (`--spec-ngram [N]`) in `hf_llm_chat` and `tkm_serve`.
+* **Standalone Pure-C Constrained Grammar & JSON Schema Engine (`include/tkm_grammar.h`, `src/tkm_grammar.c`)**:
+  * Kept strictly outside `libtkm` core alongside `tkm_tokenizer`: includes a recursive JSON Schema-to-EBNF compiler (`object`, `properties`, `required`, `additionalProperties`, `array`, `minItems`/`maxItems`, `string`, `integer`, `number`, `boolean`, `null`, `enum`, `const`, `anyOf`/`oneOf`, `$defs`/`$ref`), pushdown EBNF automaton with 16-slot state-hash LRU bitmask cache, padded-vocabulary safety (e.g., Qwen3 `151669 -> 151936`), and in-kernel GPU logit masking (`tkm_runtime_set_vocab_bitmask`).
+* **Zero-Dependency Pure-C OpenAI Server (`examples/tkm_serve.c`)**:
+  * Single-binary HTTP/1.1 + SSE server (`WinSock2` on Windows, POSIX sockets + `pthreads` on Linux) with a 32-slot client queue + dedicated GPU worker thread serving `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (streaming SSE `chat.completion.chunk` + `[DONE]`, `response_format` `json_object`/`json_schema`/`ebnf`, automatic Prefix KV-Cache reuse via `cached_tokens`, and per-request Hot LoRA swapping via `tkm_runtime_set_lora_scale`).
 
 ### v7.1.0 highlights
 
@@ -231,11 +245,14 @@ flow:
 tkm/
 ├── include/
 │   ├── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
-│   └── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel BPE Tokenizer API
+│   ├── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel BPE Tokenizer API
+│   └── tkm_grammar.h       # Optional Standalone Pure-C EBNF & JSON Schema Grammar API
 ├── examples/
+│   ├── hf_common.h         # Shared HF config, safetensors inspector & DSL synthesizer
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
-│   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace .safetensors chat runner
+│   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace runner (+ Speculative & Grammar)
+│   ├── tkm_serve.c         # Pure-C OpenAI HTTP/SSE server (Prefix KV, Hot LoRA, JSON Schema)
 │   ├── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
 │   └── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
 ├── docs/
@@ -250,13 +267,15 @@ tkm/
 │   ├── tkm_codegen.c       # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
 │   ├── tkm_safetensors.c   # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
 │   ├── tkm_tokenizer.c     # Standalone Pure-C HuggingFace tokenizer.json BPE Engine
-│   ├── tkm_gpu.cu          # WMMA FlashAttention-2, AdamW, KV-Cache, Sampler & Graph Engine
+│   ├── tkm_grammar.c       # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
+│   ├── tkm_gpu.cu          # WMMA W4A16 & FlashAttention-2, KV-Cache, SpecVerify & Graph Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
-│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, Arena & Graph Audit
+│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, WMMA, SpecVerify & Graph Audit
 │   ├── tkm_cpu_ref.c       # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
 │   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Invariants, Stress & Tokenizer Audit
+│   ├── tkm_audit_grammar.c # Standalone Constrained EBNF & JSON Schema PDA Audit
 │   └── audit_main.c        # Unified CLI runner (tkm_audit.exe / tkm_audit)
 ├── models/
 │   ├── resnet_mnist.tkm    # ResNet-CNN markup for MNIST
@@ -279,13 +298,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tiny_llm_train`, `qlora_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static`.
 
 ---
 
@@ -382,18 +401,21 @@ tiny_llm_train.exe --steps 100 --batch 8 --save tiny_ckpt.safetensors --prompt "
 tiny_llm_train.exe --resume tiny_ckpt.safetensors --eval-only --batch 1 --prompt "TOKAMAK "
 ```
 
-### 7. Zero-Python `W4A16` / `W8A16` Inference, Quantized KV-Cache & `QLoRA` Fine-Tuning (`v7.0.0` / `v7.1.0`)
-Run pre-quantized **AutoAWQ** / **AutoGPTQ** checkpoints automatically (`--quant auto`), quantize `FP16`/`BF16` models on the fly (`--quant w4a16|w8a16`, `--emb-quant fp16|w8a16|w4a16`, `--kv-quant fp16|int8|int4`), or fine-tune PEFT LoRA adapters in pure C and attach them directly at inference time:
+### 7. Zero-Python `W4A16`, Speculative Decoding, Structured JSON & Pure-C OpenAI Server (`v7.0.0` ~ `v7.2.0`)
+Run pre-quantized **AutoAWQ** / **AutoGPTQ** checkpoints automatically (`--quant auto`), quantize `FP16`/`BF16` models on the fly (`--quant w4a16|w8a16`, `--emb-quant fp16|w8a16|w4a16`, `--kv-quant fp16|int8|int4`), accelerate prefill via Tensor Core `W4A16` WMMA, enable speculative decoding (`--draft-model`, `--spec-ngram`), enforce `--json` / `--json-schema` / `--ebnf`, or serve an OpenAI-compatible HTTP/SSE endpoint via `tkm_serve.exe`:
 ```bash
-# 1. Load native AutoAWQ / AutoGPTQ or extreme-compression W4A16 + W4A16 Emb + INT4 KV-Cache inference
-hf_llm_chat.exe --model-dir ./Qwen2.5-1.5B-Instruct-AWQ --max-seq 1024 --temp 0 --prompt "Explain Tokamak."
-hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --kv-quant int8 --no-think --max-seq 2048 --prompt "Explain CUDA Graphs."
-hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w4a16 --kv-quant int4 --max-seq 2048 --prompt "Explain CUDA Graphs."
+# 1. Multi-shard W4A16 + INT8 KV-Cache inference + Draft-Target or N-gram speculative decoding
+hf_llm_chat.exe --model-dir ./Qwen3-1.7B --quant w4a16 --kv-quant int8 --no-think --prompt "Explain CUDA Graphs."
+hf_llm_chat.exe --model-dir ./Qwen3-1.7B --quant w4a16 --kv-quant int8 --draft-model ./Qwen3-0.6B --draft-quant w4a16 --spec-k 5 --no-think --prompt "Explain CUDA Graphs."
+hf_llm_chat.exe --model-dir ./Qwen3-1.7B --quant w4a16 --kv-quant int8 --spec-ngram 5 --no-think --prompt "Rewrite struct Config..."
 
-# 2. Standalone synthetic QLoRA convergence + PEFT export/reload verification
-qlora_finetune.exe --steps 50
+# 2. Standalone schema-constrained JSON output (--json, --json-schema, or --ebnf)
+hf_llm_chat.exe --model-dir ./Qwen3-1.7B --quant w4a16 --kv-quant int8 --no-think --temp 0 --json-schema ./schema.json --prompt "Describe Tokamak."
 
-# 3. Fine-tune a HuggingFace model with W4A16+W8A16 Emb+LoRA (chunked SoftmaxCE), export PEFT adapter, then chat with it
+# 3. Pure-C OpenAI Server (/health, /v1/models, /v1/chat/completions SSE, Prefix KV-Cache reuse, Hot LoRA swap)
+tkm_serve.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --lora-named custom=./qwen3_lora --port 8080
+
+# 4. Fine-tune a HuggingFace model with W4A16+W8A16 Emb+LoRA (chunked SoftmaxCE), export PEFT adapter, then chat/serve with it
 qlora_finetune.exe --model-dir ./Qwen3-0.6B --emb-quant w8a16 --seq 256 --steps 15 --out-dir ./qwen3_lora
 hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --emb-quant w8a16 --kv-quant int8 --lora ./qwen3_lora --no-think --prompt "Explain CUDA Graphs."
 ```
@@ -411,7 +433,10 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W8A16 Emb + INT8 KV` | `2681 MiB` (`+677 MiB`) | `1707.5 tok/s` | **`224.0 tok/s`** | `-1233 MiB` delta vs `FP16`, **`+64.9%`** decode |
 | **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`--no-think`) | `2519 MiB` (**`+570 MiB`**) | `1804.9 tok/s` | **`227.8 tok/s`** | `-1340 MiB` (`3.35x` delta savings), outlier-protected `INT4` KV |
 | **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`<think>`) | `2541 MiB` (`+697 MiB`) | `1608.6 tok/s` | **`234.3 tok/s`** | `<think>` chain-of-thought reasoning trace |
-| **Qwen3-0.6B** (`v7.1.0`) | Live `QLoRA (r=16, W4A16+W8A16 Emb)` | `3608 MiB` (`+1689 MiB`) | — | `130.7 tok/s`* | `38.50 MB` FP32 LoRA, loss `5.3239 -> 0.0908` (`152.4 ms/step`); `*`PEFT reload (`+918 MiB`) |
+| **Qwen3-0.6B** (`v7.2.0`) | `W4A16 + INT8 KV` (WMMA Prefill + `tkm_serve`) | — | **`2382.6 tok/s`** | `188.1 tok/s` | 108-tok WMMA prefill; `tkm_serve` SSE (54 chunks), `cached_tokens=31`, Hot LoRA + `json_schema` |
+| **Qwen3-1.7B** (`v7.2.0`) | Multi-Shard `W4A16 + INT8 KV` (WMMA Baseline) | — | **`1328.3 tok/s`** | **`112.5 tok/s`** | `19.30 MB` Arena; `250 tok` prefill at `1271.9 tok/s` (`196.6 ms`) |
+| **Qwen3-1.7B** (`v7.2.0`) | `--spec-ngram 5` / `--draft-model Qwen3-0.6B` | — | `1258.9 tok/s` | `77.2` / `34.9 tok/s` | N-gram `1.29 tok/step` (exact match, `26.7%` acc); Draft-Target `2.27 tok/step` (`25.4%` acc) |
+| **Qwen3-1.7B** (`v7.2.0`) | Constrained `--json-schema` (`V=151936`) | — | `1328.3 tok/s` | `25.5 tok/s` | `$defs/$ref`, `enum`, `minItems`/`maxItems`, `additionalProperties: false` validated |
 
 ---
 

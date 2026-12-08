@@ -48,12 +48,14 @@ int main(int argc, char **argv) {
         if (run_l2) {
             total_fails += tkm_run_headless_math_audit(strict_ieee, verbose);
             total_fails += tkm_run_tokenizer_audit(verbose);
+            total_fails += tkm_run_grammar_audit(verbose);
         }
     } else {
         if (run_l1) total_fails += tkm_run_layer1_engine_audit(strict_ieee, verbose);
         if (run_l2) {
             total_fails += tkm_run_layer2_math_audit(strict_ieee, verbose);
             total_fails += tkm_run_tokenizer_audit(verbose);
+            total_fails += tkm_run_grammar_audit(verbose);
         }
     }
 
