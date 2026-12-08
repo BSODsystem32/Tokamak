@@ -955,12 +955,14 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         }
         if (!n->dead && n->op == OP_ROPE &&
             ((n->mrope_sections[0] | n->mrope_sections[1] | n->mrope_sections[2]) != 0)) {
+            int eff_hd = n->head_dim > 0 ? n->head_dim : (n->C <= 128 ? n->C : 64);
             int sum_sec = n->mrope_sections[0] + n->mrope_sections[1] + n->mrope_sections[2];
-            if (n->mrope_sections[0] <= 0 || n->mrope_sections[1] <= 0 || n->mrope_sections[2] <= 0 ||
-                (n->head_dim > 0 && sum_sec != n->head_dim / 2)) {
+            if (eff_hd <= 0 || (eff_hd % 2) != 0 ||
+                n->mrope_sections[0] <= 0 || n->mrope_sections[1] <= 0 || n->mrope_sections[2] <= 0 ||
+                sum_sec != eff_hd / 2) {
                 fprintf(stderr,
-                        "[TKM Shape Error] M-RoPE node #%d (%s) requires positive mrope_t/mrope_h/mrope_w summing to head_dim/2.\n",
-                        i, n->tag);
+                        "[TKM Shape Error] M-RoPE node #%d (%s) requires positive mrope_t/mrope_h/mrope_w summing to head_dim/2 (expected %d, got %d).\n",
+                        i, n->tag, eff_hd / 2, sum_sec);
                 exit(1);
             }
         }

@@ -111,12 +111,12 @@ jobs:
           printf "input: tokens 1x8\nflow:\n  emb: Embedding(64, 32)\n  h: FC(64, tie=missing, bias=false)\n" > bad_tie.tkm
           printf "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" > bad_ps.tkm
           printf "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" > bad_mrope.tkm
-          ! ./tkm inspect bad_odd.tkm
-          ! ./tkm inspect bad_conv.tkm
-          ! ./tkm inspect bad_aug.tkm
-          ! ./tkm inspect bad_tie.tkm
-          ! ./tkm inspect bad_ps.tkm
-          ! ./tkm inspect bad_mrope.tkm
+          for f in bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm; do
+            if ./tkm inspect "$f"; then
+              echo "Expected non-zero exit code for invalid DSL $f" >&2
+              exit 1
+            fi
+          done
           rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm
 
       # ================= Windows Workflow =================
