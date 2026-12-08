@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// Copyright (c) 2026 BSODsystem32
+
+/*
+ * include/tkm_grammar.h -- Standalone Pure-C EBNF & JSON Schema Constrained Decoding Engine
+ *   Optional companion module (NOT compiled into libtkm.so / tkm.dll) for:
+ *     1. Compiling JSON Schema (OpenAI response_format: json_object / json_schema) or EBNF
+ *        grammars into a byte-level pushdown automaton
+ *     2. Fast token-bucket + state-LRU bitmask generation aligned with TkmTokenizer IDs
+ *     3. Zero-rebuild GPU logits masking via tkm_runtime_set_vocab_bitmask()
+ */
+#ifndef TKM_GRAMMAR_H
+#define TKM_GRAMMAR_H
+
+#include "tkm_tokenizer.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TkmGrammar TkmGrammar;
+
+TkmGrammar *tkm_grammar_from_ebnf(const TkmTokenizer *tok, const char *ebnf_text);
+TkmGrammar *tkm_grammar_from_json_schema(const TkmTokenizer *tok,
+                                         const char *schema_json, size_t schema_len);
+TkmGrammar *tkm_grammar_json_object(const TkmTokenizer *tok);
+
+void        tkm_grammar_free(TkmGrammar *g);
+void        tkm_grammar_reset(TkmGrammar *g);
+
+int         tkm_grammar_compute_bitmask(TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);
+int         tkm_grammar_accept_token(TkmGrammar *g, int32_t token_id);
+int         tkm_grammar_is_complete(const TkmGrammar *g);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TKM_GRAMMAR_H */

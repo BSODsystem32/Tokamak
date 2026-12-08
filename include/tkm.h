@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v7.1.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v7.2.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+RoPE
  *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
  *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Zero-Host-Update Decode & Sampling
  *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE & Multi-Shard .safetensors I/O
- *   7. Group-Wise W4A16/W8A16 Quantization (Native/AWQ/GPTQ) & DSL-Native LoRA / QLoRA
+ *   7. Register-Level W4A16 WMMA, LoRA/QLoRA, Vocab Bitmask, Hot LoRA & Speculative Verify
  */
 #ifndef TKM_H
 #define TKM_H
@@ -37,6 +37,7 @@ extern "C" {
 #define TKM_MAX_GROUP_OPS 32
 #define TKM_MAX_KARGS     48
 #define TKM_MAX_TENSORS   2048
+#define TKM_MAX_SPEC_DRAFT 16
 
 typedef enum {
     RNG_DEFAULT = 0,
@@ -335,6 +336,21 @@ TKM_API int          tkm_runtime_prefill_sample_tokens(TkmRuntime *rt, const int
                                                        int prompt_len, int32_t *h_next_tokens);
 TKM_API int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_step_tokens,
                                                      int32_t *h_next_tokens);
+
+/* v7.2.0 KV-Cache Rollback, Speculative Verification, Vocab Bitmask & Hot LoRA APIs */
+TKM_API int          tkm_runtime_set_kv_cache_pos(TkmRuntime *rt, int new_pos);
+TKM_API int          tkm_runtime_set_vocab_bitmask(TkmRuntime *rt, const uint32_t *h_bitmask, int vocab_size);
+TKM_API int          tkm_runtime_set_lora_scale(TkmRuntime *rt, float scale_multiplier);
+TKM_API int          tkm_runtime_verify_speculative_tokens(
+    TkmRuntime    *target_rt,
+    const int32_t *h_verify_tokens,
+    int            num_draft,
+    int32_t       *h_accepted_tokens,
+    int           *out_num_emitted);
+TKM_API int          tkm_speculative_ngram_propose(
+    const int32_t *history, int hist_len,
+    int ngram_min, int ngram_max, int max_draft,
+    int32_t *out_draft);
 
 TKM_API size_t      tkm_runtime_input_elements(const TkmRuntime *rt);
 TKM_API size_t      tkm_runtime_output_elements(const TkmRuntime *rt);

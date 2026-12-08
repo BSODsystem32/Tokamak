@@ -50,10 +50,10 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static
+          make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static
 
           mkdir -p dist-sdk/include dist-sdk/lib
-          cp include/tkm.h include/tkm_tokenizer.h dist-sdk/include/
+          cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h dist-sdk/include/
           cp libtkm.a dist-sdk/lib/
           cp -a /usr/local/cuda-12.6/lib64/lib{cudart,nvrtc,nvrtc-builtins,cublas,cublasLt}.so* dist-sdk/lib/
           cp -L /usr/local/cuda-12.6/lib64/stubs/libcuda.so dist-sdk/lib/
@@ -63,9 +63,12 @@ jobs:
           gcc -O2 -I dist-sdk/include examples/cifar10_bin.c dist-sdk/lib/libtkm.a \
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/cifar10_bin_static_sdk
-          gcc -O2 -I dist-sdk/include examples/hf_llm_chat.c src/tkm_tokenizer.c dist-sdk/lib/libtkm.a \
+          gcc -O2 -I dist-sdk/include examples/hf_llm_chat.c src/tkm_tokenizer.c src/tkm_grammar.c dist-sdk/lib/libtkm.a \
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/hf_llm_chat_static_sdk
+          gcc -O2 -I dist-sdk/include examples/tkm_serve.c src/tkm_tokenizer.c src/tkm_grammar.c dist-sdk/lib/libtkm.a \
+            -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
+            -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/tkm_serve_static_sdk
           gcc -O2 -I dist-sdk/include examples/tiny_llm_train.c src/tkm_tokenizer.c dist-sdk/lib/libtkm.a \
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/tiny_llm_train_static_sdk

@@ -2330,6 +2330,351 @@ static int test_1_8_v7_1_sharded_kv_emb_and_qwen3(int strict_ieee, int verbose) 
     return fails;
 }
 
+static int test_1_9_v7_2_wmma_w4_speculative_and_bitmask(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. WMMA W4A16 (5 <= rows <= 256) vs Analytical FP64 Across Tile Boundaries */
+    {
+        const char *dsl_wmma =
+            "input: 1x1x80\n"
+            "flow:\n"
+            "  x: FC(72, bias=false, quant=w4a16, group=16)\n";
+        enum { K = 80, N = 72, G = 16 };
+        const int K8 = K / 8, ng = K / G;
+        uint32_t h_q4[N * K8];
+        uint16_t h_sc[N * ng];
+        uint8_t  h_zp[N * ng];
+        double   W_ref[K * N];
+        for (int n = 0; n < N; n++) {
+            for (int g = 0; g < ng; g++) {
+                float sc = 0.125f * (float)(1 + ((n + g) & 3));
+                uint8_t zp = (uint8_t)(4 + ((n * 3 + g) % 7));
+                h_sc[n * ng + g] = audit_f32_to_f16_bits(sc);
+                h_zp[n * ng + g] = zp;
+            }
+            for (int k8 = 0; k8 < K8; k8++) {
+                uint32_t w = 0;
+                for (int q = 0; q < 8; q++) {
+                    int k = k8 * 8 + q;
+                    uint32_t nib = (uint32_t)((n * 7 + k * 3 + 5) % 15);
+                    w |= (nib << (4 * q));
+                    int g = k / G;
+                    double s = 0.125 * (double)(1 + ((n + g) & 3));
+                    double z = (double)h_zp[n * ng + g];
+                    W_ref[k * N + n] = ((double)nib - z) * s;
+                }
+                h_q4[n * K8 + k8] = w;
+            }
+        }
+        const int batches[5] = { 1, 5, 16, 33, 64 };
+        for (int bi = 0; bi < 5; bi++) {
+            int B = batches[bi];
+            TkmRuntime *rt = tkm_audit_compile_dsl(dsl_wmma, B, 1, 1, 0, strict_ieee);
+            if (!rt || !tkm_st_write_w4a16_node(rt, 1, h_q4, h_sc, h_zp)) {
+                fails++;
+                if (rt) tkm_runtime_free(rt);
+                continue;
+            }
+            float *xin   = (float*)malloc((size_t)B * K * sizeof(float));
+            float *ygot  = (float*)malloc((size_t)B * N * sizeof(float));
+            double *ygd  = (double*)malloc((size_t)B * N * sizeof(double));
+            double *yref = (double*)calloc((size_t)B * N, sizeof(double));
+            for (int i = 0; i < B * K; i++) xin[i] = 0.25f * (float)((i % 9) - 4);
+            tkm_runtime_forward(rt, xin, ygot, (size_t)B * N);
+            for (int r = 0; r < B; r++) {
+                for (int n = 0; n < N; n++) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; k++) acc += (double)xin[r * K + k] * W_ref[k * N + n];
+                    yref[r * N + n] = acc;
+                    ygd[r * N + n]  = (double)ygot[r * N + n];
+                }
+            }
+            TkmDiffStats st;
+            tkm_compute_diff_stats(ygd, yref, (size_t)B * N, &st);
+            if (!tkm_stats_pass(&st, 5e-2, 2e-2, 0.9999)) {
+                printf("  [L1.9 WMMA W4A16 FAIL] rows=%d MaxAbs=%.4e Cos=%.6f\n", B, st.max_abs_err, st.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.9 WMMA W4A16 PASS] rows=%2d (%s) MaxAbs=%.2e Cos=%.6f\n",
+                       B, B <= 4 ? "GEMV" : "WMMA-Tile", st.max_abs_err, st.cosine_sim);
+            }
+            free(xin); free(ygot); free(ygd); free(yref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Fused FC_QKV3x / FC_Twin2x WMMA vs KV Decode Parity + Hot LoRA Scale Toggle */
+    {
+        const char *dsl_blk =
+            "input: tokens 1x16\n"
+            "quant: w4a16(group=16)\n"
+            "lora: r=8, alpha=16\n"
+            "flow:\n"
+            "  emb: Embedding(vocab=32, dim=64)\n"
+            "  a: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  f: RMSNorm(1e-5) -> { g: FC(80, bias=false)->SiLU, u: FC(80, bias=false) } -> Mul -> FC(64, bias=false)\n"
+            "  hd: FC(32, bias=false)\n";
+        TkmRuntime *rt_wmma = tkm_audit_compile_dsl(dsl_blk, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_kv   = tkm_audit_compile_dsl(dsl_blk, 1, 1, 1, 0, strict_ieee);
+        if (!rt_wmma || !rt_kv) return fails + 1;
+
+        /* Populate deterministic non-zero LoRA A/B weights on first LoRA node */
+        const TkmGraph *gw = tkm_runtime_get_graph(rt_wmma);
+        for (int nid = 1; nid < gw->num_nodes; nid++) {
+            int lr = 0, nsl = 0, sn[3] = {0, 0, 0}, idim = 0;
+            float la = 0.0f;
+            if (tkm_st_node_lora_info(rt_wmma, nid, &lr, &la, &nsl, sn, &idim) && lr > 0) {
+                float *hA = (float*)malloc((size_t)lr * idim * sizeof(float));
+                for (int sl = 0; sl < nsl; sl++) {
+                    int cur_sn = sn[sl];
+                    float *hB = (float*)malloc((size_t)cur_sn * lr * sizeof(float));
+                    for (int i = 0; i < lr * idim; i++)    hA[i] = 0.08f * sinf((float)(i + sl * 7 + nid));
+                    for (int i = 0; i < cur_sn * lr; i++)  hB[i] = 0.12f * cosf((float)(i + sl * 11 + nid));
+                    tkm_st_write_lora_slice(rt_wmma, nid, sl, hA, hB);
+                    free(hB);
+                }
+                free(hA);
+            }
+        }
+        tkm_save_safetensors(rt_wmma, "_v72_wmma_tmp.safetensors");
+        tkm_save_lora_safetensors(rt_wmma, "_v72_lora_tmp.safetensors", NULL, 0);
+        int ok_ld = tkm_load_safetensors(rt_kv, "_v72_wmma_tmp.safetensors", NULL, 0) &&
+                    tkm_load_lora_safetensors(rt_kv, "_v72_lora_tmp.safetensors", NULL, 0);
+        remove("_v72_wmma_tmp.safetensors");
+        remove("_v72_lora_tmp.safetensors");
+
+        int32_t toks[16];
+        for (int i = 0; i < 16; i++) toks[i] = (i * 5 + 3) % 32;
+        float out_wmma_on[16 * 32], out_wmma_off[16 * 32], out_wmma_restored[16 * 32];
+        float out_kv[32];
+
+        tkm_runtime_forward_tokens(rt_wmma, toks, out_wmma_on, 16 * 32);
+        tkm_runtime_set_lora_scale(rt_wmma, 0.0f);
+        tkm_runtime_forward_tokens(rt_wmma, toks, out_wmma_off, 16 * 32);
+        tkm_runtime_set_lora_scale(rt_wmma, 1.0f);
+        tkm_runtime_forward_tokens(rt_wmma, toks, out_wmma_restored, 16 * 32);
+
+        int ok_kv = tkm_runtime_enable_kv_cache_ex(rt_kv, 32, TKM_KV_FP16) &&
+                    tkm_runtime_prefill_tokens(rt_kv, toks, 15, out_kv, 32) > 0 &&
+                    tkm_runtime_decode_step_token(rt_kv, &toks[15], out_kv, 32) > 0;
+
+        double dw[32], dkv[32], doff[32], drest[32];
+        for (int c = 0; c < 32; c++) {
+            dw[c]    = (double)out_wmma_on[15 * 32 + c];
+            dkv[c]   = (double)out_kv[c];
+            doff[c]  = (double)out_wmma_off[15 * 32 + c];
+            drest[c] = (double)out_wmma_restored[15 * 32 + c];
+        }
+        TkmDiffStats st_kv, st_off, st_rest;
+        tkm_compute_diff_stats(dw, dkv, 32, &st_kv);
+        tkm_compute_diff_stats(doff, dw, 32, &st_off);
+        tkm_compute_diff_stats(drest, dw, 32, &st_rest);
+
+        if (!ok_ld || !ok_kv || !tkm_stats_pass(&st_kv, 2e-2, 2e-2, 0.999) ||
+            st_off.max_abs_err < 1e-4 || st_rest.max_abs_err > 1e-5) {
+            printf("  [L1.9 WMMA Fused+HotLoRA FAIL] kv_cos=%.6f off_diff=%.2e rest_diff=%.2e\n",
+                   st_kv.cosine_sim, st_off.max_abs_err, st_rest.max_abs_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.9 WMMA Fused+HotLoRA PASS] KV cos=%.6f | LoRA off diff=%.2e restore=%.2e\n",
+                   st_kv.cosine_sim, st_off.max_abs_err, st_rest.max_abs_err);
+        }
+        tkm_runtime_free(rt_wmma); tkm_runtime_free(rt_kv);
+    }
+
+    /* 3. KV Rollback, N-gram Propose, Speculative Verify (Greedy & Stochastic), & Vocab Bitmask */
+    {
+        const char *dsl_lm =
+            "input: tokens 1x24\n"
+            "quant: w4a16(group=16)\n"
+            "flow:\n"
+            "  emb: Embedding(vocab=64, dim=64)\n"
+            "  a: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false)\n"
+            "  f: RMSNorm(1e-5) -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false)\n"
+            "  n: RMSNorm(1e-5)\n"
+            "  hd: FC(64, tie=emb, bias=false)\n";
+        TkmRuntime *rt_ref  = tkm_audit_compile_dsl(dsl_lm, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_spec = tkm_audit_compile_dsl(dsl_lm, 1, 1, 1, 0, strict_ieee);
+        if (!rt_ref || !rt_spec) return fails + 1;
+
+        tkm_save_safetensors(rt_ref, "_v72_lm_tmp.safetensors");
+        tkm_load_safetensors(rt_spec, "_v72_lm_tmp.safetensors", NULL, 0);
+        remove("_v72_lm_tmp.safetensors");
+
+        if (!tkm_runtime_enable_kv_cache_ex(rt_ref, 64, TKM_KV_FP16) ||
+            !tkm_runtime_enable_kv_cache_ex(rt_spec, 64, TKM_KV_FP16)) {
+            tkm_runtime_free(rt_ref); tkm_runtime_free(rt_spec);
+            return fails + 1;
+        }
+
+        /* 3a. N-gram prompt lookup */
+        {
+            const int32_t hist[8] = { 10, 20, 30, 40, 50, 20, 30, 40 };
+            int32_t prop[8];
+            int cnt = tkm_speculative_ngram_propose(hist, 8, 2, 4, 5, prop);
+            int no_hit = tkm_speculative_ngram_propose(hist, 2, 2, 4, 5, prop);
+            if (cnt != 4 || prop[0] != 50 || prop[1] != 20 || prop[2] != 30 || prop[3] != 40 || no_hit != 0) {
+                printf("  [L1.9 N-gram Propose FAIL] cnt=%d prop=[%d,%d,%d,%d] no_hit=%d\n",
+                       cnt, prop[0], prop[1], prop[2], prop[3], no_hit);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.9 N-gram Propose PASS] Matched 3-gram suffix -> proposed %d lookahead tokens\n", cnt);
+            }
+        }
+
+        /* 3b. Prefix KV-Cache Rollback Equivalence */
+        {
+            const int32_t pa[6] = { 1, 5, 9, 13, 17, 21 };
+            const int32_t pb[6] = { 1, 5, 9, 13, 42, 7 };
+            float l_tmp[64], l_spec[64], l_ref[64];
+            tkm_runtime_prefill_tokens(rt_spec, pa, 6, l_tmp, 64);
+            tkm_runtime_set_kv_cache_pos(rt_spec, 4);
+            tkm_runtime_prefill_tokens(rt_spec, pb + 4, 2, l_spec, 64);
+            tkm_runtime_prefill_tokens(rt_ref, pb, 6, l_ref, 64);
+
+            double dspec[64], dref[64];
+            for (int c = 0; c < 64; c++) { dspec[c] = (double)l_spec[c]; dref[c] = (double)l_ref[c]; }
+            TkmDiffStats st_rb;
+            tkm_compute_diff_stats(dspec, dref, 64, &st_rb);
+            if (tkm_runtime_get_kv_cache_pos(rt_spec) != 6 || !tkm_stats_pass(&st_rb, 2e-3, 2e-3, 0.99999)) {
+                printf("  [L1.9 KV Rollback FAIL] pos=%d MaxAbs=%.3e\n",
+                       tkm_runtime_get_kv_cache_pos(rt_spec), st_rb.max_abs_err);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.9 KV Rollback PASS] Prefix cache rollback MaxAbs=%.2e Cos=%.6f\n",
+                       st_rb.max_abs_err, st_rb.cosine_sim);
+            }
+        }
+
+        /* 3c. Greedy Lossless Speculative Verification (Bonus Token, Partial Accept & Zero Accept) */
+        {
+            TkmSampleCfg gcfg = tkm_sample_cfg_default();
+            gcfg.temperature = 0.0f;
+            gcfg.repetition_penalty = 1.0f;
+            tkm_runtime_reset_kv_cache(rt_ref);
+            tkm_runtime_reset_kv_cache(rt_spec);
+            tkm_runtime_set_sample_cfg(rt_ref, &gcfg);
+            tkm_runtime_set_sample_cfg(rt_spec, &gcfg);
+
+            const int32_t prompt[4] = { 2, 11, 25, 39 };
+            int32_t t0_ref = 0, t0_spec = 0;
+            tkm_runtime_prefill_sample_tokens(rt_ref, prompt, 4, &t0_ref);
+            tkm_runtime_prefill_sample_tokens(rt_spec, prompt, 4, &t0_spec);
+
+            int32_t G[12];
+            int32_t prev = t0_ref;
+            for (int i = 0; i < 12; i++) {
+                tkm_runtime_decode_sample_token(rt_ref, &prev, &G[i]);
+                prev = G[i];
+            }
+
+            /* Step A: All 4 drafts match G[0..3] -> must emit 5 tokens (G[0..4]), kv_pos=9 */
+            int32_t v1[5] = { t0_spec, G[0], G[1], G[2], G[3] };
+            int32_t e1[8];
+            int n1 = 0;
+            tkm_runtime_verify_speculative_tokens(rt_spec, v1, 4, e1, &n1);
+            int p1 = tkm_runtime_get_kv_cache_pos(rt_spec);
+            int ok1 = (t0_ref == t0_spec && n1 == 5 && p1 == 9);
+            for (int i = 0; i < 5 && ok1; i++) if (e1[i] != G[i]) ok1 = 0;
+
+            /* Step B: 5 drafts where index 2 mismatches -> must accept G[5], G[6] and emit G[7], kv_pos=12 */
+            int32_t v2[6] = { G[4], G[5], G[6], (G[7] + 1) % 64, G[8], G[9] };
+            int32_t e2[8];
+            int n2 = 0;
+            tkm_runtime_verify_speculative_tokens(rt_spec, v2, 5, e2, &n2);
+            int p2 = tkm_runtime_get_kv_cache_pos(rt_spec);
+            int ok2 = (n2 == 3 && p2 == 12 && e2[0] == G[5] && e2[1] == G[6] && e2[2] == G[7]);
+
+            /* Step C: Immediate mismatch at draft[0] -> must emit 1 token (G[8]), kv_pos=13 */
+            int32_t v3[5] = { G[7], (G[8] + 3) % 64, G[9], G[10], G[11] };
+            int32_t e3[8];
+            int n3 = 0;
+            tkm_runtime_verify_speculative_tokens(rt_spec, v3, 4, e3, &n3);
+            int p3 = tkm_runtime_get_kv_cache_pos(rt_spec);
+            int ok3 = (n3 == 1 && p3 == 13 && e3[0] == G[8]);
+
+            if (!ok1 || !ok2 || !ok3) {
+                printf("  [L1.9 Greedy Speculative FAIL] ok=(%d,%d,%d) n=(%d,%d,%d) pos=(%d,%d,%d)\n",
+                       ok1, ok2, ok3, n1, n2, n3, p1, p2, p3);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.9 Greedy Speculative PASS] Exact bonus(+1), partial(2+1), zero-accept(1) parity\n");
+            }
+        }
+
+        /* 3d. Stochastic Speculative Verification & GPU Vocab Bitmask Constraint */
+        {
+            TkmSampleCfg scfg = tkm_sample_cfg_default();
+            scfg.temperature = 0.85f;
+            scfg.top_k       = 40;
+            scfg.top_p       = 0.95f;
+            scfg.seed        = 1337ULL;
+            tkm_runtime_reset_kv_cache(rt_spec);
+            tkm_runtime_set_sample_cfg(rt_spec, &scfg);
+
+            const int32_t prompt[4] = { 4, 8, 12, 16 };
+            int32_t cur = 0;
+            tkm_runtime_prefill_sample_tokens(rt_spec, prompt, 4, &cur);
+
+            int32_t vs[5] = { cur, 1, 2, 3, 4 };
+            int32_t es[8];
+            int ns = 0;
+            int prev_kv = tkm_runtime_get_kv_cache_pos(rt_spec);
+            int stoch_ok = tkm_runtime_verify_speculative_tokens(rt_spec, vs, 4, es, &ns) &&
+                           ns >= 1 && ns <= 5 &&
+                           tkm_runtime_get_kv_cache_pos(rt_spec) == prev_kv + ns;
+            for (int i = 0; i < ns && stoch_ok; i++) if (es[i] < 0 || es[i] >= 64) stoch_ok = 0;
+            cur = es[ns - 1];
+
+            /* Bitmask allowing ONLY {5, 19, 43} (3 < top_k=40) across decode + speculative verify */
+            uint32_t bm[2] = { 0u, 0u };
+            bm[5 >> 5]  |= (1u << (5 & 31));
+            bm[19 >> 5] |= (1u << (19 & 31));
+            bm[43 >> 5] |= (1u << (43 & 31));
+            tkm_runtime_set_vocab_bitmask(rt_spec, bm, 64);
+
+            int mask_ok = 1;
+            for (int step = 0; step < 12; step++) {
+                int32_t nx = -1;
+                if (!tkm_runtime_decode_sample_token(rt_spec, &cur, &nx)) { mask_ok = 0; break; }
+                if (nx != 5 && nx != 19 && nx != 43) { mask_ok = 0; break; }
+                cur = nx;
+            }
+            int32_t v_bm[5] = { cur, 5, 19, 43, 5 };
+            int32_t e_bm[8];
+            int n_bm = 0;
+            if (!tkm_runtime_verify_speculative_tokens(rt_spec, v_bm, 4, e_bm, &n_bm) || n_bm < 1) mask_ok = 0;
+            for (int i = 0; i < n_bm && mask_ok; i++) {
+                if (e_bm[i] != 5 && e_bm[i] != 19 && e_bm[i] != 43) mask_ok = 0;
+            }
+
+            /* Clear bitmask with NULL and confirm unrestricted sampling resumes */
+            tkm_runtime_set_vocab_bitmask(rt_spec, NULL, 0);
+            int saw_outside = 0;
+            cur = e_bm[n_bm - 1];
+            for (int step = 0; step < 16; step++) {
+                int32_t nx = -1;
+                if (!tkm_runtime_decode_sample_token(rt_spec, &cur, &nx)) break;
+                if (nx != 5 && nx != 19 && nx != 43) saw_outside = 1;
+                cur = nx;
+            }
+
+            if (!stoch_ok || !mask_ok || !saw_outside) {
+                printf("  [L1.9 Stochastic Spec + Bitmask FAIL] stoch=%d mask=%d cleared=%d\n",
+                       stoch_ok, mask_ok, saw_outside);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.9 Stochastic Spec + Bitmask PASS] Rejection sampling + 3-ID bitmask + NULL clear\n");
+            }
+        }
+
+        tkm_runtime_free(rt_ref);
+        tkm_runtime_free(rt_spec);
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -2546,6 +2891,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(strict_ieee, verbose);
     fails += test_1_7_v7_w4a16_awq_gptq_and_qlora(strict_ieee, verbose);
     fails += test_1_8_v7_1_sharded_kv_emb_and_qwen3(strict_ieee, verbose);
+    fails += test_1_9_v7_2_wmma_w4_speculative_and_bitmask(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
