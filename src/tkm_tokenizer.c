@@ -68,6 +68,8 @@ typedef struct {
 typedef struct {
     size_t   raw_off;    /* Decoded raw UTF-8 bytes in raw_pool */
     uint32_t raw_len;
+    size_t   str_off;    /* Vocab string in str_pool */
+    uint32_t str_len;
     uint8_t  present;
     uint8_t  is_special;
 } TokenEntry;
@@ -104,6 +106,9 @@ struct TkmTokenizer {
 
     int            individual_digits; /* 1 for Qwen2 (\p{N}), 3 for Llama-3 (\p{N}{1,3}), 0 for unlimited */
     int            punct_prefix_let;  /* 1 for [^\r\n\p{L}\p{N}]?\p{L}+ (Llama-3 / Qwen2) */
+    int            is_sp_bpe;         /* 1 for SentencePiece BPE ("llama": U+2581 space + <0xHH> byte fallback) */
+    float         *sp_scores;         /* Optional per-token score for SentencePiece greedy merge */
+    int32_t        sp_byte_tok_id[256];
     int32_t        bos_id;
     int32_t        eos_id;
 };
@@ -966,6 +971,11 @@ TkmTokenizer *tkm_tokenizer_load(const char *tokenizer_json_path) {
     if (!tokenizer_json_path) return NULL;
     FILE *f = fopen(tokenizer_json_path, "rb");
     if (!f) return NULL;
+    uint8_t hdr[4] = {0};
+    if (fread(hdr, 1, 4, f) == 4 && memcmp(hdr, "GGUF", 4) == 0) {
+        fclose(f);
+        return tkm_tokenizer_load_gguf(tokenizer_json_path);
+    }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
     if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
@@ -979,6 +989,355 @@ TkmTokenizer *tkm_tokenizer_load(const char *tokenizer_json_path) {
     return tok;
 }
 
+static int sp_parse_byte_token(const char *s, size_t len, uint8_t *out_byte) {
+    if (len != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return 0;
+    int hi = -1, lo = -1;
+    char c1 = s[3], c2 = s[4];
+    if (c1 >= '0' && c1 <= '9') hi = c1 - '0';
+    else if (c1 >= 'A' && c1 <= 'F') hi = 10 + (c1 - 'A');
+    else if (c1 >= 'a' && c1 <= 'f') hi = 10 + (c1 - 'a');
+    if (c2 >= '0' && c2 <= '9') lo = c2 - '0';
+    else if (c2 >= 'A' && c2 <= 'F') lo = 10 + (c2 - 'A');
+    else if (c2 >= 'a' && c2 <= 'f') lo = 10 + (c2 - 'a');
+    if (hi < 0 || lo < 0) return 0;
+    *out_byte = (uint8_t)((hi << 4) | lo);
+    return 1;
+}
+
+static size_t sp_decode_token_to_raw(const char *s, size_t len, char *out) {
+    uint8_t b = 0;
+    if (sp_parse_byte_token(s, len, &b)) {
+        out[0] = (char)b;
+        return 1;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < len; ) {
+        if (i + 3 <= len && (uint8_t)s[i] == 0xE2u && (uint8_t)s[i + 1] == 0x96u && (uint8_t)s[i + 2] == 0x81u) {
+            out[w++] = ' ';
+            i += 3;
+        } else {
+            out[w++] = s[i++];
+        }
+    }
+    return w;
+}
+
+static size_t decode_gpt2_token_to_raw(const TkmTokenizer *tok, const char *s, size_t slen, char *out) {
+    uint8_t b = 0;
+    if (sp_parse_byte_token(s, slen, &b)) {
+        out[0] = (char)b;
+        return 1;
+    }
+    size_t pos = 0, rlen = 0;
+    int all_bl = 1;
+    while (pos < slen) {
+        uint32_t cp = 0;
+        size_t adv = utf8_decode_cp(s + pos, slen - pos, &cp);
+        if (adv == 0 || cp >= 512u || tok->cp_to_byte[cp] < 0) {
+            all_bl = 0;
+            break;
+        }
+        out[rlen++] = (char)(uint8_t)tok->cp_to_byte[cp];
+        pos += adv;
+    }
+    if (!all_bl) {
+        if (slen > 0) memcpy(out, s, slen);
+        return slen;
+    }
+    return rlen;
+}
+
+TkmTokenizer *tkm_tokenizer_from_arrays(
+    const char         *tokenizer_model,
+    const char         *pre_type,
+    const char * const *tokens,
+    const size_t       *token_lens,
+    const int32_t      *token_types,
+    const float        *token_scores,
+    size_t              num_tokens,
+    const char * const *merges,
+    const size_t       *merge_lens,
+    size_t              num_merges,
+    int32_t             bos_id,
+    int32_t             eos_id) {
+    if (!tokens || num_tokens == 0) return NULL;
+    TkmTokenizer *tok = (TkmTokenizer*)calloc(1, sizeof(TkmTokenizer));
+    if (!tok) return NULL;
+    init_gpt2_byte_tables(tok);
+    for (int i = 0; i < 256; i++) tok->sp_byte_tok_id[i] = -1;
+    tok->bos_id = bos_id;
+    tok->eos_id = eos_id;
+    tok->max_id = -1;
+    tok->is_sp_bpe = (tokenizer_model && strcmp(tokenizer_model, "llama") == 0) ? 1 : 0;
+
+    if (pre_type) {
+        if (strstr(pre_type, "qwen2") != NULL) {
+            tok->individual_digits = 1;
+            tok->punct_prefix_let  = 1;
+        } else if (strstr(pre_type, "llama3") != NULL || strstr(pre_type, "llama-bpe") != NULL ||
+                   strstr(pre_type, "smollm") != NULL) {
+            tok->individual_digits = 3;
+            tok->punct_prefix_let  = 1;
+        }
+    }
+
+    if (!vocab_ht_init(tok, num_tokens + 64)) { tkm_tokenizer_free(tok); return NULL; }
+    if (!ensure_id_capacity(tok, (int32_t)(num_tokens - 1))) { tkm_tokenizer_free(tok); return NULL; }
+    if (token_scores) {
+        tok->sp_scores = (float*)calloc(num_tokens, sizeof(float));
+        if (!tok->sp_scores) { tkm_tokenizer_free(tok); return NULL; }
+        memcpy(tok->sp_scores, token_scores, num_tokens * sizeof(float));
+    }
+
+    for (size_t i = 0; i < num_tokens; i++) {
+        const char *ts = tokens[i] ? tokens[i] : "";
+        size_t tlen = token_lens ? token_lens[i] : strlen(ts);
+        size_t soff = pool_append(&tok->str_pool, ts, tlen);
+        if (soff == SIZE_MAX) { tkm_tokenizer_free(tok); return NULL; }
+        vocab_ht_put(tok, soff, (uint32_t)tlen, (int32_t)i);
+
+        char *raw = (char*)malloc(tlen * 4 + 8);
+        if (!raw) { tkm_tokenizer_free(tok); return NULL; }
+        size_t rlen = 0;
+        if (tok->is_sp_bpe) {
+            rlen = sp_decode_token_to_raw(ts, tlen, raw);
+            uint8_t sb = 0;
+            if ((token_types && token_types[i] == 6) || sp_parse_byte_token(ts, tlen, &sb)) {
+                if (sp_parse_byte_token(ts, tlen, &sb)) tok->sp_byte_tok_id[sb] = (int32_t)i;
+            }
+        } else {
+            rlen = decode_gpt2_token_to_raw(tok, ts, tlen, raw);
+        }
+        size_t roff = pool_append(&tok->raw_pool, raw, rlen);
+        free(raw);
+        if (roff == SIZE_MAX) { tkm_tokenizer_free(tok); return NULL; }
+
+        tok->id_table[i].raw_off = roff;
+        tok->id_table[i].raw_len = (uint32_t)rlen;
+        tok->id_table[i].str_off = soff;
+        tok->id_table[i].str_len = (uint32_t)tlen;
+        tok->id_table[i].present = 1;
+        int is_spec = (token_types && (token_types[i] == 3 || token_types[i] == 4)) ? 1 : 0;
+        tok->id_table[i].is_special = (uint8_t)is_spec;
+        if ((int)i > tok->max_id) tok->max_id = (int)i;
+
+        if (is_spec && tlen > 0) {
+            AddedToken *na = (AddedToken*)realloc(tok->added, (tok->num_added + 1) * sizeof(AddedToken));
+            if (!na) { tkm_tokenizer_free(tok); return NULL; }
+            tok->added = na;
+            tok->added[tok->num_added].str_off = soff;
+            tok->added[tok->num_added].str_len = (uint32_t)tlen;
+            tok->added[tok->num_added].id      = (int32_t)i;
+            tok->added[tok->num_added].special = 1;
+            tok->num_added++;
+        }
+    }
+
+    if (!tok->is_sp_bpe) {
+        for (int b = 0; b < 256; b++) {
+            char bl[8];
+            size_t bl_len = utf8_encode_cp(tok->byte_to_cp[b], bl);
+            int32_t id = vocab_ht_get(tok, bl, bl_len);
+            if (id >= 0) tok->byte_tok_id[b] = id;
+        }
+    }
+
+    if (merges && num_merges > 0) {
+        if (!merge_ht_init(tok, num_merges)) { tkm_tokenizer_free(tok); return NULL; }
+        char *cat_buf = NULL;
+        size_t cat_cap = 0;
+        for (size_t r = 0; r < num_merges; r++) {
+            const char *ms = merges[r];
+            size_t mlen = merge_lens ? merge_lens[r] : (ms ? strlen(ms) : 0);
+            if (!ms || mlen == 0) continue;
+            const char *sp = (const char*)memchr(ms, ' ', mlen);
+            if (!sp || sp == ms || sp + 1 >= ms + mlen) continue;
+            size_t llen = (size_t)(sp - ms);
+            size_t rlen = mlen - llen - 1;
+            int32_t lid = vocab_ht_get(tok, ms, llen);
+            int32_t rid = vocab_ht_get(tok, sp + 1, rlen);
+            if (lid < 0 || rid < 0) continue;
+            size_t tot = llen + rlen;
+            if (tot + 1 > cat_cap) {
+                cat_cap = (tot + 64) * 2;
+                char *nc = (char*)realloc(cat_buf, cat_cap);
+                if (!nc) { free(cat_buf); tkm_tokenizer_free(tok); return NULL; }
+                cat_buf = nc;
+            }
+            memcpy(cat_buf, ms, llen);
+            memcpy(cat_buf + llen, sp + 1, rlen);
+            int32_t mid = vocab_ht_get(tok, cat_buf, tot);
+            if (mid >= 0) {
+                merge_ht_put(tok, lid, rid, (int32_t)r, mid);
+                tok->num_merges++;
+            }
+        }
+        free(cat_buf);
+    }
+
+    if (tok->num_added > 1) {
+        qsort(tok->added, tok->num_added, sizeof(AddedToken), cmp_added_desc);
+    }
+    for (size_t i = 0; i < tok->num_added; i++) {
+        uint8_t fb = (uint8_t)tok->str_pool.buf[tok->added[i].str_off];
+        tok->added_first_byte[fb] = 1;
+    }
+    auto_detect_bos_eos(tok);
+    return tok;
+}
+
+/* Self-contained GGUF metadata reader for standalone tokenizer loading */
+static int gguf_tok_rd_u32(FILE *f, uint32_t *out) { return fread(out, 4, 1, f) == 1; }
+static int gguf_tok_rd_u64(FILE *f, uint64_t *out) { return fread(out, 8, 1, f) == 1; }
+static int gguf_tok_rd_str(FILE *f, char **out_s, size_t *out_l) {
+    uint64_t l = 0;
+    if (!gguf_tok_rd_u64(f, &l) || l > (16u << 20)) return 0;
+    char *s = (char*)malloc((size_t)l + 1);
+    if (!s) return 0;
+    if (l > 0 && fread(s, 1, (size_t)l, f) != (size_t)l) { free(s); return 0; }
+    s[l] = '\0';
+    *out_s = s;
+    if (out_l) *out_l = (size_t)l;
+    return 1;
+}
+static size_t gguf_tok_scalar_sz(uint32_t t) {
+    switch (t) {
+        case 0: case 1: case 7: return 1;
+        case 2: case 3:         return 2;
+        case 4: case 5: case 6: return 4;
+        case 10: case 11: case 12: return 8;
+        default: return 0;
+    }
+}
+static int gguf_tok_skip_val(FILE *f, uint32_t t) {
+    if (t == 8) {
+        uint64_t l = 0;
+        if (!gguf_tok_rd_u64(f, &l)) return 0;
+        return fseek(f, (long)l, SEEK_CUR) == 0;
+    }
+    if (t == 9) {
+        uint32_t et = 0; uint64_t cnt = 0;
+        if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt)) return 0;
+        size_t ssz = gguf_tok_scalar_sz(et);
+        if (ssz > 0) return fseek(f, (long)(cnt * ssz), SEEK_CUR) == 0;
+        if (et == 8) {
+            for (uint64_t i = 0; i < cnt; i++) {
+                uint64_t l = 0;
+                if (!gguf_tok_rd_u64(f, &l) || fseek(f, (long)l, SEEK_CUR) != 0) return 0;
+            }
+            return 1;
+        }
+        return 0;
+    }
+    size_t ssz = gguf_tok_scalar_sz(t);
+    return (ssz > 0 && fseek(f, (long)ssz, SEEK_CUR) == 0);
+}
+
+TkmTokenizer *tkm_tokenizer_load_gguf(const char *gguf_path) {
+    if (!gguf_path) return NULL;
+    FILE *f = fopen(gguf_path, "rb");
+    if (!f) return NULL;
+    char magic[4] = {0};
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0 ||
+        !gguf_tok_rd_u32(f, &ver) || (ver != 2 && ver != 3) ||
+        !gguf_tok_rd_u64(f, &n_tensors) || !gguf_tok_rd_u64(f, &n_kv)) {
+        fclose(f);
+        return NULL;
+    }
+    (void)n_tensors;
+
+    char *model_str = NULL, *pre_str = NULL;
+    char **tokens = NULL, **merges = NULL;
+    size_t *token_lens = NULL, *merge_lens = NULL;
+    int32_t *token_types = NULL;
+    float *token_scores = NULL;
+    size_t num_tokens = 0, num_merges = 0;
+    int32_t bos_id = -1, eos_id = -1;
+    int ok = 1;
+
+    for (uint64_t i = 0; i < n_kv && ok; i++) {
+        char *key = NULL; size_t kl = 0;
+        uint32_t vt = 0;
+        if (!gguf_tok_rd_str(f, &key, &kl) || !gguf_tok_rd_u32(f, &vt)) { free(key); ok = 0; break; }
+        if (strcmp(key, "tokenizer.ggml.model") == 0 && vt == 8) {
+            free(model_str);
+            ok = gguf_tok_rd_str(f, &model_str, NULL);
+        } else if (strcmp(key, "tokenizer.ggml.pre") == 0 && vt == 8) {
+            free(pre_str);
+            ok = gguf_tok_rd_str(f, &pre_str, NULL);
+        } else if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0 && (vt == 4 || vt == 5)) {
+            uint32_t v = 0; ok = gguf_tok_rd_u32(f, &v); bos_id = (int32_t)v;
+        } else if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0 && (vt == 4 || vt == 5)) {
+            uint32_t v = 0; ok = gguf_tok_rd_u32(f, &v); eos_id = (int32_t)v;
+        } else if (strcmp(key, "tokenizer.ggml.tokens") == 0 && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || et != 8 || cnt == 0 || cnt > 2000000ULL) {
+                ok = 0;
+            } else {
+                num_tokens = (size_t)cnt;
+                tokens = (char**)calloc(num_tokens, sizeof(char*));
+                token_lens = (size_t*)calloc(num_tokens, sizeof(size_t));
+                if (!tokens || !token_lens) ok = 0;
+                for (size_t j = 0; j < num_tokens && ok; j++) {
+                    ok = gguf_tok_rd_str(f, &tokens[j], &token_lens[j]);
+                }
+            }
+        } else if (strcmp(key, "tokenizer.ggml.merges") == 0 && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || et != 8 || cnt > 2000000ULL) {
+                ok = 0;
+            } else if (cnt > 0) {
+                num_merges = (size_t)cnt;
+                merges = (char**)calloc(num_merges, sizeof(char*));
+                merge_lens = (size_t*)calloc(num_merges, sizeof(size_t));
+                if (!merges || !merge_lens) ok = 0;
+                for (size_t j = 0; j < num_merges && ok; j++) {
+                    ok = gguf_tok_rd_str(f, &merges[j], &merge_lens[j]);
+                }
+            }
+        } else if (strcmp(key, "tokenizer.ggml.token_type") == 0 && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || (et != 4 && et != 5) || cnt > 2000000ULL) {
+                ok = 0;
+            } else if (cnt > 0) {
+                token_types = (int32_t*)malloc((size_t)cnt * sizeof(int32_t));
+                if (!token_types || fread(token_types, sizeof(int32_t), (size_t)cnt, f) != (size_t)cnt) ok = 0;
+            }
+        } else if (strcmp(key, "tokenizer.ggml.scores") == 0 && vt == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || et != 6 || cnt > 2000000ULL) {
+                ok = 0;
+            } else if (cnt > 0) {
+                token_scores = (float*)malloc((size_t)cnt * sizeof(float));
+                if (!token_scores || fread(token_scores, sizeof(float), (size_t)cnt, f) != (size_t)cnt) ok = 0;
+            }
+        } else {
+            ok = gguf_tok_skip_val(f, vt);
+        }
+        free(key);
+    }
+    fclose(f);
+
+    TkmTokenizer *tok = NULL;
+    if (ok && tokens && num_tokens > 0) {
+        tok = tkm_tokenizer_from_arrays(
+            model_str ? model_str : "gpt2", pre_str,
+            (const char * const *)tokens, token_lens, token_types, token_scores, num_tokens,
+            (const char * const *)merges, merge_lens, num_merges, bos_id, eos_id);
+    }
+    free(model_str);
+    free(pre_str);
+    if (tokens) { for (size_t j = 0; j < num_tokens; j++) free(tokens[j]); free(tokens); }
+    free(token_lens);
+    if (merges) { for (size_t j = 0; j < num_merges; j++) free(merges[j]); free(merges); }
+    free(merge_lens);
+    free(token_types);
+    free(token_scores);
+    return tok;
+}
+
 void tkm_tokenizer_free(TkmTokenizer *tok) {
     if (!tok) return;
     free(tok->str_pool.buf);
@@ -987,6 +1346,7 @@ void tkm_tokenizer_free(TkmTokenizer *tok) {
     free(tok->vocab_ht);
     free(tok->merge_ht);
     free(tok->added);
+    free(tok->sp_scores);
     free(tok);
 }
 
@@ -1239,8 +1599,104 @@ static size_t bpe_encode_word(const TkmTokenizer *tok, const uint8_t *bytes, siz
     return written;
 }
 
+static size_t sp_bpe_encode_segment(const TkmTokenizer *tok, const char *seg, size_t seg_len,
+                                    int32_t *out_ids, size_t max_ids) {
+    if (seg_len == 0) return 0;
+    size_t sp_cap = seg_len * 3 + 8;
+    char *sp = (char*)malloc(sp_cap);
+    if (!sp) return 0;
+    size_t sp_len = 0;
+    /* SentencePiece prepends U+2581 (\xE2\x96\x81) unless segment starts with newline/control */
+    if ((uint8_t)seg[0] != '\n' && (uint8_t)seg[0] != '\r') {
+        sp[sp_len++] = (char)0xE2;
+        sp[sp_len++] = (char)0x96;
+        sp[sp_len++] = (char)0x81;
+    }
+    for (size_t i = 0; i < seg_len; i++) {
+        if (seg[i] == ' ') {
+            sp[sp_len++] = (char)0xE2;
+            sp[sp_len++] = (char)0x96;
+            sp[sp_len++] = (char)0x81;
+        } else {
+            sp[sp_len++] = seg[i];
+        }
+    }
+
+    int32_t *seq = (int32_t*)malloc((sp_len + 4) * sizeof(int32_t));
+    if (!seq) { free(sp); return 0; }
+    size_t n = 0;
+    for (size_t pos = 0; pos < sp_len; ) {
+        uint32_t cp = 0;
+        size_t clen = utf8_decode_cp(sp + pos, sp_len - pos, &cp);
+        int32_t id = vocab_ht_get(tok, sp + pos, clen);
+        if (id >= 0) {
+            seq[n++] = id;
+        } else {
+            for (size_t k = 0; k < clen; k++) {
+                int32_t bid = tok->sp_byte_tok_id[(uint8_t)sp[pos + k]];
+                if (bid >= 0) seq[n++] = bid;
+            }
+        }
+        pos += clen;
+    }
+    free(sp);
+
+    char *cat = NULL;
+    size_t cat_cap = 0;
+    while (n >= 2) {
+        size_t best_pos = 0;
+        int32_t best_new = -1;
+        if (tok->num_merges > 0) {
+            int32_t best_rank = INT_MAX;
+            for (size_t i = 0; i + 1 < n; i++) {
+                const MergeHashSlot *ms = merge_ht_get(tok, seq[i], seq[i + 1]);
+                if (ms && ms->rank < best_rank) {
+                    best_rank = ms->rank;
+                    best_new  = ms->merged_id;
+                    best_pos  = i;
+                }
+            }
+        } else if (tok->sp_scores) {
+            float best_score = -1e30f;
+            for (size_t i = 0; i + 1 < n; i++) {
+                const TokenEntry *a = &tok->id_table[seq[i]];
+                const TokenEntry *b = &tok->id_table[seq[i + 1]];
+                size_t tot = (size_t)a->str_len + b->str_len;
+                if (tot + 1 > cat_cap) {
+                    cat_cap = (tot + 64) * 2;
+                    char *nc = (char*)realloc(cat, cat_cap);
+                    if (!nc) break;
+                    cat = nc;
+                }
+                memcpy(cat, tok->str_pool.buf + a->str_off, a->str_len);
+                memcpy(cat + a->str_len, tok->str_pool.buf + b->str_off, b->str_len);
+                int32_t mid = vocab_ht_get(tok, cat, tot);
+                if (mid >= 0 && tok->sp_scores[mid] > best_score) {
+                    best_score = tok->sp_scores[mid];
+                    best_new   = mid;
+                    best_pos   = i;
+                }
+            }
+        }
+        if (best_new < 0) break;
+        seq[best_pos] = best_new;
+        for (size_t j = best_pos + 1; j + 1 < n; j++) seq[j] = seq[j + 1];
+        n--;
+    }
+    free(cat);
+
+    for (size_t i = 0; i < n; i++) {
+        if (out_ids && i < max_ids) out_ids[i] = seq[i];
+    }
+    free(seq);
+    return n;
+}
+
 static size_t encode_plain_segment(const TkmTokenizer *tok, const char *seg, size_t seg_len,
                                    int32_t *out_ids, size_t max_ids) {
+    if (tok->is_sp_bpe) {
+        return sp_bpe_encode_segment(tok, seg, seg_len, out_ids, max_ids);
+    }
     size_t total = 0;
     size_t pos = 0;
     while (pos < seg_len) {

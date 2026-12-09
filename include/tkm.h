@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v9.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v10.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
- *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE
- *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding & Weight Tying
+ *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE/2D-RoPE
+ *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding, Weight Tying & Sparse MoE
  *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Split-KV Flash-Decode & Zero-Host-Update Graph
- *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE & Multi-Shard .safetensors I/O
- *   7. Multi-Row W4A16/W8A16 GEMV, Static SpecVerify Graph, KV Snapshots & Pooled Embeddings
+ *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE, Multi-Shard .safetensors & Single-File .gguf I/O
+ *   7. Multi-Row W4A16/W8A16 GEMV, Static SpecVerify Graph, KV Snapshots, Pooled Embeddings & Multimodal Training
  */
 #ifndef TKM_H
 #define TKM_H
@@ -104,7 +104,7 @@ typedef enum {
     OP_NONE = 0,
     OP_INPUT,
     /* Anchors */
-    OP_CONV, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN,
+    OP_CONV, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN, OP_MOE_FFN,
     /* Spatial */
     OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN, OP_PIXEL_SHUFFLE,
     /* Fusable 2D Coordinate & Pixel Augmentation Bricks */
@@ -204,6 +204,12 @@ typedef struct {
     int        chunk_explicit;
     int        pos2d_mode;
     int        mrope_sections[3];
+    int        moe_experts;
+    int        moe_top_k;
+    int        moe_interm;
+    int        moe_norm_topk;
+    int        rope_2d;
+    int        window_2d;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -440,6 +446,44 @@ TKM_API float        tkm_runtime_step_grpo_tokens(
     float             lr,
     float            *out_mean_reward);
 
+/* v10.0.0 Multimodal VLM Fine-Tuning (QLoRA SFT / VLM-DPO / End-to-End Encoder Grad) APIs */
+TKM_API int          tkm_runtime_set_multimodal_features(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    int32_t        image_token_id,
+    const float   *h_vision_embeds,
+    int            num_vision_tokens);
+TKM_API void         tkm_runtime_clear_multimodal_features(TkmRuntime *rt);
+TKM_API int          tkm_runtime_get_multimodal_grads(
+    TkmRuntime    *rt,
+    float         *h_out_vision_grads,
+    size_t         grad_capacity);
+TKM_API float        tkm_runtime_step_multimodal_tokens(
+    TkmRuntime    *rt,
+    const int32_t *h_tokens,
+    const int32_t *h_labels,
+    int32_t        image_token_id,
+    const float   *h_vision_embeds,
+    int            num_vision_tokens,
+    float          lr);
+TKM_API float        tkm_runtime_step_dpo_multimodal_tokens(
+    TkmRuntime      *rt,
+    const int32_t   *h_chosen_tokens,
+    const int32_t   *h_chosen_labels,
+    const int32_t   *h_rejected_tokens,
+    const int32_t   *h_rejected_labels,
+    int32_t          image_token_id,
+    const float     *h_vision_embeds,
+    int              num_vision_tokens,
+    const TkmDpoCfg *cfg,
+    float            lr,
+    float           *out_reward_margin);
+TKM_API int          tkm_runtime_step_with_dout(
+    TkmRuntime    *rt,
+    const float   *h_input,
+    const float   *h_ext_dout,
+    float          lr);
+
 /* v9.0.0 Multi-Slot Prefix KV-Cache Snapshot & Hidden-State Embedding APIs */
 typedef struct TkmKvSnapshot TkmKvSnapshot;
 
@@ -501,7 +545,8 @@ typedef enum {
     TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1),
     TKM_ST_ADD_ONE                 = (1 << 2),
     TKM_ST_TILE_HEADS              = (1 << 3),
-    TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4)
+    TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4),
+    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5)
 } TkmSafetensorFlags;
 
 typedef struct {
@@ -514,6 +559,24 @@ TKM_API int         tkm_save_safetensors(TkmRuntime *rt, const char *path);
 TKM_API int         tkm_load_safetensors(TkmRuntime *rt, const char *path,
                                          const TkmSafetensorMapEntry *custom_map,
                                          size_t num_map_entries);
+
+/* v10.0.0 Pure-C Single-File .gguf Metadata Inspector & Weight Loader APIs */
+typedef struct TkmGgufFile TkmGgufFile;
+
+TKM_API TkmGgufFile *tkm_gguf_open(const char *gguf_path);
+TKM_API void         tkm_gguf_close(TkmGgufFile *gf);
+TKM_API int          tkm_gguf_get_str(const TkmGgufFile *gf, const char *key, char *out_buf, size_t out_cap);
+TKM_API int          tkm_gguf_get_i64(const TkmGgufFile *gf, const char *key, int64_t *out_val);
+TKM_API int          tkm_gguf_get_f32(const TkmGgufFile *gf, const char *key, float *out_val);
+TKM_API size_t       tkm_gguf_get_arr_len(const TkmGgufFile *gf, const char *key);
+TKM_API const char  *tkm_gguf_get_arr_str(const TkmGgufFile *gf, const char *key, size_t index, size_t *out_len);
+TKM_API int          tkm_gguf_get_arr_i32(const TkmGgufFile *gf, const char *key, size_t index, int32_t *out_val);
+TKM_API int          tkm_gguf_get_arr_f32(const TkmGgufFile *gf, const char *key, size_t index, float *out_val);
+TKM_API int          tkm_gguf_has_tensor(const TkmGgufFile *gf, const char *tensor_name);
+TKM_API int          tkm_gguf_tensor_info(const TkmGgufFile *gf, const char *tensor_name,
+                                          int64_t out_ne[4], int *out_ndims, int *out_ggml_type);
+TKM_API int          tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
+                                   const TkmSafetensorMapEntry *custom_map, size_t num_map_entries);
 
 /* v7.0.0 Quantization & PEFT LoRA / QLoRA APIs */
 TKM_API size_t      tkm_runtime_trainable_bytes(const TkmRuntime *rt);

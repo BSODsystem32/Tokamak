@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v9.0.0</b></p>
+  <p><b>Current release: v10.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,20 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v10.0.0 highlights
+
+Tokamak 10.0.0 introduces a **Zero-Dependency Single-File `.gguf` Engine, DSL-Native Sparse Mixture-of-Experts (`OP_MOE_FFN`), `Qwen2.5-VL` ViT Primitives (`d=80/96`, `2D-RoPE`, `window_2d`), and CUDA-Graph-Safe Multimodal Fine-Tuning (`SFT` / `VLM-DPO`)**, expanding the verified operator registry to **69** operators:
+
+* **Zero-Dependency Pure-C Single-File `.gguf` Loader & Tokenizer (`src/tkm_gguf.c`, `src/tkm_tokenizer.c`)**:
+  * Memory-maps single-file `.gguf` v2/v3 checkpoints (`CreateFileMappingA` / `mmap`) with strict bounds validation, typed metadata & tensor introspection (`tkm_gguf_*`), full GGML block decoding (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), and a **lossless `0-ULP` fast-path** repacking `Q4_0 -> W4A16(group=32)` and `Q8_0 -> W8A16(group=32)` directly (preserving `0-ULP` exactness across NeoX split-half RoPE row permutations and head-tiled `QKNorm`).
+  * Extends `tkm_tokenizer` (kept strictly outside `libtkm`) with `tkm_tokenizer_from_arrays` and `tkm_tokenizer_load_gguf`, supporting both `"gpt2"` ByteLevel BPE and `"llama"` SentencePiece BPE (`U+2581` space prefix, `<0xHH>` UTF-8 byte fallback, and score-ranked greedy merges) across `hf_llm_chat`, `tkm_serve`, `qlora_finetune`, and `align_finetune`.
+* **DSL-Native Sparse Mixture-of-Experts (`MoE` / `OP_MOE_FFN`, `src/tkm_gpu.cu`, `models/tiny_moe_lm.tkm`)**:
+  * Adds `MoE(experts=E, top_k=K, interm=D, norm_topk=true|false)` with warp-reduced stable softmax + deterministic Top-$K$ routing, per-selected-expert SwiGLU execution across `FP16`, `W8A16`, and `W4A16`, static `decode_exec` and `spec_exec` CUDA Graph compatibility, full analytical backward (`dW_router`, `dW_gu`, `dW_down`, `dX` verified to `< 6e-12` FP64 4th-order FD), and `.safetensors` + 3D-packed `.gguf` (`ffn_{gate,up,down}_exps.weight`) loading.
+* **`Qwen2-VL` / `Qwen2.5-VL` Dynamic-Resolution ViT (`d=80/96`, `RoPE(mode=2d)`, `window_2d`)**:
+  * Generalizes `QKV-Prep` and 2-pass Tensor Core WMMA `GQA` to `head_dim = 80` and `96`, adds 2D $(y, x)$ spatial patch `RoPE(mode=2d)` and 2D spatial block attention masking (`window_2d`), `TKM_ST_SUM_TEMPORAL_PAIR` 5D `Conv3D(kt=2)` temporal folding, and `tkm_image_preprocess_qwen2vl` + `tkm_build_qwen2vl_mrope_positions`.
+* **CUDA-Graph-Safe Multimodal `VLM` Fine-Tuning (`SFT`, `VLM-DPO` & 2-Graph Backprop)**:
+  * Adds `tkm_runtime_set_multimodal_features`, `tkm_runtime_clear_multimodal_features`, `tkm_runtime_get_multimodal_grads`, `tkm_runtime_step_multimodal_tokens`, `tkm_runtime_step_dpo_multimodal_tokens`, and `tkm_runtime_step_with_dout` backed by fixed-address device buffers (`d_mm_train_*`), enabling single-graph `SmolVLM` QLoRA SFT (`74.7 ms/step`), `VLM-DPO` (`163.6 ms/step`), and end-to-end 2-graph vision-connector gradient backpropagation.
 
 ### v9.0.0 highlights
 
@@ -486,6 +500,25 @@ hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-thin
 hf_llm_chat.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --spec-ngram 5 --prompt "Repeat: ..."
 ```
 
+### 10. Single-File `.gguf`, Sparse `MoE` & Multimodal `VLM` Fine-Tuning (v10.0.0)
+
+Run single-file `.gguf` models directly with zero conversion, train/infer Sparse `MoE` graphs, or fine-tune Multimodal `VLM`s (`SFT` / `VLM-DPO`) in pure C:
+```bash
+# 1. Single-file .gguf inference, OpenAI serving, and single-base DPO alignment
+hf_llm_chat.exe --model ./Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --quant w4a16 --kv-quant int8 --prompt "請介紹 C 語言的優點。"
+hf_llm_chat.exe --model ./Qwen3-0.6B-Q8_0.gguf --quant w8a16 --group-size 32 --kv-quant int8 --no-think --prompt "Explain Sparse MoE."
+tkm_serve.exe --model ./Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --quant w4a16 --kv-quant int8 --kv-slots 4 --port 8080
+align_finetune.exe --model ./Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --algo dpo --steps 8 --seq 96 --out ./gguf_dpo_lora
+
+# 2. DSL-native Sparse Mixture-of-Experts (Fwd + Bwd + AdamW in one CUDA Graph)
+tkm.exe run models/tiny_moe_lm.tkm --batch 16 --steps 50
+
+# 3. Multimodal VLM SFT & VLM-DPO fine-tuning + PEFT adapter reload
+align_finetune.exe --model ./SmolVLM-256M-Instruct --image assets/logo.png --algo sft --steps 8 --seq 192 --out ./vlm_sft_lora
+align_finetune.exe --model ./SmolVLM-256M-Instruct --image assets/logo.png --algo dpo --steps 8 --seq 192 --out ./vlm_dpo_lora
+hf_vlm_chat.exe --model ./SmolVLM-256M-Instruct --image assets/logo.png --quant w4a16 --lora ./vlm_dpo_lora --prompt "Describe this image."
+```
+
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
 
 | Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
@@ -511,6 +544,11 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `TkmVocabTrie` `--json-schema` | `19.92 MB` Arena | **`2054.7 tok/s`** | **`174.5 tok/s`** | `10.9x` over `16.0 tok/s` baseline; `103` JSON tokens (`>90`-char strings via TCO) |
 | **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `spec_exec` (`--spec-ngram 5`) | `19.92 MB` Arena | `1467.8 tok/s` | **`253.3 tok/s`** | Static `spec_exec` CUDA Graph (`462.0 ms` capture); `23/30` (`76.7%`, `1.79 tok/step`) |
 | **Qwen3-0.6B** (`v9.0.0`) | `tkm_serve` (`--kv-slots 4`, `tools`, `/v1/embeddings`) | — | — | — | `tools` non-stream/SSE `tool_calls`, `1024`-d/`256`-d L2=1.0, `cached_tokens=77/135` restore |
+| **Qwen2.5-0.5B-Q4_K_M.gguf** (`v10.0.0`) | Single-File `.gguf` (`Q4_K`/`Q6_K -> W4A16 + INT8 KV`) | `20.81 MB` Arena | **`1785.1 tok/s`** | **`204.7 tok/s`** | `291` GGUF tensors via `mmap` + embedded GGUF BPE tokenizer |
+| **Qwen2.5-0.5B-Q4_K_M.gguf** (`v10.0.0`) | Single-File `.gguf` `DPO` (`seq=96`, `16.78 MB` LoRA) | `139.07 MB` Arena | — | `249.0 ms/step` | Loss `0.69315 -> 0.00118`, Margin `+7.25`; exported `336` PEFT tensors |
+| **Qwen3-0.6B-Q8_0.gguf** (`v10.0.0`) | Single-File `.gguf` (`0-ULP Q8_0 -> W8A16(32) + INT8 KV`) | `19.92 MB` Arena | — | — | `310` GGUF tensors; lossless `0-ULP` repack + split-half RoPE + `hd=128 QKNorm` |
+| **SmolVLM-256M-Instruct** (`v10.0.0`) | Multimodal `VLM SFT` & `VLM-DPO` (`64` img tok, `seq=192`) | `9.32 MB` LoRA | `3136.0 tok/s`* | **`74.7`** / **`163.6 ms/step`** | Single `cudaGraphExec_t` SFT (`74.7 ms`) & VLM-DPO (`163.6 ms`, Margin `+2.09`); `*`PEFT reload `230.4 tok/s` |
+| **tiny_moe_lm.tkm** (`v10.0.0`) | Sparse `MoE(E=4, k=2)` (`batch=16`, `Fwd+Bwd+AdamW`) | `3.38 MB` Arena | — | **`18.82 ms/step`** | `850.4 samples/s` in single captured `cudaGraphExec_t` |
 
 ---
 

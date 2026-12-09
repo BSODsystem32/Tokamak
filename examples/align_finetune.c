@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * examples/align_finetune.c -- Single-Base Zero-Extra-VRAM Post-Training Alignment CLI (v9.0.0)
+ * examples/align_finetune.c -- Single-Base Zero-Extra-VRAM Post-Training Alignment & VLM Fine-Tuning CLI (v10.0.0)
  *   Supports:
  *     - DPO   (Direct Preference Optimization: single frozen W4A16 base toggled via lora_scale=0 vs 1)
  *     - SimPO (Reference-free length-normalized Simple Preference Optimization)
  *     - GRPO  (Online Group Relative Policy Optimization with live GPU rollouts & C Reward callback)
  *   Exports standard HuggingFace PEFT adapter_model.safetensors + adapter_config.json.
  */
-#include "hf_common.h"
+#include "hf_vlm_common.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -246,11 +246,12 @@ static char *synthesize_train_tkm_dsl(const HfModelConfig *mcfg, int seq_len, in
 }
 
 static void print_align_usage(const char *argv0) {
-    printf("Tokamak Pure-C Post-Training Alignment CLI (v9.0.0)\n"
-           "Usage: %s --model <hf_dir> --algo dpo|simpo|grpo [options]\n\n"
+    printf("Tokamak Pure-C Post-Training Alignment & VLM Fine-Tuning CLI (v10.0.0)\n"
+           "Usage: %s --model <hf_dir_or_gguf> --algo sft|dpo|simpo|grpo [options]\n\n"
            "Options:\n"
-           "  --model <dir>      HuggingFace LLM directory\n"
-           "  --algo <name>      dpo (default) | simpo | grpo\n"
+           "  --model <path>     HuggingFace directory or single-file .gguf\n"
+           "  --algo <name>      dpo (default) | simpo | grpo | sft\n"
+           "  --image <path>     Optional image (PNG/JPEG/BMP/PPM) for multimodal VLM SFT/DPO\n"
            "  --data <jsonl>     JSONL dataset ({prompt, chosen, rejected}) or omit for built-in demo\n"
            "  --out <dir>        Output PEFT adapter directory (default: align_out)\n"
            "  --quant <mode>     Base weight precision: w4a16 (default) | w8a16 | fp16\n"
@@ -272,14 +273,15 @@ static void print_align_usage(const char *argv0) {
 
 int main(int argc, char **argv) {
     hf_setup_utf8_console(&argc, &argv);
-    const char *model_dir = NULL, *algo = "dpo", *data_path = NULL, *out_dir = "align_out";
+    const char *model_dir = NULL, *algo = "dpo", *data_path = NULL, *out_dir = "align_out", *image_path = NULL;
     const char *quant_cli = "w4a16", *emb_quant_cli = "w8a16", *kv_quant_cli = "int8";
     int rank = 8, seq_len = 128, steps = 8, group_size = 4, max_new = 24;
     float alpha = 16.0f, lr = 2e-4f, beta = -1.0f, gamma = 0.5f, kl_beta = 0.04f, clip_eps = 0.2f;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "--model-dir")) && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--algo") && i + 1 < argc) algo = argv[++i];
+        else if (!strcmp(argv[i], "--image") && i + 1 < argc) image_path = argv[++i];
         else if (!strcmp(argv[i], "--data") && i + 1 < argc) data_path = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_dir = argv[++i];
         else if (!strcmp(argv[i], "--quant") && i + 1 < argc) quant_cli = argv[++i];
@@ -305,33 +307,64 @@ int main(int argc, char **argv) {
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
 
     HfModelConfig mcfg;
-    if (!hf_parse_config_json(cfg_path, &mcfg)) {
-        fprintf(stderr, "[Error] Failed to parse %s\n", cfg_path);
-        return 1;
+    int is_gguf = hf_is_gguf_path(model_dir);
+    if (is_gguf) {
+        if (!hf_parse_gguf_config(model_dir, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse GGUF %s\n", model_dir);
+            return 1;
+        }
+    } else {
+        if (!hf_parse_config_json(cfg_path, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse %s\n", cfg_path);
+            return 1;
+        }
+        hf_inspect_safetensors_dir(model_dir, &mcfg);
     }
-    hf_inspect_safetensors_dir(model_dir, &mcfg);
     hf_apply_quant_flags(&mcfg, quant_cli, emb_quant_cli, kv_quant_cli, 0);
     mcfg.lora_r = rank;
     mcfg.lora_alpha = alpha;
 
-    TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
-    if (!tok) { fprintf(stderr, "[Error] Cannot load %s\n", tok_path); return 1; }
+    TkmTokenizer *tok = hf_load_tokenizer_auto(model_dir);
+    if (!tok) { fprintf(stderr, "[Error] Cannot load tokenizer from %s\n", model_dir); return 1; }
     hf_register_stop_tokens(tok, &mcfg);
     TkmChatTemplate tmpl = tkm_tokenizer_detect_chat_template(tok);
     int is_qwen3 = (!strcmp(mcfg.model_type, "qwen3")) ? 1 : 0;
 
+    HfVisionConfig vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    float *vis_embeds = NULL;
+    int num_vis = 0, img_rows = 0, img_cols = 0;
+    char img_tag[8192] = "";
+    if (image_path && !is_gguf && hf_parse_vision_config(cfg_path, &mcfg, &vcfg)) {
+        TkmImage img;
+        if (tkm_image_load_file(image_path, &img)) {
+            TkmRuntime *vrt = hf_compile_and_load_vision_runtime(model_dir, &vcfg, NULL);
+            if (vrt) {
+                hf_vlm_encode_image(vrt, &vcfg, &img, 0, &vis_embeds, &num_vis, &img_rows, &img_cols);
+                if (num_vis > 0) {
+                    hf_vlm_format_image_tag(&vcfg, img_rows, img_cols, img_tag, sizeof(img_tag));
+                    if (seq_len < num_vis + 64) seq_len = num_vis + 64;
+                }
+                tkm_runtime_free(vrt);
+            }
+            tkm_image_free(&img);
+        }
+    }
+
     char *dsl = synthesize_train_tkm_dsl(&mcfg, seq_len, 1, 1.0f);
-    if (!dsl) { tkm_tokenizer_free(tok); return 1; }
+    if (!dsl) { free(vis_embeds); tkm_tokenizer_free(tok); return 1; }
     TkmRuntime *rt = tkm_load_string(dsl, 1);
     free(dsl);
-    if (!rt) { tkm_tokenizer_free(tok); return 1; }
+    if (!rt) { free(vis_embeds); tkm_tokenizer_free(tok); return 1; }
 
-    HfWeightMap wmap = hf_build_weight_map(&mcfg);
-    int loaded = tkm_load_safetensors(rt, model_dir, wmap.entries, wmap.count);
+    HfWeightMap wmap = is_gguf ? hf_build_gguf_weight_map(&mcfg) : hf_build_weight_map(&mcfg);
+    int loaded = is_gguf
+        ? tkm_load_gguf(rt, model_dir, wmap.entries, wmap.count)
+        : tkm_load_safetensors(rt, model_dir, wmap.entries, wmap.count);
     hf_free_weight_map(&wmap);
     if (!loaded) {
         fprintf(stderr, "[Error] Failed to load model weights from %s\n", model_dir);
-        tkm_runtime_free(rt); tkm_tokenizer_free(tok);
+        free(vis_embeds); tkm_runtime_free(rt); tkm_tokenizer_free(tok);
         return 1;
     }
 
@@ -343,7 +376,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("[Tokamak Align v9.0.0] algo=%s | model=%s | base_vram=%.1f MB | trainable_lora=%.2f MB | seq=%d | steps=%d\n",
+    printf("[Tokamak Align v10.0.0] algo=%s | model=%s | base_vram=%.1f MB | trainable_lora=%.2f MB | seq=%d | steps=%d\n",
            algo, mcfg.model_type,
            (double)tkm_runtime_weight_bytes(rt) / (1024.0 * 1024.0),
            (double)tkm_runtime_trainable_bytes(rt) / (1024.0 * 1024.0),
@@ -378,6 +411,30 @@ int main(int argc, char **argv) {
             printf("  [GRPO Step %2d/%d] MeanReward=%.4f | SurrObj=%+.5f\n", s + 1, steps, mean_r, obj);
         }
         free(p_ids);
+    } else if (!strcmp(algo, "sft")) {
+        int32_t *c_tok = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+        int32_t *c_lbl = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+        for (int s = 0; s < steps; s++) {
+            const AlignSample *ex = &ds[s % num_samples];
+            size_t plen = strlen(ex->prompt) + strlen(img_tag) + 8u;
+            char *mp = (char*)malloc(plen);
+            snprintf(mp, plen, "%s%s", img_tag, ex->prompt);
+            encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->chosen, c_tok, c_lbl);
+            free(mp);
+            if (num_vis > 0 && vcfg.is_qwen2vl) {
+                int32_t *pos_thw = (int32_t*)malloc((size_t)seq_len * 3u * sizeof(int32_t));
+                if (pos_thw) {
+                    tkm_build_qwen2vl_mrope_positions(c_tok, seq_len, vcfg.image_token_id, img_rows, img_cols, pos_thw);
+                    tkm_runtime_set_mrope_positions(rt, pos_thw, seq_len);
+                    free(pos_thw);
+                }
+            }
+            float loss = (num_vis > 0 && vis_embeds)
+                ? tkm_runtime_step_multimodal_tokens(rt, c_tok, c_lbl, vcfg.image_token_id, vis_embeds, num_vis, lr)
+                : tkm_runtime_step_tokens(rt, c_tok, c_lbl, lr);
+            printf("  [SFT Step %2d/%d] Loss=%.5f\n", s + 1, steps, loss);
+        }
+        free(c_tok); free(c_lbl);
     } else {
         TkmDpoCfg dcfg = tkm_dpo_cfg_default();
         if (!strcmp(algo, "simpo")) {
@@ -396,15 +453,31 @@ int main(int argc, char **argv) {
 
         for (int s = 0; s < steps; s++) {
             const AlignSample *ex = &ds[s % num_samples];
-            encode_pref_pair(tok, tmpl, is_qwen3, seq_len, ex->prompt, ex->chosen,   c_tok, c_lbl);
-            encode_pref_pair(tok, tmpl, is_qwen3, seq_len, ex->prompt, ex->rejected, r_tok, r_lbl);
+            size_t plen = strlen(ex->prompt) + strlen(img_tag) + 8u;
+            char *mp = (char*)malloc(plen);
+            snprintf(mp, plen, "%s%s", img_tag, ex->prompt);
+            encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->chosen,   c_tok, c_lbl);
+            encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->rejected, r_tok, r_lbl);
+            free(mp);
+            if (num_vis > 0 && vcfg.is_qwen2vl) {
+                int32_t *pos_thw = (int32_t*)malloc((size_t)seq_len * 3u * sizeof(int32_t));
+                if (pos_thw) {
+                    tkm_build_qwen2vl_mrope_positions(c_tok, seq_len, vcfg.image_token_id, img_rows, img_cols, pos_thw);
+                    tkm_runtime_set_mrope_positions(rt, pos_thw, seq_len);
+                    free(pos_thw);
+                }
+            }
             float margin = 0.0f;
-            float loss = tkm_runtime_step_dpo_tokens(rt, c_tok, c_lbl, r_tok, r_lbl, &dcfg, lr, &margin);
+            float loss = (num_vis > 0 && vis_embeds)
+                ? tkm_runtime_step_dpo_multimodal_tokens(rt, c_tok, c_lbl, r_tok, r_lbl,
+                                                         vcfg.image_token_id, vis_embeds, num_vis, &dcfg, lr, &margin)
+                : tkm_runtime_step_dpo_tokens(rt, c_tok, c_lbl, r_tok, r_lbl, &dcfg, lr, &margin);
             printf("  [%s Step %2d/%d] Loss=%.5f | RewardMargin=%+.5f\n",
                    dcfg.reference_free ? "SimPO" : "DPO", s + 1, steps, loss, margin);
         }
         free(c_tok); free(c_lbl); free(r_tok); free(r_lbl);
     }
+    free(vis_embeds);
 
     double elapsed_ms = hf_now_ms() - t0;
     printf("[Tokamak Align] Finished %d steps in %.1f ms (%.1f ms/step). Saving adapter -> %s\n",

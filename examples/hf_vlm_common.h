@@ -26,6 +26,15 @@ typedef struct {
     int          max_longest_edge;
     TkmQuantType quant_mode;
     int          quant_group_size;
+    int          is_qwen2vl;
+    int          spatial_merge_size;
+    int          window_size;
+    int          fullatt_block_indexes[16];
+    int          num_fullatt;
+    int          dyn_img_h;
+    int          dyn_img_w;
+    int          dyn_grid_h;
+    int          dyn_grid_w;
 } HfVisionConfig;
 
 static int hf_parse_vision_config(const char *config_path, const HfModelConfig *mcfg, HfVisionConfig *vcfg) {
@@ -53,16 +62,32 @@ static int hf_parse_vision_config(const char *config_path, const HfModelConfig *
     vsub[vlen] = '\0';
 
     vcfg->has_vision       = 1;
-    vcfg->image_size       = hf_json_get_int(vsub, "image_size", 512);
-    vcfg->patch_size       = hf_json_get_int(vsub, "patch_size", 16);
+    vcfg->is_qwen2vl       = (mcfg && (!strcmp(mcfg->model_type, "qwen2_vl") ||
+                                       !strcmp(mcfg->model_type, "qwen2_5_vl"))) ? 1 : 0;
+    vcfg->image_size       = hf_json_get_int(vsub, "image_size", vcfg->is_qwen2vl ? 224 : 512);
+    vcfg->patch_size       = hf_json_get_int(vsub, "patch_size", vcfg->is_qwen2vl ? 14 : 16);
     vcfg->num_channels     = hf_json_get_int(vsub, "num_channels", 3);
-    vcfg->vision_hidden    = hf_json_get_int(vsub, "hidden_size", 768);
-    vcfg->vision_interm    = hf_json_get_int(vsub, "intermediate_size", 3072);
-    vcfg->vision_layers    = hf_json_get_int(vsub, "num_hidden_layers", 12);
-    vcfg->vision_heads     = hf_json_get_int(vsub, "num_attention_heads", 12);
+    vcfg->vision_hidden    = hf_json_get_int(vsub, "hidden_size", vcfg->is_qwen2vl ? 1280 : 768);
+    vcfg->vision_interm    = hf_json_get_int(vsub, "intermediate_size", vcfg->is_qwen2vl ? 3420 : 3072);
+    vcfg->vision_layers    = hf_json_get_int(vsub, "num_hidden_layers",
+                                             hf_json_get_int(vsub, "depth", vcfg->is_qwen2vl ? 32 : 12));
+    vcfg->vision_heads     = hf_json_get_int(vsub, "num_attention_heads",
+                                             hf_json_get_int(vsub, "num_heads", vcfg->is_qwen2vl ? 16 : 12));
     vcfg->vision_head_dim  = (vcfg->vision_heads > 0) ? (vcfg->vision_hidden / vcfg->vision_heads) : 64;
     vcfg->layer_norm_eps   = hf_json_get_float(vsub, "layer_norm_eps", 1e-6f);
     vcfg->max_longest_edge = vcfg->image_size * 4;
+    vcfg->spatial_merge_size = hf_json_get_int(vsub, "spatial_merge_size", 2);
+    vcfg->window_size      = hf_json_get_int(vsub, "window_size", 112);
+    vcfg->num_fullatt      = 0;
+    if (vcfg->is_qwen2vl) {
+        for (int b = 7; b < vcfg->vision_layers && vcfg->num_fullatt < 16; b += 8) {
+            vcfg->fullatt_block_indexes[vcfg->num_fullatt++] = b;
+        }
+        vcfg->dyn_img_h = vcfg->image_size;
+        vcfg->dyn_img_w = vcfg->image_size;
+        vcfg->dyn_grid_h = vcfg->dyn_img_h / vcfg->patch_size;
+        vcfg->dyn_grid_w = vcfg->dyn_img_w / vcfg->patch_size;
+    }
 
     const char *mis = hf_find_json_key_val(vsub, "max_image_size");
     if (mis && *mis == '{') {
@@ -76,9 +101,11 @@ static int hf_parse_vision_config(const char *config_path, const HfModelConfig *
     }
 
     vcfg->scale_factor   = hf_json_get_int(json, "scale_factor", 0);
-    if (vcfg->scale_factor <= 0) vcfg->scale_factor = hf_json_get_int(json, "pixel_shuffle_factor", 4);
-    vcfg->image_token_id = (int32_t)hf_json_get_int(json, "image_token_id", 49190);
-    vcfg->text_hidden    = mcfg ? mcfg->hidden_size : 576;
+    if (vcfg->scale_factor <= 0) vcfg->scale_factor = hf_json_get_int(json, "pixel_shuffle_factor",
+                                                                      vcfg->is_qwen2vl ? vcfg->spatial_merge_size : 4);
+    vcfg->image_token_id = (int32_t)hf_json_get_int(json, "image_token_id", vcfg->is_qwen2vl ? 151655 : 49190);
+    int out_h = hf_json_get_int(vsub, "out_hidden_size", 0);
+    vcfg->text_hidden    = (out_h > 0) ? out_h : (mcfg ? mcfg->hidden_size : 576);
     vcfg->quant_mode     = mcfg ? mcfg->quant_mode : TKM_QUANT_NONE;
     vcfg->quant_group_size = mcfg ? mcfg->quant_group_size : 64;
 
@@ -91,7 +118,71 @@ static int hf_parse_vision_config(const char *config_path, const HfModelConfig *
     return (vcfg->vision_hidden > 0 && vcfg->vision_layers > 0 && vcfg->image_seq_len > 0);
 }
 
+static int qwen2vl_is_fullatt(const HfVisionConfig *vcfg, int layer_idx) {
+    for (int i = 0; i < vcfg->num_fullatt; i++) {
+        if (vcfg->fullatt_block_indexes[i] == layer_idx) return 1;
+    }
+    return 0;
+}
+
 static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
+    if (vcfg->is_qwen2vl) {
+        int ih = vcfg->dyn_img_h > 0 ? vcfg->dyn_img_h : vcfg->image_size;
+        int iw = vcfg->dyn_img_w > 0 ? vcfg->dyn_img_w : vcfg->image_size;
+        int ms = vcfg->spatial_merge_size > 0 ? vcfg->spatial_merge_size : 2;
+        int win_p = (vcfg->window_size > 0 && vcfg->patch_size > 0) ? (vcfg->window_size / vcfg->patch_size) : 0;
+        int proj_in = vcfg->vision_hidden * ms * ms;
+        size_t cap = (size_t)vcfg->vision_layers * 512 + 4096;
+        char *dsl = (char*)malloc(cap);
+        if (!dsl) return NULL;
+        size_t pos = (size_t)snprintf(dsl, cap,
+            "# Auto-synthesized Qwen2.5-VL ViT by Tokamak v10.0.0 (%dx%d, %dL)\n"
+            "input: %dx%dx%d\n"
+            "prng: pcg32\n\n"
+            "flow:\n"
+            "  patch: Conv(c=%d, k=%d, s=%d, p=0, bias=false)\n",
+            ih, iw, vcfg->vision_layers,
+            ih, iw, vcfg->num_channels,
+            vcfg->vision_hidden, vcfg->patch_size, vcfg->patch_size);
+        for (int l = 0; l < vcfg->vision_layers; l++) {
+            char win_str[48] = "";
+            if (win_p > 0 && !qwen2vl_is_fullatt(vcfg, l)) {
+                snprintf(win_str, sizeof(win_str), ", window_2d=%d", win_p);
+            }
+            pos += (size_t)snprintf(dsl + pos, cap - pos,
+                "  enc_%d: {\n"
+                "    attn: {\n"
+                "      branch: RMSNorm(%.8g) -> {\n"
+                "        q: FC(%d, bias=true) -> RoPE(mode=2d, theta=10000.0)\n"
+                "        k: FC(%d, bias=true) -> RoPE(mode=2d, theta=10000.0)\n"
+                "        v: FC(%d, bias=true)\n"
+                "      } -> GQA(q=%d, kv=%d, d=%d, causal=false%s) -> FC(%d, bias=true)\n"
+                "      skip: Identity\n"
+                "    } -> Add\n"
+                "    ffn: {\n"
+                "      branch: RMSNorm(%.8g) -> {\n"
+                "        gate: FC(%d, bias=true) -> SiLU\n"
+                "        up: FC(%d, bias=true)\n"
+                "      } -> Mul -> FC(%d, bias=true)\n"
+                "      skip: Identity\n"
+                "    } -> Add\n"
+                "  }\n",
+                l, vcfg->layer_norm_eps,
+                vcfg->vision_hidden, vcfg->vision_hidden, vcfg->vision_hidden,
+                vcfg->vision_heads, vcfg->vision_heads, vcfg->vision_head_dim, win_str,
+                vcfg->vision_hidden,
+                vcfg->layer_norm_eps,
+                vcfg->vision_interm, vcfg->vision_interm, vcfg->vision_hidden);
+        }
+        snprintf(dsl + pos, cap - pos,
+            "  norm: RMSNorm(%.8g)\n"
+            "  shuf: PatchMerge(%d)\n"
+            "  proj_0: FC(%d, bias=true) -> GELU\n"
+            "  proj_2: FC(%d, bias=true)\n",
+            vcfg->layer_norm_eps, ms, proj_in, vcfg->text_hidden);
+        return dsl;
+    }
+
     int grid = vcfg->image_size / vcfg->patch_size;
     int gs = (vcfg->quant_group_size > 0) ? vcfg->quant_group_size : 64;
     int proj_in = vcfg->vision_hidden * vcfg->scale_factor * vcfg->scale_factor;
@@ -160,6 +251,78 @@ static HfWeightMap hf_build_vision_weight_map(const HfVisionConfig *vcfg) {
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(arena_cap);
     size_t off  = 0;
+
+    if (vcfg->is_qwen2vl) {
+        int H = vcfg->vision_hidden;
+        hf_add_map_pair(&m, &off, arena_cap, "visual.patch_embed.proj.weight", "patch.weight",
+                        TKM_ST_SUM_TEMPORAL_PAIR | TKM_ST_PERMUTE_CONV_OIHW);
+        hf_add_map_pair(&m, &off, arena_cap, "visual.merger.ln_q.weight", "norm.weight", TKM_ST_NONE);
+        hf_add_map_pair(&m, &off, arena_cap, "visual.merger.mlp.0.weight", "proj_0.weight", TKM_ST_TRANSPOSE_2D);
+        hf_add_map_pair(&m, &off, arena_cap, "visual.merger.mlp.0.bias",   "proj_0.bias",   TKM_ST_NONE);
+        hf_add_map_pair(&m, &off, arena_cap, "visual.merger.mlp.2.weight", "proj_2.weight", TKM_ST_TRANSPOSE_2D);
+        hf_add_map_pair(&m, &off, arena_cap, "visual.merger.mlp.2.bias",   "proj_2.bias",   TKM_ST_NONE);
+
+        char hf[256], tk[160];
+        for (int i = 0; i < vcfg->vision_layers; i++) {
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.norm1.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.weight[0:%d]", i, H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.bias[0:%d]", i, H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.weight[%d:%d]", i, H, 2 * H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.bias[%d:%d]", i, H, 2 * H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.weight[%d:%d]", i, 2 * H, 3 * H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.qkv.bias[%d:%d]", i, 2 * H, 3 * H);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.proj.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.fc.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.attn.proj.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.fc.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.norm2.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.gate_proj.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.gate.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.gate_proj.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.gate.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.up_proj.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.up.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.up_proj.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.up.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.down_proj.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.fc.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "visual.blocks.%d.mlp.down_proj.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.fc.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        }
+        return m;
+    }
 
     hf_add_map_pair(&m, &off, arena_cap, "model.vision_model.embeddings.patch_embedding.weight",    "patch.weight", TKM_ST_PERMUTE_CONV_OIHW);
     hf_add_map_pair(&m, &off, arena_cap, "model.vision_model.embeddings.patch_embedding.bias",      "patch.bias",   TKM_ST_NONE);
@@ -266,6 +429,30 @@ static int hf_vlm_encode_image(
     *out_embeds = NULL;
     *out_num_vis_tokens = 0;
 
+    if (vcfg->is_qwen2vl) {
+        int ih = 0, iw = 0, gh = 0, gw = 0, nvis = 0;
+        int target_px = (vcfg->dyn_img_h > 0 && vcfg->dyn_img_w > 0) ? (vcfg->dyn_img_h * vcfg->dyn_img_w) : (224 * 224);
+        float *nhwc = NULL;
+        if (!tkm_image_preprocess_qwen2vl(img, vcfg->patch_size,
+                                          vcfg->spatial_merge_size > 0 ? vcfg->spatial_merge_size : 2,
+                                          target_px, target_px,
+                                          &nhwc, &ih, &iw, &gh, &gw, &nvis)) {
+            return 0;
+        }
+        size_t out_elems = tkm_runtime_output_elements(vision_rt);
+        float *embeds = (float*)malloc(out_elems * sizeof(float));
+        if (!embeds) { free(nhwc); return 0; }
+        size_t got = tkm_runtime_forward(vision_rt, nhwc, embeds, out_elems);
+        free(nhwc);
+        if (got != out_elems) { free(embeds); return 0; }
+        int ms = vcfg->spatial_merge_size > 0 ? vcfg->spatial_merge_size : 2;
+        *out_embeds = embeds;
+        *out_num_vis_tokens = nvis;
+        *out_rows = gh / ms;
+        *out_cols = gw / ms;
+        return 1;
+    }
+
     float *crops = NULL;
     int num_crops = 0, rows = 0, cols = 0;
     if (!tkm_image_preprocess_smolvlm(img, vcfg->image_size, vcfg->max_longest_edge, do_split,
@@ -302,6 +489,17 @@ static size_t hf_vlm_format_image_tag(const HfVisionConfig *vcfg, int rows, int 
     if (!vcfg || !out_buf || out_cap == 0) return 0;
     out_buf[0] = '\0';
     size_t w = 0;
+    if (vcfg->is_qwen2vl) {
+        int nvis = (rows > 0 && cols > 0) ? (rows * cols) : vcfg->image_seq_len;
+        w += (size_t)snprintf(out_buf + w, out_cap - w, "<|vision_start|>");
+        for (int k = 0; k < nvis && w + 16 < out_cap; k++) {
+            memcpy(out_buf + w, "<|image_pad|>", 13);
+            w += 13;
+        }
+        w += (size_t)snprintf(out_buf + w, out_cap - w, "<|vision_end|>");
+        out_buf[w] = '\0';
+        return w;
+    }
     int seq_len = vcfg->image_seq_len;
     if (rows > 0 && cols > 0) {
         for (int r = 0; r < rows; r++) {

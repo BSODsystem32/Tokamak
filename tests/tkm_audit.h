@@ -78,6 +78,24 @@ int   tkm_audit_read_lora_grads(TkmRuntime *rt, int nid, int slice_idx, float *h
 int   tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 int   tkm_audit_dequant_w8a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 
+/* v10.0.0 Sparse MoE (OP_MOE_FFN) Audit Hooks (implemented in src/tkm_gpu.cu) */
+int   tkm_st_node_moe_info(const TkmRuntime *rt, int nid,
+                           int *experts, int *top_k, int *interm, int *norm_topk,
+                           int *in_dim, int *quant_type, int *group_size);
+int   tkm_st_read_moe_fp32(TkmRuntime *rt, int nid,
+                           float *h_router_ce, float *h_gu_ecd2, float *h_down_edc);
+int   tkm_st_write_moe_router(TkmRuntime *rt, int nid, const float *h_router_ce);
+int   tkm_st_write_moe_expert_fp32(TkmRuntime *rt, int nid, int expert_idx,
+                                   const float *h_gu_cd2, const float *h_down_dc);
+int   tkm_st_write_moe_expert_w4a16(TkmRuntime *rt, int nid, int expert_idx,
+                                    const uint32_t *h_gu_q4, const uint16_t *h_gu_sc, const uint8_t *h_gu_zp,
+                                    const uint32_t *h_dn_q4, const uint16_t *h_dn_sc, const uint8_t *h_dn_zp);
+int   tkm_st_write_moe_expert_w8a16(TkmRuntime *rt, int nid, int expert_idx,
+                                    const int8_t *h_gu_q8, const uint16_t *h_gu_sc,
+                                    const int8_t *h_dn_q8, const uint16_t *h_dn_sc);
+int   tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
+                                   float *h_router_ce, float *h_gu_ecd2, float *h_down_edc);
+
 /* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
 int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);

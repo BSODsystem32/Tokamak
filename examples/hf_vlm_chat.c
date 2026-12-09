@@ -9,10 +9,10 @@
 #include "tkm_grammar.h"
 
 static void print_vlm_usage(const char *argv0) {
-    printf("Tokamak Pure-C Multimodal VLM Runner (v9.0.0)\n"
+    printf("Tokamak Pure-C Multimodal VLM Runner (v10.0.0)\n"
            "Usage: %s --model <hf_dir> --image <img_path> [options]\n\n"
            "Options:\n"
-           "  --model <dir>        HuggingFace VLM directory (config.json, tokenizer.json, model.safetensors)\n"
+           "  --model <dir>        HuggingFace VLM directory (SmolVLM / Idefics3 / Qwen2.5-VL)\n"
            "  --image <path>       Input image file (PNG, Baseline JPEG, BMP, or PPM/PGM)\n"
            "  --prompt <text>      Single-turn visual prompt (omit for interactive REPL)\n"
            "  --system <text>      Optional system prompt\n"
@@ -103,6 +103,16 @@ static int run_vlm_turn(
     }
 
     double pt0 = hf_now_ms();
+    if (num_vis > 0 && vcfg && vcfg->is_qwen2vl) {
+        int32_t *pos_thw = (int32_t*)malloc(n_prompt * 3u * sizeof(int32_t));
+        if (pos_thw) {
+            tkm_build_qwen2vl_mrope_positions(prompt_ids, (int)n_prompt, vcfg->image_token_id,
+                                              irows > 0 ? irows : 8,
+                                              icols > 0 ? icols : 8, pos_thw);
+            tkm_runtime_set_mrope_positions(llm_rt, pos_thw, (int)n_prompt);
+            free(pos_thw);
+        }
+    }
     int32_t cur_tok = 0;
     int pre_ok = (num_vis > 0)
         ? tkm_runtime_prefill_multimodal_sample(llm_rt, prompt_ids, (int)n_prompt,
@@ -167,7 +177,7 @@ int main(int argc, char **argv) {
     scfg.temperature = 0.0f;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model") && i + 1 < argc) model_dir = argv[++i];
+        if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "--model-dir")) && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) img_path = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt_arg = argv[++i];
         else if (!strcmp(argv[i], "--system") && i + 1 < argc) sys_prompt = argv[++i];

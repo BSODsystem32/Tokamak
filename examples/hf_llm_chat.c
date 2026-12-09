@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 Tokamak Authors
-// Standalone Pure-C HuggingFace LLM Runner (v9.0.0: Speculative Decoding + Byte-Trie Constrained Grammar)
+// Standalone Pure-C HuggingFace & GGUF LLM Runner (v10.0.0: MoE, GGUF, SpecGraph + Byte-Trie Grammar)
 
 #include "hf_common.h"
 #include "tkm_grammar.h"
@@ -260,10 +260,10 @@ static int run_turn_generation(TkmRuntime *rt, const TkmTokenizer *tok, const Hf
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v9.0.0 Pure-C HuggingFace Runner (No Python / No External Libs)\n"
-           "Usage: %s --model-dir <dir> [options]\n"
+    printf("Tokamak v10.0.0 Pure-C HuggingFace & GGUF Runner (No Python / No External Libs)\n"
+           "Usage: %s --model-dir <dir_or_gguf> [options]\n"
            "Options:\n"
-           "  --model-dir <dir>       Path to HF folder containing config.json, tokenizer.json, .safetensors\n"
+           "  --model-dir <path>      Path to HF folder or single-file .gguf (--model alias supported)\n"
            "  --prompt <text>         Single-shot prompt (omit for interactive multi-turn chat)\n"
            "  --system <text>         System prompt override\n"
            "  --max-tokens <N>        Maximum generated tokens per turn (default 512)\n"
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
     scfg.repetition_penalty = 1.05f;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model-dir") && i + 1 < argc)        model_dir = argv[++i];
+        if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc) draft_dir = argv[++i];
         else if (!strcmp(argv[i], "--draft-quant") && i + 1 < argc) draft_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--spec-k") && i + 1 < argc)      spec_k = atoi(argv[++i]);
@@ -371,11 +371,19 @@ int main(int argc, char **argv) {
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
 
     HfModelConfig mcfg;
-    if (!hf_parse_config_json(cfg_path, &mcfg)) {
-        fprintf(stderr, "[Error] Failed to parse HuggingFace config: %s\n", cfg_path);
-        return 1;
+    int is_gguf = hf_is_gguf_path(model_dir);
+    if (is_gguf) {
+        if (!hf_parse_gguf_config(model_dir, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse GGUF model: %s\n", model_dir);
+            return 1;
+        }
+    } else {
+        if (!hf_parse_config_json(cfg_path, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse HuggingFace config: %s\n", cfg_path);
+            return 1;
+        }
+        hf_inspect_safetensors_dir(model_dir, &mcfg);
     }
-    hf_inspect_safetensors_dir(model_dir, &mcfg);
     hf_apply_quant_flags(&mcfg, quant_cli, emb_quant_cli, kv_quant_cli, group_override);
 
     char lora_weights_file[1024] = "";
@@ -383,7 +391,7 @@ int main(int argc, char **argv) {
     if (lora_r_override > 0)   mcfg.lora_r = lora_r_override;
     if (lora_a_override > 0.f) mcfg.lora_alpha = lora_a_override;
 
-    printf("=== [Tokamak v9.0.0 HuggingFace Pure-C Runner] ===\n");
+    printf("=== [Tokamak v10.0.0 HuggingFace / GGUF Pure-C Runner] ===\n");
     printf("  Model Type : %s (%d layers, hidden=%d, ffn=%d, heads=%d/%d, hd=%d, vocab=%d)\n",
            mcfg.model_type, mcfg.num_hidden_layers, mcfg.hidden_size, mcfg.intermediate_size,
            mcfg.num_attention_heads, mcfg.num_key_value_heads, mcfg.head_dim, mcfg.vocab_size);
@@ -398,9 +406,9 @@ int main(int argc, char **argv) {
            qstr, mcfg.quant_group_size, estr, kstr, mcfg.lora_r);
 
     double t_tok0 = hf_now_ms();
-    TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
+    TkmTokenizer *tok = hf_load_tokenizer_auto(model_dir);
     if (!tok) {
-        fprintf(stderr, "[Error] Failed to load tokenizer: %s\n", tok_path);
+        fprintf(stderr, "[Error] Failed to load tokenizer from %s\n", model_dir);
         return 1;
     }
     printf("  Tokenizer  : %d entries loaded in %.1f ms\n",

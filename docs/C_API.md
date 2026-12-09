@@ -537,9 +537,9 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   * `tkm_runtime_prefill_multimodal[_sample]`: Runs chunked KV-Cache prefill while device-scattering `h_vision_embeds` (`num_vision_tokens * hidden_size` floats) into every `h_tokens[r] == image_token_id` slot between `OP_EMBEDDING` and downstream Transformer blocks.
   * `TKM_ST_PERMUTE_CONV_OIHW`: `TkmSafetensorMapEntry` flag decoding 4D `[C_out, C_in, kH, kW]` convolution filters (e.g., ViT patch embeddings) into Tokamak's `[kH * kW * C_in, C_out]` kernel layout.
 - **Companion Standalone Modules (`tkm_tokenizer`, `tkm_grammar`, `tkm_image`)**: Optional pure-C modules outside `libtkm`:
-  * `include/tkm_tokenizer.h` / `src/tkm_tokenizer.c`: `tkm_tokenizer_load`, `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, `tkm_tokenizer_decode_stream`, `tkm_tokenizer_token_bytes`, `tkm_tokenizer_detect_chat_template` (`ChatML`, `Llama3`, `Idefics3`), and `tkm_chat_format_turn`.
+  * `include/tkm_tokenizer.h` / `src/tkm_tokenizer.c`: `tkm_tokenizer_load`, `tkm_tokenizer_load_buffer`, `tkm_tokenizer_from_arrays`, `tkm_tokenizer_load_gguf` (standalone GGUF `"gpt2"` ByteLevel & `"llama"` SentencePiece BPE reader), `tkm_tokenizer_encode`, `tkm_tokenizer_decode`, `tkm_tokenizer_decode_stream`, `tkm_tokenizer_token_bytes`, `tkm_tokenizer_detect_chat_template` (`ChatML`, `Llama3`, `Idefics3`), and `tkm_chat_format_turn`.
   * `include/tkm_grammar.h` / `src/tkm_grammar.c`: `tkm_vocab_trie_build`, `tkm_vocab_trie_free`, `tkm_grammar_from_ebnf`, `tkm_grammar_from_json_schema`, `tkm_grammar_json_object`, `*_with_trie` (shared 256-ary Vocabulary Byte-Trie + self-loop subtree pruning), `tkm_grammar_compute_bitmask`, `tkm_grammar_accept_token`, `tkm_grammar_is_complete`, `tkm_grammar_reset`, `tkm_grammar_free`.
-  * `include/tkm_image.h` / `src/tkm_image.c`: `tkm_image_load_memory`, `tkm_image_load_file`, `tkm_image_load_base64`, `tkm_image_free`, `tkm_image_save_ppm`, `tkm_image_save_png`, `tkm_image_resize_rgb`, `tkm_image_to_float_nhwc`, and `tkm_image_preprocess_smolvlm`. See `examples/hf_vlm_chat.c` and `examples/tkm_serve.c`.
+  * `include/tkm_image.h` / `src/tkm_image.c`: `tkm_image_load_memory`, `tkm_image_load_file`, `tkm_image_load_base64`, `tkm_image_free`, `tkm_image_save_ppm`, `tkm_image_save_png`, `tkm_image_resize_rgb`, `tkm_image_to_float_nhwc`, `tkm_image_preprocess_smolvlm`, `tkm_image_preprocess_qwen2vl`, and `tkm_build_qwen2vl_mrope_positions`. See `examples/hf_vlm_chat.c`, `examples/align_finetune.c`, and `examples/tkm_serve.c`.
 - **Opaque Prefix KV-Cache Snapshots & Pooled Embeddings (`v9.0.0`)**:
   ```c
   typedef struct TkmKvSnapshot TkmKvSnapshot;
@@ -563,6 +563,33 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   ```
   * `tkm_kv_snapshot_*` / `tkm_runtime_{save,restore}_kv_snapshot`: Allocates host buffers sized for `max_tokens` across the runtime's KV format (`FP16`, `INT8`, or `INT4` plus `K` outlier tables) and performs layer-strided 2D device<->host prefix transfers (`cudaMemcpy2DAsync`) and synchronized device `kv_pos` restoration, enabling `O(1)` multi-session LRU context switching with 0-ULP parity.
   * `tkm_runtime_hidden_dim` / `tkm_runtime_embed_tokens`: Locates the pre-LM-head normalized hidden representation, runs chunked prefill passes over arbitrary prompt lengths (`num_tokens` > `chunk_seq`), pools the hidden activations via `TKM_EMBED_POOL_LAST` or `TKM_EMBED_POOL_MEAN` into FP32, and optionally applies L2 normalization without mutating host session KV snapshots.
+- **Multimodal `VLM` Fine-Tuning (`SFT` / `VLM-DPO` / 2-Graph Backprop, `v10.0.0`)**:
+  ```c
+  int   tkm_runtime_set_multimodal_features(
+      TkmRuntime *rt, const int32_t *h_tokens, int32_t image_token_id,
+      const float *h_vision_embeds, int num_vision_tokens);
+  void  tkm_runtime_clear_multimodal_features(TkmRuntime *rt);
+  int   tkm_runtime_get_multimodal_grads(
+      TkmRuntime *rt, float *h_out_vision_grads, size_t grad_capacity);
+
+  float tkm_runtime_step_multimodal_tokens(
+      TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels,
+      int32_t image_token_id, const float *h_vision_embeds,
+      int num_vision_tokens, float lr);
+
+  float tkm_runtime_step_dpo_multimodal_tokens(
+      TkmRuntime *rt,
+      const int32_t *h_chosen_tokens, const int32_t *h_chosen_labels,
+      const int32_t *h_rejected_tokens, const int32_t *h_rejected_labels,
+      int32_t image_token_id, const float *h_vision_embeds,
+      int num_vision_tokens, const TkmDpoCfg *cfg,
+      float lr, float *out_reward_margin);
+
+  int   tkm_runtime_step_with_dout(
+      TkmRuntime *rt, const float *h_input, const float *h_ext_dout, float lr);
+  ```
+  * `tkm_runtime_set_multimodal_features` / `tkm_runtime_clear_multimodal_features`: Stages `[num_vision_tokens, emb_dim]` features into fixed device VRAM (`d_mm_train_*`) so captured `step_exec` CUDA Graphs remain pointer-invariant across text-only and multimodal batches while skipping `Embedding` `dW` updates on `image_token_id`.
+  * `tkm_runtime_get_multimodal_grads`: Copies unscaled FP32 gradients (`num_vision_tokens * emb_dim` floats; `grad_capacity` is in `float` elements) out of VRAM, returning `num_vision_tokens` on success (`0` on error). Pair with `tkm_runtime_step_with_dout(vision_rt, h_pixels, h_vision_grads, lr)` to backpropagate end-to-end into a separate ViT/connector `TkmRuntime`.
 
 ### 6.3 Runtime size queries
 
@@ -726,7 +753,9 @@ typedef enum {
     TKM_ST_TRANSPOSE_2D            = (1 << 0),
     TKM_ST_PERMUTE_ROPE_SPLIT_HALF = (1 << 1),
     TKM_ST_ADD_ONE                 = (1 << 2),
-    TKM_ST_TILE_HEADS              = (1 << 3)
+    TKM_ST_TILE_HEADS              = (1 << 3),
+    TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4),
+    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5)
 } TkmSafetensorFlags;
 
 typedef struct {
@@ -770,6 +799,27 @@ int tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
   applying `TKM_ST_PERMUTE_ROPE_SPLIT_HALF` when present on the corresponding
   base Q/K map entry). When `custom_map == NULL`, native Tokamak `<scope>.lora_A.weight`
   and `<scope>.lora_B.weight` keys are used.
+
+- **Single-File `.gguf` Inspector & Weight Loader (`v10.0.0`)**:
+  ```c
+  typedef struct TkmGgufFile TkmGgufFile;
+
+  TkmGgufFile *tkm_gguf_open(const char *gguf_path);
+  void         tkm_gguf_close(TkmGgufFile *gf);
+  int          tkm_gguf_get_str(const TkmGgufFile *gf, const char *key, char *out_buf, size_t out_cap);
+  int          tkm_gguf_get_i64(const TkmGgufFile *gf, const char *key, int64_t *out_val);
+  int          tkm_gguf_get_f32(const TkmGgufFile *gf, const char *key, float *out_val);
+  size_t       tkm_gguf_get_arr_len(const TkmGgufFile *gf, const char *key);
+  const char  *tkm_gguf_get_arr_str(const TkmGgufFile *gf, const char *key, size_t index, size_t *out_len);
+  int          tkm_gguf_get_arr_i32(const TkmGgufFile *gf, const char *key, size_t index, int32_t *out_val);
+  int          tkm_gguf_get_arr_f32(const TkmGgufFile *gf, const char *key, size_t index, float *out_val);
+  int          tkm_gguf_has_tensor(const TkmGgufFile *gf, const char *tensor_name);
+  int          tkm_gguf_tensor_info(const TkmGgufFile *gf, const char *tensor_name,
+                                    int64_t out_ne[4], int *out_ndims, int *out_ggml_type);
+  int          tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
+                             const TkmSafetensorMapEntry *custom_map, size_t num_map_entries);
+  ```
+  * Memory-maps `.gguf` v2/v3 files read-only, exposes zero-copy metadata/shape queries, decodes `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` tensors (including 3D-packed `[in, out, E]` Sparse MoE experts), and repacks `Q4_0 -> W4A16(group=32)` and `Q8_0 -> W8A16(group=32)` via a lossless `0-ULP` fast-path.
 
 ### 6.5 Dataset callbacks
 
