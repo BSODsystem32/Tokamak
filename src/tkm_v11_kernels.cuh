@@ -585,6 +585,7 @@ __device__ __forceinline__ float gdn_block_sum_128(float v, float *s_red) {
     return total;
 }
 
+template <int D_FIXED>
 __global__ __launch_bounds__(128, 2)
 void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
                      const __half * __restrict__ BA_h,
@@ -595,9 +596,13 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
                      float * __restrict__ chk_states,
                      const int32_t * __restrict__ d_active_rows,
                      const int32_t * __restrict__ d_seq_slots,
-                     int B, int T_run, int T_cap, int H, int D, int load_state) {
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
+                     int B, int T_run, int T_cap, int H, int D_arg, int load_state) {
+    constexpr int S_CAP = (D_FIXED > 0) ? D_FIXED : 128;
+    constexpr int U_FAC = (D_FIXED > 0) ? D_FIXED : 1;
+    const int D = (D_FIXED > 0) ? D_FIXED : D_arg;
+
+    __shared__ float s_q[S_CAP];
+    __shared__ float s_k[S_CAP];
     __shared__ float s_red[4];
 
     int bh  = blockIdx.x;
@@ -619,7 +624,8 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
         ? (state_inout + ((size_t)slot_b * (size_t)H + (size_t)h) * head_state_elems)
         : NULL;
 
-    float s_col[128];
+    float s_col[S_CAP];
+    #pragma unroll U_FAC
     for (int i = 0; i < D; i++) {
         s_col[i] = (load_state && st_ptr && tid < D) ? st_ptr[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;
     }
@@ -634,6 +640,7 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
         if (chk_states && (t & (TKM_GDN_CHK - 1)) == 0 && tid < D) {
             int chk_idx = t / TKM_GDN_CHK;
             float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk_idx) * (size_t)H + (size_t)h) * head_state_elems;
+            #pragma unroll U_FAC
             for (int i = 0; i < D; i++) cp[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];
         }
 
@@ -661,12 +668,14 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
 
         if (tid < D) {
             float u = 0.0f;
+            #pragma unroll U_FAC
             for (int i = 0; i < D; i++) {
                 u = fmaf(s_col[i], s_k[i], u);
             }
             u *= gamma;
             float delta = beta * (vv - u);
             float o_val = 0.0f;
+            #pragma unroll U_FAC
             for (int i = 0; i < D; i++) {
                 float ns = fmaf(gamma, s_col[i], s_k[i] * delta);
                 s_col[i] = ns;
@@ -675,6 +684,7 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
             Out_h[row * (size_t)inner + (size_t)(h * D + tid)] = __float2half(o_val);
             if (spec_states_out) {
                 float *sp = spec_states_out + (((size_t)t * (size_t)B + (size_t)b) * (size_t)H + (size_t)h) * head_state_elems;
+                #pragma unroll U_FAC
                 for (int i = 0; i < D; i++) sp[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];
             }
         }
@@ -682,9 +692,34 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
     }
 
     if (st_ptr && !spec_states_out && tid < D) {
+        #pragma unroll U_FAC
         for (int i = 0; i < D; i++) {
             st_ptr[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];
         }
+    }
+}
+
+static inline void launch_gdn_recur_fwd(
+    const __half *QKV_h, const __half *BA_h, const float *b_ba, __half *Out_h,
+    float *state_inout, float *spec_states_out, float *chk_states,
+    const int32_t *d_active_rows, const int32_t *d_seq_slots,
+    int B, int T_run, int T_cap, int H, int D, int load_state, cudaStream_t stream) {
+    if (D == 32) {
+        k_gdn_recur_fwd<32><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
+            d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
+    } else if (D == 64) {
+        k_gdn_recur_fwd<64><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
+            d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
+    } else if (D == 128) {
+        k_gdn_recur_fwd<128><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
+            d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
+    } else {
+        k_gdn_recur_fwd<0><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
+            d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
     }
 }
 
@@ -704,6 +739,7 @@ void k_gdn_commit_spec_state(float * __restrict__ state_dst,
     state_dst[idx] = spec_states[(size_t)step_idx * total + idx];
 }
 
+template <int D_FIXED>
 __global__ __launch_bounds__(128, 2)
 void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
                      const __half * __restrict__ BA_h,
@@ -714,12 +750,16 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
                      __half * __restrict__ dQKV_h,
                      __half * __restrict__ dBA_h,
                      float * __restrict__ db_ba,
-                     int B, int T, int H, int D) {
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
+                     int B, int T, int H, int D_arg) {
+    constexpr int S_CAP = (D_FIXED > 0) ? D_FIXED : 128;
+    constexpr int U_FAC = (D_FIXED > 0) ? D_FIXED : 1;
+    const int D = (D_FIXED > 0) ? D_FIXED : D_arg;
+
+    __shared__ float s_q[S_CAP];
+    __shared__ float s_k[S_CAP];
     __shared__ float s_red[4];
-    __shared__ float s_dq[4][128];
-    __shared__ float s_dk[4][128];
+    __shared__ float s_dq[4][S_CAP];
+    __shared__ float s_dk[4][S_CAP];
 
     int bh   = blockIdx.x;
     int b    = bh / H;
@@ -736,7 +776,8 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
     int num_chk = (T + TKM_GDN_CHK - 1) / TKM_GDN_CHK;
     size_t head_state_elems = (size_t)D * (size_t)D;
 
-    float ds_col[128];
+    float ds_col[S_CAP];
+    #pragma unroll U_FAC
     for (int i = 0; i < D; i++) ds_col[i] = 0.0f;
 
     float db_beta_acc  = 0.0f;
@@ -753,6 +794,7 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
         {
             const float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk) * (size_t)H + (size_t)h) * head_state_elems;
             if (tid < D) {
+                #pragma unroll U_FAC
                 for (int i = 0; i < D; i++) {
                     my_ws[(size_t)i * (size_t)D + (size_t)tid] = cp[(size_t)i * (size_t)D + (size_t)tid];
                 }
@@ -779,11 +821,13 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
                     const float *prev_s = my_ws + (size_t)tl * head_state_elems;
                     float       *next_s = my_ws + (size_t)(tl + 1) * head_state_elems;
                     float u = 0.0f;
+                    #pragma unroll U_FAC
                     for (int i = 0; i < D; i++) {
                         u = fmaf(prev_s[(size_t)i * (size_t)D + (size_t)tid], s_k[i], u);
                     }
                     u *= gamma;
                     float delta = beta * (vv - u);
+                    #pragma unroll U_FAC
                     for (int i = 0; i < D; i++) {
                         float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];
                         next_s[(size_t)i * (size_t)D + (size_t)tid] = fmaf(gamma, sp, s_k[i] * delta);
@@ -823,6 +867,7 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
             float u_j = 0.0f;
             float ddelta_j = 0.0f;
             if (tid < D) {
+                #pragma unroll U_FAC
                 for (int i = 0; i < D; i++) {
                     float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];
                     u_j = fmaf(sp, s_k[i], u_j);
@@ -837,6 +882,7 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
             float dbeta_part = (tid < D) ? (ddelta_j * (vv - u_j)) : 0.0f;
 
             float dgamma_part = 0.0f;
+            #pragma unroll U_FAC
             for (int i = 0; i < D; i++) {
                 float sp = (tid < D) ? prev_s[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;
                 float st_ij = fmaf(gamma, sp, s_k[i] * delta_j);
@@ -894,6 +940,23 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
     if (db_ba && tid == 0) {
         atomicAdd(&db_ba[h],     db_beta_acc);
         atomicAdd(&db_ba[H + h], db_alpha_acc);
+    }
+}
+
+static inline void launch_gdn_recur_bwd(
+    const __half *QKV_h, const __half *BA_h, const float *b_ba, const __half *dOut_h,
+    const float *chk_states, float *chunk_ws,
+    __half *dQKV_h, __half *dBA_h, float *db_ba,
+    int B, int T, int H, int D, cudaStream_t stream) {
+    if (D == 32) {
+        k_gdn_recur_bwd<32><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
+    } else if (D == 64) {
+        k_gdn_recur_bwd<64><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
+    } else {
+        k_gdn_recur_bwd<0><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
     }
 }
 
@@ -2216,7 +2279,10 @@ void k_pos_embed_1d_bwd_h2(const __half2 * __restrict__ dout,
     int row = idx / C2;
     int s   = row % seq_len;
     float2 g2 = __half22float2(__ldg(&dout[idx]));
-    if (din) din[idx] = dout[idx];
+    if (din) {
+        float2 cur = __half22float2(din[idx]);
+        din[idx] = __floats2half2_rn(cur.x + g2.x, cur.y + g2.y);
+    }
     if (dW) {
         int pos = (s < max_len) ? s : (max_len - 1);
         size_t woff = (size_t)pos * (size_t)(C2 * 2) + (size_t)(c2 * 2);

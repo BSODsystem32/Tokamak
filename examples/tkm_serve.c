@@ -2455,7 +2455,12 @@ static void *worker_thread_main(void *arg)
                 TkmPagedKvStats pst;
                 tkm_runtime_paged_get_stats(eng->rt, &pst);
                 SrvJob peek = eng->queue.items[eng->queue.head];
-                if (peek.job_kind == SRV_JOB_CHAT && (active_cnt >= eng->max_batch || pst.num_blocks_free < 4)) {
+                int is_vlm_job = (peek.job_kind == SRV_JOB_CHAT && eng->vision_rt && peek.body &&
+                                  (strstr(peek.body, "\"image_url\"") || strstr(peek.body, "\"input_image\"")));
+                if (is_vlm_job && active_cnt > 0) {
+                    break; /* Drain active text batch to 0 before running single-seq VLM */
+                }
+                if (peek.job_kind == SRV_JOB_CHAT && !is_vlm_job && (active_cnt >= eng->max_batch || pst.num_blocks_free < 4)) {
                     break;
                 }
                 eng->queue.head = (eng->queue.head + 1) % SRV_QUEUE_CAP;
@@ -2473,7 +2478,7 @@ static void *worker_thread_main(void *arg)
                     srv_mark_job_completed(eng);
                 } else {
                     /* Multimodal vision chat falls back to single-seq VLM when batch is idle */
-                    if (eng->vision_rt && strstr(peek.body, "\"image_url\"") && active_cnt == 0) {
+                    if (is_vlm_job) {
                         process_chat_job(eng, &peek);
                         srv_mark_job_completed(eng);
                     } else {
