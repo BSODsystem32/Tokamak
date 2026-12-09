@@ -6250,13 +6250,13 @@ static void exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    k_gdn_recur_fwd<<<B_run * H, 128, 0, rt->stream>>>(
+    launch_gdn_recur_fwd(
         st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_o,
         stateful ? st->d_gdn_state : NULL,
         spec_mode ? st->d_gdn_spec_states : NULL,
         save_for_bwd ? st->d_gdn_chk_states : NULL,
         d_active_rows, d_seq_slots,
-        B_run, T_run, T_cap, H, D, stateful ? 1 : 0);
+        B_run, T_run, T_cap, H, D, stateful ? 1 : 0, rt->stream);
 
     if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
         exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
@@ -6350,10 +6350,10 @@ static void exec_gdn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
     if (st->d_dbias && !accum_param) {
         CUDA_CHECK(cudaMemsetAsync(st->d_dbias, 0, (size_t)(2 * H) * sizeof(float), rt->stream));
     }
-    k_gdn_recur_bwd<<<B_run * H, 128, 0, rt->stream>>>(
+    launch_gdn_recur_bwd(
         st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_do,
         st->d_gdn_chk_states, st->d_gdn_chunk_ws,
-        st->d_gdn_dqkv, st->d_gdn_dba, st->d_dbias, B_run, T, H, D);
+        st->d_gdn_dqkv, st->d_gdn_dba, st->d_dbias, B_run, T, H, D, rt->stream);
 
     if (st->d_dW && st->quant_type == TKM_QUANT_NONE) {
         float *dW_ba  = st->d_dW;
@@ -13043,7 +13043,7 @@ static int paged_prepare_write_range(TkmRuntime *rt, int seq_id, int start_pos, 
                 int nb = paged_alloc_phys_block(pk);
                 if (nb < 0) return 0;
                 paged_copy_block_layers(rt, cur_blk, nb, blk_off);
-                if (pk->h_block_ref_cnt[cur_blk] > 1) pk->h_block_ref_cnt[cur_blk]--;
+                if (pk->h_block_ref_cnt[cur_blk] > 0) pk->h_block_ref_cnt[cur_blk]--;
                 bt[blk_slot] = nb;
                 pk->cow_copies++;
             }
