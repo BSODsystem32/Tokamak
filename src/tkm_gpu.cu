@@ -6262,7 +6262,7 @@ static void exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
         exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
                                 st->d_moe_down_q4, st->d_moe_down_q8,
                                 st->d_moe_down_qscales, st->d_moe_down_qzeros,
-                                rows, d_active_rows, inner, C, st->d_gdn_o, out_ptr);
+                                rows, (B_run == 1 ? d_active_rows : NULL), inner, C, st->d_gdn_o, out_ptr);
     } else {
         const __half *W_out = st->d_W_h + (size_t)C * (size_t)(2 * H + 3 * inner);
         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -13059,14 +13059,17 @@ static int paged_prepare_write_range(TkmRuntime *rt, int seq_id, int start_pos, 
                 int nb = paged_alloc_phys_block(pk);
                 if (nb < 0) goto fail_rollback;
                 paged_copy_block_layers(rt, cur_blk, nb, blk_off);
-                if (pk->h_block_ref_cnt[cur_blk] > 0) pk->h_block_ref_cnt[cur_blk]--;
                 bt[blk_slot] = nb;
-                pk->cow_copies++;
+                /* Defer decrementing cur_blk ref_cnt until full range succeeds so LRU cannot evict it before rollback */
                 cow_slot = blk_slot;
                 cow_old_blk = cur_blk;
                 cow_new_blk = nb;
             }
         }
+    }
+    if (cow_slot >= 0) {
+        if (cow_old_blk >= 0 && pk->h_block_ref_cnt[cow_old_blk] > 0) pk->h_block_ref_cnt[cow_old_blk]--;
+        pk->cow_copies++;
     }
     return 1;
 
@@ -13080,8 +13083,6 @@ fail_rollback:
     if (cow_slot >= 0) {
         if (cow_new_blk >= 0 && pk->h_block_ref_cnt[cow_new_blk] > 0) pk->h_block_ref_cnt[cow_new_blk]--;
         bt[cow_slot] = cow_old_blk;
-        if (cow_old_blk >= 0) pk->h_block_ref_cnt[cow_old_blk]++;
-        if (pk->cow_copies > 0) pk->cow_copies--;
     }
     return 0;
 }
@@ -13822,6 +13823,7 @@ static int paged_exec_decode_batch_internal(
         prep_slot[b]  = pk->seq_len[sid] >> 4;
         prep_prev_blk[b] = pk->h_block_table[(size_t)sid * (size_t)pk->max_blocks_per_seq + (size_t)prep_slot[b]];
     }
+    uint8_t prep_cow_pinned[TKM_MAX_PAGED_SEQS] = {0};
     for (int b = 0; b < batch_count; b++) {
         int sid = h_seq_ids[b];
         if (!paged_prepare_write_range(rt, sid, pk->seq_len[sid], 1)) {
@@ -13835,12 +13837,23 @@ static int paged_exec_decode_batch_internal(
                     if (cur >= 0 && pk->h_block_ref_cnt[cur] > 0) pk->h_block_ref_cnt[cur]--;
                     jbt[slot] = prev;
                     if (prev >= 0) {
-                        pk->h_block_ref_cnt[prev]++;
+                        if (!prep_cow_pinned[j]) pk->h_block_ref_cnt[prev]++;
                         if (pk->cow_copies > 0) pk->cow_copies--;
                     }
                 }
             }
             return 0;
+        }
+        int32_t cur_after = pk->h_block_table[(size_t)sid * (size_t)pk->max_blocks_per_seq + (size_t)prep_slot[b]];
+        if (prep_prev_blk[b] >= 0 && cur_after != prep_prev_blk[b]) {
+            /* Keep CoW old block pinned until all sequences in batch succeed so LRU cannot evict it */
+            pk->h_block_ref_cnt[prep_prev_blk[b]]++;
+            prep_cow_pinned[b] = 1;
+        }
+    }
+    for (int b = 0; b < batch_count; b++) {
+        if (prep_cow_pinned[b] && pk->h_block_ref_cnt[prep_prev_blk[b]] > 0) {
+            pk->h_block_ref_cnt[prep_prev_blk[b]]--;
         }
     }
 
