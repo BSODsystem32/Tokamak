@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 Tokamak Authors
-// Pure-C OpenAI-Compatible Inference Server (v9.0.0: Multi-Slot KV, Embeddings, Tools, Vision, Trie Grammar)
+// Pure-C OpenAI-Compatible Inference Server (v10.0.0: GGUF, MoE, Multi-Slot KV, Embeddings, Tools, Vision)
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1506,6 +1506,16 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     int pre_ok = 0;
     if (req.num_vis_tokens > vis_prefix && req.vision_embeds) {
         const float *vis_ptr = req.vision_embeds + (size_t)vis_prefix * (size_t)eng->mcfg.hidden_size;
+        if (eng->vision_rt && eng->vcfg.is_qwen2vl && lcp == 0) {
+            int32_t *pos_thw = (int32_t*)malloc(n_prompt * 3u * sizeof(int32_t));
+            if (pos_thw) {
+                int gw = eng->vcfg.dyn_grid_w > 0 ? (eng->vcfg.dyn_grid_w / (eng->vcfg.spatial_merge_size > 0 ? eng->vcfg.spatial_merge_size : 2)) : 8;
+                int gh = (gw > 0 && req.num_vis_tokens >= gw) ? (req.num_vis_tokens / gw) : gw;
+                tkm_build_qwen2vl_mrope_positions(prompt_ids, (int)n_prompt, eng->vcfg.image_token_id, gh, gw, pos_thw);
+                tkm_runtime_set_mrope_positions(eng->rt, pos_thw, (int)n_prompt);
+                free(pos_thw);
+            }
+        }
         pre_ok = tkm_runtime_prefill_multimodal_sample(
             eng->rt, prompt_ids + lcp, (int)n_prompt - lcp,
             eng->vcfg.image_token_id, vis_ptr, req.num_vis_tokens - vis_prefix, &next_tok);
@@ -2074,10 +2084,10 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v9.0.0 Pure-C OpenAI Server (Multi-Slot KV, Embeddings, Tools, Vision, Trie)\n"
-           "Usage: %s --model-dir <dir> [options]\n"
+    printf("Tokamak v10.0.0 Pure-C OpenAI Server (GGUF, MoE, Multi-Slot KV, Embeddings, Tools, Vision)\n"
+           "Usage: %s --model-dir <dir_or_gguf> [options]\n"
            "Options:\n"
-           "  --model-dir <dir>         Base HuggingFace model/VLM folder\n"
+           "  --model-dir <path>        Base HuggingFace model/VLM folder or single-file .gguf (--model alias)\n"
            "  --host <ip>               Bind host IP (default 127.0.0.1)\n"
            "  --port <port>             Listen TCP port (default 8080)\n"
            "  --model-id <name>         Model identifier exposed in /v1/models\n"
@@ -2127,7 +2137,7 @@ int main(int argc, char **argv) {
     int         max_requests    = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model-dir") && i + 1 < argc)        model_dir = argv[++i];
+        if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc) draft_dir = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc)        host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc)        port = atoi(argv[++i]);
@@ -2193,11 +2203,19 @@ int main(int argc, char **argv) {
     char cfg_path[512], tok_path[512];
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
-    if (!hf_parse_config_json(cfg_path, &eng->mcfg)) {
-        fprintf(stderr, "[Error] Failed to parse config: %s\n", cfg_path);
-        return 1;
+    int is_gguf = hf_is_gguf_path(model_dir);
+    if (is_gguf) {
+        if (!hf_parse_gguf_config(model_dir, &eng->mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse GGUF model: %s\n", model_dir);
+            return 1;
+        }
+    } else {
+        if (!hf_parse_config_json(cfg_path, &eng->mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse config: %s\n", cfg_path);
+            return 1;
+        }
+        hf_inspect_safetensors_dir(model_dir, &eng->mcfg);
     }
-    hf_inspect_safetensors_dir(model_dir, &eng->mcfg);
     hf_apply_quant_flags(&eng->mcfg, quant_cli, emb_quant_cli, kv_quant_cli, group_override);
 
     if (model_id_arg) {
@@ -2234,9 +2252,9 @@ int main(int argc, char **argv) {
         eng->num_loras++;
     }
 
-    eng->tok = tkm_tokenizer_load(tok_path);
+    eng->tok = hf_load_tokenizer_auto(model_dir);
     if (!eng->tok) {
-        fprintf(stderr, "[Error] Failed to load tokenizer: %s\n", tok_path);
+        fprintf(stderr, "[Error] Failed to load tokenizer from %s\n", model_dir);
         return 1;
     }
     hf_register_stop_tokens(eng->tok, &eng->mcfg);
@@ -2246,7 +2264,7 @@ int main(int argc, char **argv) {
     eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
     eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
 
-    printf("=== [Tokamak v9.0.0 Pure-C OpenAI Server (KV Slots=%d)] ===\n", kv_slots);
+    printf("=== [Tokamak v10.0.0 Pure-C OpenAI Server (KV Slots=%d)] ===\n", kv_slots);
     printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
            eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
            eng->mcfg.hidden_size, eng->mcfg.vocab_size);

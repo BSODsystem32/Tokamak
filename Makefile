@@ -7,6 +7,7 @@ LIB_SRCS := src/tkm_registry.c \
         src/tkm_core.c \
         src/tkm_codegen.c \
         src/tkm_safetensors.c \
+        src/tkm_gguf.c \
         src/tkm_gpu.cu
 
 SRCS := $(LIB_SRCS) src/main.c
@@ -55,11 +56,11 @@ hf_vlm_chat: examples/hf_vlm_chat.c src/tkm_tokenizer.c src/tkm_grammar.c src/tk
 hf_vlm_chat_static: examples/hf_vlm_chat.c src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_vlm_chat.c src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c libtkm.a $(LDFLAGS) -o hf_vlm_chat_static
 
-align_finetune: examples/align_finetune.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.so
-	$(CC) -O2 -Iinclude examples/align_finetune.c src/tkm_tokenizer.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o align_finetune
+align_finetune: examples/align_finetune.c src/tkm_tokenizer.c src/tkm_image.c include/tkm.h include/tkm_tokenizer.h include/tkm_image.h libtkm.so
+	$(CC) -O2 -Iinclude examples/align_finetune.c src/tkm_tokenizer.c src/tkm_image.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o align_finetune
 
-align_finetune_static: examples/align_finetune.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.a
-	$(NVCC) $(CFLAGS) $(ARCH) examples/align_finetune.c src/tkm_tokenizer.c libtkm.a $(LDFLAGS) -o align_finetune_static
+align_finetune_static: examples/align_finetune.c src/tkm_tokenizer.c src/tkm_image.c include/tkm.h include/tkm_tokenizer.h include/tkm_image.h libtkm.a
+	$(NVCC) $(CFLAGS) $(ARCH) examples/align_finetune.c src/tkm_tokenizer.c src/tkm_image.c libtkm.a $(LDFLAGS) -o align_finetune_static
 
 tiny_llm_train: examples/tiny_llm_train.c src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h libtkm.so
 	$(CC) -O2 -Iinclude examples/tiny_llm_train.c src/tkm_tokenizer.c -L. -ltkm -lm -Wl,-rpath,'$$ORIGIN' -o tiny_llm_train

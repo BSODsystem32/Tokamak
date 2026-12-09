@@ -91,7 +91,12 @@ extern "C" int tkm_audit_pull_node_params(TkmRuntime *rt, int nid, TkmCpuNodePar
 
     int qtype = 0, qgs = 0, qin = 0, qout = 0;
     tkm_st_node_quant_info(rt, nid, &qtype, &qgs, &qin, &qout);
-    if (hW && qtype == TKM_QUANT_W4A16) {
+    if (hW && n->op == OP_MOE_FFN && (qtype == TKM_QUANT_W4A16 || qtype == TKM_QUANT_W8A16)) {
+        size_t r_elems = (size_t)in_dim * (size_t)n->moe_experts;
+        size_t g_elems = (size_t)n->moe_experts * (size_t)in_dim * (size_t)(2 * n->moe_interm);
+        tkm_audit_dequant_moe_to_f32(rt, nid, hW, hW + r_elems, hW + r_elems + g_elems);
+        tkm_audit_read_node_weights(rt, nid, NULL, hb, hw, hbt, quantize_w_fp16);
+    } else if (hW && qtype == TKM_QUANT_W4A16) {
         tkm_audit_dequant_w4a16_to_f32(rt, nid, hW);
         tkm_audit_read_node_weights(rt, nid, NULL, hb, hw, hbt, quantize_w_fp16);
     } else if (hW && qtype == TKM_QUANT_W8A16) {
@@ -3355,6 +3360,174 @@ static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ie
     return fails;
 }
 
+/* =========================================================================
+   Level 1.12: v10.0.0 Sparse MoE Quantized Kernels, KV-Decode/SpecGraph & VLM Graph
+   ========================================================================= */
+static int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. W4A16 & W8A16 Quantized OP_MOE_FFN Forward Parity vs FP64 Dequantized Ground Truth */
+    for (int qi = 0; qi < 2; qi++) {
+        const char *qmode = (qi == 0) ? "w4a16(group=32)" : "w8a16(group=32)";
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl),
+            "input: 1x5x64\n"
+            "quant: %s\n"
+            "flow:\n"
+            "  m: MoE(experts=4, top_k=2, interm=64, norm_topk=true)",
+            qmode);
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 0, strict_ieee);
+        if (!rt) { fails++; continue; }
+
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt));
+        tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 0);
+
+        float xin[2 * 5 * 64], got_f[2 * 5 * 64];
+        double dxin[2 * 5 * 64], got_d[2 * 5 * 64];
+        for (int i = 0; i < 2 * 5 * 64; i++) {
+            float v = 0.35f * sinf((float)(i + 3) * 0.29f);
+            xin[i] = v;
+            dxin[i] = (double)v;
+        }
+        tkm_runtime_forward(rt, xin, got_f, 2 * 5 * 64);
+        tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
+        for (int i = 0; i < 2 * 5 * 64; i++) got_d[i] = (double)got_f[i];
+
+        TkmDiffStats ds;
+        tkm_compute_diff_stats(got_d, cref.acts[1], 2 * 5 * 64, &ds);
+        if (!tkm_stats_pass(&ds, 2e-2, 2.5e-2, 0.999)) {
+            printf("  [L1.12 MoE %s FAIL] MaxAbs=%.3e MaxRel=%.3e Cos=%.6f\n",
+                   qmode, ds.max_abs_err, ds.max_rel_err, ds.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.12 MoE %-16s PASS] MaxAbs=%.2e Cos=%.6f vs dequantized FP64 ref\n",
+                   qmode, ds.max_abs_err, ds.cosine_sim);
+        }
+        tkm_cpu_ref_free(&cref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. Sparse MoE Transformer KV-Cache Prefill + Decode CUDA Graph + Static SpecVerify CUDA Graph */
+    {
+        const char *moe_lm =
+            "input: tokens 1x8\n"
+            "quant: w4a16(group=64)\n"
+            "flow:\n"
+            "  emb: Embedding(64, 64)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  f: { b: RMSNorm(1e-5) -> MoE(experts=4, top_k=2, interm=64, norm_topk=true), s: Identity } -> Add\n"
+            "  n: RMSNorm(1e-5)\n"
+            "  hd: FC(64, tie=emb, bias=false)";
+        TkmRuntime *rt = tkm_audit_compile_dsl(moe_lm, 1, 1, 1, 0, strict_ieee);
+        int32_t seq[8] = { 3, 7, 11, 19, 23, 29, 31, 37 };
+        float full_logits[8 * 64] = {0};
+        tkm_runtime_forward_tokens(rt, seq, full_logits, 8 * 64);
+
+        int kv_ok = tkm_runtime_enable_kv_cache(rt, 32);
+        float dec_logits[64] = {0};
+        if (kv_ok) {
+            float pre_logits[64];
+            tkm_runtime_prefill_tokens(rt, seq, 5, pre_logits, 64);
+            tkm_runtime_decode_step_token(rt, &seq[5], dec_logits, 64);
+            tkm_runtime_decode_step_token(rt, &seq[6], dec_logits, 64);
+            tkm_runtime_decode_step_token(rt, &seq[7], dec_logits, 64);
+        }
+        int dec_nodes = 0;
+        int dec_err = kv_ok ? tkm_audit_inspect_kv_decode_graph(rt, &dec_nodes) : 1;
+
+        double gd[64], gr[64];
+        for (int v = 0; v < 64; v++) {
+            gd[v] = (double)dec_logits[v];
+            gr[v] = (double)full_logits[7 * 64 + v];
+        }
+        TkmDiffStats st_dec;
+        tkm_compute_diff_stats(gd, gr, 64, &st_dec);
+
+        /* Test Speculative Verify CUDA Graph on MoE Transformer */
+        TkmSampleCfg scfg = tkm_sample_cfg_default();
+        scfg.temperature = 0.0f;
+        tkm_runtime_set_sample_cfg(rt, &scfg);
+        tkm_runtime_reset_kv_cache(rt);
+        int32_t first_tok = 0;
+        tkm_runtime_prefill_sample_tokens(rt, seq, 4, &first_tok);
+
+        /* Run greedy reference for 3 steps from pos=4 */
+        int32_t greedy_chain[4] = { first_tok, 0, 0, 0 };
+        for (int s = 0; s < 3; s++) {
+            tkm_runtime_decode_sample_token(rt, &greedy_chain[s], &greedy_chain[s + 1]);
+        }
+
+        /* Reset to pos=4 and verify exact greedy draft in 1 SpecGraph launch */
+        tkm_runtime_reset_kv_cache(rt);
+        int32_t ft2 = 0;
+        tkm_runtime_prefill_sample_tokens(rt, seq, 4, &ft2);
+        int32_t accepted[8] = {0};
+        int emitted = 0;
+        int spec_ok = tkm_runtime_verify_speculative_tokens(rt, greedy_chain, 3, accepted, &emitted);
+        int spec_nodes = 0;
+        int spec_err = tkm_audit_inspect_kv_spec_graph(rt, &spec_nodes);
+        int exact_spec = spec_ok && (spec_err == 0) && spec_nodes > 0 && emitted == 4 &&
+                         accepted[0] == greedy_chain[1] &&
+                         accepted[1] == greedy_chain[2] &&
+                         accepted[2] == greedy_chain[3];
+
+        tkm_runtime_free(rt);
+        if (dec_err != 0 || dec_nodes <= 0 || !tkm_stats_pass(&st_dec, 1.5e-2, 2e-2, 0.9999) || !exact_spec) {
+            printf("  [L1.12 MoE KV+SpecGraph FAIL] dec_err=%d(%d) MaxAbs=%.2e Cos=%.6f spec=%d(%d,emit=%d)\n",
+                   dec_err, dec_nodes, st_dec.max_abs_err, st_dec.cosine_sim, exact_spec, spec_nodes, emitted);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.12 MoE KV+SpecGraph PASS] DecodeGraph(%d nodes, MaxAbs=%.2e) & SpecGraph(%d nodes, 4/4 greedy match)\n",
+                   dec_nodes, st_dec.max_abs_err, spec_nodes);
+        }
+    }
+
+    /* 3. Multimodal Training CUDA Graph Pointer Invariance (Captured Step Replayed With & Without Vision Features) */
+    {
+        const char *mm_dsl =
+            "input: tokens 1x4\n"
+            "lora: r=4, alpha=8\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.99, wd=0.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  emb: Embedding(16, 16)\n"
+            "  f: { b: RMSNorm(1e-5) -> FC(16, bias=false) -> SiLU, s: Identity } -> Add\n"
+            "  hd: FC(16, bias=false) -> SoftmaxCE";
+        TkmRuntime *rt = tkm_audit_compile_dsl(mm_dsl, 1, 1, 1, 1, strict_ieee);
+        int32_t toks[4]   = { 2, 14, 14, 5 };
+        int32_t labels[4] = { -1, -1, 5, 6 };
+        float v1[32], v2[32], g1[32] = {0}, g2[32] = {0};
+        for (int i = 0; i < 32; i++) { v1[i] = 0.25f; v2[i] = -0.35f; }
+
+        /* Capture step_exec first on pure text tokens */
+        float lt = tkm_runtime_step_tokens(rt, toks, labels, 1e-3f);
+        int err1 = tkm_audit_inspect_step_graph(rt, 0);
+
+        /* Now replay captured step_exec with two distinct multimodal feature tensors without re-capturing */
+        float lm1 = tkm_runtime_step_multimodal_tokens(rt, toks, labels, 14, v1, 2, 1e-3f);
+        int n1 = tkm_runtime_get_multimodal_grads(rt, g1, 32);
+        float lm2 = tkm_runtime_step_multimodal_tokens(rt, toks, labels, 14, v2, 2, 1e-3f);
+        int n2 = tkm_runtime_get_multimodal_grads(rt, g2, 32);
+        int err2 = tkm_audit_inspect_step_graph(rt, 0);
+
+        int diff_grads = 0;
+        for (int i = 0; i < 32; i++) if (fabsf(g1[i] - g2[i]) > 1e-5f) diff_grads = 1;
+        tkm_runtime_free(rt);
+
+        if (err1 != 0 || err2 != 0 || !isfinite(lt) || !isfinite(lm1) || !isfinite(lm2) ||
+            n1 != 2 || n2 != 2 || !diff_grads) {
+            printf("  [L1.12 MM StepGraph FAIL] err=(%d,%d) n=(%d,%d) diff=%d losses=(%.3f,%.3f,%.3f)\n",
+                   err1, err2, n1, n2, diff_grads, lt, lm1, lm2);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.12 MM StepGraph PASS] Single captured step_exec replayed across text & dynamic vision embeds\n");
+        }
+    }
+
+    return fails;
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -3556,7 +3729,18 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "input: tokens 1x16\nflow:\n"
           "  emb: Embedding(256, 128)\n"
           "  attn: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), k: FC(64, bias=false)->RoPE(mrope_t=8, mrope_h=12, mrope_w=12), v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
-          "  head: FC(256, tie=emb, bias=false)", 1, 1, 1 }
+          "  head: FC(256, tie=emb, bias=false)", 1, 1, 1 },
+        { "Sparse MoE W4A16 + TopK Router",
+          "input: tokens 1x16\nquant: w4a16(group=64)\nflow:\n"
+          "  emb: Embedding(256, 128)\n"
+          "  attn: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+          "  ffn:  { b: RMSNorm(1e-6) -> MoE(experts=8, top_k=2, interm=192, norm_topk=true), s: Identity } -> Add\n"
+          "  head: FC(256, tie=emb, bias=false)", 1, 1, 1 },
+        { "Qwen2.5-VL ViT d=80 2D-RoPE+Win2D",
+          "input: 28x28x3\nflow:\n"
+          "  patch: Conv(c=160, k=14, s=14, p=0, bias=false)\n"
+          "  attn: { b: RMSNorm(1e-6) -> { q: FC(160)->RoPE(d=80, mode=2d), k: FC(160)->RoPE(d=80, mode=2d), v: FC(160) } -> GQA(q=2, kv=2, d=80, causal=false, window_2d=2) -> FC(160), s: Identity } -> Add\n"
+          "  merge: RMSNorm(1e-6) -> PixelShuffle(2) -> FC(128)", 1, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -3584,6 +3768,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_9_v7_2_wmma_w4_speculative_and_bitmask(strict_ieee, verbose);
     fails += test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(strict_ieee, verbose);
     fails += test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(strict_ieee, verbose);
+    fails += test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

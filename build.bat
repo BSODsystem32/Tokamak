@@ -50,6 +50,7 @@ nvcc %FLAGS% %ARCH% ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
     src\tkm_safetensors.c ^
+    src\tkm_gguf.c ^
     src\tkm_gpu.cu ^
     src\main.c ^
     %RES_FILE% ^
@@ -67,6 +68,7 @@ nvcc --shared %FLAGS% -DTKM_BUILD_DLL %ARCH% ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
     src\tkm_safetensors.c ^
+    src\tkm_gguf.c ^
     src\tkm_gpu.cu ^
     -lnvrtc -lcuda -lcublas ^
     -o tkm.dll
@@ -82,6 +84,7 @@ nvcc --lib %STATIC_FLAGS% %ARCH% ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
     src\tkm_safetensors.c ^
+    src\tkm_gguf.c ^
     src\tkm_gpu.cu ^
     -o tkm_static.lib
 
@@ -155,7 +158,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
-    examples\align_finetune.c src\tkm_tokenizer.c tkm.lib ^
+    examples\align_finetune.c src\tkm_tokenizer.c src\tkm_image.c tkm.lib ^
     /Fe:align_finetune.exe
 
 if %ERRORLEVEL% neq 0 (
@@ -263,7 +266,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
-    examples\align_finetune.c src\tkm_tokenizer.c tkm_static.lib ^
+    examples\align_finetune.c src\tkm_tokenizer.c src\tkm_image.c tkm_static.lib ^
     "%CUDA_PATH%\lib\x64\cudart.lib" ^
     "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
     "%CUDA_PATH%\lib\x64\cuda.lib" ^
@@ -282,6 +285,7 @@ nvcc %FLAGS% -Itests %ARCH% ^
     src\tkm_core.c ^
     src\tkm_codegen.c ^
     src\tkm_safetensors.c ^
+    src\tkm_gguf.c ^
     src\tkm_tokenizer.c ^
     src\tkm_grammar.c ^
     src\tkm_image.c ^

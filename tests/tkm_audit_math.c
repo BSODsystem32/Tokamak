@@ -284,7 +284,10 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
         { "Prob: Standalone Softmax",       "input: 1x3x18\nflow:\n  s: Softmax", 2, 5e-3, 1.5e-2 },
         { "Loss: SoftmaxCE",                "input: 1x4x14\nflow:\n  s: SoftmaxCE", 3, 5e-3, 1.5e-2 },
         { "Loss: SoftmaxFocal(2.0)",        "input: 1x4x14\nflow:\n  s: SoftmaxFocal(2.0)", 3, 5e-3, 1.5e-2 },
-        { "Loss: SoftmaxMSE",               "input: 1x4x14\nflow:\n  s: SoftmaxMSE", 3, 5e-3, 1.5e-2 }
+        { "Loss: SoftmaxMSE",               "input: 1x4x14\nflow:\n  s: SoftmaxMSE", 3, 5e-3, 1.5e-2 },
+        { "MoE(E=4,k=2,norm=true) SwiGLU",  "input: 1x5x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=96, norm_topk=true)", 2, 2.5e-2, 3.5e-2 },
+        { "MoE(E=4,k=2,norm=false) SwiGLU", "input: 1x5x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=96, norm_topk=false)", 2, 2.5e-2, 3.5e-2 },
+        { "ViT GQA(d=80,win2d=2)+RoPE2D",   "input: 4x4x160\nflow:\n  a: { q: FC(160)->RoPE(d=80, mode=2d), k: FC(160)->RoPE(d=80, mode=2d), v: FC(160) } -> GQA(q=2, kv=2, d=80, causal=false, window_2d=2)", 2, 2.5e-2, 3.5e-2 }
     };
 
     for (size_t i = 0; i < sizeof(arch_cases) / sizeof(arch_cases[0]); i++) {
@@ -1949,6 +1952,422 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     return fails;
 }
 
+/* =========================================================================
+   Level 2.10: v10.0.0 GGUF 0-ULP Loader, 3D MoE & Multimodal VLM Calculus
+   ========================================================================= */
+typedef struct {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+} GgufTestBuf;
+
+static void gtb_push(GgufTestBuf *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096;
+        while (ncap < b->len + n) ncap *= 2;
+        b->buf = (uint8_t*)realloc(b->buf, ncap);
+        b->cap = ncap;
+    }
+    if (n > 0 && src) memcpy(b->buf + b->len, src, n);
+    else if (n > 0)   memset(b->buf + b->len, 0, n);
+    b->len += n;
+}
+static void gtb_u32(GgufTestBuf *b, uint32_t v) { gtb_push(b, &v, 4); }
+static void gtb_i32(GgufTestBuf *b, int32_t v)  { gtb_push(b, &v, 4); }
+static void gtb_u64(GgufTestBuf *b, uint64_t v) { gtb_push(b, &v, 8); }
+static void gtb_i64(GgufTestBuf *b, int64_t v)  { gtb_push(b, &v, 8); }
+static void gtb_f32(GgufTestBuf *b, float v)    { gtb_push(b, &v, 4); }
+static void gtb_str(GgufTestBuf *b, const char *s) {
+    size_t n = strlen(s);
+    gtb_u64(b, (uint64_t)n);
+    gtb_push(b, s, n);
+}
+static void gtb_kv_str(GgufTestBuf *b, const char *k, const char *v) {
+    gtb_str(b, k); gtb_u32(b, 8u); gtb_str(b, v);
+}
+static void gtb_kv_i64(GgufTestBuf *b, const char *k, int64_t v) {
+    gtb_str(b, k); gtb_u32(b, 11u); gtb_i64(b, v);
+}
+static void gtb_kv_f32(GgufTestBuf *b, const char *k, float v) {
+    gtb_str(b, k); gtb_u32(b, 6u); gtb_f32(b, v);
+}
+
+static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. GGUF v3 Metadata, Q4_0->W4A16(32) 0-ULP, Q8_0->W8A16(32) 0-ULP, Q4_K & 3D MoE Loader */
+    {
+        const char *gguf_path = "_tkm_audit_v10_tmp.gguf";
+        GgufTestBuf gb = {NULL, 0, 0};
+        gtb_push(&gb, "GGUF", 4);
+        gtb_u32(&gb, 3u);  /* version 3 */
+        gtb_u64(&gb, 7u);  /* 7 tensors */
+        gtb_u64(&gb, 6u);  /* 6 metadata entries */
+
+        gtb_kv_str(&gb, "general.architecture", "qwen3moe");
+        gtb_kv_i64(&gb, "qwen3moe.embedding_length", 32);
+        gtb_kv_f32(&gb, "qwen3moe.rope.freq_base", 1000000.0f);
+        gtb_str(&gb, "test.arr_str"); gtb_u32(&gb, 9u); gtb_u32(&gb, 8u); gtb_u64(&gb, 2u);
+        gtb_str(&gb, "alpha"); gtb_str(&gb, "beta");
+        gtb_str(&gb, "test.arr_i32"); gtb_u32(&gb, 9u); gtb_u32(&gb, 5u); gtb_u64(&gb, 3u);
+        gtb_i32(&gb, 7); gtb_i32(&gb, -3); gtb_i32(&gb, 42);
+        gtb_str(&gb, "test.arr_f32"); gtb_u32(&gb, 9u); gtb_u32(&gb, 6u); gtb_u64(&gb, 2u);
+        gtb_f32(&gb, 1.25f); gtb_f32(&gb, -2.5f);
+
+        uint8_t q4_raw[32 * 18];
+        double  q4_ref_kn[32 * 32];
+        for (int n = 0; n < 32; n++) {
+            uint8_t *blk = q4_raw + n * 18;
+            uint16_t dh = 0x3400u; /* 0.25 */
+            memcpy(blk, &dh, 2);
+            for (int j = 0; j < 16; j++) {
+                uint8_t q0 = (uint8_t)((n * 3 + j) & 15);
+                uint8_t q1 = (uint8_t)((n * 5 + j + 7) & 15);
+                blk[2 + j] = (uint8_t)(q0 | (q1 << 4));
+                q4_ref_kn[(size_t)j * 32 + n]        = ((double)q0 - 8.0) * 0.25;
+                q4_ref_kn[(size_t)(j + 16) * 32 + n] = ((double)q1 - 8.0) * 0.25;
+            }
+        }
+
+        uint8_t q8_raw[32 * 34];
+        double  q8_ref_kn[32 * 32];
+        for (int n = 0; n < 32; n++) {
+            uint8_t *blk = q8_raw + n * 34;
+            uint16_t dh = 0x3000u; /* 0.125 */
+            memcpy(blk, &dh, 2);
+            int8_t *qs = (int8_t*)(blk + 2);
+            for (int k = 0; k < 32; k++) {
+                int8_t qv = (int8_t)(((n * 7 + k * 5) % 121) - 60);
+                qs[k] = qv;
+                q8_ref_kn[(size_t)k * 32 + n] = (double)qv * 0.125;
+            }
+        }
+
+        uint8_t q4k_raw[16 * 144];
+        double  q4k_ref_kn[256 * 16];
+        memset(q4k_raw, 0, sizeof(q4k_raw));
+        for (int n = 0; n < 16; n++) {
+            uint8_t *blk = q4k_raw + n * 144;
+            uint16_t dh = 0x3800u, dmh = 0x3400u; /* d=0.5, dmin=0.25 */
+            memcpy(blk, &dh, 2);
+            memcpy(blk + 2, &dmh, 2);
+            for (int j = 0; j < 4; j++) { blk[4 + j] = 2u; blk[8 + j] = 1u; }
+            for (int j = 4; j < 8; j++) { blk[12 + (j - 4)] = 0x12u; }
+            for (int i = 0; i < 128; i++) {
+                uint8_t lo = (uint8_t)((n + i) & 15);
+                uint8_t hi = (uint8_t)((n * 3 + i + 5) & 15);
+                blk[16 + i] = (uint8_t)(lo | (hi << 4));
+            }
+            for (int sub = 0; sub < 4; sub++) {
+                const uint8_t *qs = blk + 16 + sub * 32;
+                for (int l = 0; l < 32; l++) {
+                    q4k_ref_kn[(size_t)(sub * 64 + l) * 16 + n]      = (0.5 * 2.0) * (double)(qs[l] & 15u) - (0.25 * 1.0);
+                    q4k_ref_kn[(size_t)(sub * 64 + 32 + l) * 16 + n] = (0.5 * 2.0) * (double)(qs[l] >> 4)  - (0.25 * 1.0);
+                }
+            }
+        }
+
+        float moe_r[2 * 16], moe_g[2 * 16 * 16], moe_u[2 * 16 * 16], moe_d[2 * 16 * 16];
+        for (int i = 0; i < 32; i++) moe_r[i] = 0.125f * (float)((i % 7) - 3);
+        for (int i = 0; i < 512; i++) {
+            moe_g[i] = 0.0625f * (float)(((i * 3) % 9) - 4);
+            moe_u[i] = 0.0625f * (float)(((i * 5 + 1) % 9) - 4);
+            moe_d[i] = 0.0625f * (float)(((i * 7 + 2) % 9) - 4);
+        }
+
+        struct {
+            const char *name; int nd; int64_t ne[3]; uint32_t gt; const void *ptr; size_t sz; uint64_t off;
+        } ts[7] = {
+            { "fc_q4.weight",           2, { 32, 32, 1 },   2u,  q4_raw,  sizeof(q4_raw),  0 },
+            { "fc_q8.weight",           2, { 32, 32, 1 },   8u,  q8_raw,  sizeof(q8_raw),  0 },
+            { "fc_q4k.weight",          2, { 256, 16, 1 },  12u, q4k_raw, sizeof(q4k_raw), 0 },
+            { "m.router.weight",        2, { 16, 2, 1 },    0u,  moe_r,   sizeof(moe_r),   0 },
+            { "m.gate_exps.weight",     3, { 16, 16, 2 },   0u,  moe_g,   sizeof(moe_g),   0 },
+            { "m.up_exps.weight",       3, { 16, 16, 2 },   0u,  moe_u,   sizeof(moe_u),   0 },
+            { "m.down_exps.weight",     3, { 16, 16, 2 },   0u,  moe_d,   sizeof(moe_d),   0 }
+        };
+        uint64_t cur_off = 0;
+        for (int i = 0; i < 7; i++) {
+            cur_off = (cur_off + 31ULL) & ~31ULL;
+            ts[i].off = cur_off;
+            cur_off += (uint64_t)ts[i].sz;
+            gtb_str(&gb, ts[i].name);
+            gtb_u32(&gb, (uint32_t)ts[i].nd);
+            for (int d = 0; d < ts[i].nd; d++) gtb_u64(&gb, (uint64_t)ts[i].ne[d]);
+            gtb_u32(&gb, ts[i].gt);
+            gtb_u64(&gb, ts[i].off);
+        }
+        size_t data_base = (gb.len + 31u) & ~(size_t)31u;
+        gtb_push(&gb, NULL, data_base - gb.len);
+        for (int i = 0; i < 7; i++) {
+            size_t want = data_base + (size_t)ts[i].off;
+            if (want > gb.len) gtb_push(&gb, NULL, want - gb.len);
+            gtb_push(&gb, ts[i].ptr, ts[i].sz);
+        }
+
+        FILE *wf = fopen(gguf_path, "wb");
+        if (wf) { fwrite(gb.buf, 1, gb.len, wf); fclose(wf); }
+
+        TkmGgufFile *gf = tkm_gguf_open(gguf_path);
+        char arch[32] = ""; int64_t emb_l = 0; float rtheta = 0.0f;
+        int32_t ai1 = 0; float af1 = 0.0f; size_t sl1 = 0;
+        int64_t ne_chk[4] = {0}; int nd_chk = 0, gt_chk = -1;
+        int meta_ok = gf &&
+            tkm_gguf_get_str(gf, "general.architecture", arch, sizeof(arch)) && !strcmp(arch, "qwen3moe") &&
+            tkm_gguf_get_i64(gf, "qwen3moe.embedding_length", &emb_l) && emb_l == 32 &&
+            tkm_gguf_get_f32(gf, "qwen3moe.rope.freq_base", &rtheta) && fabsf(rtheta - 1000000.0f) < 1.0f &&
+            tkm_gguf_get_arr_len(gf, "test.arr_str") == 2 &&
+            !strncmp(tkm_gguf_get_arr_str(gf, "test.arr_str", 1, &sl1), "beta", 4) && sl1 == 4 &&
+            tkm_gguf_get_arr_i32(gf, "test.arr_i32", 1, &ai1) && ai1 == -3 &&
+            tkm_gguf_get_arr_f32(gf, "test.arr_f32", 1, &af1) && fabsf(af1 + 2.5f) < 1e-6f &&
+            tkm_gguf_has_tensor(gf, "m.gate_exps.weight") &&
+            tkm_gguf_tensor_info(gf, "m.gate_exps.weight", ne_chk, &nd_chk, &gt_chk) &&
+            nd_chk == 3 && ne_chk[0] == 16 && ne_chk[1] == 16 && ne_chk[2] == 2 && gt_chk == 0;
+        tkm_gguf_close(gf);
+
+        const char *bad_gguf = "_tkm_audit_bad.gguf";
+        FILE *bf = fopen(bad_gguf, "wb");
+        if (bf) { fwrite(gb.buf, 1, 40, bf); fclose(bf); }
+        TkmGgufFile *bgf = tkm_gguf_open(bad_gguf);
+        int guard_ok = (bgf == NULL);
+        if (bgf) tkm_gguf_close(bgf);
+        remove(bad_gguf);
+        free(gb.buf);
+
+        TkmRuntime *rt_q4 = tkm_audit_compile_dsl(
+            "input: 1x1x32\nquant: w4a16(group=32)\nflow:\n  fc_q4: FC(32, bias=false)", 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_q8 = tkm_audit_compile_dsl(
+            "input: 1x1x32\nquant: w8a16(group=32)\nflow:\n  fc_q8: FC(32, bias=false)", 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_qk = tkm_audit_compile_dsl(
+            "input: 1x1x256\nflow:\n  fc_q4k: FC(16, bias=false)", 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_moe = tkm_audit_compile_dsl(
+            "input: 1x2x16\nflow:\n  m: MoE(experts=2, top_k=2, interm=16, norm_topk=true)", 1, 1, 1, 0, strict_ieee);
+
+        int l_q4  = rt_q4  && tkm_load_gguf(rt_q4,  gguf_path, NULL, 0);
+        int l_q8  = rt_q8  && tkm_load_gguf(rt_q8,  gguf_path, NULL, 0);
+        int l_qk  = rt_qk  && tkm_load_gguf(rt_qk,  gguf_path, NULL, 0);
+        int l_moe = rt_moe && tkm_load_gguf(rt_moe, gguf_path, NULL, 0);
+
+        double max_q4_err = 1.0, max_q8_err = 1.0, max_qk_err = 1.0, max_moe_err = 1.0;
+        if (l_q4) {
+            TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_q4));
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q4, 0);
+            TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q4_ref_kn, 32 * 32, &ds);
+            max_q4_err = ds.max_abs_err;
+            tkm_cpu_ref_free(&cref);
+        }
+        if (l_q8) {
+            TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_q8));
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q8, 0);
+            TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q8_ref_kn, 32 * 32, &ds);
+            max_q8_err = ds.max_abs_err;
+            tkm_cpu_ref_free(&cref);
+        }
+        if (l_qk) {
+            TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_qk));
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_qk, 0);
+            TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q4k_ref_kn, 256 * 16, &ds);
+            max_qk_err = ds.max_abs_err;
+            tkm_cpu_ref_free(&cref);
+        }
+        if (l_moe) {
+            TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_moe));
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_moe, 1);
+            float xin[32], got_out[32];
+            double dxin[32], got_dout[32];
+            for (int i = 0; i < 32; i++) {
+                float v = 0.25f * (float)((i % 9) - 4);
+                xin[i] = v; dxin[i] = (double)v;
+            }
+            tkm_runtime_forward(rt_moe, xin, got_out, 32);
+            tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
+            for (int i = 0; i < 32; i++) got_dout[i] = (double)got_out[i];
+            TkmDiffStats ds; tkm_compute_diff_stats(got_dout, cref.acts[1], 32, &ds);
+            max_moe_err = ds.max_abs_err;
+            tkm_cpu_ref_free(&cref);
+        }
+
+        tkm_runtime_free(rt_q4);
+        tkm_runtime_free(rt_q8);
+        tkm_runtime_free(rt_qk);
+        tkm_runtime_free(rt_moe);
+        remove(gguf_path);
+
+        /* Also verify 0-ULP Q4_0 -> W4A16(32) with TKM_ST_PERMUTE_ROPE_SPLIT_HALF + 1D TKM_ST_TILE_HEADS */
+        int perm_ok = 0;
+        {
+            const char *p_gguf = "_tkm_audit_v10_perm.gguf";
+            GgufTestBuf pb = {NULL, 0, 0};
+            float qnorm_src[8] = { 1.f, 2.f, 3.f, 4.f, 10.f, 20.f, 30.f, 40.f }; /* hd=8 split-half */
+            gtb_push(&pb, "GGUF", 4); gtb_u32(&pb, 3u); gtb_u64(&pb, 2u); gtb_u64(&pb, 0u);
+            gtb_str(&pb, "gq"); gtb_u32(&pb, 2u); gtb_u64(&pb, 32u); gtb_u64(&pb, 32u); gtb_u32(&pb, 2u); gtb_u64(&pb, 0u);
+            gtb_str(&pb, "gn"); gtb_u32(&pb, 1u); gtb_u64(&pb, 8u);  gtb_u32(&pb, 0u);  gtb_u64(&pb, 576u);
+            size_t db = (pb.len + 31u) & ~(size_t)31u;
+            gtb_push(&pb, NULL, db - pb.len);
+            gtb_push(&pb, q4_raw, sizeof(q4_raw));
+            gtb_push(&pb, qnorm_src, sizeof(qnorm_src));
+            FILE *pf = fopen(p_gguf, "wb");
+            if (pf) { fwrite(pb.buf, 1, pb.len, pf); fclose(pf); }
+            free(pb.buf);
+
+            TkmRuntime *rt_p = tkm_audit_compile_dsl(
+                "input: 1x1x32\nquant: w4a16(group=32)\nflow:\n"
+                "  q: FC(32, bias=false) -> QKNorm(1e-6, d=8) -> RoPE(d=8)",
+                1, 1, 1, 0, strict_ieee);
+            TkmSafetensorMapEntry pmap[2] = {
+                { "gq", "q.weight",        TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF },
+                { "gn", "q.qknorm.weight", TKM_ST_TILE_HEADS   | TKM_ST_PERMUTE_ROPE_SPLIT_HALF }
+            };
+            if (rt_p && tkm_load_gguf(rt_p, p_gguf, pmap, 2)) {
+                TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_p));
+                tkm_cpu_ref_sync_params_from_gpu(&cref, rt_p, 0);
+                double err_w = 0.0, err_n = 0.0;
+                const double exp_n[8] = { 1, 10, 2, 20, 3, 30, 4, 40 };
+                for (int h = 0; h < 4; h++) {
+                    for (int i = 0; i < 4; i++) {
+                        int d0 = h * 8 + 2 * i, d1 = d0 + 1;
+                        int s0 = h * 8 + i,     s1 = h * 8 + 4 + i;
+                        for (int k = 0; k < 32; k++) {
+                            double e0 = fabs(cref.params[1].W[k * 32 + d0] - q4_ref_kn[k * 32 + s0]);
+                            double e1 = fabs(cref.params[1].W[k * 32 + d1] - q4_ref_kn[k * 32 + s1]);
+                            if (e0 > err_w) err_w = e0;
+                            if (e1 > err_w) err_w = e1;
+                        }
+                    }
+                    for (int d = 0; d < 8; d++) {
+                        double en = fabs(cref.params[2].w_vec[h * 8 + d] - exp_n[d]);
+                        if (en > err_n) err_n = en;
+                    }
+                }
+                perm_ok = (err_w == 0.0 && err_n == 0.0);
+                tkm_cpu_ref_free(&cref);
+            }
+            tkm_runtime_free(rt_p);
+            remove(p_gguf);
+        }
+
+        if (!meta_ok || !guard_ok || !perm_ok || !l_q4 || !l_q8 || !l_qk || !l_moe ||
+            max_q4_err != 0.0 || max_q8_err != 0.0 || max_qk_err > 1e-4 || max_moe_err > 1e-2) {
+            printf("  [L2.10 GGUF/MoE FAIL] meta=%d guard=%d perm=%d q4=%.2e q8=%.2e q4k=%.2e moe=%.2e\n",
+                   meta_ok, guard_ok, perm_ok, max_q4_err, max_q8_err, max_qk_err, max_moe_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.10 GGUF+3D-MoE PASS] Q4_0->W4A16(32) err=%.1e (0-ULP) | Q8_0->W8A16(32) err=%.1e (0-ULP) | Q4_K=%.1e | 3D-MoE=%.2e\n",
+                   max_q4_err, max_q8_err, max_qk_err, max_moe_err);
+        }
+    }
+
+    /* 2. Multimodal VLM Feature Gradients vs Central FD, Placeholder Isolation & 2-Graph SFT/DPO */
+    {
+        const char *llm_dsl =
+            "input: tokens 1x6\n"
+            "lora: r=4, alpha=8\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.99, wd=0.0, grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  emb: Embedding(16, 16)\n"
+            "  f: { b: RMSNorm(1e-5) -> FC(16, bias=false) -> SiLU, s: Identity } -> Add\n"
+            "  hd: FC(16, bias=false) -> SoftmaxCE";
+        TkmRuntime *rt = tkm_audit_compile_dsl(llm_dsl, 1, 1, 1, 1, strict_ieee);
+        int32_t toks[6]   = { 1, 15, 15, 2, 3, 4 };
+        int32_t labels[6] = { -1, -1, 2, 3, 4, 5 };
+        float vis[2 * 16];
+        for (int i = 0; i < 32; i++) vis[i] = 0.2f * sinf((float)(i + 1) * 0.43f);
+
+        int sok = rt && tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
+        float loss0 = 0.0f;
+        if (sok) tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &loss0);
+
+        float ana_vgrad[32] = {0};
+        int gcnt = sok ? tkm_runtime_get_multimodal_grads(rt, ana_vgrad, 32) : 0;
+
+        /* Verify placeholder token ID 15 receives ZERO embedding weight gradient on an unfrozen Embedding graph */
+        float max_img_dw = 1.0f, max_txt_dw = 0.0f;
+        {
+            TkmRuntime *rt_emb = tkm_audit_compile_dsl(
+                "input: tokens 1x6\noptimizer: adamw(loss_scale=1.0)\nflow:\n"
+                "  emb: Embedding(16, 16) -> FC(16, bias=false) -> SoftmaxCE",
+                1, 1, 1, 1, strict_ieee);
+            if (rt_emb && tkm_runtime_set_multimodal_features(rt_emb, toks, 15, vis, 2)) {
+                float le = 0.0f;
+                tkm_audit_exec_fwd_bwd_i32(rt_emb, NULL, toks, labels, &le);
+                float emb_dw[16 * 16] = {0};
+                tkm_audit_read_node_grads(rt_emb, 1, emb_dw, NULL, NULL, NULL);
+                max_img_dw = 0.0f;
+                for (int c = 0; c < 16; c++) {
+                    float gi = fabsf(emb_dw[15 * 16 + c]);
+                    float gt = fabsf(emb_dw[2  * 16 + c]);
+                    if (gi > max_img_dw) max_img_dw = gi;
+                    if (gt > max_txt_dw) max_txt_dw = gt;
+                }
+            }
+            tkm_runtime_free(rt_emb);
+        }
+
+        const float eps_fd = 2e-2f;
+        double dot = 0.0, na = 0.0, nn = 0.0;
+        for (int i = 0; i < 32 && gcnt == 2; i++) {
+            float orig = vis[i], lp = 0.0f, lm = 0.0f;
+            vis[i] = orig + eps_fd;
+            tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
+            tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lp);
+            vis[i] = orig - eps_fd;
+            tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
+            tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lm);
+            vis[i] = orig;
+            double num = ((double)lp - (double)lm) / (2.0 * (double)eps_fd);
+            double ana = (double)ana_vgrad[i];
+            dot += ana * num; na += ana * ana; nn += num * num;
+        }
+        double vcos = (na > 1e-20 && nn > 1e-20) ? (dot / (sqrt(na) * sqrt(nn))) : 0.0;
+        tkm_runtime_clear_multimodal_features(rt);
+
+        TkmRuntime *vis_rt = tkm_audit_compile_dsl(
+            "input: 1x2x8\noptimizer: adamw(beta1=0.9, beta2=0.99, wd=0.0, loss_scale=1.0)\nflow:\n  p: FC(16)",
+            1, 1, 1, 1, strict_ieee);
+        float raw_patch[16], vproj[32], vgrad[32];
+        for (int i = 0; i < 16; i++) raw_patch[i] = 0.3f * cosf((float)(i + 2) * 0.37f);
+
+        float sft_l0 = 0.0f, sft_lN = 0.0f;
+        for (int st = 0; st < 12; st++) {
+            tkm_runtime_forward(vis_rt, raw_patch, vproj, 32);
+            float l = tkm_runtime_step_multimodal_tokens(rt, toks, labels, 15, vproj, 2, 1.5e-2f);
+            if (st == 0) sft_l0 = l;
+            sft_lN = l;
+            if (tkm_runtime_get_multimodal_grads(rt, vgrad, 32) == 2) {
+                tkm_runtime_step_with_dout(vis_rt, raw_patch, vgrad, 1e-2f);
+            }
+        }
+
+        int32_t rej_toks[6]   = { 1, 15, 15, 7, 8, 9 };
+        int32_t rej_labels[6] = { -1, -1, 7, 8, 9, 10 };
+        TkmDpoCfg dcfg = { 0.2f, 0.0f, 0, 0.0f };
+        float m0 = 0.0f, mN = 0.0f;
+        tkm_runtime_forward(vis_rt, raw_patch, vproj, 32);
+        for (int st = 0; st < 8; st++) {
+            float m = 0.0f;
+            tkm_runtime_step_dpo_multimodal_tokens(rt, toks, labels, rej_toks, rej_labels,
+                                                   15, vproj, 2, &dcfg, 1.5e-2f, &m);
+            if (st == 0) m0 = m;
+            mN = m;
+        }
+
+        tkm_runtime_free(vis_rt);
+        tkm_runtime_free(rt);
+
+        if (gcnt != 2 || max_img_dw != 0.0f || max_txt_dw <= 0.0f || vcos < 0.995 ||
+            !(sft_lN < sft_l0) || !(mN > m0)) {
+            printf("  [L2.10 VLM-Grad FAIL] gcnt=%d img_dw=%.2e txt_dw=%.2e cos=%.5f sft=(%.3f->%.3f) dpo_m=(%.3f->%.3f)\n",
+                   gcnt, max_img_dw, max_txt_dw, vcos, sft_l0, sft_lN, m0, mN);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.10 VLM-Grad+SFT+DPO PASS] VisGrad FD cos=%.6f | ImgEmb dW=0.0 | 2-Graph SFT %.3f->%.3f | VLM-DPO margin %.3f->%.3f\n",
+                   vcos, sft_l0, sft_lN, m0, mN);
+        }
+    }
+
+    return fails;
+}
+
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
@@ -1963,6 +2382,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
     fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
     fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
+    fails += test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -2049,31 +2469,7 @@ int tkm_run_tokenizer_audit(int verbose) {
     free(json);
     if (!tok || tkm_tokenizer_vocab_size(tok) != 264) {
         printf("  [Tokenizer FAIL] Failed to parse synthetic ByteLevel tokenizer.json!\n");
-        /* 4. Verify Idefics3 / SmolVLM Auto-Detection & Multimodal Prompt Formatting */
-    {
-        const char *ij =
-            "{\"added_tokens\":["
-            "{\"id\":0,\"content\":\"<|im_start|>\",\"special\":true},"
-            "{\"id\":1,\"content\":\"<end_of_utterance>\",\"special\":true},"
-            "{\"id\":2,\"content\":\"<fake_token_around_image>\",\"special\":true},"
-            "{\"id\":3,\"content\":\"<image>\",\"special\":true}"
-            "],\"pre_tokenizer\":{\"type\":\"Split\"},"
-            "\"model\":{\"type\":\"BPE\",\"vocab\":{\"S\":4,\"y\":5,\"s\":6,\"L\":7,\"o\":8,\"k\":9},\"merges\":[]}}";
-        TkmTokenizer *itok = tkm_tokenizer_load_buffer(ij, strlen(ij));
-        TkmChatTemplate itmpl = itok ? tkm_tokenizer_detect_chat_template(itok) : TKM_CHAT_RAW;
-        char ibuf[512] = "";
-        if (itok) tkm_chat_format_turn(itok, TKM_CHAT_AUTO, "Sys", "Look", 1, ibuf, sizeof(ibuf));
-        const char *exp_i = "<|im_start|>System: Sys<end_of_utterance>\nUser: Look<end_of_utterance>\nAssistant:";
-        if (!itok || itmpl != TKM_CHAT_IDEFICS3 || strcmp(ibuf, exp_i) != 0) {
-            printf("  [Tokenizer Idefics3 FAIL] tmpl=%d got='%s'\n", (int)itmpl, ibuf);
-            fails++;
-        } else if (verbose) {
-            printf("  [Tokenizer Idefics3 PASS] Auto-detected Idefics3/SmolVLM & formatted <end_of_utterance> turn\n");
-        }
-        tkm_tokenizer_free(itok);
-    }
-
-    tkm_tokenizer_free(tok);
+        tkm_tokenizer_free(tok);
         return 1;
     }
 
@@ -2154,6 +2550,61 @@ int tkm_run_tokenizer_audit(int verbose) {
             printf("  [Tokenizer Idefics3 PASS] Auto-detected Idefics3/SmolVLM & formatted <end_of_utterance> turn\n");
         }
         tkm_tokenizer_free(itok);
+    }
+
+    /* 5. Verify v10.0.0 SentencePiece BPE ("llama": U+2581 + <0xHH> byte fallback + scores) & tkm_tokenizer_load_gguf */
+    {
+        const char *sp_toks[12] = {
+            "<s>", "</s>",
+            "\xE2\x96\x81",
+            "H", "i",
+            "\xE2\x96\x81H",
+            "\xE2\x96\x81Hi",
+            "<0xE4>", "<0xBD>", "<0xA0>",
+            "!",
+            "\xE2\x96\x81!"
+        };
+        const int32_t sp_types[12]  = { 3, 3, 1, 1, 1, 1, 1, 6, 6, 6, 1, 1 };
+        const float   sp_scores[12] = { 0, 0, -10.f, -10.f, -10.f, -2.f, -1.f, -20.f, -20.f, -20.f, -10.f, -3.f };
+
+        const char *gtok_path = "_tkm_audit_sp_tok.gguf";
+        GgufTestBuf gb = {NULL, 0, 0};
+        gtb_push(&gb, "GGUF", 4);
+        gtb_u32(&gb, 3u);
+        gtb_u64(&gb, 0u);
+        gtb_u64(&gb, 6u);
+        gtb_kv_str(&gb, "tokenizer.ggml.model", "llama");
+        gtb_str(&gb, "tokenizer.ggml.tokens"); gtb_u32(&gb, 9u); gtb_u32(&gb, 8u); gtb_u64(&gb, 12u);
+        for (int i = 0; i < 12; i++) gtb_str(&gb, sp_toks[i]);
+        gtb_str(&gb, "tokenizer.ggml.token_type"); gtb_u32(&gb, 9u); gtb_u32(&gb, 5u); gtb_u64(&gb, 12u);
+        for (int i = 0; i < 12; i++) gtb_i32(&gb, sp_types[i]);
+        gtb_str(&gb, "tokenizer.ggml.scores"); gtb_u32(&gb, 9u); gtb_u32(&gb, 6u); gtb_u64(&gb, 12u);
+        for (int i = 0; i < 12; i++) gtb_f32(&gb, sp_scores[i]);
+        gtb_str(&gb, "tokenizer.ggml.bos_token_id"); gtb_u32(&gb, 4u); gtb_u32(&gb, 0u);
+        gtb_str(&gb, "tokenizer.ggml.eos_token_id"); gtb_u32(&gb, 4u); gtb_u32(&gb, 1u);
+
+        FILE *gf = fopen(gtok_path, "wb");
+        if (gf) { fwrite(gb.buf, 1, gb.len, gf); fclose(gf); }
+        free(gb.buf);
+
+        TkmTokenizer *stok = tkm_tokenizer_load_gguf(gtok_path);
+        remove(gtok_path);
+
+        int32_t sids[32] = {0};
+        size_t sn = stok ? tkm_tokenizer_encode(stok, "Hi你 !</s>", 1, 1, sids, 32) : 0;
+        char sdec[128] = "";
+        if (stok && sn > 0) tkm_tokenizer_decode(stok, sids, sn, 1, sdec, sizeof(sdec));
+        int has_cjk = (strstr(sdec, "你") != NULL);
+        int has_hi  = (strstr(sdec, "Hi") != NULL);
+        int bos_ok  = (stok && tkm_tokenizer_bos_id(stok) == 0 && tkm_tokenizer_eos_id(stok) == 1 && sn >= 5 && sids[0] == 0 && sids[sn - 1] == 1);
+        if (!stok || !bos_ok || !has_hi || !has_cjk) {
+            printf("  [Tokenizer GGUF SentencePiece FAIL] stok=%p sn=%zu bos_ok=%d dec='%s'\n",
+                   (void*)stok, sn, bos_ok, sdec);
+            fails++;
+        } else if (verbose) {
+            printf("  [Tokenizer GGUF SentencePiece PASS] Loaded .gguf Llama SP-BPE, merged U+2581+scores & <0xHH> CJK -> '%s'\n", sdec);
+        }
+        tkm_tokenizer_free(stok);
     }
 
     tkm_tokenizer_free(tok);

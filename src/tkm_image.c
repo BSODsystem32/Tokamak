@@ -1272,3 +1272,113 @@ int tkm_image_preprocess_smolvlm(
     *out_cols = cols;
     return 1;
 }
+
+static int round_to_factor(double v, int factor) {
+    int r = (int)lround(v / (double)factor) * factor;
+    return (r < factor) ? factor : r;
+}
+
+int tkm_image_preprocess_qwen2vl(
+    const TkmImage *src,
+    int             patch_size,
+    int             merge_size,
+    int             min_pixels,
+    int             max_pixels,
+    float         **out_nhwc,
+    int            *out_img_h,
+    int            *out_img_w,
+    int            *out_grid_h,
+    int            *out_grid_w,
+    int            *out_num_vis_tokens) {
+    if (!src || !src->pixels || src->width <= 0 || src->height <= 0 ||
+        patch_size <= 0 || merge_size <= 0 || !out_nhwc) return 0;
+    *out_nhwc = NULL;
+    if (out_img_h) *out_img_h = 0;
+    if (out_img_w) *out_img_w = 0;
+    if (out_grid_h) *out_grid_h = 0;
+    if (out_grid_w) *out_grid_w = 0;
+    if (out_num_vis_tokens) *out_num_vis_tokens = 0;
+
+    int factor = patch_size * merge_size;
+    if (min_pixels <= 0) min_pixels = 56 * 56;
+    if (max_pixels < min_pixels) max_pixels = 28 * 28 * 256;
+
+    int h = src->height;
+    int w = src->width;
+    int h_bar = round_to_factor((double)h, factor);
+    int w_bar = round_to_factor((double)w, factor);
+    double pix = (double)h_bar * (double)w_bar;
+    if (pix > (double)max_pixels) {
+        double beta = sqrt((double)(h * w) / (double)max_pixels);
+        h_bar = ((int)floor((double)h / beta / (double)factor)) * factor;
+        w_bar = ((int)floor((double)w / beta / (double)factor)) * factor;
+        if (h_bar < factor) h_bar = factor;
+        if (w_bar < factor) w_bar = factor;
+    } else if (pix < (double)min_pixels) {
+        double beta = sqrt((double)min_pixels / (double)(h * w));
+        h_bar = ((int)ceil((double)h * beta / (double)factor)) * factor;
+        w_bar = ((int)ceil((double)w * beta / (double)factor)) * factor;
+    }
+
+    TkmImage resized = {0, 0, 0, NULL};
+    if (!tkm_image_resize_rgb(src, w_bar, h_bar, &resized)) return 0;
+
+    static const float clip_mean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
+    static const float clip_std[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
+    size_t elems = (size_t)h_bar * (size_t)w_bar * 3u;
+    float *nhwc = (float*)malloc(elems * sizeof(float));
+    if (!nhwc) {
+        tkm_image_free(&resized);
+        return 0;
+    }
+    tkm_image_to_float_nhwc(&resized, clip_mean, clip_std, nhwc);
+    tkm_image_free(&resized);
+
+    int gh = h_bar / patch_size;
+    int gw = w_bar / patch_size;
+    int nvis = (gh / merge_size) * (gw / merge_size);
+
+    *out_nhwc = nhwc;
+    if (out_img_h) *out_img_h = h_bar;
+    if (out_img_w) *out_img_w = w_bar;
+    if (out_grid_h) *out_grid_h = gh;
+    if (out_grid_w) *out_grid_w = gw;
+    if (out_num_vis_tokens) *out_num_vis_tokens = nvis;
+    return 1;
+}
+
+int tkm_build_qwen2vl_mrope_positions(
+    const int32_t  *tokens,
+    int             seq_len,
+    int32_t         image_token_id,
+    int             merged_grid_h,
+    int             merged_grid_w,
+    int32_t        *out_pos_thw) {
+    if (!tokens || seq_len <= 0 || !out_pos_thw) return 0;
+    int pos = 0;
+    int i = 0;
+    int nvis = merged_grid_h * merged_grid_w;
+    while (i < seq_len) {
+        if (tokens[i] == image_token_id && nvis > 0 && i + nvis <= seq_len) {
+            int base = pos;
+            for (int r = 0; r < merged_grid_h; r++) {
+                for (int c = 0; c < merged_grid_w; c++) {
+                    int idx = i + r * merged_grid_w + c;
+                    out_pos_thw[idx * 3 + 0] = base;
+                    out_pos_thw[idx * 3 + 1] = base + r;
+                    out_pos_thw[idx * 3 + 2] = base + c;
+                }
+            }
+            int adv = (merged_grid_h > merged_grid_w) ? merged_grid_h : merged_grid_w;
+            pos = base + (adv > 0 ? adv : 1);
+            i += nvis;
+        } else {
+            out_pos_thw[i * 3 + 0] = pos;
+            out_pos_thw[i * 3 + 1] = pos;
+            out_pos_thw[i * 3 + 2] = pos;
+            pos++;
+            i++;
+        }
+    }
+    return 1;
+}

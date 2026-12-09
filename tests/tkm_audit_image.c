@@ -794,6 +794,57 @@ int tkm_run_image_audit(int verbose) {
         }
     }
 
+    /* 6. Qwen2-VL / Qwen2.5-VL Dynamic Smart-Resize & 3D M-RoPE Position Grid */
+    {
+        TkmImage qsrc = {0};
+        qsrc.width = 100; qsrc.height = 60; qsrc.channels = 3;
+        qsrc.pixels = (uint8_t*)malloc(100u * 60u * 3u);
+        for (size_t i = 0; i < 100u * 60u * 3u; i++) qsrc.pixels[i] = (uint8_t)((i * 17u + 31u) & 255u);
+
+        float *qnhwc = NULL;
+        int ih = 0, iw = 0, gh = 0, gw = 0, nvis = 0;
+        int qok = tkm_image_preprocess_qwen2vl(&qsrc, 14, 2, 56 * 56, 28 * 28 * 32,
+                                               &qnhwc, &ih, &iw, &gh, &gw, &nvis);
+        int align_ok = qok && (ih % 28 == 0) && (iw % 28 == 0) &&
+                       (gh == ih / 14) && (gw == iw / 14) &&
+                       (nvis == (gh / 2) * (gw / 2)) && (nvis > 0);
+        int qfin_ok = align_ok;
+        if (align_ok) {
+            size_t total = (size_t)ih * (size_t)iw * 3u;
+            for (size_t i = 0; i < total; i++) {
+                if (!isfinite(qnhwc[i]) || qnhwc[i] < -5.0f || qnhwc[i] > 5.0f) { qfin_ok = 0; break; }
+            }
+        }
+
+        /* 2 prefix tokens + 6 image tokens (2x3 merged grid) + 2 suffix tokens = 10 tokens */
+        const int32_t toks[10] = { 10, 11, 151655, 151655, 151655, 151655, 151655, 151655, 12, 13 };
+        int32_t thw[30] = {0};
+        int mok = tkm_build_qwen2vl_mrope_positions(toks, 10, 151655, 2, 3, thw);
+        int mgrid_ok = mok &&
+            /* prefix: (0,0,0), (1,1,1) */
+            thw[0] == 0 && thw[1] == 0 && thw[2] == 0 &&
+            thw[3] == 1 && thw[4] == 1 && thw[5] == 1 &&
+            /* image 2x3 at base=2: row 0 -> (2,2,2),(2,2,3),(2,2,4); row 1 -> (2,3,2),(2,3,3),(2,3,4) */
+            thw[6]  == 2 && thw[7]  == 2 && thw[8]  == 2 &&
+            thw[12] == 2 && thw[13] == 2 && thw[14] == 4 &&
+            thw[21] == 2 && thw[22] == 3 && thw[23] == 4 &&
+            /* suffix starts at base + max(gh, gw) = 2 + 3 = 5: (5,5,5), (6,6,6) */
+            thw[24] == 5 && thw[25] == 5 && thw[26] == 5 &&
+            thw[27] == 6 && thw[28] == 6 && thw[29] == 6;
+
+        free(qnhwc);
+        tkm_image_free(&qsrc);
+
+        if (!qfin_ok || !mgrid_ok) {
+            printf("  [Image Qwen2-VL/M-RoPE FAIL] qok=%d align=%d fin=%d mok=%d mgrid=%d\n",
+                   qok, align_ok, qfin_ok, mok, mgrid_ok);
+            fails++;
+        } else if (verbose) {
+            printf("  [Image Qwen2-VL+M-RoPE PASS] SmartResize %dx%d (grid=%dx%d, %d vis tok) & 3D (t,h,w) M-RoPE grid\n",
+                   iw, ih, gw, gh, nvis);
+        }
+    }
+
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Image Codec Audit Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

@@ -46,6 +46,7 @@ tkm_jit_kernels.cu
 *.bin
 *.pt
 *.safetensors
+*.gguf
 *.onnx
 
 # Profiling & Diagnostics (Nsight Systems / Compute)

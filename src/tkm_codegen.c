@@ -42,7 +42,19 @@ static void sb_printf(StrBuf *sb, const char *fmt, ...) {
     sb->len += (size_t)need;
 }
 
-static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int seq_len, const char *indent) {
+static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int seq_len, int hd_override, const char *indent) {
+    int hd = hd_override > 0 ? hd_override : (n->head_dim > 0 ? n->head_dim : 64);
+    if (n->rope_2d) {
+        int rH = (n->H > 0) ? n->H : 1;
+        int rW = (n->W > 0) ? n->W : 1;
+        int qtr = (hd / 4 > 0) ? (hd / 4) : 1;
+        sb_printf(sb, "%s(void)pos_off_%d;\n", indent, n->id);
+        sb_printf(sb, "%sint s_local = row %% %d;\n", indent, rH * rW);
+        sb_printf(sb, "%sint py = s_local / %d, px = s_local %% %d;\n", indent, rW, rW);
+        sb_printf(sb, "%sint pos = (lane < %d) ? py : px;\n", indent, qtr);
+        sb_printf(sb, "%sint lane_2d = (lane < %d) ? lane : (lane - %d);\n", indent, qtr, qtr);
+        return;
+    }
     int rseq = (seq_len > 0) ? seq_len : 1;
     sb_printf(sb, "%sint s_local = row %% %d;\n", indent, rseq);
     sb_printf(sb, "%sint b_idx = row / %d;\n", indent, rseq);
@@ -85,9 +97,11 @@ static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int seq_len, con
 static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int hd_override,
                                const char *dst_var, const char *src_var, int inverse) {
     int hd = hd_override > 0 ? hd_override : (n->head_dim > 0 ? n->head_dim : 64);
+    int freq_hd = n->rope_2d ? (hd / 2 > 0 ? hd / 2 : 1) : hd;
+    const char *lane_var = n->rope_2d ? "lane_2d" : "lane";
     float theta = n->rope_theta > 0.0f ? n->rope_theta : 10000.0f;
-    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ff) * (2.0f * (float)lane) / %d.0f);\n",
-              theta, hd);
+    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ff) * (2.0f * (float)%s) / %d.0f);\n",
+              theta, lane_var, freq_hd);
     if (n->rope_scale > 1.0f) {
         sb_printf(sb,
                   "                float wavelen = 6.283185307179586f / inv_freq;\n"
@@ -289,6 +303,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     float eps_val = (n->fval > 0.0f) ? n->fval : 1e-5f;
     int hd = (n->head_dim > 0) ? n->head_dim : 64;
     int hd2 = hd / 2;
+    int is_pow2_hd2 = (hd2 > 0) && ((hd2 & (hd2 - 1)) == 0);
     int num_qk_heads = (qk_c2 > 0 && hd2 > 0) ? (qk_c2 / hd2) : 1;
     if (num_qk_heads < 1) num_qk_heads = 1;
     int shfl_span = (hd2 <= 32) ? (hd2 / 2) : 16;
@@ -331,14 +346,19 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float2 xh = make_float2(v.x * istd, v.y * istd);\n");
         sb_printf(sb, "                save_xhat_%d[idx2] = __float22half2_rn(xh);\n", n->id);
-        sb_printf(sb, "                if ((tid & %d) == 0) save_istd_%d[row * %d + (tid / %d)] = istd;\n",
-                  hd2 - 1, n->id, num_qk_heads, hd2);
+        if (is_pow2_hd2)
+            sb_printf(sb, "                if ((tid & %d) == 0) save_istd_%d[row * %d + (tid / %d)] = istd;\n",
+                      hd2 - 1, n->id, num_qk_heads, hd2);
+        else
+            sb_printf(sb, "                if ((tid %% %d) == 0) save_istd_%d[row * %d + (tid / %d)] = istd;\n",
+                      hd2, n->id, num_qk_heads, hd2);
         sb_printf(sb, "                v = make_float2(xh.x * gm.x, xh.y * gm.y);\n            }\n");
     }
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
-        sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
-        emit_compute_rope_pos(sb, n, seq_len, "                ");
+        if (is_pow2_hd2) sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
+        else             sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
+        emit_compute_rope_pos(sb, n, seq_len, hd, "                ");
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "            }\n");
     }
@@ -363,8 +383,9 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "            float2 dy = active ? __half22float2(__ldg(&dout_0[idx2])) : make_float2(0.f, 0.f);\n");
     if (has_rp) {
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
-        sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
-        emit_compute_rope_pos(sb, n, seq_len, "                ");
+        if (is_pow2_hd2) sb_printf(sb, "                int lane = tid & %d;\n", hd2 - 1);
+        else             sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
+        emit_compute_rope_pos(sb, n, seq_len, hd, "                ");
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "            }\n");
     }
@@ -461,7 +482,7 @@ static void emit_node_fwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
         int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
         sb_printf(sb, "              if (active) {\n");
         sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
-        emit_compute_rope_pos(sb, n, rseq, "                ");
+        emit_compute_rope_pos(sb, n, rseq, hd, "                ");
         emit_rope_rotation(sb, n, hd, "v", "v", 0);
         sb_printf(sb, "              }\n");
     } else if (n->op == OP_MUL && n->in1 >= 0) {
@@ -632,7 +653,7 @@ static void emit_node_bwd_pointwise_or_subwarp(StrBuf *sb, const TkmNode *n, int
         int rseq = (n->H * n->W > 0) ? (n->H * n->W) : 1;
         sb_printf(sb, "              if (active) {\n");
         sb_printf(sb, "                int lane = tid %% %d;\n", hd2);
-        emit_compute_rope_pos(sb, n, rseq, "                ");
+        emit_compute_rope_pos(sb, n, rseq, hd, "                ");
         emit_rope_rotation(sb, n, hd, "dy", "dy", 1);
         sb_printf(sb, "              }\n");
     } else if (spec->bwd_expr) {

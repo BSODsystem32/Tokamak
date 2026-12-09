@@ -105,7 +105,8 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `PosEmbed2D` | `grid` (or positional `G`), `mode=bilinear\|bucket` | Learnable `G x G x C` 2D visual positional embedding table added to `[B, H, W, C]` via direct lookup (`H=W=G`), bilinear interpolation, or floor-bucketed sampling |
 | | `Conv` | `c` (out channels), `k=3`, `s=1`, `p=0` | 2D Spatial Convolution with unified `[K, C_out]` layout and full `din`/`dW`/`dbias` support across arbitrary `(k, s, p)` |
 | | `FC` | `c`, `bias=true/false`, `tie=<scope>`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Fully Connected Linear Layer (`FP16` Tensor Core GEMM, group-wise `W4A16`/`W8A16` with optional parallel LoRA adapter). `W4A16` requires `group % 8 == 0`, `c_in % group == 0`, `c_in % 8 == 0`; `tie=emb` aliases `Embedding` `[vocab, dim]` in zero extra VRAM (and tiles dequantization when quantized) |
-| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64` or `128`, optional `Gemma-2` logit soft-capping & sliding-window mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and `FP16`/`INT8`/`INT4` KV-Cache decoding) |
+| | `MoE` | `experts=8`, `top_k=2`, `interm=256`, `norm_topk=true/false`, `quant=w4a16\|w8a16\|fp16`, `group=128` | Sparse Mixture-of-Experts SwiGLU FFN (`OP_MOE_FFN`): top-$k$ softmax router (`[C, E]` with deterministic tie-breaking and optional `norm_topk` renormalization) + per-expert gated `SwiGLU` (`[E, C, 2D]` & `[E, D, C]`) across `FP16`/`W8A16`/`W4A16`, full analytical backward, and static `decode_exec`/`spec_exec` CUDA Graph support |
+| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0`, `window_2d=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64, 80, 96, 128`, optional `Gemma-2` logit soft-capping, 1D `sliding_window`, & Qwen2.5-VL 2D spatial `window_2d` block mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, and `FP16`/`INT8`/`INT4` KV-Cache decoding) |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
@@ -131,7 +132,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `LN` | `eps=1e-5` | Two-Pass Centered LayerNorm: $\frac{x - \mu}{\sqrt{\mathbb{E}[(x-\mu)^2] + \epsilon}} \cdot \gamma + \beta$ |
 | | `BN` | `eps=1e-2` | Fast Two-Pass Centered Channel-wise Group Normalization |
 | | `L2Norm` | `eps=1e-5` | Parameter-free unit hypersphere projection: $x / \sqrt{\frac{1}{C}\|x\|_2^2 + \epsilon}$ |
-| | `QKNorm` | `eps=1e-5`, `d=64\|128` | Sub-Warp / 2-Warp per-head RMSNorm with isolated per-head `save_istd` and preserved `eps` (fused or standalone, $d_{\text{head}}=64$ or $128$) |
+| | `QKNorm` | `eps=1e-5`, `d=64\|80\|96\|128` | Sub-Warp / 2-Warp per-head RMSNorm with isolated per-head `save_istd` and preserved `eps` (fused or standalone, $d_{\text{head}} \in \{64, 80, 96, 128\}$) |
 | **Probability & Loss** | `Softmax` | None | Stable row-wise softmax activation; differentiable and usable as an intermediate operator |
 | | `SoftmaxCE` | `chunk=0` (auto/rows) | Softmax cross-entropy loss sink for integer class labels (transparently chunks `FC -> SoftmaxCE` into `chunk`-row slices to cap logits VRAM) |
 | | `SoftmaxFocal` | `gamma=2.0`, `chunk=0` | Softmax focal loss for class-imbalanced classification (supports `chunk`-row fusion) |
@@ -161,7 +162,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `PReLU` | `init=0.25` | Learnable per-channel parametric negative slope |
 | | `xATLU` | `init=0.5` | Learnable gated interpolation between Linear and SiLU initialized to `fval` |
 | | `Drop` | `p=0.1` | In-Register Dropout with bitmask storage |
-| | `RoPE` | `theta=10000`, `scale=1`, `mrope_t/h/w` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation (`low_freq_factor=1`, `high_freq_factor=4`, `original_context_length=8192`); optional 3D `M-RoPE` (`mrope_t + mrope_h + mrope_w == d/2`) reads runtime `[t, h, w]` coordinates |
+| | `RoPE` | `theta=10000`, `scale=1`, `mode=1d\|2d`, `mrope_t/h/w` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation; `mode=2d` (or `2d=true`) rotates $(y, x)$ spatial patch coordinates across half-head sub-bands for ViT encoders; optional 3D `M-RoPE` (`mrope_t + mrope_h + mrope_w == d/2`) reads runtime `[t, h, w]` coordinates |
 | | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); works both inside fused Twin-GLU / Plasma groups and standalone |
 
 `SoftmaxCE`, `SoftmaxFocal`, and `SoftmaxMSE` are terminal training-loss operators

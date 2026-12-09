@@ -37,6 +37,20 @@ typedef struct {
 /* Lifecycle & Introspection */
 TkmTokenizer   *tkm_tokenizer_load(const char *tokenizer_json_path);
 TkmTokenizer   *tkm_tokenizer_load_buffer(const char *json_data, size_t json_len);
+TkmTokenizer   *tkm_tokenizer_from_arrays(
+    const char         *tokenizer_model, /* "gpt2" (ByteLevel BPE) or "llama" (SentencePiece BPE) */
+    const char         *pre_type,        /* optional "qwen2", "llama3", "smollm", etc. */
+    const char * const *tokens,
+    const size_t       *token_lens,
+    const int32_t      *token_types,     /* optional GGUF token_type: 1=normal, 3=control, 4=user_defined, 6=byte */
+    const float        *token_scores,    /* optional GGUF scores for SentencePiece BPE when merges==NULL */
+    size_t              num_tokens,
+    const char * const *merges,
+    const size_t       *merge_lens,
+    size_t              num_merges,
+    int32_t             bos_id,
+    int32_t             eos_id);
+TkmTokenizer   *tkm_tokenizer_load_gguf(const char *gguf_path);
 void            tkm_tokenizer_free(TkmTokenizer *tok);
 
 int             tkm_tokenizer_vocab_size(const TkmTokenizer *tok);

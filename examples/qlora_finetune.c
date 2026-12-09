@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * examples/qlora_finetune.c -- Zero-Python Pure-C QLoRA Fine-Tuner & PEFT Exporter (v7.0.0)
+ * examples/qlora_finetune.c -- Zero-Python Pure-C QLoRA Fine-Tuner & PEFT Exporter (v10.0.0)
  *
  * Modes:
  *   1. Standalone (zero-arg / --steps N): builds a compact 2-layer W4A16+LoRA Transformer LM,
@@ -518,6 +518,61 @@ static QlWeightMap build_ql_weight_map(const QlHfCfg *cfg) {
     return m;
 }
 
+static int ql_is_gguf_path(const char *path) {
+    if (!path) return 0;
+    size_t len = strlen(path);
+    if (len >= 5 && (path[len - 5] == '.') &&
+        (path[len - 4] == 'g' || path[len - 4] == 'G') &&
+        (path[len - 3] == 'g' || path[len - 3] == 'G') &&
+        (path[len - 2] == 'u' || path[len - 2] == 'U') &&
+        (path[len - 1] == 'f' || path[len - 1] == 'F')) return 1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char hdr[4] = {0};
+    int ok = (fread(hdr, 1, 4, f) == 4 && memcmp(hdr, "GGUF", 4) == 0);
+    fclose(f);
+    return ok;
+}
+
+static QlWeightMap build_ql_gguf_map(const QlHfCfg *cfg) {
+    QlWeightMap m;
+    memset(&m, 0, sizeof(m));
+    size_t max_entries = 8 + (size_t)cfg->num_hidden_layers * 18;
+    size_t cap = max_entries * 144;
+    m.entries = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
+    m.str_arena = (char*)malloc(cap);
+    size_t off = 0;
+    char hfn[160], tkn[160];
+    int is_interleaved = (!strcmp(cfg->model_type, "llama") || !strcmp(cfg->model_type, "mistral"));
+    uint32_t rope_flag = is_interleaved ? TKM_ST_NONE : TKM_ST_PERMUTE_ROPE_SPLIT_HALF;
+    uint32_t norm_flag = cfg->is_gemma2 ? TKM_ST_ADD_ONE : TKM_ST_NONE;
+    add_pair(&m, &off, cap, "token_embd.weight", "embed.weight", TKM_ST_NONE);
+    add_pair(&m, &off, cap, "output_norm.weight", "norm.weight", norm_flag);
+    if (!cfg->tie_word_embeddings) add_pair(&m, &off, cap, "output.weight", "head.weight", TKM_ST_TRANSPOSE_2D);
+    for (int l = 0; l < cfg->num_hidden_layers; l++) {
+        char lp[32]; snprintf(lp, sizeof(lp), "layer.%d", l);
+        snprintf(hfn, sizeof(hfn), "blk.%d.attn_norm.weight", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.weight", lp);    add_pair(&m, &off, cap, hfn, tkn, norm_flag);
+        snprintf(hfn, sizeof(hfn), "blk.%d.attn_q.weight", l);    snprintf(tkn, sizeof(tkn), "%s.attn.branch.q.weight", lp);  add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D | rope_flag);
+        snprintf(hfn, sizeof(hfn), "blk.%d.attn_k.weight", l);    snprintf(tkn, sizeof(tkn), "%s.attn.branch.k.weight", lp);  add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D | rope_flag);
+        snprintf(hfn, sizeof(hfn), "blk.%d.attn_v.weight", l);    snprintf(tkn, sizeof(tkn), "%s.attn.branch.v.weight", lp);  add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D);
+        if (cfg->qkv_bias) {
+            snprintf(hfn, sizeof(hfn), "blk.%d.attn_q.bias", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.q.bias", lp); add_pair(&m, &off, cap, hfn, tkn, rope_flag);
+            snprintf(hfn, sizeof(hfn), "blk.%d.attn_k.bias", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.k.bias", lp); add_pair(&m, &off, cap, hfn, tkn, rope_flag);
+            snprintf(hfn, sizeof(hfn), "blk.%d.attn_v.bias", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.v.bias", lp); add_pair(&m, &off, cap, hfn, tkn, TKM_ST_NONE);
+        }
+        if (cfg->has_qk_norm) {
+            snprintf(hfn, sizeof(hfn), "blk.%d.attn_q_norm.weight", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.q.qknorm.weight", lp); add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TILE_HEADS | rope_flag);
+            snprintf(hfn, sizeof(hfn), "blk.%d.attn_k_norm.weight", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.k.qknorm.weight", lp); add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TILE_HEADS | rope_flag);
+        }
+        snprintf(hfn, sizeof(hfn), "blk.%d.attn_output.weight", l); snprintf(tkn, sizeof(tkn), "%s.attn.branch.fc.weight", lp);   add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D);
+        snprintf(hfn, sizeof(hfn), "blk.%d.ffn_norm.weight", l);    snprintf(tkn, sizeof(tkn), "%s.ffn.branch.weight", lp);       add_pair(&m, &off, cap, hfn, tkn, norm_flag);
+        snprintf(hfn, sizeof(hfn), "blk.%d.ffn_gate.weight", l);    snprintf(tkn, sizeof(tkn), "%s.ffn.branch.gate.weight", lp);  add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D);
+        snprintf(hfn, sizeof(hfn), "blk.%d.ffn_up.weight", l);      snprintf(tkn, sizeof(tkn), "%s.ffn.branch.up.weight", lp);    add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D);
+        snprintf(hfn, sizeof(hfn), "blk.%d.ffn_down.weight", l);    snprintf(tkn, sizeof(tkn), "%s.ffn.branch.fc.weight", lp);    add_pair(&m, &off, cap, hfn, tkn, TKM_ST_TRANSPOSE_2D);
+    }
+    return m;
+}
+
 static int run_hf_qlora(const char *model_dir, const char *text_arg, const char *out_dir,
                         const char *eval_prompt, int seq_len, int steps, float lr,
                         int lora_r, float lora_alpha, int group_size_override,
@@ -526,60 +581,97 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
 
-    char *json = ql_read_text(cfg_path);
-    if (!json) { fprintf(stderr, "[Error] Cannot read %s\n", cfg_path); return 1; }
-
     QlHfCfg cfg;
     memset(&cfg, 0, sizeof(cfg));
-    json_get_str(json, "model_type", cfg.model_type, sizeof(cfg.model_type), "llama");
-    cfg.hidden_size         = json_get_int(json, "hidden_size", 0);
-    cfg.intermediate_size   = json_get_int(json, "intermediate_size", 0);
-    cfg.num_hidden_layers   = json_get_int(json, "num_hidden_layers", 0);
-    cfg.num_attention_heads = json_get_int(json, "num_attention_heads", 0);
-    cfg.num_key_value_heads = json_get_int(json, "num_key_value_heads", cfg.num_attention_heads);
-    cfg.head_dim            = json_get_int(json, "head_dim",
-                                           cfg.num_attention_heads > 0 ? (cfg.hidden_size / cfg.num_attention_heads) : 64);
-    cfg.vocab_size          = json_get_int(json, "vocab_size", 0);
-    cfg.rms_norm_eps        = json_get_float(json, "rms_norm_eps", 1e-6f);
-    cfg.rope_theta          = json_get_float(json, "rope_theta", 10000.0f);
-    cfg.tie_word_embeddings = json_get_bool(json, "tie_word_embeddings", 0);
-    cfg.is_gemma2           = (!strcmp(cfg.model_type, "gemma2")) ? 1 : 0;
-    cfg.attn_softcap        = json_get_float(json, "attn_logit_softcapping", 0.0f);
-    cfg.final_softcap       = json_get_float(json, "final_logit_softcapping", 0.0f);
-    cfg.sliding_window      = json_get_int(json, "sliding_window", 0);
-    if (!strcmp(cfg.model_type, "qwen3")) cfg.has_qk_norm = 1;
-    cfg.quant_group_size    = 128;
-    cfg.quant_mode          = quant_mode;
-    cfg.emb_quant_mode      = emb_quant_mode;
-    cfg.kv_quant_mode       = kv_quant_mode;
-    const char *qc = find_json_key_val(json, "quantization_config");
-    if (qc && *qc == '{') {
-        int depth = 0, in_str = 0, esc = 0;
-        const char *qce = NULL;
-        for (const char *p = qc; *p; p++) {
-            char ch = *p;
-            if (esc) { esc = 0; continue; }
-            if (in_str) { if (ch == '\\') esc = 1; else if (ch == '"') in_str = 0; continue; }
-            if (ch == '"') in_str = 1;
-            else if (ch == '{') depth++;
-            else if (ch == '}') { if (--depth == 0) { qce = p; break; } }
+    int is_gguf = ql_is_gguf_path(model_dir);
+    if (is_gguf) {
+        TkmGgufFile *gf = tkm_gguf_open(model_dir);
+        if (!gf) { fprintf(stderr, "[Error] Cannot open GGUF %s\n", model_dir); return 1; }
+        char arch[32] = "llama";
+        tkm_gguf_get_str(gf, "general.architecture", arch, sizeof(arch));
+        snprintf(cfg.model_type, sizeof(cfg.model_type), "%s", arch);
+        char k[128]; int64_t iv = 0; float fv = 0.0f;
+        snprintf(k, sizeof(k), "%s.embedding_length", arch); if (tkm_gguf_get_i64(gf, k, &iv)) cfg.hidden_size = (int)iv;
+        snprintf(k, sizeof(k), "%s.feed_forward_length", arch); if (tkm_gguf_get_i64(gf, k, &iv)) cfg.intermediate_size = (int)iv;
+        snprintf(k, sizeof(k), "%s.block_count", arch); if (tkm_gguf_get_i64(gf, k, &iv)) cfg.num_hidden_layers = (int)iv;
+        snprintf(k, sizeof(k), "%s.attention.head_count", arch); if (tkm_gguf_get_i64(gf, k, &iv)) cfg.num_attention_heads = (int)iv;
+        snprintf(k, sizeof(k), "%s.attention.head_count_kv", arch);
+        cfg.num_key_value_heads = tkm_gguf_get_i64(gf, k, &iv) ? (int)iv : cfg.num_attention_heads;
+        snprintf(k, sizeof(k), "%s.attention.key_length", arch);
+        cfg.head_dim = (tkm_gguf_get_i64(gf, k, &iv) && iv > 0)
+            ? (int)iv
+            : (cfg.num_attention_heads > 0 ? (cfg.hidden_size / cfg.num_attention_heads) : 64);
+        cfg.vocab_size = (int)tkm_gguf_get_arr_len(gf, "tokenizer.ggml.tokens");
+        int64_t tne[4] = {0}; int tnd = 0, tgt = 0;
+        if (tkm_gguf_tensor_info(gf, "token_embd.weight", tne, &tnd, &tgt) && (int)tne[1] > cfg.vocab_size) {
+            cfg.vocab_size = (int)tne[1];
         }
-        if (qce) {
-            size_t ql = (size_t)(qce - qc + 1);
-            char *qs = (char*)malloc(ql + 1);
-            if (qs) {
-                memcpy(qs, qc, ql); qs[ql] = '\0';
-                cfg.quant_group_size = json_get_int(qs, "group_size", 128);
-                free(qs);
+        cfg.rms_norm_eps = 1e-6f;
+        snprintf(k, sizeof(k), "%s.attention.layer_norm_rms_epsilon", arch); if (tkm_gguf_get_f32(gf, k, &fv) && fv > 0.f) cfg.rms_norm_eps = fv;
+        cfg.rope_theta = 10000.0f;
+        snprintf(k, sizeof(k), "%s.rope.freq_base", arch); if (tkm_gguf_get_f32(gf, k, &fv) && fv > 0.f) cfg.rope_theta = fv;
+        cfg.tie_word_embeddings = tkm_gguf_has_tensor(gf, "output.weight") ? 0 : 1;
+        cfg.qkv_bias = tkm_gguf_has_tensor(gf, "blk.0.attn_q.bias") ? 1 : 0;
+        cfg.has_qk_norm = tkm_gguf_has_tensor(gf, "blk.0.attn_q_norm.weight") ? 1 : 0;
+        cfg.quant_mode = quant_mode;
+        cfg.emb_quant_mode = emb_quant_mode;
+        cfg.kv_quant_mode = kv_quant_mode;
+        cfg.quant_group_size = group_size_override > 0 ? group_size_override : 128;
+        tkm_gguf_close(gf);
+        if (cfg.hidden_size <= 0 || cfg.num_hidden_layers <= 0 || cfg.vocab_size <= 0) return 1;
+    } else {
+        char *json = ql_read_text(cfg_path);
+        if (!json) { fprintf(stderr, "[Error] Cannot read %s\n", cfg_path); return 1; }
+
+        json_get_str(json, "model_type", cfg.model_type, sizeof(cfg.model_type), "llama");
+        cfg.hidden_size         = json_get_int(json, "hidden_size", 0);
+        cfg.intermediate_size   = json_get_int(json, "intermediate_size", 0);
+        cfg.num_hidden_layers   = json_get_int(json, "num_hidden_layers", 0);
+        cfg.num_attention_heads = json_get_int(json, "num_attention_heads", 0);
+        cfg.num_key_value_heads = json_get_int(json, "num_key_value_heads", cfg.num_attention_heads);
+        cfg.head_dim            = json_get_int(json, "head_dim",
+                                               cfg.num_attention_heads > 0 ? (cfg.hidden_size / cfg.num_attention_heads) : 64);
+        cfg.vocab_size          = json_get_int(json, "vocab_size", 0);
+        cfg.rms_norm_eps        = json_get_float(json, "rms_norm_eps", 1e-6f);
+        cfg.rope_theta          = json_get_float(json, "rope_theta", 10000.0f);
+        cfg.tie_word_embeddings = json_get_bool(json, "tie_word_embeddings", 0);
+        cfg.is_gemma2           = (!strcmp(cfg.model_type, "gemma2")) ? 1 : 0;
+        cfg.attn_softcap        = json_get_float(json, "attn_logit_softcapping", 0.0f);
+        cfg.final_softcap       = json_get_float(json, "final_logit_softcapping", 0.0f);
+        cfg.sliding_window      = json_get_int(json, "sliding_window", 0);
+        if (!strcmp(cfg.model_type, "qwen3")) cfg.has_qk_norm = 1;
+        cfg.quant_group_size    = 128;
+        cfg.quant_mode          = quant_mode;
+        cfg.emb_quant_mode      = emb_quant_mode;
+        cfg.kv_quant_mode       = kv_quant_mode;
+        const char *qc = find_json_key_val(json, "quantization_config");
+        if (qc && *qc == '{') {
+            int depth = 0, in_str = 0, esc = 0;
+            const char *qce = NULL;
+            for (const char *p = qc; *p; p++) {
+                char ch = *p;
+                if (esc) { esc = 0; continue; }
+                if (in_str) { if (ch == '\\') esc = 1; else if (ch == '"') in_str = 0; continue; }
+                if (ch == '"') in_str = 1;
+                else if (ch == '{') depth++;
+                else if (ch == '}') { if (--depth == 0) { qce = p; break; } }
+            }
+            if (qce) {
+                size_t ql = (size_t)(qce - qc + 1);
+                char *qs = (char*)malloc(ql + 1);
+                if (qs) {
+                    memcpy(qs, qc, ql); qs[ql] = '\0';
+                    cfg.quant_group_size = json_get_int(qs, "group_size", 128);
+                    free(qs);
+                }
             }
         }
+        if (group_size_override > 0) cfg.quant_group_size = group_size_override;
+        if (!strcmp(cfg.model_type, "qwen2")) cfg.qkv_bias = 1;
+        free(json);
+        ql_inspect_checkpoint(model_dir, &cfg);
     }
-    if (group_size_override > 0) cfg.quant_group_size = group_size_override;
-    if (!strcmp(cfg.model_type, "qwen2")) cfg.qkv_bias = 1;
-    free(json);
-    ql_inspect_checkpoint(model_dir, &cfg);
-
-    TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
+    TkmTokenizer *tok = is_gguf ? tkm_tokenizer_load_gguf(model_dir) : tkm_tokenizer_load(tok_path);
     if (!tok) { fprintf(stderr, "[Error] Cannot load tokenizer %s\n", tok_path); return 1; }
 
     /* Load training corpus text (file path or inline string) */
@@ -684,7 +776,7 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
         cfg.rms_norm_eps,
         cfg.vocab_size, cfg.tie_word_embeddings ? ", tie=embed" : "", hcap);
 
-    printf("=== [Tokamak v7.1.0 HuggingFace QLoRA Trainer] ===\n");
+    printf("=== [Tokamak v10.0.0 HuggingFace / GGUF QLoRA Trainer] ===\n");
     printf("  Model      : %s (%dL, H=%d, FFN=%d, quant=%s, emb=%d, group=%d) | LoRA r=%d alpha=%.1f\n",
            cfg.model_type, cfg.num_hidden_layers, cfg.hidden_size, cfg.intermediate_size,
            q_str, (int)cfg.emb_quant_mode, cfg.quant_group_size, lora_r, lora_alpha);
@@ -699,8 +791,11 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
         return 1;
     }
 
-    QlWeightMap wmap = build_ql_weight_map(&cfg);
-    if (!tkm_load_safetensors(rt, model_dir, wmap.entries, wmap.count)) {
+    QlWeightMap wmap = is_gguf ? build_ql_gguf_map(&cfg) : build_ql_weight_map(&cfg);
+    int st_ok = is_gguf
+        ? tkm_load_gguf(rt, model_dir, wmap.entries, wmap.count)
+        : tkm_load_safetensors(rt, model_dir, wmap.entries, wmap.count);
+    if (!st_ok) {
         fprintf(stderr, "[Error] Failed to load base weights from %s\n", model_dir);
         free(wmap.entries); free(wmap.str_arena);
         tkm_runtime_free(rt); free(corpus_ids); tkm_tokenizer_free(tok);
@@ -779,7 +874,7 @@ static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n"
            "  (No --model-dir runs standalone synthetic QLoRA fine-tune + PEFT verify)\n"
            "Options:\n"
-           "  --model-dir <dir>    HuggingFace model directory (config.json, tokenizer.json, model.safetensors)\n"
+           "  --model-dir <path>   HuggingFace model directory or single-file .gguf (--model alias)\n"
            "  --text <str|path>    Training text or UTF-8 file path\n"
            "  --out-dir <dir>      Output PEFT adapter directory (default: qlora_out)\n"
            "  --seq <N>            Training sequence length (default: 64)\n"
@@ -810,7 +905,7 @@ int main(int argc, char **argv) {
     int group_override        = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model-dir") && i + 1 < argc)        model_dir = argv[++i];
+        if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
         else if (!strcmp(argv[i], "--text") && i + 1 < argc)        text_arg = argv[++i];
         else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc)     out_dir = argv[++i];
         else if (!strcmp(argv[i], "--seq") && i + 1 < argc)         seq_len = atoi(argv[++i]);

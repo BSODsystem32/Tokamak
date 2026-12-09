@@ -47,6 +47,27 @@ int  tkm_image_preprocess_smolvlm(
     int            *out_rows,
     int            *out_cols);
 
+int  tkm_image_preprocess_qwen2vl(
+    const TkmImage *src,
+    int             patch_size,        /* default 14 */
+    int             merge_size,        /* default 2 */
+    int             min_pixels,        /* default 56*56 */
+    int             max_pixels,        /* default 28*28*256 */
+    float         **out_nhwc,
+    int            *out_img_h,
+    int            *out_img_w,
+    int            *out_grid_h,
+    int            *out_grid_w,
+    int            *out_num_vis_tokens);
+
+int  tkm_build_qwen2vl_mrope_positions(
+    const int32_t  *tokens,
+    int             seq_len,
+    int32_t         image_token_id,
+    int             merged_grid_h,
+    int             merged_grid_w,
+    int32_t        *out_pos_thw);      /* [seq_len * 3]: (t, h, w) per token */
+
 #ifdef __cplusplus
 }
 #endif
