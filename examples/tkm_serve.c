@@ -2039,6 +2039,7 @@ static int parse_multipart_audio_request(
         else if (vlen >= 1 && val_start[vlen - 1] == '\n') vlen -= 1;
 
         if (strstr(phdr, "name=\"file\"") || strstr(phdr, "name=\"audio\"")) {
+            if (got_file) { tkm_audio_free(out_audio); got_file = 0; }
             if (tkm_audio_load_wav_memory(val_start, vlen, out_audio)) got_file = 1;
         } else if (strstr(phdr, "name=\"language\"") && vlen > 0) {
             size_t lc = vlen < lang_cap - 1 ? vlen : lang_cap - 1;
@@ -2391,6 +2392,22 @@ static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, i
     return 1;
 }
 
+static int srv_chat_body_has_image(const char *body) {
+    if (!body) return 0;
+    const char *p = body;
+    while ((p = strstr(p, "\"type\"")) != NULL) {
+        p += 6;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (strncmp(p, "\"image_url\"", 11) == 0 || strncmp(p, "\"input_image\"", 13) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef _WIN32
 static unsigned __stdcall worker_thread_main(void *arg)
 #else
@@ -2455,10 +2472,11 @@ static void *worker_thread_main(void *arg)
                 TkmPagedKvStats pst;
                 tkm_runtime_paged_get_stats(eng->rt, &pst);
                 SrvJob peek = eng->queue.items[eng->queue.head];
-                int is_vlm_job = (peek.job_kind == SRV_JOB_CHAT && eng->vision_rt && peek.body &&
-                                  (strstr(peek.body, "\"image_url\"") || strstr(peek.body, "\"input_image\"")));
-                if (is_vlm_job && active_cnt > 0) {
-                    break; /* Drain active text batch to 0 before running single-seq VLM */
+                int is_vlm_job = (peek.job_kind == SRV_JOB_CHAT && eng->vision_rt &&
+                                  srv_chat_body_has_image(peek.body));
+                int needs_exclusive = is_vlm_job || (peek.job_kind == SRV_JOB_EMBEDDINGS);
+                if (needs_exclusive && active_cnt > 0) {
+                    break; /* Drain active text batch to 0 before running exclusive VLM/embeddings job */
                 }
                 if (peek.job_kind == SRV_JOB_CHAT && !is_vlm_job && (active_cnt >= eng->max_batch || pst.num_blocks_free < 4)) {
                     break;
@@ -2486,7 +2504,12 @@ static void *worker_thread_main(void *arg)
                         for (int s = 0; s < eng->max_batch; s++) {
                             if (!batch_slots[s].active) { slot_idx = s; break; }
                         }
-                        if (slot_idx >= 0 && srv_paged_admit_chat(eng, &batch_slots[slot_idx], &peek, seq_counter++)) {
+                        if (slot_idx < 0) {
+                            send_http_json(peek.sock, 503, "Service Unavailable",
+                                           "{\"error\":{\"message\":\"No free paged batch slots\"}}");
+                            tkm_close_sock(peek.sock);
+                            srv_mark_job_completed(eng);
+                        } else if (srv_paged_admit_chat(eng, &batch_slots[slot_idx], &peek, seq_counter++)) {
                             active_cnt++;
                         }
                     }
