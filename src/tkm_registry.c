@@ -46,14 +46,17 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_INPUT,         "Input",      CAT_META,    RES_NONE, 0.0f,  NULL, NULL },
 
     /* --- Anchors & Spatial --- */
-    { OP_CONV,          "Conv",       CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC,            "FC",         CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_EMBEDDING,     "Embedding",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_POS_EMBED_2D,  "PosEmbed2D", CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC_TWIN_FUSED, "FC_Twin2x",  CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC_QKV_FUSED,  "FC_QKV3x",   CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_GQA_ATTN,      "GQA",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_MOE_FFN,       "MoE",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_CONV,           "Conv",          CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_CONV1D,         "Conv1D",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_FC,             "FC",            CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_EMBEDDING,      "Embedding",     CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_POS_EMBED_2D,   "PosEmbed2D",    CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_FC_TWIN_FUSED,  "FC_Twin2x",     CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_FC_QKV_FUSED,   "FC_QKV3x",      CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_GQA_ATTN,       "GQA",           CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_CROSS_ATTN,     "CrossGQA",      CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_MOE_FFN,        "MoE",           CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
+    { OP_GATED_DELTANET, "GatedDeltaNet", CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
     { OP_MIXPOOL,       "MixPool",    CAT_SPATIAL, RES_NONE, 0.85f, NULL, NULL },
     { OP_AVGPOOL,       "AvgPool",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
     { OP_FLATTEN,       "Flatten",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
@@ -645,8 +648,14 @@ const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
     if (!dsl_name) return NULL;
     if (!strcmp(dsl_name, "PatchMerge") || !strcmp(dsl_name, "PatchMerger"))
         return tkm_find_spec_by_op(OP_PIXEL_SHUFFLE);
+    if (!strcmp(dsl_name, "PosEmbed1D") || !strcmp(dsl_name, "PosEmbed"))
+        return tkm_find_spec_by_op(OP_POS_EMBED_2D);
     if (!strcmp(dsl_name, "SparseMoE"))
         return tkm_find_spec_by_op(OP_MOE_FFN);
+    if (!strcmp(dsl_name, "CrossAttn") || !strcmp(dsl_name, "CrossAttention"))
+        return tkm_find_spec_by_op(OP_CROSS_ATTN);
+    if (!strcmp(dsl_name, "DeltaNet") || !strcmp(dsl_name, "SSM"))
+        return tkm_find_spec_by_op(OP_GATED_DELTANET);
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
         if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) return &TKM_OP_REGISTRY[i];
     }

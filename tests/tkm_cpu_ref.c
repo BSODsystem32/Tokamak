@@ -405,6 +405,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
                 }
                 for (int s = 0; s < p->lora_slices; s++) {
                     int Ns = p->lora_slice_n[s];
+                    p->lora_slice_k[s] = in_c;
                     p->lora_A[s]  = (double*)calloc((size_t)in_c * p->lora_r, sizeof(double));
                     p->lora_B[s]  = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
                     p->lora_dA[s] = (double*)calloc((size_t)in_c * p->lora_r, sizeof(double));
@@ -418,7 +419,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             p->dW = (double*)calloc((size_t)n->vocab_size * C, sizeof(double));
         } else if (n->op == OP_POS_EMBED_2D) {
             int G = n->k > 0 ? n->k : 1;
-            p->in_dim = G * G;
+            p->in_dim = (n->pos2d_mode == 2) ? G : (G * G);
             p->out_dim = C;
             p->W  = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
             p->dW = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
@@ -429,12 +430,78 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             p->out_dim = C;
             p->W  = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
             p->dW = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+        } else if (n->op == OP_CONV1D) {
+            int in_c = ref->graph->nodes[n->in0].C;
+            int kw = n->k > 0 ? n->k : 3;
+            int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+            p->in_dim = kw * (in_c / groups);
+            p->out_dim = C;
+            p->W  = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+            p->dW = (double*)calloc((size_t)p->in_dim * C, sizeof(double));
+        } else if (n->op == OP_CROSS_ATTN) {
+            int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+            int hd = n->head_dim > 0 ? n->head_dim : 64;
+            int qh = n->q_heads;
+            int kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+            int Q_dim = qh * hd, KV_dim = kvh * hd;
+            p->in_dim  = 2;
+            p->out_dim = C * Q_dim + C_ctx * KV_dim;
+            p->W  = (double*)calloc((size_t)p->in_dim * p->out_dim, sizeof(double));
+            p->dW = (double*)calloc((size_t)p->in_dim * p->out_dim, sizeof(double));
+            if (!n->no_bias) {
+                p->bias_elems = Q_dim + 2 * KV_dim + C;
+                p->bias  = (double*)calloc((size_t)p->bias_elems, sizeof(double));
+                p->dbias = (double*)calloc((size_t)p->bias_elems, sizeof(double));
+            }
+        } else if (n->op == OP_GATED_DELTANET) {
+            int H_g = n->q_heads, D_g = n->head_dim, inner = H_g * D_g;
+            p->in_dim  = C;
+            p->out_dim = 2 * H_g + 4 * inner;
+            p->W  = (double*)calloc((size_t)p->in_dim * p->out_dim, sizeof(double));
+            p->dW = (double*)calloc((size_t)p->in_dim * p->out_dim, sizeof(double));
+            p->bias_elems = 2 * H_g;
+            p->bias  = (double*)calloc((size_t)p->bias_elems, sizeof(double));
+            p->dbias = (double*)calloc((size_t)p->bias_elems, sizeof(double));
+            for (int h = 0; h < H_g; h++) {
+                p->bias[h]       = -1.0;
+                p->bias[H_g + h] =  2.0;
+            }
+            if (n->lora_r > 0) {
+                p->lora_r     = n->lora_r;
+                p->lora_alpha = (n->lora_alpha > 0.0f) ? (double)n->lora_alpha : (double)n->lora_r;
+                p->lora_slices     = 2;
+                p->lora_slice_k[0] = C;     p->lora_slice_n[0] = 3 * inner;
+                p->lora_slice_k[1] = inner; p->lora_slice_n[1] = C;
+                for (int s = 0; s < 2; s++) {
+                    int Ks = p->lora_slice_k[s], Ns = p->lora_slice_n[s];
+                    p->lora_A[s]  = (double*)calloc((size_t)Ks * p->lora_r, sizeof(double));
+                    p->lora_B[s]  = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                    p->lora_dA[s] = (double*)calloc((size_t)Ks * p->lora_r, sizeof(double));
+                    p->lora_dB[s] = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                }
+            }
         } else if (n->op == OP_MOE_FFN) {
             int in_c = ref->graph->nodes[n->in0].C;
+            int S = n->moe_shared_interm;
+            int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
             p->in_dim  = in_c;
-            p->out_dim = n->moe_experts * (1 + 3 * n->moe_interm);
+            p->out_dim = n->moe_experts * (1 + 3 * n->moe_interm) + ((S > 0) ? (3 * S + has_sg) : 0);
             p->W  = (double*)calloc((size_t)p->in_dim * (size_t)p->out_dim, sizeof(double));
             p->dW = (double*)calloc((size_t)p->in_dim * (size_t)p->out_dim, sizeof(double));
+            if (n->lora_r > 0) {
+                p->lora_r     = n->lora_r;
+                p->lora_alpha = (n->lora_alpha > 0.0f) ? (double)n->lora_alpha : (double)n->lora_r;
+                p->lora_slices     = 2;
+                p->lora_slice_k[0] = in_c;                        p->lora_slice_n[0] = n->moe_experts * 2 * n->moe_interm;
+                p->lora_slice_k[1] = n->moe_experts * n->moe_interm; p->lora_slice_n[1] = in_c;
+                for (int s = 0; s < 2; s++) {
+                    int Ks = p->lora_slice_k[s], Ns = p->lora_slice_n[s];
+                    p->lora_A[s]  = (double*)calloc((size_t)Ks * p->lora_r, sizeof(double));
+                    p->lora_B[s]  = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                    p->lora_dA[s] = (double*)calloc((size_t)Ks * p->lora_r, sizeof(double));
+                    p->lora_dB[s] = (double*)calloc((size_t)p->lora_r * Ns, sizeof(double));
+                }
+            }
         }
 
         const TkmOpSpec *spec = tkm_find_spec_by_node(n);
@@ -486,6 +553,8 @@ void tkm_cpu_ref_free(TkmCpuRef *ref) {
         }
     }
     free(ref->mrope_pos);
+    free(ref->cross_ctx);
+    free(ref->cross_dctx);
     free(ref->graph);
     free(ref->params);
     free(ref->acts);
@@ -507,6 +576,26 @@ void tkm_cpu_ref_set_mrope_positions(TkmCpuRef *ref, const int32_t *t_h_w_coords
         memcpy(ref->mrope_pos, t_h_w_coords, elems * sizeof(int32_t));
         ref->mrope_stride = seq_len;
         ref->mrope_len = seq_len;
+    }
+}
+
+void tkm_cpu_ref_set_cross_context(TkmCpuRef *ref, const double *ctx, int seq_len, int ctx_dim) {
+    if (!ref || !ref->graph) return;
+    free(ref->cross_ctx);
+    free(ref->cross_dctx);
+    ref->cross_ctx  = NULL;
+    ref->cross_dctx = NULL;
+    ref->cross_ctx_len = 0;
+    ref->cross_ctx_dim = 0;
+    if (!ctx || seq_len <= 0 || ctx_dim <= 0) return;
+    int B = ref->graph->batch_size > 0 ? ref->graph->batch_size : 1;
+    size_t elems = (size_t)B * (size_t)seq_len * (size_t)ctx_dim;
+    ref->cross_ctx  = (double*)malloc(elems * sizeof(double));
+    ref->cross_dctx = (double*)calloc(elems, sizeof(double));
+    if (ref->cross_ctx) {
+        memcpy(ref->cross_ctx, ctx, elems * sizeof(double));
+        ref->cross_ctx_len = seq_len;
+        ref->cross_ctx_dim = ctx_dim;
     }
 }
 
@@ -542,20 +631,25 @@ static int cpu_resolve_rope_pos(const TkmCpuRef *ref, const TkmNode *n, int row,
 
 void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
     int B = ref->graph->batch_size;
+    if (ref->cross_dctx && ref->cross_ctx_len > 0 && ref->cross_ctx_dim > 0) {
+        memset(ref->cross_dctx, 0, (size_t)B * (size_t)ref->cross_ctx_len * (size_t)ref->cross_ctx_dim * sizeof(double));
+    }
     for (int i = 0; i < ref->graph->num_nodes; i++) {
         const TkmNode *n = &ref->graph->nodes[i];
         TkmCpuNodeParams *p = &ref->params[i];
         int rows = B * n->H * n->W;
         int C = n->C;
+        int bn = p->bias_elems > 0 ? p->bias_elems : C;
         if (rows > 0 && C > 0 && ref->grads[i]) {
             memset(ref->grads[i], 0, (size_t)rows * C * sizeof(double));
         }
         if (p->dW)    memset(p->dW,    0, (size_t)p->in_dim * p->out_dim * sizeof(double));
-        if (p->dbias) memset(p->dbias, 0, (size_t)C * sizeof(double));
+        if (p->dbias) memset(p->dbias, 0, (size_t)bn * sizeof(double));
         if (p->dw_vec)memset(p->dw_vec,0, (size_t)C * sizeof(double));
         if (p->dbeta) memset(p->dbeta, 0, (size_t)C * sizeof(double));
         for (int s = 0; s < p->lora_slices; s++) {
-            if (p->lora_dA[s]) memset(p->lora_dA[s], 0, (size_t)p->in_dim * p->lora_r * sizeof(double));
+            int Ks = p->lora_slice_k[s] > 0 ? p->lora_slice_k[s] : p->in_dim;
+            if (p->lora_dA[s]) memset(p->lora_dA[s], 0, (size_t)Ks * p->lora_r * sizeof(double));
             if (p->lora_dB[s]) memset(p->lora_dB[s], 0, (size_t)p->lora_r * p->lora_slice_n[s] * sizeof(double));
         }
     }
@@ -1043,13 +1137,22 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
             }
             case OP_MOE_FFN: {
                 int E = n->moe_experts, K_top = n->moe_top_k, D = n->moe_interm;
+                int S = n->moe_shared_interm;
+                int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
                 const double *W_router = p->W;
                 const double *W_gu     = W_router + (size_t)C * (size_t)E;
                 const double *W_down   = W_gu + (size_t)E * (size_t)C * (size_t)(2 * D);
+                const double *W_sh_gu  = W_down + (size_t)E * (size_t)D * (size_t)C;
+                const double *W_sh_dn  = W_sh_gu + ((S > 0) ? ((size_t)C * (size_t)(2 * S)) : 0);
+                const double *W_sh_gt  = W_sh_dn + ((S > 0) ? ((size_t)S * (size_t)C) : 0);
                 double  *probs   = (double*)malloc((size_t)E * sizeof(double));
                 int32_t *tk_idx  = (int32_t*)malloc((size_t)K_top * sizeof(int32_t));
                 double  *tk_w    = (double*)malloc((size_t)K_top * sizeof(double));
-                double  *h_buf   = (double*)malloc((size_t)D * sizeof(double));
+                double  *h_buf   = (double*)malloc((size_t)(K_top > 0 ? K_top : 1) * (size_t)D * sizeof(double));
+                double  *xa0     = (p->lora_r > 0) ? (double*)malloc((size_t)p->lora_r * sizeof(double)) : NULL;
+                double  *ha1     = (p->lora_r > 0) ? (double*)malloc((size_t)p->lora_r * sizeof(double)) : NULL;
+                double  *sh_h    = (S > 0) ? (double*)malloc((size_t)S * sizeof(double)) : NULL;
+                double lscale    = (p->lora_r > 0) ? (p->lora_alpha / (double)p->lora_r) : 0.0;
                 for (int r = 0; r < rows; r++) {
                     const double *xr = in0 + (size_t)r * (size_t)C;
                     double *yr = out + (size_t)r * (size_t)C;
@@ -1078,29 +1181,88 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                     if (n->moe_norm_topk && sum_w > 0.0) {
                         for (int m = 0; m < K_top; m++) tk_w[m] /= sum_w;
                     }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < C; k++) acc += xr[k] * p->lora_A[0][(size_t)k * (size_t)p->lora_r + (size_t)j];
+                            xa0[j] = acc;
+                            ha1[j] = 0.0;
+                        }
+                    }
                     for (int c = 0; c < C; c++) yr[c] = 0.0;
                     for (int m = 0; m < K_top; m++) {
                         int e = tk_idx[m];
                         double wm = tk_w[m];
                         const double *we = W_gu + (size_t)e * (size_t)(2 * C * D);
                         const double *wd = W_down + (size_t)e * (size_t)(D * C);
+                        double *hm = h_buf + (size_t)m * (size_t)D;
                         for (int d = 0; d < D; d++) {
                             double u = 0.0, v = 0.0;
                             for (int k = 0; k < C; k++) {
                                 u += xr[k] * we[(size_t)k * (size_t)(2 * D) + (size_t)d];
                                 v += xr[k] * we[(size_t)k * (size_t)(2 * D) + (size_t)(D + d)];
                             }
+                            if (p->lora_r > 0 && p->lora_slices >= 2) {
+                                int N0 = E * 2 * D;
+                                int col_u = e * 2 * D + d;
+                                int col_v = col_u + D;
+                                double du = 0.0, dv = 0.0;
+                                for (int j = 0; j < p->lora_r; j++) {
+                                    du += xa0[j] * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_u];
+                                    dv += xa0[j] * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_v];
+                                }
+                                u += lscale * du;
+                                v += lscale * dv;
+                            }
                             double sig = 1.0 / (1.0 + exp(-u));
-                            h_buf[d] = (u * sig) * v;
+                            hm[d] = (u * sig) * v;
                         }
                         for (int c = 0; c < C; c++) {
                             double ye = 0.0;
-                            for (int d = 0; d < D; d++) ye += h_buf[d] * wd[(size_t)d * (size_t)C + (size_t)c];
+                            for (int d = 0; d < D; d++) ye += hm[d] * wd[(size_t)d * (size_t)C + (size_t)c];
                             yr[c] += wm * ye;
+                        }
+                        if (p->lora_r > 0 && p->lora_slices >= 2) {
+                            const double *a1e = p->lora_A[1] + (size_t)(e * D) * (size_t)p->lora_r;
+                            for (int j = 0; j < p->lora_r; j++) {
+                                double acc = 0.0;
+                                for (int d = 0; d < D; d++) acc += hm[d] * a1e[(size_t)d * (size_t)p->lora_r + (size_t)j];
+                                ha1[j] += wm * acc;
+                            }
+                        }
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double s_ha = lscale * ha1[j];
+                            const double *b1j = p->lora_B[1] + (size_t)j * (size_t)C;
+                            for (int c = 0; c < C; c++) yr[c] += s_ha * b1j[c];
+                        }
+                    }
+                    if (S > 0) {
+                        for (int d = 0; d < S; d++) {
+                            double u = 0.0, v = 0.0;
+                            for (int k = 0; k < C; k++) {
+                                u += xr[k] * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)d];
+                                v += xr[k] * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)(S + d)];
+                            }
+                            double sig = 1.0 / (1.0 + exp(-u));
+                            sh_h[d] = (u * sig) * v;
+                        }
+                        double gprob = 1.0;
+                        if (has_sg) {
+                            double gdot = 0.0;
+                            for (int k = 0; k < C; k++) gdot += xr[k] * W_sh_gt[k];
+                            gprob = 1.0 / (1.0 + exp(-gdot));
+                        }
+                        for (int c = 0; c < C; c++) {
+                            double ys = 0.0;
+                            for (int d = 0; d < S; d++) ys += sh_h[d] * W_sh_dn[(size_t)d * (size_t)C + (size_t)c];
+                            yr[c] += gprob * ys;
                         }
                     }
                 }
                 free(probs); free(tk_idx); free(tk_w); free(h_buf);
+                free(xa0); free(ha1); free(sh_h);
                 break;
             }
             case OP_FC:
@@ -1222,12 +1384,251 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                 }
                 break;
             }
+            case OP_CONV1D: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int W_in = in_node->W, C_in = in_node->C;
+                int W_out = n->W, C_out = n->C;
+                int kw = n->k > 0 ? n->k : 3;
+                int st = n->s > 0 ? n->s : 1;
+                int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+                int pad_l = n->causal ? (kw - 1) : n->p;
+                int Cin_g = C_in / groups, Cout_g = C_out / groups;
+                for (int b = 0; b < B; b++) {
+                    for (int ox = 0; ox < W_out; ox++) {
+                        double *yr = out + ((size_t)b * W_out + ox) * C_out;
+                        for (int co = 0; co < C_out; co++) {
+                            int grp = co / Cout_g;
+                            double acc = 0.0;
+                            for (int kx = 0; kx < kw; kx++) {
+                                int ix = ox * st - pad_l + kx;
+                                if (ix < 0 || ix >= W_in) continue;
+                                const double *xs = in0 + ((size_t)b * W_in + ix) * C_in + grp * Cin_g;
+                                const double *wk = p->W + (size_t)(kx * Cin_g) * C_out + co;
+                                for (int ci = 0; ci < Cin_g; ci++) {
+                                    acc += xs[ci] * wk[(size_t)ci * C_out];
+                                }
+                            }
+                            yr[co] = acc;
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+                int hd = n->head_dim > 0 ? n->head_dim : 64;
+                int qh = n->q_heads, kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+                int Q_dim = qh * hd, KV_dim = kvh * hd;
+                int q_len = n->H * n->W;
+                int has_ext = (ref->cross_ctx != NULL && ref->cross_ctx_len > 0 && ref->cross_ctx_dim == C_ctx);
+                int kv_len = has_ext ? ref->cross_ctx_len : q_len;
+                const double *ctx_src = has_ext ? ref->cross_ctx : in0;
+                const double *W_q = p->W;
+                const double *W_k = W_q + (size_t)C * (size_t)Q_dim;
+                const double *W_v = W_k + (size_t)C_ctx * (size_t)KV_dim;
+                const double *W_o = W_v + (size_t)C_ctx * (size_t)KV_dim;
+                const double *b_q = p->bias;
+                const double *b_k = p->bias ? (b_q + Q_dim) : NULL;
+                const double *b_v = p->bias ? (b_k + KV_dim) : NULL;
+                const double *b_o = p->bias ? (b_v + KV_dim) : NULL;
+
+                double *Q = (double*)malloc((size_t)B * q_len * Q_dim * sizeof(double));
+                double *K = (double*)malloc((size_t)B * kv_len * KV_dim * sizeof(double));
+                double *V = (double*)malloc((size_t)B * kv_len * KV_dim * sizeof(double));
+                double *O = (double*)malloc((size_t)B * q_len * Q_dim * sizeof(double));
+                double *probs = (double*)malloc((size_t)kv_len * sizeof(double));
+                double scale = 1.0 / sqrt((double)hd);
+                int q_per_kv = qh / kvh;
+
+                for (int r = 0; r < B * q_len; r++) {
+                    const double *xr = in0 + (size_t)r * C;
+                    double *qr = Q + (size_t)r * Q_dim;
+                    for (int o = 0; o < Q_dim; o++) {
+                        double acc = b_q ? b_q[o] : 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_q[(size_t)k * Q_dim + o];
+                        qr[o] = acc;
+                    }
+                }
+                for (int r = 0; r < B * kv_len; r++) {
+                    const double *cr = ctx_src + (size_t)r * C_ctx;
+                    double *kr = K + (size_t)r * KV_dim;
+                    double *vr = V + (size_t)r * KV_dim;
+                    for (int o = 0; o < KV_dim; o++) {
+                        double ak = b_k ? b_k[o] : 0.0;
+                        double av = b_v ? b_v[o] : 0.0;
+                        for (int k = 0; k < C_ctx; k++) {
+                            ak += cr[k] * W_k[(size_t)k * KV_dim + o];
+                            av += cr[k] * W_v[(size_t)k * KV_dim + o];
+                        }
+                        kr[o] = ak;
+                        vr[o] = av;
+                    }
+                }
+                for (int b = 0; b < B; b++) {
+                    for (int qi = 0; qi < q_len; qi++) {
+                        for (int h = 0; h < qh; h++) {
+                            int kh = h / q_per_kv;
+                            const double *qh_vec = Q + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double *oh_vec = O + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double mx = -1e300;
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *kh_vec = K + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double dot = 0.0;
+                                for (int d = 0; d < hd; d++) dot += qh_vec[d] * kh_vec[d];
+                                probs[kj] = dot * scale;
+                                if (probs[kj] > mx) mx = probs[kj];
+                            }
+                            double lsum = 0.0;
+                            for (int kj = 0; kj < kv_len; kj++) { probs[kj] = exp(probs[kj] - mx); lsum += probs[kj]; }
+                            for (int kj = 0; kj < kv_len; kj++) probs[kj] = (lsum > 0.0) ? (probs[kj] / lsum) : 0.0;
+                            for (int d = 0; d < hd; d++) oh_vec[d] = 0.0;
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *vh_vec = V + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double pj = probs[kj];
+                                for (int d = 0; d < hd; d++) oh_vec[d] += pj * vh_vec[d];
+                            }
+                        }
+                    }
+                }
+                for (int r = 0; r < B * q_len; r++) {
+                    const double *orow = O + (size_t)r * Q_dim;
+                    double *yr = out + (size_t)r * C;
+                    for (int c = 0; c < C; c++) {
+                        double acc = b_o ? b_o[c] : 0.0;
+                        for (int k = 0; k < Q_dim; k++) acc += orow[k] * W_o[(size_t)k * C + c];
+                        yr[c] = acc;
+                    }
+                }
+                free(Q); free(K); free(V); free(O); free(probs);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                int H_g = n->q_heads, D_g = n->head_dim, inner = H_g * D_g;
+                int T = n->H * n->W;
+                const double *W_ba  = p->W;
+                const double *W_qkv = W_ba + (size_t)C * (size_t)(2 * H_g);
+                const double *W_out = W_qkv + (size_t)C * (size_t)(3 * inner);
+                double *BA  = (double*)malloc((size_t)rows * (2 * H_g) * sizeof(double));
+                double *QKV = (double*)malloc((size_t)rows * (3 * inner) * sizeof(double));
+                double *O   = (double*)malloc((size_t)rows * inner * sizeof(double));
+                double *S_mat = (double*)malloc((size_t)D_g * D_g * sizeof(double));
+                double *sq  = (double*)malloc((size_t)D_g * sizeof(double));
+                double *sk  = (double*)malloc((size_t)D_g * sizeof(double));
+                double lscale = (p->lora_r > 0) ? (p->lora_alpha / (double)p->lora_r) : 0.0;
+                double *xa = (p->lora_r > 0) ? (double*)malloc((size_t)p->lora_r * sizeof(double)) : NULL;
+
+                for (int r = 0; r < rows; r++) {
+                    const double *xr = in0 + (size_t)r * C;
+                    double *bar  = BA  + (size_t)r * (2 * H_g);
+                    double *qkvr = QKV + (size_t)r * (3 * inner);
+                    for (int o = 0; o < 2 * H_g; o++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_ba[(size_t)k * (2 * H_g) + o];
+                        bar[o] = acc;
+                    }
+                    for (int o = 0; o < 3 * inner; o++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_qkv[(size_t)k * (3 * inner) + o];
+                        qkvr[o] = acc;
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < C; k++) acc += xr[k] * p->lora_A[0][(size_t)k * p->lora_r + j];
+                            xa[j] = acc;
+                        }
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double s_xaj = lscale * xa[j];
+                            const double *b0j = p->lora_B[0] + (size_t)j * (3 * inner);
+                            for (int o = 0; o < 3 * inner; o++) qkvr[o] += s_xaj * b0j[o];
+                        }
+                    }
+                }
+                double inv_sqrt_d = 1.0 / sqrt((double)D_g);
+                for (int b = 0; b < B; b++) {
+                    for (int h = 0; h < H_g; h++) {
+                        memset(S_mat, 0, (size_t)D_g * D_g * sizeof(double));
+                        double bias_b = p->bias ? p->bias[h]       : -1.0;
+                        double bias_a = p->bias ? p->bias[H_g + h] :  2.0;
+                        for (int t = 0; t < T; t++) {
+                            size_t r = (size_t)b * T + t;
+                            const double *qkvr = QKV + r * (3 * inner);
+                            const double *qv = qkvr + (size_t)h * D_g;
+                            const double *kv = qkvr + (size_t)inner + (size_t)h * D_g;
+                            const double *vv = qkvr + (size_t)(2 * inner) + (size_t)h * D_g;
+                            double q_sq = 0.0, k_sq = 0.0;
+                            for (int i = 0; i < D_g; i++) { q_sq += qv[i] * qv[i]; k_sq += kv[i] * kv[i]; }
+                            double rq = 1.0 / sqrt(q_sq + 1e-6);
+                            double rk = 1.0 / sqrt(k_sq + 1e-6);
+                            for (int i = 0; i < D_g; i++) {
+                                sq[i] = qv[i] * rq * inv_sqrt_d;
+                                sk[i] = kv[i] * rk;
+                            }
+                            double raw_b = BA[r * (2 * H_g) + h] + bias_b;
+                            double raw_a = BA[r * (2 * H_g) + H_g + h] + bias_a;
+                            double beta  = 1.0 / (1.0 + exp(-raw_b));
+                            double gamma = 1.0 / (1.0 + exp(-raw_a));
+                            double *oh = O + r * inner + (size_t)h * D_g;
+                            for (int j = 0; j < D_g; j++) {
+                                double u = 0.0;
+                                for (int i = 0; i < D_g; i++) u += S_mat[(size_t)i * D_g + j] * sk[i];
+                                u *= gamma;
+                                double delta = beta * (vv[j] - u);
+                                double oval = 0.0;
+                                for (int i = 0; i < D_g; i++) {
+                                    double ns = gamma * S_mat[(size_t)i * D_g + j] + sk[i] * delta;
+                                    S_mat[(size_t)i * D_g + j] = ns;
+                                    oval += ns * sq[i];
+                                }
+                                oh[j] = oval;
+                            }
+                        }
+                    }
+                }
+                for (int r = 0; r < rows; r++) {
+                    const double *orow = O + (size_t)r * inner;
+                    double *yr = out + (size_t)r * C;
+                    for (int c = 0; c < C; c++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < inner; k++) acc += orow[k] * W_out[(size_t)k * C + c];
+                        yr[c] = acc;
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < inner; k++) acc += orow[k] * p->lora_A[1][(size_t)k * p->lora_r + j];
+                            xa[j] = acc;
+                        }
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double s_xaj = lscale * xa[j];
+                            const double *b1j = p->lora_B[1] + (size_t)j * C;
+                            for (int c = 0; c < C; c++) yr[c] += s_xaj * b1j[c];
+                        }
+                    }
+                }
+                free(BA); free(QKV); free(O); free(S_mat); free(sq); free(sk); free(xa);
+                break;
+            }
             case OP_FLATTEN: {
                 memcpy(out, in0, (size_t)rows * C * sizeof(double));
                 break;
             }
             case OP_POS_EMBED_2D: {
                 int H = n->H, W = n->W, G = n->k > 0 ? n->k : 1, mode = n->pos2d_mode;
+                if (mode == 2) {
+                    int S_len = H * W;
+                    for (int b = 0; b < B; b++) {
+                        for (int s = 0; s < S_len; s++) {
+                            size_t r = (size_t)b * S_len + s;
+                            int pos = (s < G) ? s : (G - 1);
+                            const double *xr = in0 + r * C;
+                            const double *pw = p->W + (size_t)pos * C;
+                            double *yr = out + r * C;
+                            for (int c = 0; c < C; c++) yr[c] = xr[c] + pw[c];
+                        }
+                    }
+                    break;
+                }
                 for (int b = 0; b < B; b++) {
                     for (int py = 0; py < H; py++) {
                         for (int px = 0; px < W; px++) {
@@ -1651,6 +2052,18 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                                 u += xr[k] * we[(size_t)k * (size_t)(2 * D) + (size_t)d];
                                 v += xr[k] * we[(size_t)k * (size_t)(2 * D) + (size_t)(D + d)];
                             }
+                            if (p->lora_r > 0 && p->lora_slices >= 2) {
+                                double lscale = p->lora_alpha / (double)p->lora_r;
+                                int N0 = E * 2 * D;
+                                int col_u = e * 2 * D + d;
+                                int col_v = col_u + D;
+                                for (int j = 0; j < p->lora_r; j++) {
+                                    double xaj = 0.0;
+                                    for (int k = 0; k < C; k++) xaj += xr[k] * p->lora_A[0][(size_t)k * (size_t)p->lora_r + (size_t)j];
+                                    u += lscale * xaj * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_u];
+                                    v += lscale * xaj * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_v];
+                                }
+                            }
                             double sig = 1.0 / (1.0 + exp(-u));
                             u_buf[(size_t)m * D + d] = u;
                             v_buf[(size_t)m * D + d] = v;
@@ -1660,6 +2073,15 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                         for (int c = 0; c < C; c++) {
                             double ye = 0.0;
                             for (int d = 0; d < D; d++) ye += h_buf[(size_t)m * D + d] * wd[(size_t)d * (size_t)C + (size_t)c];
+                            if (p->lora_r > 0 && p->lora_slices >= 2) {
+                                double lscale = p->lora_alpha / (double)p->lora_r;
+                                const double *a1e = p->lora_A[1] + (size_t)(e * D) * (size_t)p->lora_r;
+                                for (int j = 0; j < p->lora_r; j++) {
+                                    double ha_j = 0.0;
+                                    for (int d = 0; d < D; d++) ha_j += h_buf[(size_t)m * D + d] * a1e[(size_t)d * (size_t)p->lora_r + (size_t)j];
+                                    ye += lscale * ha_j * p->lora_B[1][(size_t)j * (size_t)C + (size_t)c];
+                                }
+                            }
                             ye_buf[(size_t)m * C + c] = ye;
                             dwt += dy[c] * ye;
                         }
@@ -1709,6 +2131,18 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                                 acc_dh += dy[c] * wd[(size_t)d * (size_t)C + (size_t)c];
                                 if (dwd) dwd[(size_t)d * (size_t)C + (size_t)c] += wm * hd_val * dy[c];
                             }
+                            if (p->lora_r > 0 && p->lora_slices >= 2) {
+                                double lscale = p->lora_alpha / (double)p->lora_r;
+                                const double *a1d = p->lora_A[1] + (size_t)(e * D + d) * (size_t)p->lora_r;
+                                double *da1d      = p->lora_dA[1] + (size_t)(e * D + d) * (size_t)p->lora_r;
+                                for (int j = 0; j < p->lora_r; j++) {
+                                    double dha_j = 0.0;
+                                    const double *b1j = p->lora_B[1] + (size_t)j * (size_t)C;
+                                    for (int c = 0; c < C; c++) dha_j += lscale * dy[c] * b1j[c];
+                                    acc_dh  += dha_j * a1d[j];
+                                    da1d[j] += wm * hd_val * dha_j;
+                                }
+                            }
                             double dh = wm * acc_dh;
                             double u = u_buf[(size_t)m * D + d];
                             double v = v_buf[(size_t)m * D + d];
@@ -1725,7 +2159,100 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                                     dwe[(size_t)k * (size_t)(2 * D) + (size_t)(D + d)] += xr[k] * dv;
                                 }
                             }
+                            if (p->lora_r > 0 && p->lora_slices >= 2) {
+                                double lscale = p->lora_alpha / (double)p->lora_r;
+                                int N0 = E * 2 * D;
+                                int col_u = e * 2 * D + d;
+                                int col_v = col_u + D;
+                                for (int j = 0; j < p->lora_r; j++) {
+                                    double xaj = 0.0;
+                                    for (int k = 0; k < C; k++) xaj += xr[k] * p->lora_A[0][(size_t)k * (size_t)p->lora_r + (size_t)j];
+                                    p->lora_dB[0][(size_t)j * (size_t)N0 + (size_t)col_u] += lscale * xaj * du;
+                                    p->lora_dB[0][(size_t)j * (size_t)N0 + (size_t)col_v] += lscale * xaj * dv;
+                                    double dxa_j = lscale * (du * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_u] +
+                                                             dv * p->lora_B[0][(size_t)j * (size_t)N0 + (size_t)col_v]);
+                                    for (int k = 0; k < C; k++) {
+                                        p->lora_dA[0][(size_t)k * (size_t)p->lora_r + (size_t)j] += xr[k] * dxa_j;
+                                        dx[k] += dxa_j * p->lora_A[0][(size_t)k * (size_t)p->lora_r + (size_t)j];
+                                    }
+                                }
+                            }
                         }
+                        if (p->lora_r > 0 && p->lora_slices >= 2) {
+                            double lscale = p->lora_alpha / (double)p->lora_r;
+                            const double *a1e = p->lora_A[1] + (size_t)(e * D) * (size_t)p->lora_r;
+                            for (int j = 0; j < p->lora_r; j++) {
+                                double ha_j = 0.0;
+                                for (int d = 0; d < D; d++) ha_j += h_buf[(size_t)m * D + d] * a1e[(size_t)d * (size_t)p->lora_r + (size_t)j];
+                                double s_ha = lscale * wm * ha_j;
+                                for (int c = 0; c < C; c++) {
+                                    p->lora_dB[1][(size_t)j * (size_t)C + (size_t)c] += s_ha * dy[c];
+                                }
+                            }
+                        }
+                    }
+
+                    int S = n->moe_shared_interm;
+                    if (S > 0) {
+                        int has_sg = n->moe_shared_gate ? 1 : 0;
+                        const double *W_sh_gu  = W_down + (size_t)E * (size_t)D * (size_t)C;
+                        const double *W_sh_dn  = W_sh_gu + (size_t)C * (size_t)(2 * S);
+                        const double *W_sh_gt  = W_sh_dn + (size_t)S * (size_t)C;
+                        double       *dW_sh_gu = dW_down ? (dW_down + (size_t)E * (size_t)D * (size_t)C) : NULL;
+                        double       *dW_sh_dn = dW_sh_gu ? (dW_sh_gu + (size_t)C * (size_t)(2 * S)) : NULL;
+                        double       *dW_sh_gt = dW_sh_dn ? (dW_sh_dn + (size_t)S * (size_t)C) : NULL;
+                        double *sh_u = (double*)malloc((size_t)S * sizeof(double));
+                        double *sh_v = (double*)malloc((size_t)S * sizeof(double));
+                        double *sh_h = (double*)malloc((size_t)S * sizeof(double));
+                        for (int d = 0; d < S; d++) {
+                            double u = 0.0, v = 0.0;
+                            for (int k = 0; k < C; k++) {
+                                u += xr[k] * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)d];
+                                v += xr[k] * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)(S + d)];
+                            }
+                            double sig = 1.0 / (1.0 + exp(-u));
+                            sh_u[d] = u; sh_v[d] = v; sh_h[d] = (u * sig) * v;
+                        }
+                        double gprob = 1.0;
+                        if (has_sg) {
+                            double gdot = 0.0;
+                            for (int k = 0; k < C; k++) gdot += xr[k] * W_sh_gt[k];
+                            gprob = 1.0 / (1.0 + exp(-gdot));
+                            double dys_dot = 0.0;
+                            for (int c = 0; c < C; c++) {
+                                double ys = 0.0;
+                                for (int d = 0; d < S; d++) ys += sh_h[d] * W_sh_dn[(size_t)d * (size_t)C + (size_t)c];
+                                dys_dot += dy[c] * ys;
+                            }
+                            double dg_sh = dys_dot * gprob * (1.0 - gprob);
+                            for (int k = 0; k < C; k++) {
+                                dx[k] += dg_sh * W_sh_gt[k];
+                                if (dW_sh_gt) dW_sh_gt[k] += xr[k] * dg_sh;
+                            }
+                        }
+                        for (int d = 0; d < S; d++) {
+                            double acc_dh = 0.0;
+                            for (int c = 0; c < C; c++) {
+                                double dy_s = gprob * dy[c];
+                                acc_dh += dy_s * W_sh_dn[(size_t)d * (size_t)C + (size_t)c];
+                                if (dW_sh_dn) dW_sh_dn[(size_t)d * (size_t)C + (size_t)c] += sh_h[d] * dy_s;
+                            }
+                            double u = sh_u[d], v = sh_v[d];
+                            double sig = 1.0 / (1.0 + exp(-u));
+                            double silu_u = u * sig;
+                            double dsilu_u = sig * (1.0 + u * (1.0 - sig));
+                            double du = acc_dh * v * dsilu_u;
+                            double dv = acc_dh * silu_u;
+                            for (int k = 0; k < C; k++) {
+                                dx[k] += du * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)d]
+                                       + dv * W_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)(S + d)];
+                                if (dW_sh_gu) {
+                                    dW_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)d]       += xr[k] * du;
+                                    dW_sh_gu[(size_t)k * (size_t)(2 * S) + (size_t)(S + d)] += xr[k] * dv;
+                                }
+                            }
+                        }
+                        free(sh_u); free(sh_v); free(sh_h);
                     }
                 }
                 free(probs); free(probs0); free(tk_idx); free(tk_w);
@@ -1897,6 +2424,501 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                 }
                 break;
             }
+            case OP_CONV1D: {
+                const TkmNode *in_node = &g->nodes[n->in0];
+                int W_in = in_node->W, C_in = in_node->C;
+                int W_out = n->W, C_out = n->C;
+                int kw = n->k > 0 ? n->k : 3;
+                int st = n->s > 0 ? n->s : 1;
+                int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+                int pad_l = n->causal ? (kw - 1) : n->p;
+                int Cin_g = C_in / groups, Cout_g = C_out / groups;
+                for (int b = 0; b < B; b++) {
+                    for (int ox = 0; ox < W_out; ox++) {
+                        const double *dy = dout + ((size_t)b * W_out + ox) * C_out;
+                        for (int co = 0; co < C_out; co++) {
+                            int grp = co / Cout_g;
+                            double dy_v = dy[co];
+                            for (int kx = 0; kx < kw; kx++) {
+                                int ix = ox * st - pad_l + kx;
+                                if (ix < 0 || ix >= W_in) continue;
+                                const double *xs = in0  + ((size_t)b * W_in + ix) * C_in + grp * Cin_g;
+                                double       *dx = din0 + ((size_t)b * W_in + ix) * C_in + grp * Cin_g;
+                                const double *wk  = p->W  + (size_t)(kx * Cin_g) * C_out + co;
+                                double       *dwk = p->dW + (size_t)(kx * Cin_g) * C_out + co;
+                                for (int ci = 0; ci < Cin_g; ci++) {
+                                    dwk[(size_t)ci * C_out] += xs[ci] * dy_v;
+                                    dx[ci]                  += dy_v * wk[(size_t)ci * C_out];
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+                int hd = n->head_dim > 0 ? n->head_dim : 64;
+                int qh = n->q_heads, kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+                int Q_dim = qh * hd, KV_dim = kvh * hd;
+                int q_len = n->H * n->W;
+                int has_ext = (ref->cross_ctx != NULL && ref->cross_ctx_len > 0 && ref->cross_ctx_dim == C_ctx);
+                int kv_len = has_ext ? ref->cross_ctx_len : q_len;
+                const double *ctx_src = has_ext ? ref->cross_ctx : in0;
+                double       *dctx_dst = has_ext ? ref->cross_dctx : din0;
+
+                const double *W_q = p->W;
+                const double *W_k = W_q + (size_t)C * (size_t)Q_dim;
+                const double *W_v = W_k + (size_t)C_ctx * (size_t)KV_dim;
+                const double *W_o = W_v + (size_t)C_ctx * (size_t)KV_dim;
+                double *dW_q = p->dW;
+                double *dW_k = dW_q ? (dW_q + (size_t)C * (size_t)Q_dim) : NULL;
+                double *dW_v = dW_k ? (dW_k + (size_t)C_ctx * (size_t)KV_dim) : NULL;
+                double *dW_o = dW_v ? (dW_v + (size_t)C_ctx * (size_t)KV_dim) : NULL;
+
+                const double *b_q = p->bias;
+                const double *b_k = p->bias ? (b_q + Q_dim) : NULL;
+                const double *b_v = p->bias ? (b_k + KV_dim) : NULL;
+                double *db_q = p->dbias;
+                double *db_k = p->dbias ? (db_q + Q_dim) : NULL;
+                double *db_v = p->dbias ? (db_k + KV_dim) : NULL;
+                double *db_o = p->dbias ? (db_v + KV_dim) : NULL;
+
+                double *Q  = (double*)calloc((size_t)B * q_len * Q_dim, sizeof(double));
+                double *K  = (double*)calloc((size_t)B * kv_len * KV_dim, sizeof(double));
+                double *V  = (double*)calloc((size_t)B * kv_len * KV_dim, sizeof(double));
+                double *O  = (double*)calloc((size_t)B * q_len * Q_dim, sizeof(double));
+                double *dQ = (double*)calloc((size_t)B * q_len * Q_dim, sizeof(double));
+                double *dK = (double*)calloc((size_t)B * kv_len * KV_dim, sizeof(double));
+                double *dV = (double*)calloc((size_t)B * kv_len * KV_dim, sizeof(double));
+                double *dO = (double*)calloc((size_t)B * q_len * Q_dim, sizeof(double));
+                double *probs = (double*)malloc((size_t)kv_len * sizeof(double));
+                double *dp    = (double*)malloc((size_t)kv_len * sizeof(double));
+                double scale = 1.0 / sqrt((double)hd);
+                int q_per_kv = qh / kvh;
+
+                for (int r = 0; r < B * q_len; r++) {
+                    const double *xr = in0 + (size_t)r * C;
+                    double *qr = Q + (size_t)r * Q_dim;
+                    for (int o = 0; o < Q_dim; o++) {
+                        double acc = b_q ? b_q[o] : 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_q[(size_t)k * Q_dim + o];
+                        qr[o] = acc;
+                    }
+                }
+                for (int r = 0; r < B * kv_len; r++) {
+                    const double *cr = ctx_src + (size_t)r * C_ctx;
+                    double *kr = K + (size_t)r * KV_dim;
+                    double *vr = V + (size_t)r * KV_dim;
+                    for (int o = 0; o < KV_dim; o++) {
+                        double ak = b_k ? b_k[o] : 0.0;
+                        double av = b_v ? b_v[o] : 0.0;
+                        for (int k = 0; k < C_ctx; k++) {
+                            ak += cr[k] * W_k[(size_t)k * KV_dim + o];
+                            av += cr[k] * W_v[(size_t)k * KV_dim + o];
+                        }
+                        kr[o] = ak;
+                        vr[o] = av;
+                    }
+                }
+                for (int b = 0; b < B; b++) {
+                    for (int qi = 0; qi < q_len; qi++) {
+                        for (int h = 0; h < qh; h++) {
+                            int kh = h / q_per_kv;
+                            const double *qh_vec = Q + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double *oh_vec = O + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double mx = -1e300;
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *kh_vec = K + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double dot = 0.0;
+                                for (int d = 0; d < hd; d++) dot += qh_vec[d] * kh_vec[d];
+                                probs[kj] = dot * scale;
+                                if (probs[kj] > mx) mx = probs[kj];
+                            }
+                            double lsum = 0.0;
+                            for (int kj = 0; kj < kv_len; kj++) { probs[kj] = exp(probs[kj] - mx); lsum += probs[kj]; }
+                            for (int kj = 0; kj < kv_len; kj++) probs[kj] = (lsum > 0.0) ? (probs[kj] / lsum) : 0.0;
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *vh_vec = V + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double pj = probs[kj];
+                                for (int d = 0; d < hd; d++) oh_vec[d] += pj * vh_vec[d];
+                            }
+                        }
+                    }
+                }
+                for (int r = 0; r < B * q_len; r++) {
+                    const double *dy = dout + (size_t)r * C;
+                    const double *orow = O + (size_t)r * Q_dim;
+                    double *dorow = dO + (size_t)r * Q_dim;
+                    if (db_o) for (int c = 0; c < C; c++) db_o[c] += dy[c];
+                    for (int k = 0; k < Q_dim; k++) {
+                        double acc = 0.0;
+                        for (int c = 0; c < C; c++) {
+                            acc += dy[c] * W_o[(size_t)k * C + c];
+                            if (dW_o) dW_o[(size_t)k * C + c] += orow[k] * dy[c];
+                        }
+                        dorow[k] = acc;
+                    }
+                }
+                for (int b = 0; b < B; b++) {
+                    for (int qi = 0; qi < q_len; qi++) {
+                        for (int h = 0; h < qh; h++) {
+                            int kh = h / q_per_kv;
+                            const double *qh_vec  = Q  + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            const double *oh_vec  = O  + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            const double *doh_vec = dO + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double *dqh_vec       = dQ + ((size_t)b * q_len + qi) * Q_dim + (size_t)h * hd;
+                            double mx = -1e300;
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *kh_vec = K + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double dot = 0.0;
+                                for (int d = 0; d < hd; d++) dot += qh_vec[d] * kh_vec[d];
+                                probs[kj] = dot * scale;
+                                if (probs[kj] > mx) mx = probs[kj];
+                            }
+                            double lsum = 0.0;
+                            for (int kj = 0; kj < kv_len; kj++) { probs[kj] = exp(probs[kj] - mx); lsum += probs[kj]; }
+                            for (int kj = 0; kj < kv_len; kj++) probs[kj] = (lsum > 0.0) ? (probs[kj] / lsum) : 0.0;
+                            double row_d = 0.0;
+                            for (int d = 0; d < hd; d++) row_d += doh_vec[d] * oh_vec[d];
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *vh_vec = V + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double *dvh_vec = dV + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double dp_j = 0.0;
+                                for (int d = 0; d < hd; d++) {
+                                    dp_j += doh_vec[d] * vh_vec[d];
+                                    dvh_vec[d] += probs[kj] * doh_vec[d];
+                                }
+                                dp[kj] = dp_j;
+                            }
+                            for (int kj = 0; kj < kv_len; kj++) {
+                                const double *kh_vec = K  + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double *dkh_vec      = dK + ((size_t)b * kv_len + kj) * KV_dim + (size_t)kh * hd;
+                                double ds = probs[kj] * (dp[kj] - row_d) * scale;
+                                for (int d = 0; d < hd; d++) {
+                                    dqh_vec[d] += ds * kh_vec[d];
+                                    dkh_vec[d] += ds * qh_vec[d];
+                                }
+                            }
+                        }
+                    }
+                }
+                for (int r = 0; r < B * q_len; r++) {
+                    const double *xr  = in0  + (size_t)r * C;
+                    double       *dxr = din0 + (size_t)r * C;
+                    const double *dqr = dQ   + (size_t)r * Q_dim;
+                    if (db_q) for (int o = 0; o < Q_dim; o++) db_q[o] += dqr[o];
+                    for (int k = 0; k < C; k++) {
+                        double acc = 0.0;
+                        for (int o = 0; o < Q_dim; o++) {
+                            acc += dqr[o] * W_q[(size_t)k * Q_dim + o];
+                            if (dW_q) dW_q[(size_t)k * Q_dim + o] += xr[k] * dqr[o];
+                        }
+                        dxr[k] += acc;
+                    }
+                }
+                for (int r = 0; r < B * kv_len; r++) {
+                    const double *cr   = ctx_src + (size_t)r * C_ctx;
+                    double       *dcr  = dctx_dst + (size_t)r * C_ctx;
+                    const double *dkr  = dK + (size_t)r * KV_dim;
+                    const double *dvr  = dV + (size_t)r * KV_dim;
+                    if (db_k) for (int o = 0; o < KV_dim; o++) db_k[o] += dkr[o];
+                    if (db_v) for (int o = 0; o < KV_dim; o++) db_v[o] += dvr[o];
+                    for (int k = 0; k < C_ctx; k++) {
+                        double acc = 0.0;
+                        for (int o = 0; o < KV_dim; o++) {
+                            acc += dkr[o] * W_k[(size_t)k * KV_dim + o] + dvr[o] * W_v[(size_t)k * KV_dim + o];
+                            if (dW_k) dW_k[(size_t)k * KV_dim + o] += cr[k] * dkr[o];
+                            if (dW_v) dW_v[(size_t)k * KV_dim + o] += cr[k] * dvr[o];
+                        }
+                        if (dctx_dst) dcr[k] += acc;
+                    }
+                }
+                free(Q); free(K); free(V); free(O);
+                free(dQ); free(dK); free(dV); free(dO);
+                free(probs); free(dp);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                int H_g = n->q_heads, D_g = n->head_dim, inner = H_g * D_g;
+                int T = n->H * n->W;
+                const double *W_ba  = p->W;
+                const double *W_qkv = W_ba + (size_t)C * (size_t)(2 * H_g);
+                const double *W_out = W_qkv + (size_t)C * (size_t)(3 * inner);
+                double *dW_ba  = p->dW;
+                double *dW_qkv = dW_ba ? (dW_ba + (size_t)C * (size_t)(2 * H_g)) : NULL;
+                double *dW_out = dW_qkv ? (dW_qkv + (size_t)C * (size_t)(3 * inner)) : NULL;
+
+                double *BA   = (double*)calloc((size_t)rows * (2 * H_g), sizeof(double));
+                double *QKV  = (double*)calloc((size_t)rows * (3 * inner), sizeof(double));
+                double *O    = (double*)calloc((size_t)rows * inner, sizeof(double));
+                double *dBA  = (double*)calloc((size_t)rows * (2 * H_g), sizeof(double));
+                double *dQKV = (double*)calloc((size_t)rows * (3 * inner), sizeof(double));
+                double *dO   = (double*)calloc((size_t)rows * inner, sizeof(double));
+                double *S_hist = (double*)calloc((size_t)B * H_g * (T + 1) * D_g * D_g, sizeof(double));
+                double *dS   = (double*)calloc((size_t)D_g * D_g, sizeof(double));
+                double *dS_c = (double*)calloc((size_t)D_g * D_g, sizeof(double));
+                double *sq   = (double*)malloc((size_t)D_g * sizeof(double));
+                double *sk   = (double*)malloc((size_t)D_g * sizeof(double));
+                double *dsq  = (double*)malloc((size_t)D_g * sizeof(double));
+                double *dsk  = (double*)malloc((size_t)D_g * sizeof(double));
+                double *sdot = (double*)malloc((size_t)D_g * sizeof(double));
+                double *delt = (double*)malloc((size_t)D_g * sizeof(double));
+                double lscale = (p->lora_r > 0) ? (p->lora_alpha / (double)p->lora_r) : 0.0;
+                double *xa   = (p->lora_r > 0) ? (double*)malloc((size_t)p->lora_r * sizeof(double)) : NULL;
+                double *dxa  = (p->lora_r > 0) ? (double*)malloc((size_t)p->lora_r * sizeof(double)) : NULL;
+
+                for (int r = 0; r < rows; r++) {
+                    const double *xr = in0 + (size_t)r * C;
+                    double *bar  = BA  + (size_t)r * (2 * H_g);
+                    double *qkvr = QKV + (size_t)r * (3 * inner);
+                    for (int o = 0; o < 2 * H_g; o++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_ba[(size_t)k * (2 * H_g) + o];
+                        bar[o] = acc;
+                    }
+                    for (int o = 0; o < 3 * inner; o++) {
+                        double acc = 0.0;
+                        for (int k = 0; k < C; k++) acc += xr[k] * W_qkv[(size_t)k * (3 * inner) + o];
+                        qkvr[o] = acc;
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < C; k++) acc += xr[k] * p->lora_A[0][(size_t)k * p->lora_r + j];
+                            xa[j] = acc;
+                        }
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double s_xaj = lscale * xa[j];
+                            const double *b0j = p->lora_B[0] + (size_t)j * (3 * inner);
+                            for (int o = 0; o < 3 * inner; o++) qkvr[o] += s_xaj * b0j[o];
+                        }
+                    }
+                }
+
+                double inv_sqrt_d = 1.0 / sqrt((double)D_g);
+                for (int b = 0; b < B; b++) {
+                    for (int h = 0; h < H_g; h++) {
+                        double *S_bh = S_hist + ((size_t)b * H_g + h) * (size_t)(T + 1) * D_g * D_g;
+                        memset(S_bh, 0, (size_t)D_g * D_g * sizeof(double));
+                        double bias_b = p->bias ? p->bias[h]       : -1.0;
+                        double bias_a = p->bias ? p->bias[H_g + h] :  2.0;
+                        for (int t = 0; t < T; t++) {
+                            size_t r = (size_t)b * T + t;
+                            const double *S_prev = S_bh + (size_t)t * D_g * D_g;
+                            double       *S_curr = S_bh + (size_t)(t + 1) * D_g * D_g;
+                            const double *qkvr = QKV + r * (3 * inner);
+                            const double *qv = qkvr + (size_t)h * D_g;
+                            const double *kv = qkvr + (size_t)inner + (size_t)h * D_g;
+                            const double *vv = qkvr + (size_t)(2 * inner) + (size_t)h * D_g;
+                            double q_sq = 0.0, k_sq = 0.0;
+                            for (int i = 0; i < D_g; i++) { q_sq += qv[i] * qv[i]; k_sq += kv[i] * kv[i]; }
+                            double rq = 1.0 / sqrt(q_sq + 1e-6);
+                            double rk = 1.0 / sqrt(k_sq + 1e-6);
+                            for (int i = 0; i < D_g; i++) {
+                                sq[i] = qv[i] * rq * inv_sqrt_d;
+                                sk[i] = kv[i] * rk;
+                            }
+                            double raw_b = BA[r * (2 * H_g) + h] + bias_b;
+                            double raw_a = BA[r * (2 * H_g) + H_g + h] + bias_a;
+                            double beta  = 1.0 / (1.0 + exp(-raw_b));
+                            double gamma = 1.0 / (1.0 + exp(-raw_a));
+                            double *oh = O + r * inner + (size_t)h * D_g;
+                            for (int j = 0; j < D_g; j++) {
+                                double u = 0.0;
+                                for (int i = 0; i < D_g; i++) u += S_prev[(size_t)i * D_g + j] * sk[i];
+                                u *= gamma;
+                                double delta = beta * (vv[j] - u);
+                                double oval = 0.0;
+                                for (int i = 0; i < D_g; i++) {
+                                    double ns = gamma * S_prev[(size_t)i * D_g + j] + sk[i] * delta;
+                                    S_curr[(size_t)i * D_g + j] = ns;
+                                    oval += ns * sq[i];
+                                }
+                                oh[j] = oval;
+                            }
+                        }
+                    }
+                }
+
+                for (int r = 0; r < rows; r++) {
+                    const double *dy   = dout + (size_t)r * C;
+                    const double *orow = O    + (size_t)r * inner;
+                    double       *dor  = dO   + (size_t)r * inner;
+                    for (int k = 0; k < inner; k++) {
+                        double acc = 0.0;
+                        for (int c = 0; c < C; c++) {
+                            acc += dy[c] * W_out[(size_t)k * C + c];
+                            if (dW_out) dW_out[(size_t)k * C + c] += orow[k] * dy[c];
+                        }
+                        dor[k] = acc;
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < inner; k++) acc += orow[k] * p->lora_A[1][(size_t)k * p->lora_r + j];
+                            xa[j] = acc;
+                        }
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc_dxa = 0.0;
+                            for (int c = 0; c < C; c++) {
+                                p->lora_dB[1][(size_t)j * C + c] += lscale * xa[j] * dy[c];
+                                acc_dxa += dy[c] * p->lora_B[1][(size_t)j * C + c];
+                            }
+                            dxa[j] = lscale * acc_dxa;
+                        }
+                        for (int k = 0; k < inner; k++) {
+                            double acc = 0.0;
+                            for (int j = 0; j < p->lora_r; j++) {
+                                p->lora_dA[1][(size_t)k * p->lora_r + j] += orow[k] * dxa[j];
+                                acc += dxa[j] * p->lora_A[1][(size_t)k * p->lora_r + j];
+                            }
+                            dor[k] += acc;
+                        }
+                    }
+                }
+
+                for (int b = 0; b < B; b++) {
+                    for (int h = 0; h < H_g; h++) {
+                        const double *S_bh = S_hist + ((size_t)b * H_g + h) * (size_t)(T + 1) * D_g * D_g;
+                        memset(dS, 0, (size_t)D_g * D_g * sizeof(double));
+                        double bias_b = p->bias ? p->bias[h]       : -1.0;
+                        double bias_a = p->bias ? p->bias[H_g + h] :  2.0;
+                        for (int t = T - 1; t >= 0; t--) {
+                            size_t r = (size_t)b * T + t;
+                            const double *S_prev = S_bh + (size_t)t * D_g * D_g;
+                            const double *S_curr = S_bh + (size_t)(t + 1) * D_g * D_g;
+                            const double *qkvr = QKV + r * (3 * inner);
+                            const double *qv = qkvr + (size_t)h * D_g;
+                            const double *kv = qkvr + (size_t)inner + (size_t)h * D_g;
+                            const double *vv = qkvr + (size_t)(2 * inner) + (size_t)h * D_g;
+                            double *dqv = dQKV + r * (3 * inner) + (size_t)h * D_g;
+                            double *dkv = dQKV + r * (3 * inner) + (size_t)inner + (size_t)h * D_g;
+                            double *dvv = dQKV + r * (3 * inner) + (size_t)(2 * inner) + (size_t)h * D_g;
+                            const double *doh = dO + r * inner + (size_t)h * D_g;
+
+                            double q_sq = 0.0, k_sq = 0.0;
+                            for (int i = 0; i < D_g; i++) { q_sq += qv[i] * qv[i]; k_sq += kv[i] * kv[i]; }
+                            double rq = 1.0 / sqrt(q_sq + 1e-6);
+                            double rk = 1.0 / sqrt(k_sq + 1e-6);
+                            for (int i = 0; i < D_g; i++) {
+                                sq[i] = qv[i] * rq * inv_sqrt_d;
+                                sk[i] = kv[i] * rk;
+                            }
+                            double raw_b = BA[r * (2 * H_g) + h] + bias_b;
+                            double raw_a = BA[r * (2 * H_g) + H_g + h] + bias_a;
+                            double beta  = 1.0 / (1.0 + exp(-raw_b));
+                            double gamma = 1.0 / (1.0 + exp(-raw_a));
+
+                            for (int j = 0; j < D_g; j++) {
+                                double sd = 0.0;
+                                for (int i = 0; i < D_g; i++) sd += S_prev[(size_t)i * D_g + j] * sk[i];
+                                sdot[j] = sd;
+                                delt[j] = beta * (vv[j] - gamma * sd);
+                            }
+
+                            for (int i = 0; i < D_g; i++) {
+                                double acc_dsq = 0.0;
+                                for (int j = 0; j < D_g; j++) {
+                                    acc_dsq += S_curr[(size_t)i * D_g + j] * doh[j];
+                                    dS_c[(size_t)i * D_g + j] = dS[(size_t)i * D_g + j] + sq[i] * doh[j];
+                                }
+                                dsq[i] = acc_dsq;
+                                dsk[i] = 0.0;
+                            }
+
+                            double dgamma = 0.0, dbeta = 0.0;
+                            for (int j = 0; j < D_g; j++) {
+                                double ddelta_j = 0.0;
+                                for (int i = 0; i < D_g; i++) {
+                                    double dsc = dS_c[(size_t)i * D_g + j];
+                                    ddelta_j += dsc * sk[i];
+                                    dsk[i]   += dsc * delt[j];
+                                    dgamma   += dsc * S_prev[(size_t)i * D_g + j];
+                                    dS[(size_t)i * D_g + j] = gamma * dsc;
+                                }
+                                double u_j = gamma * sdot[j];
+                                dbeta   += ddelta_j * (vv[j] - u_j);
+                                dvv[j]   = beta * ddelta_j;
+                                double du_j = -beta * ddelta_j;
+                                dgamma  += du_j * sdot[j];
+                                double dsdot = gamma * du_j;
+                                for (int i = 0; i < D_g; i++) {
+                                    dS[(size_t)i * D_g + j] += dsdot * sk[i];
+                                    dsk[i] += S_prev[(size_t)i * D_g + j] * dsdot;
+                                }
+                            }
+
+                            double draw_b = dbeta * beta * (1.0 - beta);
+                            double draw_a = dgamma * gamma * (1.0 - gamma);
+                            dBA[r * (2 * H_g) + h]       = draw_b;
+                            dBA[r * (2 * H_g) + H_g + h] = draw_a;
+                            if (p->dbias) {
+                                p->dbias[h]       += draw_b;
+                                p->dbias[H_g + h] += draw_a;
+                            }
+
+                            double dot_q = 0.0, dot_k = 0.0;
+                            for (int i = 0; i < D_g; i++) {
+                                dot_q += (dsq[i] * inv_sqrt_d) * qv[i];
+                                dot_k += dsk[i] * kv[i];
+                            }
+                            for (int i = 0; i < D_g; i++) {
+                                dqv[i] = rq * (dsq[i] * inv_sqrt_d - qv[i] * (rq * rq) * dot_q);
+                                dkv[i] = rk * (dsk[i] - kv[i] * (rk * rk) * dot_k);
+                            }
+                        }
+                    }
+                }
+
+                for (int r = 0; r < rows; r++) {
+                    const double *xr   = in0  + (size_t)r * C;
+                    double       *dxr  = din0 + (size_t)r * C;
+                    const double *dbar = dBA  + (size_t)r * (2 * H_g);
+                    const double *dqkvr= dQKV + (size_t)r * (3 * inner);
+                    for (int k = 0; k < C; k++) {
+                        double acc = 0.0;
+                        for (int o = 0; o < 2 * H_g; o++) {
+                            acc += dbar[o] * W_ba[(size_t)k * (2 * H_g) + o];
+                            if (dW_ba) dW_ba[(size_t)k * (2 * H_g) + o] += xr[k] * dbar[o];
+                        }
+                        for (int o = 0; o < 3 * inner; o++) {
+                            acc += dqkvr[o] * W_qkv[(size_t)k * (3 * inner) + o];
+                            if (dW_qkv) dW_qkv[(size_t)k * (3 * inner) + o] += xr[k] * dqkvr[o];
+                        }
+                        dxr[k] += acc;
+                    }
+                    if (p->lora_r > 0 && p->lora_slices >= 2) {
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc = 0.0;
+                            for (int k = 0; k < C; k++) acc += xr[k] * p->lora_A[0][(size_t)k * p->lora_r + j];
+                            xa[j] = acc;
+                        }
+                        for (int j = 0; j < p->lora_r; j++) {
+                            double acc_dxa = 0.0;
+                            for (int o = 0; o < 3 * inner; o++) {
+                                p->lora_dB[0][(size_t)j * (3 * inner) + o] += lscale * xa[j] * dqkvr[o];
+                                acc_dxa += dqkvr[o] * p->lora_B[0][(size_t)j * (3 * inner) + o];
+                            }
+                            dxa[j] = lscale * acc_dxa;
+                        }
+                        for (int k = 0; k < C; k++) {
+                            double acc = 0.0;
+                            for (int j = 0; j < p->lora_r; j++) {
+                                p->lora_dA[0][(size_t)k * p->lora_r + j] += xr[k] * dxa[j];
+                                acc += dxa[j] * p->lora_A[0][(size_t)k * p->lora_r + j];
+                            }
+                            dxr[k] += acc;
+                        }
+                    }
+                }
+                free(BA); free(QKV); free(O);
+                free(dBA); free(dQKV); free(dO);
+                free(S_hist); free(dS); free(dS_c);
+                free(sq); free(sk); free(dsq); free(dsk);
+                free(sdot); free(delt); free(xa); free(dxa);
+                break;
+            }
             case OP_FLATTEN: {
                 size_t elems = (size_t)rows * C;
                 for (size_t e = 0; e < elems; e++) din0[e] += dout[e];
@@ -1904,6 +2926,23 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
             }
             case OP_POS_EMBED_2D: {
                 int H = n->H, W = n->W, G = n->k > 0 ? n->k : 1, mode = n->pos2d_mode;
+                if (mode == 2) {
+                    int S_len = H * W;
+                    for (int b = 0; b < B; b++) {
+                        for (int s = 0; s < S_len; s++) {
+                            size_t r = (size_t)b * S_len + s;
+                            int pos = (s < G) ? s : (G - 1);
+                            const double *dy = dout + r * C;
+                            double *dx = din0 + r * C;
+                            double *dw = p->dW + (size_t)pos * C;
+                            for (int c = 0; c < C; c++) {
+                                dx[c] += dy[c];
+                                dw[c] += dy[c];
+                            }
+                        }
+                    }
+                    break;
+                }
                 for (int b = 0; b < B; b++) {
                     for (int py = 0; py < H; py++) {
                         for (int px = 0; px < W; px++) {
@@ -2197,8 +3236,9 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
             for (size_t k = 0; k < wn; k++) p->W[k] = 0.25 * sin((double)(k + nid) * 0.53);
         }
         for (int ls = 0; ls < p->lora_slices; ls++) {
+            int Ks = p->lora_slice_k[ls] > 0 ? p->lora_slice_k[ls] : p->in_dim;
             if (p->lora_A[ls]) {
-                size_t na = (size_t)p->in_dim * p->lora_r;
+                size_t na = (size_t)Ks * p->lora_r;
                 for (size_t k = 0; k < na; k++) p->lora_A[ls][k] = 0.21 * cos((double)(k + ls * 7 + nid) * 0.41);
             }
             if (p->lora_B[ls]) {
@@ -2206,7 +3246,8 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
                 for (size_t k = 0; k < nb; k++) p->lora_B[ls][k] = 0.19 * sin((double)(k + ls * 11 + nid) * 0.37);
             }
         }
-        if (p->bias)  for (int c = 0; c < C; c++) p->bias[c]  = 0.12 * cos((double)(c + nid) * 0.31);
+        int bn = p->bias_elems > 0 ? p->bias_elems : C;
+        if (p->bias)  for (int c = 0; c < bn; c++) p->bias[c] = 0.12 * cos((double)(c + nid) * 0.31);
         if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.65 + 0.25 * sin((double)(c + 1) * 0.47);
         if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.08 * sin((double)(c + 2) * 0.29);
         if (p->drop_mask) {
@@ -2250,16 +3291,20 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     for (int nid = 1; nid < ref.graph->num_nodes; nid++) {
         TkmCpuNodeParams *p = &ref.params[nid];
         int C = ref.graph->nodes[nid].C;
+        int bn = p->bias_elems > 0 ? p->bias_elems : C;
+        int K0 = p->lora_slice_k[0] > 0 ? p->lora_slice_k[0] : p->in_dim;
+        int K1 = p->lora_slice_k[1] > 0 ? p->lora_slice_k[1] : p->in_dim;
+        int K2 = p->lora_slice_k[2] > 0 ? p->lora_slice_k[2] : p->in_dim;
         struct { double *val; const double *grad; size_t len; } psets[10] = {
             { p->W,     p->dW,     (size_t)p->in_dim * p->out_dim },
-            { p->bias,  p->dbias,  (size_t)C },
+            { p->bias,  p->dbias,  (size_t)bn },
             { p->w_vec, p->dw_vec, (size_t)C },
             { p->beta,  p->dbeta,  (size_t)C },
-            { p->lora_A[0], p->lora_dA[0], p->lora_slices > 0 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_A[0], p->lora_dA[0], p->lora_slices > 0 ? (size_t)K0 * p->lora_r : 0 },
             { p->lora_B[0], p->lora_dB[0], p->lora_slices > 0 ? (size_t)p->lora_r * p->lora_slice_n[0] : 0 },
-            { p->lora_A[1], p->lora_dA[1], p->lora_slices > 1 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_A[1], p->lora_dA[1], p->lora_slices > 1 ? (size_t)K1 * p->lora_r : 0 },
             { p->lora_B[1], p->lora_dB[1], p->lora_slices > 1 ? (size_t)p->lora_r * p->lora_slice_n[1] : 0 },
-            { p->lora_A[2], p->lora_dA[2], p->lora_slices > 2 ? (size_t)p->in_dim * p->lora_r : 0 },
+            { p->lora_A[2], p->lora_dA[2], p->lora_slices > 2 ? (size_t)K2 * p->lora_r : 0 },
             { p->lora_B[2], p->lora_dB[2], p->lora_slices > 2 ? (size_t)p->lora_r * p->lora_slice_n[2] : 0 }
         };
         for (int s = 0; s < 10; s++) {
@@ -2356,7 +3401,37 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
           "  m: MoE(experts=4, top_k=2, interm=6, norm_topk=false)", 0, 0 },
         { "ViT GQA(d=80,win2d=2)+RoPE2D",
           "input: 4x4x80\nflow:\n"
-          "  a: { q: FC(80)->RoPE(d=80, mode=2d), k: FC(80)->RoPE(d=80, mode=2d), v: FC(80) } -> GQA(q=1, kv=1, d=80, causal=false, window_2d=2)", 1, 0 }
+          "  a: { q: FC(80)->RoPE(d=80, mode=2d), k: FC(80)->RoPE(d=80, mode=2d), v: FC(80) } -> GQA(q=1, kv=1, d=80, causal=false, window_2d=2)", 1, 0 },
+        { "PosEmbed1D(len=6)",
+          "input: 1x4x8\nflow:\n"
+          "  p: PosEmbed1D(len=6) -> FC(6)", 0, 0 },
+        { "Conv1D(k=3,s=1,p=1)",
+          "input: 1x6x4\nflow:\n"
+          "  c: Conv1D(c=6, k=3, s=1, p=1)", 0, 0 },
+        { "Conv1D(k=3,s=2,groups=2)",
+          "input: 1x7x4\nflow:\n"
+          "  c: Conv1D(c=6, k=3, s=2, p=1, groups=2)", 0, 0 },
+        { "Conv1D(k=3,causal,dw)",
+          "input: 1x6x4\nflow:\n"
+          "  c: Conv1D(c=4, k=3, causal=true, groups=4)", 0, 0 },
+        { "CrossGQA(q=2,kv=1,d=64)",
+          "input: 1x3x16\nflow:\n"
+          "  x: CrossGQA(q=2, kv=1, d=64, ctx_dim=16)", 0, 0 },
+        { "GatedDeltaNet(h=2,d=4)",
+          "input: 1x5x8\nflow:\n"
+          "  g: GatedDeltaNet(heads=2, d=4)", 0, 0 },
+        { "GatedDeltaNet(T=18)+LoRA",
+          "input: 1x18x8\nlora: r=3, alpha=6\nflow:\n"
+          "  g: GatedDeltaNet(heads=2, d=4)", 0, 0 },
+        { "MoE Shared(gate=false)",
+          "input: 1x3x8\nflow:\n"
+          "  m: MoE(experts=4, top_k=2, interm=6, shared_interm=4, norm_topk=true)", 0, 0 },
+        { "MoE Shared(gate=true)",
+          "input: 1x3x8\nflow:\n"
+          "  m: MoE(experts=4, top_k=2, interm=6, shared_interm=4, shared_gate=true, norm_topk=true)", 0, 0 },
+        { "MoE + LoRA + SharedGate",
+          "input: 1x3x8\nlora: r=3, alpha=6\nflow:\n"
+          "  m: MoE(experts=4, top_k=2, interm=6, shared_interm=4, shared_gate=true, norm_topk=true)", 0, 0 }
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2364,6 +3439,55 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         if (cases[i].optimized) tkm_optimize_and_bind(g);
         else                    tkm_infer_shapes(g);
         fails += verify_graph_fd64(cases[i].name, g, cases[i].has_loss, verbose);
+    }
+
+    /* 3. External Cross-Context Encoder Gradient FD64 Check (ctx_dim != C, S_kv != S_q) */
+    {
+        tkm_parse_dsl(g, "input: 1x3x8\nflow:\n  x: CrossGQA(q=2, kv=1, d=64, ctx_dim=6)", 2);
+        tkm_infer_shapes(g);
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, g);
+        int B = 2, S_q = 3, C_q = 8, S_kv = 5, C_ctx = 6;
+        size_t x_len = (size_t)B * S_q * C_q;
+        size_t c_len = (size_t)B * S_kv * C_ctx;
+        double *x   = (double*)malloc(x_len * sizeof(double));
+        double *ctx = (double*)malloc(c_len * sizeof(double));
+        double *cot = (double*)malloc(x_len * sizeof(double));
+        for (size_t k = 0; k < x_len; k++) x[k]   = 0.37 * sin((double)(k + 1) * 0.43);
+        for (size_t k = 0; k < c_len; k++) ctx[k] = 0.41 * cos((double)(k + 2) * 0.31);
+        for (size_t k = 0; k < x_len; k++) cot[k] = 0.29 * sin((double)(k + 5) * 0.57);
+        TkmCpuNodeParams *p = &cref.params[1];
+        for (int k = 0; k < p->in_dim * p->out_dim; k++) p->W[k] = 0.18 * sin((double)(k + 3) * 0.23);
+        for (int k = 0; k < p->bias_elems; k++) p->bias[k] = 0.09 * cos((double)(k + 1) * 0.37);
+
+        tkm_cpu_ref_set_cross_context(&cref, ctx, S_kv, C_ctx);
+        tkm_cpu_ref_forward(&cref, x, NULL, 0);
+        tkm_cpu_ref_backward(&cref, NULL, cot);
+        double *ana_dctx = (double*)malloc(c_len * sizeof(double));
+        memcpy(ana_dctx, cref.cross_dctx, c_len * sizeof(double));
+
+        double max_rel = 0.0;
+        const double h = 1e-5;
+        for (size_t idx = 0; idx < c_len; idx += 3) {
+            double orig = cref.cross_ctx[idx];
+            double f_p2, f_p1, f_m1, f_m2;
+            cref.cross_ctx[idx] = orig + 2.0 * h; tkm_cpu_ref_forward(&cref, x, NULL, 0); f_p2 = scalar_loss_dot(cref.acts[1], cot, x_len);
+            cref.cross_ctx[idx] = orig + 1.0 * h; tkm_cpu_ref_forward(&cref, x, NULL, 0); f_p1 = scalar_loss_dot(cref.acts[1], cot, x_len);
+            cref.cross_ctx[idx] = orig - 1.0 * h; tkm_cpu_ref_forward(&cref, x, NULL, 0); f_m1 = scalar_loss_dot(cref.acts[1], cot, x_len);
+            cref.cross_ctx[idx] = orig - 2.0 * h; tkm_cpu_ref_forward(&cref, x, NULL, 0); f_m2 = scalar_loss_dot(cref.acts[1], cot, x_len);
+            cref.cross_ctx[idx] = orig;
+            double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
+            double err = fabs(ana_dctx[idx] - num) / fmax(1.0, fmax(fabs(ana_dctx[idx]), fabs(num)));
+            if (err > max_rel) max_rel = err;
+        }
+        int fail = !(max_rel < 1e-9);
+        if (verbose || fail) {
+            printf("  [Stage-A FP64 4th-Order FD] %-32s | MaxRelErr: %.2e | %s\n",
+                   "CrossGQA External dCtx", max_rel, fail ? "FAIL!" : "PASS");
+        }
+        fails += fail;
+        free(x); free(ctx); free(cot); free(ana_dctx);
+        tkm_cpu_ref_free(&cref);
     }
 
     free(g);

@@ -33,6 +33,7 @@ TkmRuntime *tkm_audit_compile_dsl(const char *dsl_text, int batch_size,
                                   int training_enabled, int strict_ieee);
 
 int   tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
+int   tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);
 int   tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bias,
                                   float *h_w_vec, float *h_beta, int from_fp16_w);
 int   tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, const float *h_bias,
@@ -95,6 +96,23 @@ int   tkm_st_write_moe_expert_w8a16(TkmRuntime *rt, int nid, int expert_idx,
                                     const int8_t *h_dn_q8, const uint16_t *h_dn_sc);
 int   tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
                                    float *h_router_ce, float *h_gu_ecd2, float *h_down_edc);
+int   tkm_st_node_moe_shared_info(const TkmRuntime *rt, int nid,
+                                  int *shared_interm, int *shared_gate);
+int   tkm_st_read_moe_shared_fp32(TkmRuntime *rt, int nid,
+                                  float *h_sh_gu_cs2, float *h_sh_dn_sc, float *h_sh_gate_c);
+int   tkm_st_write_moe_shared_fp32(TkmRuntime *rt, int nid,
+                                   const float *h_sh_gu_cs2, const float *h_sh_dn_sc, const float *h_sh_gate_c);
+int   tkm_st_write_moe_shared_w4a16(TkmRuntime *rt, int nid,
+                                    const uint32_t *h_gu_q4, const uint16_t *h_gu_sc, const uint8_t *h_gu_zp,
+                                    const uint32_t *h_dn_q4, const uint16_t *h_dn_sc, const uint8_t *h_dn_zp,
+                                    const float *h_sh_gate_c);
+int   tkm_st_write_moe_shared_w8a16(TkmRuntime *rt, int nid,
+                                    const int8_t *h_gu_q8, const uint16_t *h_gu_sc,
+                                    const int8_t *h_dn_q8, const uint16_t *h_dn_sc,
+                                    const float *h_sh_gate_c);
+int   tkm_audit_dequant_moe_shared_to_f32(TkmRuntime *rt, int nid,
+                                          float *h_sh_gu_cs2, float *h_sh_dn_sc, float *h_sh_gate_c);
+int   tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full);
 
 /* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
@@ -109,6 +127,7 @@ int tkm_run_tokenizer_audit(int verbose);
 int tkm_run_grammar_audit(int verbose);
 int tkm_audit_grammar_bruteforce_bitmask(struct TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);
 int tkm_run_image_audit(int verbose);
+int tkm_run_audio_audit(int verbose);
 
 #ifdef __cplusplus
 }

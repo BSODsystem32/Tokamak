@@ -35,6 +35,11 @@ typedef struct {
     int          dyn_img_w;
     int          dyn_grid_h;
     int          dyn_grid_w;
+    int          is_mmproj_gguf;
+    int          has_mm_2layer;
+    int          has_proj_bias;
+    int          has_patch_bias;
+    int          has_pos_embd;
 } HfVisionConfig;
 
 static int hf_parse_vision_config(const char *config_path, const HfModelConfig *mcfg, HfVisionConfig *vcfg) {
@@ -62,6 +67,8 @@ static int hf_parse_vision_config(const char *config_path, const HfModelConfig *
     vsub[vlen] = '\0';
 
     vcfg->has_vision       = 1;
+    vcfg->has_patch_bias   = 1;
+    vcfg->has_pos_embd     = 1;
     vcfg->is_qwen2vl       = (mcfg && (!strcmp(mcfg->model_type, "qwen2_vl") ||
                                        !strcmp(mcfg->model_type, "qwen2_5_vl"))) ? 1 : 0;
     vcfg->image_size       = hf_json_get_int(vsub, "image_size", vcfg->is_qwen2vl ? 224 : 512);
@@ -198,17 +205,38 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
         snprintf(quant_line, sizeof(quant_line), "quant: w8a16(group=%d)\n", gs);
     }
 
+    char shuf_line[64] = "";
+    if (vcfg->scale_factor > 1) {
+        snprintf(shuf_line, sizeof(shuf_line), "  shuf: PixelShuffle(%d)\n", vcfg->scale_factor);
+    }
+    char pos_line[64] = "";
+    if (!vcfg->is_mmproj_gguf || vcfg->has_pos_embd) {
+        snprintf(pos_line, sizeof(pos_line), "  pos: PosEmbed2D(grid=%d, mode=bucket)\n", grid);
+    }
+    char proj_block[160] = "";
+    if (vcfg->has_mm_2layer) {
+        snprintf(proj_block, sizeof(proj_block),
+                 "  proj_0: FC(%d, bias=%s) -> GELU\n"
+                 "  proj_2: FC(%d, bias=%s)\n",
+                 vcfg->text_hidden, vcfg->has_proj_bias ? "true" : "false",
+                 vcfg->text_hidden, vcfg->has_proj_bias ? "true" : "false");
+    } else {
+        snprintf(proj_block, sizeof(proj_block),
+                 "  proj: FC(%d, bias=%s)\n",
+                 vcfg->text_hidden, vcfg->has_proj_bias ? "true" : "false");
+    }
+
     size_t cap = 4096;
     char *dsl = (char*)malloc(cap);
     if (!dsl) return NULL;
     snprintf(dsl, cap,
-        "# Auto-synthesized Vision+Connector by Tokamak v8.0.0 (%dx%d -> grid=%d, shuffle=%dx, %dL)\n"
+        "# Auto-synthesized Vision+Connector by Tokamak v11.0.0 (%dx%d -> grid=%d, shuffle=%dx, %dL)\n"
         "input: %dx%dx%d\n"
         "prng: pcg32\n"
         "%s\n"
         "flow:\n"
-        "  patch: Conv(c=%d, k=%d, s=%d, p=0, bias=true)\n"
-        "  pos: PosEmbed2D(grid=%d, mode=bucket)\n"
+        "  patch: Conv(c=%d, k=%d, s=%d, p=0, bias=%s)\n"
+        "%s"
         "  enc x %d: {\n"
         "    attn: {\n"
         "      branch: LN(%.8g) -> {\n"
@@ -224,13 +252,14 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
         "    } -> Add\n"
         "  }\n"
         "  norm: LN(%.8g)\n"
-        "  shuf: PixelShuffle(%d)\n"
-        "  proj: FC(%d, bias=false)\n",
+        "%s"
+        "%s",
         vcfg->image_size, vcfg->image_size, grid, vcfg->scale_factor, vcfg->vision_layers,
         vcfg->image_size, vcfg->image_size, vcfg->num_channels,
         quant_line,
         vcfg->vision_hidden, vcfg->patch_size, vcfg->patch_size,
-        grid,
+        (!vcfg->is_mmproj_gguf || vcfg->has_patch_bias) ? "true" : "false",
+        pos_line,
         vcfg->vision_layers,
         vcfg->layer_norm_eps,
         vcfg->vision_hidden, vcfg->vision_hidden, vcfg->vision_hidden,
@@ -238,8 +267,8 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
         vcfg->vision_hidden,
         vcfg->layer_norm_eps, vcfg->vision_interm, vcfg->vision_hidden,
         vcfg->layer_norm_eps,
-        vcfg->scale_factor,
-        vcfg->text_hidden);
+        shuf_line,
+        proj_block);
     return dsl;
 }
 
@@ -392,8 +421,282 @@ static HfWeightMap hf_build_vision_weight_map(const HfVisionConfig *vcfg) {
     return m;
 }
 
+static int hf_parse_mmproj_gguf_config(const char *mmproj_path, const HfModelConfig *mcfg, HfVisionConfig *vcfg) {
+    memset(vcfg, 0, sizeof(*vcfg));
+    TkmGgufFile *gf = tkm_gguf_open(mmproj_path);
+    if (!gf) return 0;
+
+    char proj_type[64] = "";
+    tkm_gguf_get_str(gf, "clip.projector_type", proj_type, sizeof(proj_type));
+
+    int64_t iv = 0;
+    float fv = 0.0f;
+    vcfg->has_vision     = 1;
+    vcfg->is_mmproj_gguf = 1;
+    vcfg->is_qwen2vl     = (strstr(proj_type, "qwen2") != NULL || tkm_gguf_has_tensor(gf, "v.blk.0.ffn_gate.weight")) ? 1 : 0;
+    vcfg->image_size     = tkm_gguf_get_i64(gf, "clip.vision.image_size", &iv) && iv > 0 ? (int)iv : (vcfg->is_qwen2vl ? 224 : 512);
+    vcfg->patch_size     = tkm_gguf_get_i64(gf, "clip.vision.patch_size", &iv) && iv > 0 ? (int)iv : (vcfg->is_qwen2vl ? 14 : 16);
+    vcfg->num_channels   = 3;
+    vcfg->vision_hidden  = tkm_gguf_get_i64(gf, "clip.vision.embedding_length", &iv) && iv > 0 ? (int)iv : 768;
+    vcfg->vision_interm  = tkm_gguf_get_i64(gf, "clip.vision.feed_forward_length", &iv) && iv > 0 ? (int)iv : (vcfg->vision_hidden * 4);
+    vcfg->vision_layers  = tkm_gguf_get_i64(gf, "clip.vision.block_count", &iv) && iv > 0 ? (int)iv : 12;
+    vcfg->vision_heads   = tkm_gguf_get_i64(gf, "clip.vision.attention.head_count", &iv) && iv > 0 ? (int)iv : 12;
+    vcfg->vision_head_dim = (vcfg->vision_heads > 0) ? (vcfg->vision_hidden / vcfg->vision_heads) : 64;
+    vcfg->layer_norm_eps = tkm_gguf_get_f32(gf, "clip.vision.attention.layer_norm_epsilon", &fv) && fv > 0.0f ? fv : 1e-6f;
+    vcfg->text_hidden    = tkm_gguf_get_i64(gf, "clip.vision.projection_dim", &iv) && iv > 0 ? (int)iv : (mcfg ? mcfg->hidden_size : 576);
+    vcfg->max_longest_edge = vcfg->image_size * 4;
+
+    int sf = 1;
+    if (tkm_gguf_get_i64(gf, "clip.vision.scale_factor", &iv) && iv > 0) sf = (int)iv;
+    else if (tkm_gguf_get_i64(gf, "clip.vision.spatial_merge_size", &iv) && iv > 0) sf = (int)iv;
+    else if (strstr(proj_type, "idefics3") != NULL || strstr(proj_type, "smolvlm") != NULL) sf = 4;
+    else if (vcfg->is_qwen2vl) sf = 2;
+    else {
+        int64_t mne[4] = {0}; int mnd = 0, mgt = 0;
+        if ((tkm_gguf_tensor_info(gf, "mm.model.fc.weight", mne, &mnd, &mgt) ||
+             tkm_gguf_tensor_info(gf, "mm.0.weight", mne, &mnd, &mgt)) && mne[0] > vcfg->vision_hidden) {
+            int ratio = (int)(mne[0] / vcfg->vision_hidden);
+            if (ratio == 4) sf = 2;
+            else if (ratio == 9) sf = 3;
+            else if (ratio == 16) sf = 4;
+        }
+    }
+    vcfg->scale_factor       = sf;
+    vcfg->spatial_merge_size = sf > 1 ? sf : 2;
+    vcfg->window_size        = tkm_gguf_get_i64(gf, "clip.vision.window_size", &iv) && iv > 0 ? (int)iv : 112;
+    vcfg->has_patch_bias     = tkm_gguf_has_tensor(gf, "v.patch_embd.bias") ? 1 : 0;
+    vcfg->has_pos_embd       = tkm_gguf_has_tensor(gf, "v.position_embd.weight") ? 1 : 0;
+    vcfg->has_mm_2layer      = tkm_gguf_has_tensor(gf, "mm.2.weight") ? 1 : 0;
+    vcfg->has_proj_bias      = (tkm_gguf_has_tensor(gf, "mm.0.bias") || tkm_gguf_has_tensor(gf, "mm.model.fc.bias")) ? 1 : 0;
+    vcfg->image_token_id     = vcfg->is_qwen2vl ? 151655 : 49190;
+    vcfg->quant_mode         = TKM_QUANT_NONE;
+    vcfg->quant_group_size   = 64;
+
+    if (vcfg->is_qwen2vl) {
+        vcfg->num_fullatt = 0;
+        for (int b = 7; b < vcfg->vision_layers && vcfg->num_fullatt < 16; b += 8) {
+            vcfg->fullatt_block_indexes[vcfg->num_fullatt++] = b;
+        }
+        vcfg->dyn_img_h  = vcfg->image_size;
+        vcfg->dyn_img_w  = vcfg->image_size;
+        vcfg->dyn_grid_h = vcfg->dyn_img_h / vcfg->patch_size;
+        vcfg->dyn_grid_w = vcfg->dyn_img_w / vcfg->patch_size;
+    }
+
+    int grid = (vcfg->patch_size > 0) ? (vcfg->image_size / vcfg->patch_size) : 32;
+    vcfg->image_seq_len = (grid * grid) / (sf * sf);
+    tkm_gguf_close(gf);
+    return (vcfg->vision_hidden > 0 && vcfg->vision_layers > 0 && vcfg->image_seq_len > 0);
+}
+
+static HfWeightMap hf_build_mmproj_gguf_map(const HfVisionConfig *vcfg, const TkmGgufFile *gf) {
+    HfWeightMap m;
+    memset(&m, 0, sizeof(m));
+    size_t max_entries = (size_t)vcfg->vision_layers * 24 + 24;
+    size_t arena_cap   = max_entries * 192;
+    m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
+    m.str_arena = (char*)malloc(arena_cap);
+    if (!m.entries || !m.str_arena) { free(m.entries); free(m.str_arena); memset(&m, 0, sizeof(m)); return m; }
+    size_t off = 0;
+
+    if (vcfg->is_qwen2vl) {
+        int H = vcfg->vision_hidden;
+        int has_tpair = (gf && tkm_gguf_has_tensor(gf, "v.patch_embd.weight.1")) ? 1 : 0;
+        (void)has_tpair;
+        hf_add_map_pair(&m, &off, arena_cap, "v.patch_embd.weight", "patch.weight",
+                        TKM_ST_SUM_TEMPORAL_PAIR | TKM_ST_PERMUTE_CONV_OIHW);
+        hf_add_map_pair(&m, &off, arena_cap, "v.post_ln.weight", "norm.weight", TKM_ST_NONE);
+        hf_add_map_pair(&m, &off, arena_cap, "mm.0.weight", "proj_0.weight", TKM_ST_TRANSPOSE_2D);
+        hf_add_map_pair(&m, &off, arena_cap, "mm.0.bias",   "proj_0.bias",   TKM_ST_NONE);
+        hf_add_map_pair(&m, &off, arena_cap, "mm.2.weight", "proj_2.weight", TKM_ST_TRANSPOSE_2D);
+        hf_add_map_pair(&m, &off, arena_cap, "mm.2.bias",   "proj_2.bias",   TKM_ST_NONE);
+
+        char hf[256], tk[160];
+        int packed_qkv = (gf && tkm_gguf_has_tensor(gf, "v.blk.0.attn_qkv.weight")) ? 1 : 0;
+        for (int i = 0; i < vcfg->vision_layers; i++) {
+            snprintf(hf, sizeof(hf), "v.blk.%d.ln1.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            if (packed_qkv) {
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.weight[0:%d]", i, H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.bias[0:%d]", i, H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.weight[%d:%d]", i, H, 2 * H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.bias[%d:%d]", i, H, 2 * H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.weight[%d:%d]", i, 2 * H, 3 * H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_qkv.bias[%d:%d]", i, 2 * H, 3 * H);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+            } else {
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_q.weight", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_q.bias", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.q.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_k.weight", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D | TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_k.bias", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.k.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_PERMUTE_ROPE_SPLIT_HALF);
+
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_v.weight", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.weight", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                snprintf(hf, sizeof(hf), "v.blk.%d.attn_v.bias", i);
+                snprintf(tk, sizeof(tk), "enc_%d.attn.branch.v.bias", i);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+            }
+
+            snprintf(hf, sizeof(hf), "v.blk.%d.attn_out.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.fc.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "v.blk.%d.attn_out.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.attn.branch.fc.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "v.blk.%d.ln2.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_gate.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.gate.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_gate.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.gate.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_up.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.up.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_up.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.up.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_down.weight", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.fc.weight", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            snprintf(hf, sizeof(hf), "v.blk.%d.ffn_down.bias", i);
+            snprintf(tk, sizeof(tk), "enc_%d.ffn.branch.fc.bias", i);
+            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        }
+        return m;
+    }
+
+    hf_add_map_pair(&m, &off, arena_cap, "v.patch_embd.weight", "patch.weight", TKM_ST_PERMUTE_CONV_OIHW);
+    if (vcfg->has_patch_bias) {
+        hf_add_map_pair(&m, &off, arena_cap, "v.patch_embd.bias", "patch.bias", TKM_ST_NONE);
+    }
+    if (vcfg->has_pos_embd) {
+        hf_add_map_pair(&m, &off, arena_cap, "v.position_embd.weight", "pos.weight", TKM_ST_NONE);
+    }
+    hf_add_map_pair(&m, &off, arena_cap, "v.post_ln.weight", "norm.weight", TKM_ST_NONE);
+    hf_add_map_pair(&m, &off, arena_cap, "v.post_ln.bias",   "norm.beta",   TKM_ST_NONE);
+
+    if (vcfg->has_mm_2layer) {
+        hf_add_map_pair(&m, &off, arena_cap, "mm.0.weight", "proj_0.weight", TKM_ST_TRANSPOSE_2D);
+        if (vcfg->has_proj_bias) hf_add_map_pair(&m, &off, arena_cap, "mm.0.bias", "proj_0.bias", TKM_ST_NONE);
+        hf_add_map_pair(&m, &off, arena_cap, "mm.2.weight", "proj_2.weight", TKM_ST_TRANSPOSE_2D);
+        if (vcfg->has_proj_bias) hf_add_map_pair(&m, &off, arena_cap, "mm.2.bias", "proj_2.bias", TKM_ST_NONE);
+    } else {
+        const char *mm_w = (gf && tkm_gguf_has_tensor(gf, "mm.model.fc.weight")) ? "mm.model.fc.weight" : "mm.0.weight";
+        const char *mm_b = (gf && tkm_gguf_has_tensor(gf, "mm.model.fc.bias"))   ? "mm.model.fc.bias"   : "mm.0.bias";
+        hf_add_map_pair(&m, &off, arena_cap, mm_w, "proj.weight", TKM_ST_TRANSPOSE_2D);
+        if (vcfg->has_proj_bias) hf_add_map_pair(&m, &off, arena_cap, mm_b, "proj.bias", TKM_ST_NONE);
+    }
+
+    char hf[256], tk[160];
+    for (int i = 0; i < vcfg->vision_layers; i++) {
+        snprintf(hf, sizeof(hf), "v.blk.%d.ln1.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        snprintf(hf, sizeof(hf), "v.blk.%d.ln1.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.beta", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_q.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.q.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_q.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.q.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_k.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.k.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_k.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.k.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_v.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.v.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_v.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.v.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_out.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.fc.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.attn_out.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.attn.branch.fc.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.ln2.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+        snprintf(hf, sizeof(hf), "v.blk.%d.ln2.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.beta", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.ffn_up.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.fc.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.ffn_up.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.fc.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+
+        snprintf(hf, sizeof(hf), "v.blk.%d.ffn_down.weight", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.fc_2.weight", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+        snprintf(hf, sizeof(hf), "v.blk.%d.ffn_down.bias", i);
+        snprintf(tk, sizeof(tk), "enc.%d.ffn.branch.fc_2.bias", i);
+        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+    }
+    return m;
+}
+
+static void hf_resolve_vlm_image_token_id(const TkmTokenizer *tok, HfVisionConfig *vcfg) {
+    if (!tok || !vcfg) return;
+    static const char *cands_qwen[] = { "<|image_pad|>", "<|vision_pad|>", "<image>" };
+    static const char *cands_gen[]  = { "<image>", "<|image_pad|>", "<img_token>", "<image_soft_token>" };
+    const char **cands = vcfg->is_qwen2vl ? cands_qwen : cands_gen;
+    int n_cands = vcfg->is_qwen2vl ? 3 : 4;
+    for (int i = 0; i < n_cands; i++) {
+        int32_t id = tkm_tokenizer_token_to_id(tok, cands[i]);
+        if (id >= 0) {
+            vcfg->image_token_id = id;
+            return;
+        }
+    }
+}
+
 static TkmRuntime *hf_compile_and_load_vision_runtime(
-    const char *model_dir, const HfVisionConfig *vcfg, const char *emit_tkm_path) {
+    const char *model_or_mmproj_path, const HfVisionConfig *vcfg, const char *emit_tkm_path) {
     char *dsl = hf_synthesize_vision_tkm_dsl(vcfg);
     if (!dsl) return NULL;
     if (emit_tkm_path && emit_tkm_path[0]) {
@@ -412,9 +715,18 @@ static TkmRuntime *hf_compile_and_load_vision_runtime(
     free(dsl);
     if (!vrt) return NULL;
 
-    HfWeightMap wmap = hf_build_vision_weight_map(vcfg);
-    int st_ok = tkm_load_safetensors(vrt, model_dir, wmap.entries, wmap.count);
-    hf_free_weight_map(&wmap);
+    int st_ok = 0;
+    if (vcfg->is_mmproj_gguf || hf_is_gguf_path(model_or_mmproj_path)) {
+        TkmGgufFile *gf = tkm_gguf_open(model_or_mmproj_path);
+        HfWeightMap wmap = hf_build_mmproj_gguf_map(vcfg, gf);
+        if (gf) tkm_gguf_close(gf);
+        st_ok = tkm_load_gguf(vrt, model_or_mmproj_path, wmap.entries, wmap.count);
+        hf_free_weight_map(&wmap);
+    } else {
+        HfWeightMap wmap = hf_build_vision_weight_map(vcfg);
+        st_ok = tkm_load_safetensors(vrt, model_or_mmproj_path, wmap.entries, wmap.count);
+        hf_free_weight_map(&wmap);
+    }
     if (!st_ok) {
         tkm_runtime_free(vrt);
         return NULL;

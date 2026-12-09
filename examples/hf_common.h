@@ -130,6 +130,10 @@ typedef struct {
     int            num_experts_per_tok;
     int            moe_intermediate_size;
     int            norm_topk_prob;
+    int            shared_expert_intermediate_size;
+    int            has_shared_expert_gate;
+    int            is_mixtral_moe;
+    int            moe_host_offload;
 } HfModelConfig;
 
 static char *hf_read_whole_text(const char *path, size_t *out_len) {
@@ -371,10 +375,21 @@ static int hf_parse_config_json(const char *config_path, HfModelConfig *cfg) {
         }
     }
 
-    cfg->num_experts           = hf_json_get_int(tcfg_src, "num_experts", hf_json_get_int(tcfg_src, "num_local_experts", 0));
+    cfg->num_experts           = hf_json_get_int(tcfg_src, "num_experts",
+                                 hf_json_get_int(tcfg_src, "num_local_experts",
+                                 hf_json_get_int(tcfg_src, "n_routed_experts", 0)));
     cfg->num_experts_per_tok   = hf_json_get_int(tcfg_src, "num_experts_per_tok", 2);
     cfg->moe_intermediate_size = hf_json_get_int(tcfg_src, "moe_intermediate_size", cfg->intermediate_size);
     cfg->norm_topk_prob        = hf_json_get_bool(tcfg_src, "norm_topk_prob", 1);
+    cfg->shared_expert_intermediate_size = hf_json_get_int(tcfg_src, "shared_expert_intermediate_size", 0);
+    if (cfg->shared_expert_intermediate_size <= 0) {
+        int n_sh = hf_json_get_int(tcfg_src, "n_shared_experts", 0);
+        if (n_sh > 0) cfg->shared_expert_intermediate_size = n_sh * cfg->moe_intermediate_size;
+    }
+    if (strstr(cfg->model_type, "qwen2_moe") != NULL || strstr(cfg->model_type, "qwen3_moe") != NULL) {
+        if (cfg->shared_expert_intermediate_size > 0) cfg->has_shared_expert_gate = 1;
+    }
+    if (strstr(cfg->model_type, "mixtral") != NULL) cfg->is_mixtral_moe = 1;
 
     free(text_sub);
     free(json);
@@ -449,6 +464,13 @@ static void hf_inspect_single_st_hdr(const char *st_path, HfModelConfig *cfg,
         if (hf_hdr_has_tensor(hdr, kgu))  cfg->has_gate_up_proj = 1;
         if (hf_hdr_has_tensor(hdr, kgb))  cfg->mlp_bias = 1;
         if (hf_hdr_has_tensor(hdr, kpfn)) cfg->has_pre_ffn_norm = 1;
+        {
+            char ksgt[160], kmix[160];
+            snprintf(ksgt, sizeof(ksgt), "%s.layers.0.mlp.shared_expert_gate.weight", tp);
+            snprintf(kmix, sizeof(kmix), "%s.layers.0.block_sparse_moe.gate.weight", tp);
+            if (hf_hdr_has_tensor(hdr, ksgt)) cfg->has_shared_expert_gate = 1;
+            if (hf_hdr_has_tensor(hdr, kmix)) cfg->is_mixtral_moe = 1;
+        }
 
         uint64_t off = 0;
         if (hf_hdr_get_tensor_begin(hdr, hlen, kemb, &off)) {
@@ -620,6 +642,17 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
         else                      snprintf(hdr_line, sizeof(hdr_line), "  layer x %d: {\n", cfg->num_hidden_layers);
         if (cfg->num_experts > 1) {
             int moe_d = cfg->moe_intermediate_size > 0 ? cfg->moe_intermediate_size : cfg->intermediate_size;
+            char moe_extra[128] = "";
+            int mx = 0;
+            if (cfg->shared_expert_intermediate_size > 0) {
+                mx += snprintf(moe_extra + mx, sizeof(moe_extra) - (size_t)mx,
+                               ", shared_interm=%d, shared_gate=%s",
+                               cfg->shared_expert_intermediate_size,
+                               cfg->has_shared_expert_gate ? "true" : "false");
+            }
+            if (cfg->moe_host_offload) {
+                snprintf(moe_extra + mx, sizeof(moe_extra) - (size_t)mx, ", offload=host");
+            }
             pos += (size_t)snprintf(dsl + pos, cap - pos,
                 "%s"
                 "    attn: {\n"
@@ -631,7 +664,7 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
                 "      skip: Identity\n"
                 "    } -> Add\n\n"
                 "    ffn: {\n"
-                "      branch: RMSNorm(%.8g) -> MoE(experts=%d, top_k=%d, interm=%d, norm_topk=%s)\n"
+                "      branch: RMSNorm(%.8g) -> MoE(experts=%d, top_k=%d, interm=%d, norm_topk=%s%s)\n"
                 "      skip: Identity\n"
                 "    } -> Add\n"
                 "  }\n\n",
@@ -644,7 +677,7 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
                 cfg->hidden_size, o_b,
                 cfg->rms_norm_eps,
                 cfg->num_experts, cfg->num_experts_per_tok > 0 ? cfg->num_experts_per_tok : 2,
-                moe_d, cfg->norm_topk_prob ? "true" : "false");
+                moe_d, cfg->norm_topk_prob ? "true" : "false", moe_extra);
         } else {
             pos += (size_t)snprintf(dsl + pos, cap - pos,
                 "%s"
@@ -718,7 +751,8 @@ static void hf_add_map_pair(HfWeightMap *m, size_t *arena_off, size_t arena_cap,
 static HfWeightMap hf_build_weight_map(const HfModelConfig *cfg) {
     HfWeightMap m;
     memset(&m, 0, sizeof(m));
-    size_t max_entries = (size_t)cfg->num_hidden_layers * 20 + 8;
+    size_t per_layer = 28 + (size_t)(cfg->num_experts > 1 ? cfg->num_experts * 3 : 0);
+    size_t max_entries = (size_t)cfg->num_hidden_layers * per_layer + 8;
     size_t arena_cap   = max_entries * 180;
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(arena_cap);
@@ -813,40 +847,87 @@ static HfWeightMap hf_build_weight_map(const HfModelConfig *cfg) {
         snprintf(tk, sizeof(tk), "%s.ffn.branch.weight", lpfx);
         hf_add_map_pair(&m, &off, arena_cap, hf, tk, norm_flag);
 
-        if (cfg->has_gate_up_proj) {
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_up_proj.weight[0:%d]", tp, i, cfg->intermediate_size);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+        if (cfg->num_experts > 1) {
+            const char *mpfx = cfg->is_mixtral_moe ? "block_sparse_moe" : "mlp";
+            snprintf(hf, sizeof(hf), "%s.layers.%d.%s.gate.weight", tp, i, mpfx);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.router.weight", lpfx);
             hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
 
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_up_proj.weight[%d:%d]", tp, i, cfg->intermediate_size, 2 * cfg->intermediate_size);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
-            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            for (int e = 0; e < cfg->num_experts; e++) {
+                snprintf(hf, sizeof(hf), cfg->is_mixtral_moe
+                         ? "%s.layers.%d.block_sparse_moe.experts.%d.w1.weight"
+                         : "%s.layers.%d.mlp.experts.%d.gate_proj.weight", tp, i, e);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.experts.%d.gate.weight", lpfx, e);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), cfg->is_mixtral_moe
+                         ? "%s.layers.%d.block_sparse_moe.experts.%d.w3.weight"
+                         : "%s.layers.%d.mlp.experts.%d.up_proj.weight", tp, i, e);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.experts.%d.up.weight", lpfx, e);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), cfg->is_mixtral_moe
+                         ? "%s.layers.%d.block_sparse_moe.experts.%d.w2.weight"
+                         : "%s.layers.%d.mlp.experts.%d.down_proj.weight", tp, i, e);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.experts.%d.down.weight", lpfx, e);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            }
+            if (cfg->shared_expert_intermediate_size > 0) {
+                const char *spfx = cfg->has_shared_expert_gate ? "shared_expert" : "shared_experts";
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.%s.gate_proj.weight", tp, i, spfx);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.shared_expert.gate.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.%s.up_proj.weight", tp, i, spfx);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.shared_expert.up.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.%s.down_proj.weight", tp, i, spfx);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.shared_expert.down.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                if (cfg->has_shared_expert_gate) {
+                    snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.shared_expert_gate.weight", tp, i);
+                    snprintf(tk, sizeof(tk), "%s.ffn.branch.shared_expert_gate.weight", lpfx);
+                    hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+                }
+            }
         } else {
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_proj.weight", tp, i);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+            if (cfg->has_gate_up_proj) {
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_up_proj.weight[0:%d]", tp, i, cfg->intermediate_size);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_up_proj.weight[%d:%d]", tp, i, cfg->intermediate_size, 2 * cfg->intermediate_size);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            } else {
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_proj.weight", tp, i);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.up_proj.weight", tp, i);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            }
+
+            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.down_proj.weight", tp, i);
+            snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.weight", lpfx);
             hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
 
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.up_proj.weight", tp, i);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.weight", lpfx);
-            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
-        }
+            if (cfg->mlp_bias) {
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_proj.bias", tp, i);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.bias", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
 
-        snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.down_proj.weight", tp, i);
-        snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.weight", lpfx);
-        hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.up_proj.bias", tp, i);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.up.bias", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
 
-        if (cfg->mlp_bias) {
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.gate_proj.bias", tp, i);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.gate.bias", lpfx);
-            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
-
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.up_proj.bias", tp, i);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.up.bias", lpfx);
-            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
-
-            snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.down_proj.bias", tp, i);
-            snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.bias", lpfx);
-            hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+                snprintf(hf, sizeof(hf), "%s.layers.%d.mlp.down_proj.bias", tp, i);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.fc.bias", lpfx);
+                hf_add_map_pair(&m, &off, arena_cap, hf, tk, TKM_ST_NONE);
+            }
         }
     }
     return m;
@@ -1027,6 +1108,15 @@ static int hf_parse_gguf_config(const char *gguf_path, HfModelConfig *cfg) {
     if (tkm_gguf_get_i64(gf, k, &iv) && iv > 0) cfg->num_experts_per_tok = (int)iv;
     snprintf(k, sizeof(k), "%s.expert_feed_forward_length", arch);
     if (tkm_gguf_get_i64(gf, k, &iv) && iv > 0) cfg->moe_intermediate_size = (int)iv;
+    snprintf(k, sizeof(k), "%s.expert_shared_feed_forward_length", arch);
+    if (tkm_gguf_get_i64(gf, k, &iv) && iv > 0) cfg->shared_expert_intermediate_size = (int)iv;
+    if (cfg->shared_expert_intermediate_size <= 0) {
+        snprintf(k, sizeof(k), "%s.expert_shared_count", arch);
+        if (tkm_gguf_get_i64(gf, k, &iv) && iv > 0 && cfg->moe_intermediate_size > 0) {
+            cfg->shared_expert_intermediate_size = (int)iv * cfg->moe_intermediate_size;
+        }
+    }
+    if (tkm_gguf_has_tensor(gf, "blk.0.ffn_gate_inp_shexp.weight")) cfg->has_shared_expert_gate = 1;
     cfg->norm_topk_prob = 1;
 
     size_t tok_n = tkm_gguf_get_arr_len(gf, "tokenizer.ggml.tokens");
@@ -1059,7 +1149,7 @@ static int hf_parse_gguf_config(const char *gguf_path, HfModelConfig *cfg) {
 static HfWeightMap hf_build_gguf_weight_map(const HfModelConfig *cfg) {
     HfWeightMap m;
     memset(&m, 0, sizeof(m));
-    size_t per_layer = 20 + (size_t)cfg->num_experts * 3u;
+    size_t per_layer = 28 + (size_t)cfg->num_experts * 3u;
     size_t max_entries = 8 + (size_t)cfg->num_hidden_layers * per_layer;
     size_t arena_cap = max_entries * 144u;
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
@@ -1159,6 +1249,22 @@ static HfWeightMap hf_build_gguf_weight_map(const HfModelConfig *cfg) {
                 snprintf(hf, sizeof(hf), "blk.%d.ffn_down.%d.weight", l, e);
                 snprintf(tk, sizeof(tk), "%s.ffn.branch.experts.%d.down.weight", lp, e);
                 hf_add_map_pair(&m, &aoff, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+            }
+            if (cfg->shared_expert_intermediate_size > 0) {
+                snprintf(hf, sizeof(hf), "blk.%d.ffn_gate_shexp.weight", l);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.gate_shexp.weight", lp);
+                hf_add_map_pair(&m, &aoff, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                snprintf(hf, sizeof(hf), "blk.%d.ffn_up_shexp.weight", l);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.up_shexp.weight", lp);
+                hf_add_map_pair(&m, &aoff, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                snprintf(hf, sizeof(hf), "blk.%d.ffn_down_shexp.weight", l);
+                snprintf(tk, sizeof(tk), "%s.ffn.branch.down_shexp.weight", lp);
+                hf_add_map_pair(&m, &aoff, arena_cap, hf, tk, TKM_ST_TRANSPOSE_2D);
+                if (cfg->has_shared_expert_gate) {
+                    snprintf(hf, sizeof(hf), "blk.%d.ffn_gate_inp_shexp.weight", l);
+                    snprintf(tk, sizeof(tk), "%s.ffn.branch.gate_inp_shexp.weight", lp);
+                    hf_add_map_pair(&m, &aoff, arena_cap, hf, tk, TKM_ST_NONE);
+                }
             }
         } else {
             snprintf(hf, sizeof(hf), "blk.%d.ffn_gate.weight", l);

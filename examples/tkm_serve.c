@@ -30,6 +30,7 @@ typedef int tkm_sock_t;
 #include <time.h>
 #include <math.h>
 #include "hf_vlm_common.h"
+#include "hf_whisper_common.h"
 #include "tkm_grammar.h"
 
 /* =========================================================================
@@ -245,8 +246,10 @@ static const char *find_top_key(const char *obj, const char *key) {
 #define SRV_MAX_TCALLS   8
 
 enum {
-    SRV_JOB_CHAT       = 0,
-    SRV_JOB_EMBEDDINGS = 1
+    SRV_JOB_CHAT               = 0,
+    SRV_JOB_EMBEDDINGS         = 1,
+    SRV_JOB_AUDIO_TRANSCRIBE   = 2,
+    SRV_JOB_AUDIO_TRANSLATE    = 3
 };
 
 enum {
@@ -277,6 +280,7 @@ typedef struct {
     tkm_sock_t sock;
     char      *body;
     size_t     body_len;
+    char       content_type[256];
     int        job_kind;
 } SrvJob;
 
@@ -321,6 +325,14 @@ typedef struct {
     HfVisionConfig   vcfg;
     TkmRuntime      *vision_rt;
     int              do_img_split;
+
+    /* v11.0.0 Paged KV-Cache Continuous Batching & Whisper ASR */
+    int              paged_kv_enabled;
+    int              max_batch;
+    int              kv_blocks;
+    int              has_whisper;
+    char             whisper_id[128];
+    HfWhisperContext whisper;
 
     /* Multi-Slot LRU Prefix KV-Cache */
     SrvKvSlot        slots[SRV_MAX_KV_SLOTS];
@@ -1227,7 +1239,17 @@ typedef struct {
     int                *in_tool_call;
     int                *gen_cnt;
     const char        **finish_reason;
+    int                 is_paged;
+    int                *mask_active;
 } SrvToolExecCtx;
+
+static void srv_ctx_update_mask(SrvToolExecCtx *c, int active) {
+    if (c->mask_active) *c->mask_active = active;
+    if (!c->is_paged) {
+        if (active) tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        else        tkm_runtime_set_vocab_bitmask(c->eng->rt, NULL, 0);
+    }
+}
 
 static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
     if (hf_is_stop_token(&c->eng->mcfg, tok)) {
@@ -1235,7 +1257,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
         return 1;
     }
 
-    srv_append_active_tok(c->eng, tok);
+    if (!c->is_paged) srv_append_active_tok(c->eng, tok);
     (*c->gen_cnt)++;
 
     if (c->gram) {
@@ -1245,7 +1267,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
         tkm_grammar_accept_token(c->gram, tok);
         if (tkm_grammar_is_complete(c->gram)) { *c->finish_reason = "stop"; return 1; }
         tkm_grammar_compute_bitmask(c->gram, c->bitmask, c->eng->mcfg.vocab_size);
-        tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        srv_ctx_update_mask(c, 1);
         return 0;
     }
 
@@ -1269,7 +1291,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
             }
             c->tool_json_buf->len = 0;
             if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
-            tkm_runtime_set_vocab_bitmask(c->eng->rt, NULL, 0);
+            srv_ctx_update_mask(c, 0);
             if (c->req->tool_mode == SRV_TOOL_REQUIRED || c->req->tool_mode == SRV_TOOL_FORCED_FN) {
                 *c->finish_reason = "tool_calls";
                 return 1;
@@ -1278,7 +1300,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
             *c->in_tool_call = 2;
         } else {
             tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
-            tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+            srv_ctx_update_mask(c, 1);
         }
         return 0;
     }
@@ -1291,7 +1313,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
             tkm_utf8_stream_init(c->utf8);
             tkm_grammar_reset(c->tool_gram);
             tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
-            tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+            srv_ctx_update_mask(c, 1);
             return 0;
         }
         if (c->eng->tool_close_id >= 0 && tok == c->eng->tool_close_id) {
@@ -1352,7 +1374,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
         if (c->tool_json_buf->data) c->tool_json_buf->data[0] = '\0';
         tkm_grammar_reset(c->tool_gram);
         tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
-        tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+        srv_ctx_update_mask(c, 1);
         return 0;
     }
 
@@ -1376,7 +1398,7 @@ static int srv_process_sampled_token(SrvToolExecCtx *c, int32_t tok) {
                     *c->in_tool_call = 1;
                     tkm_grammar_reset(c->tool_gram);
                     tkm_grammar_compute_bitmask(c->tool_gram, c->bitmask, c->eng->mcfg.vocab_size);
-                    tkm_runtime_set_vocab_bitmask(c->eng->rt, c->bitmask, c->eng->mcfg.vocab_size);
+                    srv_ctx_update_mask(c, 1);
                 } else {
                     sbuf_append(c->tool_json_buf, after);
                     *c->in_tool_call = 3;
@@ -1542,7 +1564,7 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     SrvToolExecCtx tctx = {
         eng, &req, job->sock, req_id, created, gram, tool_gram, bitmask,
         &utf8, &full_out, &pending_text, &tool_json_buf, tcalls, &n_tcalls,
-        &in_tool_call, &gen_cnt, &finish_reason
+        &in_tool_call, &gen_cnt, &finish_reason, 0, NULL
     };
 
     if (pre_ok && req.max_tokens > 0) {
@@ -1956,6 +1978,419 @@ static void process_embeddings_job(SrvEngine *eng, SrvJob *job) {
     tkm_close_sock(job->sock);
 }
 
+/* =========================================================================
+   v11.0.0 OpenAI Whisper /v1/audio/transcriptions & /v1/audio/translations
+   ========================================================================= */
+static const uint8_t *srv_memmem(const uint8_t *hay, size_t hlen, const uint8_t *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen == 0 || hlen < nlen) return NULL;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (hay[i] == ndl[0] && memcmp(hay + i, ndl, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+static int parse_multipart_audio_request(
+    const char *content_type, const uint8_t *body, size_t body_len,
+    TkmAudio *out_audio, char *out_lang, size_t lang_cap,
+    char *out_fmt, size_t fmt_cap, float *out_temp) {
+    const char *btag = strstr(content_type, "boundary=");
+    if (!btag) btag = strstr(content_type, "BOUNDARY=");
+    if (!btag) return 0;
+    btag += 9;
+    char boundary[160] = "--";
+    size_t bi = 2;
+    if (*btag == '"') {
+        btag++;
+        while (*btag && *btag != '"' && bi + 1 < sizeof(boundary)) boundary[bi++] = *btag++;
+    } else {
+        while (*btag && *btag != ';' && *btag != ' ' && *btag != '\r' && *btag != '\n' && bi + 1 < sizeof(boundary)) {
+            boundary[bi++] = *btag++;
+        }
+    }
+    boundary[bi] = '\0';
+    size_t blen = strlen(boundary);
+    if (blen <= 2) return 0;
+
+    int got_file = 0;
+    const uint8_t *cur = srv_memmem(body, body_len, (const uint8_t*)boundary, blen);
+    while (cur) {
+        const uint8_t *part_start = cur + blen;
+        size_t rem_after = (size_t)(body + body_len - part_start);
+        if (rem_after >= 2 && part_start[0] == '-' && part_start[1] == '-') break;
+        if (rem_after >= 2 && part_start[0] == '\r' && part_start[1] == '\n') part_start += 2;
+        else if (rem_after >= 1 && part_start[0] == '\n') part_start += 1;
+
+        size_t rem = (size_t)(body + body_len - part_start);
+        const uint8_t *hdr_end = srv_memmem(part_start, rem, (const uint8_t*)"\r\n\r\n", 4);
+        if (!hdr_end) break;
+
+        size_t hlen = (size_t)(hdr_end - part_start);
+        char phdr[512];
+        size_t hc = hlen < sizeof(phdr) - 1 ? hlen : sizeof(phdr) - 1;
+        memcpy(phdr, part_start, hc);
+        phdr[hc] = '\0';
+
+        const uint8_t *val_start = hdr_end + 4;
+        size_t vrem = (size_t)(body + body_len - val_start);
+        const uint8_t *next_b = srv_memmem(val_start, vrem, (const uint8_t*)boundary, blen);
+        if (!next_b) break;
+        size_t vlen = (size_t)(next_b - val_start);
+        if (vlen >= 2 && val_start[vlen - 2] == '\r' && val_start[vlen - 1] == '\n') vlen -= 2;
+        else if (vlen >= 1 && val_start[vlen - 1] == '\n') vlen -= 1;
+
+        if (strstr(phdr, "name=\"file\"") || strstr(phdr, "name=\"audio\"")) {
+            if (tkm_audio_load_wav_memory(val_start, vlen, out_audio)) got_file = 1;
+        } else if (strstr(phdr, "name=\"language\"") && vlen > 0) {
+            size_t lc = vlen < lang_cap - 1 ? vlen : lang_cap - 1;
+            memcpy(out_lang, val_start, lc);
+            out_lang[lc] = '\0';
+        } else if (strstr(phdr, "name=\"response_format\"") && vlen > 0) {
+            size_t fc = vlen < fmt_cap - 1 ? vlen : fmt_cap - 1;
+            memcpy(out_fmt, val_start, fc);
+            out_fmt[fc] = '\0';
+        } else if (strstr(phdr, "name=\"temperature\"") && vlen > 0 && vlen < 32) {
+            char tbuf[32];
+            memcpy(tbuf, val_start, vlen);
+            tbuf[vlen] = '\0';
+            *out_temp = strtof(tbuf, NULL);
+        }
+        cur = next_b;
+    }
+    return got_file;
+}
+
+static void process_audio_job(SrvEngine *eng, SrvJob *job, int translate_task) {
+    if (!eng->has_whisper) {
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Whisper ASR model not loaded (launch server with --whisper <model_dir_or_gguf>)\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    TkmAudio wav;
+    memset(&wav, 0, sizeof(wav));
+    char lang[32] = "en";
+    char resp_fmt[32] = "json";
+    float temp = 0.0f;
+    int ok_in = 0;
+
+    if (strstr(job->content_type, "multipart/form-data") || strstr(job->content_type, "MULTIPART/FORM-DATA")) {
+        ok_in = parse_multipart_audio_request(job->content_type, (const uint8_t*)job->body, job->body_len,
+                                              &wav, lang, sizeof(lang), resp_fmt, sizeof(resp_fmt), &temp);
+    } else if (job->body && job->body_len > 0) {
+        const char *fa = find_top_key(job->body, "audio");
+        if (!fa) fa = find_top_key(job->body, "file");
+        if (fa && *fa == '"') {
+            char *b64 = NULL; size_t bl = 0;
+            if (parse_json_str_alloc(fa, &b64, &bl) && b64) {
+                ok_in = tkm_audio_load_wav_base64(b64, bl, &wav);
+                free(b64);
+            }
+        }
+        const char *fl = find_top_key(job->body, "language");
+        if (fl && *fl == '"') {
+            char *ls = NULL; size_t ll = 0;
+            if (parse_json_str_alloc(fl, &ls, &ll) && ls) {
+                snprintf(lang, sizeof(lang), "%s", ls);
+                free(ls);
+            }
+        }
+        const char *ff = find_top_key(job->body, "response_format");
+        if (ff && *ff == '"') {
+            char *fs = NULL; size_t fln = 0;
+            if (parse_json_str_alloc(ff, &fs, &fln) && fs) {
+                snprintf(resp_fmt, sizeof(resp_fmt), "%s", fs);
+                free(fs);
+            }
+        }
+        const char *ft = find_top_key(job->body, "temperature");
+        if (ft && (*ft == '-' || isdigit((unsigned char)*ft))) temp = strtof(ft, NULL);
+    }
+
+    if (!ok_in) {
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Invalid or unsupported WAV audio payload\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    double dur_sec = (double)wav.num_samples / (double)wav.sample_rate;
+    char *transcript = (char*)malloc(65536u);
+    double mel_ms = 0.0, enc_ms = 0.0, dec_ms = 0.0;
+    int gen_toks = 0;
+    int ok_asr = transcript && hf_whisper_transcribe_audio(
+        &eng->whisper, &wav, lang, translate_task, 0, temp, 224,
+        transcript, 65536u, &mel_ms, &enc_ms, &dec_ms, &gen_toks);
+    tkm_audio_free(&wav);
+
+    if (!ok_asr) {
+        free(transcript);
+        send_http_json(job->sock, 500, "Internal Server Error",
+                       "{\"error\":{\"message\":\"Whisper transcription failed\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    if (!strcmp(resp_fmt, "text")) {
+        char hdr[256];
+        size_t tlen = strlen(transcript);
+        int hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n\r\n", tlen);
+        send_all(job->sock, hdr, (size_t)hn);
+        if (tlen > 0) send_all(job->sock, transcript, tlen);
+    } else {
+        SrvBuf rb = {NULL, 0, 0};
+        if (!strcmp(resp_fmt, "verbose_json")) {
+            char head[256];
+            snprintf(head, sizeof(head),
+                     "{\"task\":\"%s\",\"language\":", translate_task ? "translate" : "transcribe");
+            sbuf_append(&rb, head);
+            sbuf_append_json_str(&rb, lang, strlen(lang));
+            snprintf(head, sizeof(head), ",\"duration\":%.3f,\"text\":", dur_sec);
+            sbuf_append(&rb, head);
+            sbuf_append_json_str(&rb, transcript, strlen(transcript));
+            sbuf_append(&rb, "}");
+        } else {
+            sbuf_append(&rb, "{\"text\":");
+            sbuf_append_json_str(&rb, transcript, strlen(transcript));
+            sbuf_append(&rb, "}");
+        }
+        send_http_json(job->sock, 200, "OK", rb.data ? rb.data : "{}");
+        free(rb.data);
+    }
+    free(transcript);
+    tkm_close_sock(job->sock);
+}
+
+/* =========================================================================
+   v11.0.0 Iteration-Level Continuous Batching Scheduler (Paged KV-Cache)
+   ========================================================================= */
+typedef struct {
+    int                active;
+    int                seq_id;
+    tkm_sock_t         sock;
+    ParsedChatReq      req;
+    char               req_id[48];
+    long               created;
+    size_t             n_prompt;
+    int                cached_tokens;
+    int32_t            cur_tok;
+    TkmGrammar        *gram;
+    TkmGrammar        *tool_gram;
+    uint32_t          *bitmask;
+    int                mask_active;
+    TkmUtf8Stream      utf8;
+    SrvBuf             full_out;
+    SrvBuf             pending_text;
+    SrvBuf             tool_json_buf;
+    SrvEmittedToolCall tcalls[SRV_MAX_TCALLS];
+    int                n_tcalls;
+    int                in_tool_call;
+    int                gen_cnt;
+    const char        *finish_reason;
+} SrvPagedSlot;
+
+static void srv_mark_job_completed(SrvEngine *eng) {
+    srv_mutex_lock(&eng->queue.mu);
+    eng->queue.completed_reqs++;
+    if (eng->queue.max_requests > 0 && eng->queue.completed_reqs >= eng->queue.max_requests) {
+        eng->queue.shutdown    = 1;
+        eng->queue.active_exit = 1;
+    }
+    srv_mutex_unlock(&eng->queue.mu);
+}
+
+static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl) {
+    if (!sl->active) return;
+    tkm_runtime_paged_free_seq(eng->rt, sl->seq_id);
+
+    if (sl->in_tool_call == 0) {
+        if (sl->pending_text.len > 0) {
+            srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
+                          &sl->full_out, sl->pending_text.data, sl->pending_text.len);
+        }
+        char tail[512];
+        if (tkm_utf8_stream_flush(&sl->utf8, tail, sizeof(tail)) > 0 && tail[0]) {
+            srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
+                          &sl->full_out, tail, strlen(tail));
+        }
+    }
+    if (sl->n_tcalls > 0) sl->finish_reason = "tool_calls";
+
+    if (sl->req.stream) {
+        send_sse_chunk(sl->sock, sl->req_id, sl->created, sl->req.model, 0, NULL, sl->finish_reason);
+        send_all(sl->sock, "data: [DONE]\n\n", 14);
+    } else {
+        SrvBuf resp = {NULL, 0, 0};
+        char head[256];
+        snprintf(head, sizeof(head),
+            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
+            sl->req_id, sl->created);
+        sbuf_append(&resp, head);
+        sbuf_append_json_str(&resp, sl->req.model, strlen(sl->req.model));
+        sbuf_append(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        if (sl->n_tcalls > 0 && sl->full_out.len == 0) sbuf_append(&resp, "null");
+        else sbuf_append_json_str(&resp, sl->full_out.data ? sl->full_out.data : "", sl->full_out.len);
+        if (sl->n_tcalls > 0) {
+            sbuf_append(&resp, ",\"tool_calls\":[");
+            for (int ti = 0; ti < sl->n_tcalls; ti++) {
+                if (ti > 0) sbuf_append(&resp, ",");
+                sbuf_append(&resp, "{\"id\":");
+                sbuf_append_json_str(&resp, sl->tcalls[ti].id, strlen(sl->tcalls[ti].id));
+                sbuf_append(&resp, ",\"type\":\"function\",\"function\":{\"name\":");
+                sbuf_append_json_str(&resp, sl->tcalls[ti].name ? sl->tcalls[ti].name : "",
+                                     sl->tcalls[ti].name ? strlen(sl->tcalls[ti].name) : 0);
+                sbuf_append(&resp, ",\"arguments\":");
+                const char *args = sl->tcalls[ti].arguments_json ? sl->tcalls[ti].arguments_json : "{}";
+                sbuf_append_json_str(&resp, args, strlen(args));
+                sbuf_append(&resp, "}}");
+            }
+            sbuf_append(&resp, "]");
+        }
+        sbuf_append(&resp, "},\"finish_reason\":");
+        sbuf_append_json_str(&resp, sl->finish_reason, strlen(sl->finish_reason));
+        char usage[256];
+        snprintf(usage, sizeof(usage),
+            "}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+            "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+            sl->n_prompt, sl->gen_cnt, sl->n_prompt + (size_t)sl->gen_cnt, sl->cached_tokens);
+        sbuf_append(&resp, usage);
+        send_http_json(sl->sock, 200, "OK", resp.data ? resp.data : "{}");
+        free(resp.data);
+    }
+
+    for (int ti = 0; ti < sl->n_tcalls; ti++) {
+        free(sl->tcalls[ti].name);
+        free(sl->tcalls[ti].arguments_json);
+    }
+    if (sl->gram) tkm_grammar_free(sl->gram);
+    if (sl->tool_gram) tkm_grammar_free(sl->tool_gram);
+    free(sl->bitmask);
+    free(sl->pending_text.data);
+    free(sl->tool_json_buf.data);
+    free(sl->full_out.data);
+    free_parsed_chat_req(&sl->req);
+    tkm_close_sock(sl->sock);
+    memset(sl, 0, sizeof(*sl));
+    srv_mark_job_completed(eng);
+}
+
+static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, int seq_counter) {
+    memset(sl, 0, sizeof(*sl));
+    if (!parse_openai_chat_request(eng, job->body, &sl->req)) {
+        send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON chat request\"}}");
+        tkm_close_sock(job->sock);
+        srv_mark_job_completed(eng);
+        return 0;
+    }
+
+    int32_t *prompt_ids = (int32_t*)malloc((size_t)eng->max_seq * sizeof(int32_t));
+    size_t n_prompt = tkm_tokenizer_encode(eng->tok, sl->req.prompt_text,
+                                           (eng->tmpl == TKM_CHAT_RAW && eng->mcfg.bos_id >= 0) ? 1 : 0,
+                                           eng->tmpl != TKM_CHAT_RAW,
+                                           prompt_ids, (size_t)eng->max_seq);
+    if (n_prompt == 0) {
+        prompt_ids[0] = (eng->mcfg.bos_id >= 0) ? eng->mcfg.bos_id : 0;
+        n_prompt = 1;
+    }
+    if ((int)n_prompt > eng->max_seq - 8) n_prompt = (size_t)(eng->max_seq - 8);
+
+    if (sl->req.gram_kind == 1) sl->gram = tkm_grammar_json_object_with_trie(eng->tok, eng->vocab_trie);
+    else if (sl->req.gram_kind == 2 && sl->req.gram_spec) sl->gram = tkm_grammar_from_json_schema_with_trie(eng->tok, eng->vocab_trie, sl->req.gram_spec, sl->req.gram_len);
+    else if (sl->req.gram_kind == 3 && sl->req.gram_spec) sl->gram = tkm_grammar_from_ebnf_with_trie(eng->tok, eng->vocab_trie, sl->req.gram_spec);
+
+    if (sl->req.gram_kind != 0 && !sl->gram) {
+        free(prompt_ids);
+        free_parsed_chat_req(&sl->req);
+        send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Failed to compile response_format grammar\"}}");
+        tkm_close_sock(job->sock);
+        srv_mark_job_completed(eng);
+        return 0;
+    }
+    if (sl->req.num_tools > 0 && sl->req.tool_mode != SRV_TOOL_NONE && sl->req.tool_schema_json) {
+        sl->tool_gram = tkm_grammar_from_json_schema_with_trie(eng->tok, eng->vocab_trie, sl->req.tool_schema_json, sl->req.tool_schema_len);
+        if (!sl->tool_gram) {
+            if (sl->gram) tkm_grammar_free(sl->gram);
+            free(prompt_ids);
+            free_parsed_chat_req(&sl->req);
+            send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Failed to compile tools JSON schema\"}}");
+            tkm_close_sock(job->sock);
+            srv_mark_job_completed(eng);
+            return 0;
+        }
+    }
+    if (sl->gram || sl->tool_gram) {
+        int words = (eng->mcfg.vocab_size + 31) / 32;
+        sl->bitmask = (uint32_t*)calloc((size_t)words, sizeof(uint32_t));
+    }
+    if (sl->gram && sl->bitmask) {
+        tkm_grammar_compute_bitmask(sl->gram, sl->bitmask, eng->mcfg.vocab_size);
+        sl->mask_active = 1;
+    } else if (sl->tool_gram && sl->bitmask &&
+               (sl->req.tool_mode == SRV_TOOL_REQUIRED || sl->req.tool_mode == SRV_TOOL_FORCED_FN)) {
+        sl->in_tool_call = 1;
+        tkm_grammar_compute_bitmask(sl->tool_gram, sl->bitmask, eng->mcfg.vocab_size);
+        sl->mask_active = 1;
+    }
+
+    int seq_id = tkm_runtime_paged_alloc_seq(eng->rt);
+    if (seq_id < 0) {
+        if (sl->gram) tkm_grammar_free(sl->gram);
+        if (sl->tool_gram) tkm_grammar_free(sl->tool_gram);
+        free(sl->bitmask);
+        free(prompt_ids);
+        free_parsed_chat_req(&sl->req);
+        send_http_json(job->sock, 503, "Service Unavailable", "{\"error\":{\"message\":\"No free Paged KV sequence slots\"}}");
+        tkm_close_sock(job->sock);
+        srv_mark_job_completed(eng);
+        return 0;
+    }
+
+    int cached = 0;
+    if (n_prompt > 1) {
+        if (!tkm_runtime_paged_prefill_seq(eng->rt, seq_id, prompt_ids, (int)(n_prompt - 1), &cached, NULL, 0)) {
+            tkm_runtime_paged_free_seq(eng->rt, seq_id);
+            if (sl->gram) tkm_grammar_free(sl->gram);
+            if (sl->tool_gram) tkm_grammar_free(sl->tool_gram);
+            free(sl->bitmask);
+            free(prompt_ids);
+            free_parsed_chat_req(&sl->req);
+            send_http_json(job->sock, 503, "Service Unavailable", "{\"error\":{\"message\":\"Paged KV block pool exhausted during prefill\"}}");
+            tkm_close_sock(job->sock);
+            srv_mark_job_completed(eng);
+            return 0;
+        }
+    }
+
+    sl->active        = 1;
+    sl->seq_id        = seq_id;
+    sl->sock          = job->sock;
+    sl->created       = (long)time(NULL);
+    snprintf(sl->req_id, sizeof(sl->req_id), "chatcmpl-%ld%04d", sl->created, seq_counter);
+    sl->n_prompt      = n_prompt;
+    sl->cached_tokens = cached;
+    sl->cur_tok       = prompt_ids[n_prompt - 1];
+    sl->finish_reason = "length";
+    tkm_utf8_stream_init(&sl->utf8);
+    free(prompt_ids);
+
+    if (sl->req.stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(sl->sock, sse_hdr, strlen(sse_hdr));
+        send_sse_chunk(sl->sock, sl->req_id, sl->created, sl->req.model, 1, "", NULL);
+    }
+    return 1;
+}
+
 #ifdef _WIN32
 static unsigned __stdcall worker_thread_main(void *arg)
 #else
@@ -1963,33 +2398,149 @@ static void *worker_thread_main(void *arg)
 #endif
 {
     SrvEngine *eng = (SrvEngine*)arg;
-    for (;;) {
-        SrvJob job;
-        memset(&job, 0, sizeof(job));
-        srv_mutex_lock(&eng->queue.mu);
-        while (eng->queue.count == 0 && !eng->queue.shutdown) {
-            srv_cond_wait(&eng->queue.not_empty, &eng->queue.mu);
-        }
-        if (eng->queue.shutdown && eng->queue.count == 0) {
+
+    if (!eng->paged_kv_enabled) {
+        for (;;) {
+            SrvJob job;
+            memset(&job, 0, sizeof(job));
+            srv_mutex_lock(&eng->queue.mu);
+            while (eng->queue.count == 0 && !eng->queue.shutdown) {
+                srv_cond_wait(&eng->queue.not_empty, &eng->queue.mu);
+            }
+            if (eng->queue.shutdown && eng->queue.count == 0) {
+                srv_mutex_unlock(&eng->queue.mu);
+                break;
+            }
+            job = eng->queue.items[eng->queue.head];
+            eng->queue.head = (eng->queue.head + 1) % SRV_QUEUE_CAP;
+            eng->queue.count--;
             srv_mutex_unlock(&eng->queue.mu);
-            break;
-        }
-        job = eng->queue.items[eng->queue.head];
-        eng->queue.head = (eng->queue.head + 1) % SRV_QUEUE_CAP;
-        eng->queue.count--;
-        srv_mutex_unlock(&eng->queue.mu);
 
-        if (job.job_kind == SRV_JOB_EMBEDDINGS) process_embeddings_job(eng, &job);
-        else process_chat_job(eng, &job);
-        free(job.body);
-
-        srv_mutex_lock(&eng->queue.mu);
-        eng->queue.completed_reqs++;
-        if (eng->queue.max_requests > 0 && eng->queue.completed_reqs >= eng->queue.max_requests) {
-            eng->queue.shutdown = 1;
-            eng->queue.active_exit = 1;
+            if (job.job_kind == SRV_JOB_AUDIO_TRANSCRIBE) process_audio_job(eng, &job, 0);
+            else if (job.job_kind == SRV_JOB_AUDIO_TRANSLATE) process_audio_job(eng, &job, 1);
+            else if (job.job_kind == SRV_JOB_EMBEDDINGS) {
+                if (eng->rt) process_embeddings_job(eng, &job);
+                else {
+                    send_http_json(job.sock, 400, "Bad Request", "{\"error\":{\"message\":\"LLM runtime not loaded\"}}");
+                    tkm_close_sock(job.sock);
+                }
+            } else {
+                if (eng->rt) process_chat_job(eng, &job);
+                else {
+                    send_http_json(job.sock, 400, "Bad Request", "{\"error\":{\"message\":\"LLM runtime not loaded\"}}");
+                    tkm_close_sock(job.sock);
+                }
+            }
+            free(job.body);
+            srv_mark_job_completed(eng);
         }
-        srv_mutex_unlock(&eng->queue.mu);
+    } else {
+        /* Iteration-level Continuous Batching over Paged KV-Cache */
+        SrvPagedSlot *batch_slots = (SrvPagedSlot*)calloc((size_t)eng->max_batch, sizeof(SrvPagedSlot));
+        int active_cnt  = 0;
+        int seq_counter = 1;
+
+        for (;;) {
+            srv_mutex_lock(&eng->queue.mu);
+            while (active_cnt == 0 && eng->queue.count == 0 && !eng->queue.shutdown) {
+                srv_cond_wait(&eng->queue.not_empty, &eng->queue.mu);
+            }
+            if (active_cnt == 0 && eng->queue.shutdown && eng->queue.count == 0) {
+                srv_mutex_unlock(&eng->queue.mu);
+                break;
+            }
+
+            /* Admit queued jobs into available batch slots before running next decode tick */
+            while (eng->queue.count > 0) {
+                TkmPagedKvStats pst;
+                tkm_runtime_paged_get_stats(eng->rt, &pst);
+                SrvJob peek = eng->queue.items[eng->queue.head];
+                if (peek.job_kind == SRV_JOB_CHAT && (active_cnt >= eng->max_batch || pst.num_blocks_free < 4)) {
+                    break;
+                }
+                eng->queue.head = (eng->queue.head + 1) % SRV_QUEUE_CAP;
+                eng->queue.count--;
+                srv_mutex_unlock(&eng->queue.mu);
+
+                if (peek.job_kind == SRV_JOB_AUDIO_TRANSCRIBE) {
+                    process_audio_job(eng, &peek, 0);
+                    srv_mark_job_completed(eng);
+                } else if (peek.job_kind == SRV_JOB_AUDIO_TRANSLATE) {
+                    process_audio_job(eng, &peek, 1);
+                    srv_mark_job_completed(eng);
+                } else if (peek.job_kind == SRV_JOB_EMBEDDINGS) {
+                    process_embeddings_job(eng, &peek);
+                    srv_mark_job_completed(eng);
+                } else {
+                    /* Multimodal vision chat falls back to single-seq VLM when batch is idle */
+                    if (eng->vision_rt && strstr(peek.body, "\"image_url\"") && active_cnt == 0) {
+                        process_chat_job(eng, &peek);
+                        srv_mark_job_completed(eng);
+                    } else {
+                        int slot_idx = -1;
+                        for (int s = 0; s < eng->max_batch; s++) {
+                            if (!batch_slots[s].active) { slot_idx = s; break; }
+                        }
+                        if (slot_idx >= 0 && srv_paged_admit_chat(eng, &batch_slots[slot_idx], &peek, seq_counter++)) {
+                            active_cnt++;
+                        }
+                    }
+                }
+                free(peek.body);
+                srv_mutex_lock(&eng->queue.mu);
+            }
+            srv_mutex_unlock(&eng->queue.mu);
+
+            if (active_cnt <= 0) continue;
+
+            int             b_slots[64];
+            int             b_sids[64];
+            int32_t         b_toks[64];
+            TkmSampleCfg    b_cfgs[64];
+            const uint32_t *b_masks[64];
+            int32_t         b_next[64];
+            int             nb = 0;
+
+            for (int s = 0; s < eng->max_batch; s++) {
+                if (!batch_slots[s].active) continue;
+                b_slots[nb] = s;
+                b_sids[nb]  = batch_slots[s].seq_id;
+                b_toks[nb]  = batch_slots[s].cur_tok;
+                b_cfgs[nb]  = batch_slots[s].req.scfg;
+                b_masks[nb] = (batch_slots[s].mask_active && batch_slots[s].bitmask) ? batch_slots[s].bitmask : NULL;
+                nb++;
+            }
+
+            if (!tkm_runtime_paged_sample_batch(eng->rt, b_sids, b_toks, b_cfgs, b_masks, nb, b_next)) {
+                for (int k = 0; k < nb; k++) {
+                    SrvPagedSlot *sl = &batch_slots[b_slots[k]];
+                    sl->finish_reason = "length";
+                    srv_paged_finalize_slot(eng, sl);
+                    active_cnt--;
+                }
+                continue;
+            }
+
+            for (int k = 0; k < nb; k++) {
+                SrvPagedSlot *sl = &batch_slots[b_slots[k]];
+                int32_t sampled = b_next[k];
+                sl->cur_tok = sampled;
+                SrvToolExecCtx tctx = {
+                    eng, &sl->req, sl->sock, sl->req_id, sl->created,
+                    sl->gram, sl->tool_gram, sl->bitmask, &sl->utf8,
+                    &sl->full_out, &sl->pending_text, &sl->tool_json_buf,
+                    sl->tcalls, &sl->n_tcalls, &sl->in_tool_call,
+                    &sl->gen_cnt, &sl->finish_reason, 1, &sl->mask_active
+                };
+                int stop = srv_process_sampled_token(&tctx, sampled);
+                if (stop || sl->gen_cnt >= sl->req.max_tokens ||
+                    tkm_runtime_paged_seq_len(eng->rt, sl->seq_id) >= eng->max_seq - 1) {
+                    srv_paged_finalize_slot(eng, sl);
+                    active_cnt--;
+                }
+            }
+        }
+        free(batch_slots);
     }
 #ifdef _WIN32
     return 0;
@@ -2020,7 +2571,34 @@ static int find_ci_header_int(const char *hdr, const char *name, size_t *out_val
     return 0;
 }
 
+static int find_ci_header_str(const char *hdr, const char *name, char *out_val, size_t out_cap) {
+    if (!out_val || out_cap == 0) return 0;
+    out_val[0] = '\0';
+    size_t nlen = strlen(name);
+    for (const char *p = hdr; *p; p++) {
+        int match = 1;
+        for (size_t i = 0; i < nlen; i++) {
+            char a = (char)tolower((unsigned char)p[i]);
+            char b = (char)tolower((unsigned char)name[i]);
+            if (a != b) { match = 0; break; }
+        }
+        if (match && (p == hdr || p[-1] == '\n')) {
+            const char *q = p + nlen;
+            while (*q == ' ' || *q == '\t') q++;
+            size_t i = 0;
+            while (q[i] && q[i] != '\r' && q[i] != '\n' && i + 1 < out_cap) {
+                out_val[i] = q[i];
+                i++;
+            }
+            out_val[i] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *path, size_t pcap,
+                             char *content_type, size_t ct_cap,
                              char **out_body, size_t *out_blen) {
     size_t cap = 16384, len = 0;
     char *buf = (char*)malloc(cap);
@@ -2056,7 +2634,8 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 
     size_t clen = 0;
     find_ci_header_int(buf, "content-length:", &clen);
-    if (clen > 16ULL * 1024ULL * 1024ULL) { free(buf); return 0; }
+    find_ci_header_str(buf, "content-type:", content_type, ct_cap);
+    if (clen > 32ULL * 1024ULL * 1024ULL) { free(buf); return 0; }
 
     size_t have_body = (len > hdr_bytes) ? (len - hdr_bytes) : 0;
     char *body = (char*)malloc(clen + 1);
@@ -2084,10 +2663,13 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v10.0.0 Pure-C OpenAI Server (GGUF, MoE, Multi-Slot KV, Embeddings, Tools, Vision)\n"
+    printf("Tokamak v11.0.0 Pure-C OpenAI Server (Paged KV Batching, GGUF/mmproj, MoE Offload, Whisper ASR)\n"
            "Usage: %s --model-dir <dir_or_gguf> [options]\n"
            "Options:\n"
            "  --model-dir <path>        Base HuggingFace model/VLM folder or single-file .gguf (--model alias)\n"
+           "  --mmproj <path>           Optional GGUF vision projector (mmproj-*.gguf)\n"
+           "  --whisper <path>          Optional Whisper ASR directory/.gguf for /v1/audio/transcriptions\n"
+           "  --whisper-quant <mode>    Whisper quant: fp16|w8a16|w4a16 (default fp16)\n"
            "  --host <ip>               Bind host IP (default 127.0.0.1)\n"
            "  --port <port>             Listen TCP port (default 8080)\n"
            "  --model-id <name>         Model identifier exposed in /v1/models\n"
@@ -2095,6 +2677,10 @@ static void print_usage(const char *prog) {
            "  --emb-quant <mode>        Embedding quant: fp16|w8a16|w4a16\n"
            "  --kv-quant <mode>         KV-Cache quant: fp16|int8|int4\n"
            "  --group-size <N>          Quantization group size (default 128)\n"
+           "  --moe-offload             Offload routed MoE experts to Pinned Host RAM\n"
+           "  --paged-kv                Enable Block-Table Paged KV-Cache & Continuous Batching\n"
+           "  --max-batch <B>           Max concurrent sequences in Continuous Batching (default 8, max 64)\n"
+           "  --kv-blocks <N>           Physical 16-token KV pages in VRAM pool (default 256)\n"
            "  --split                   Enable dynamic VLM high-res tile splitting\n"
            "  --no-split                Force fast 1-crop global VLM encoding (default)\n"
            "  --max-seq <N>             KV-Cache context capacity (default 2048)\n"
@@ -2114,61 +2700,75 @@ static void print_usage(const char *prog) {
 int main(int argc, char **argv) {
     hf_setup_utf8_console(&argc, &argv);
 
-    const char *model_dir       = NULL;
-    const char *draft_dir       = NULL;
-    const char *host            = "127.0.0.1";
-    const char *model_id_arg    = NULL;
-    const char *quant_cli       = "auto";
-    const char *draft_quant_cli = "auto";
-    const char *emb_quant_cli   = "fp16";
-    const char *kv_quant_cli    = "fp16";
-    const char *lora_def_arg    = NULL;
+    const char *model_dir         = NULL;
+    const char *mmproj_path       = NULL;
+    const char *whisper_dir       = NULL;
+    const char *whisper_quant_cli = "fp16";
+    const char *draft_dir         = NULL;
+    const char *host              = "127.0.0.1";
+    const char *model_id_arg      = NULL;
+    const char *quant_cli         = "auto";
+    const char *draft_quant_cli   = "auto";
+    const char *emb_quant_cli     = "fp16";
+    const char *kv_quant_cli      = "fp16";
+    const char *lora_def_arg      = NULL;
     const char *named_lora_args[SRV_MAX_LORAS];
-    int         n_named_loras   = 0;
-    int         port            = 8080;
-    int         group_override  = 0;
-    int         max_seq         = 2048;
-    int         kv_slots        = 4;
-    int         chunk_seq       = 64;
-    int         spec_k          = 5;
-    int         spec_ngram      = 0;
-    int         no_think        = 0;
-    int         do_split        = 0;
-    int         max_requests    = 0;
+    int         n_named_loras     = 0;
+    int         port              = 8080;
+    int         group_override    = 0;
+    int         max_seq           = 2048;
+    int         kv_slots          = 4;
+    int         chunk_seq         = 64;
+    int         spec_k            = 5;
+    int         spec_ngram        = 0;
+    int         no_think          = 0;
+    int         do_split          = 0;
+    int         max_requests      = 0;
+    int         moe_offload       = 0;
+    int         paged_kv          = 0;
+    int         max_batch         = 8;
+    int         kv_blocks         = 256;
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
-        else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc) draft_dir = argv[++i];
-        else if (!strcmp(argv[i], "--host") && i + 1 < argc)        host = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc)        port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--model-id") && i + 1 < argc)    model_id_arg = argv[++i];
-        else if (!strcmp(argv[i], "--quant") && i + 1 < argc)       quant_cli = argv[++i];
-        else if (!strcmp(argv[i], "--draft-quant") && i + 1 < argc) draft_quant_cli = argv[++i];
-        else if (!strcmp(argv[i], "--emb-quant") && i + 1 < argc)   emb_quant_cli = argv[++i];
-        else if (!strcmp(argv[i], "--kv-quant") && i + 1 < argc)    kv_quant_cli = argv[++i];
-        else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)  group_override = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc)     max_seq = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--kv-slots") && i + 1 < argc)    kv_slots = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--chunk-seq") && i + 1 < argc)   chunk_seq = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--lora") && i + 1 < argc)        lora_def_arg = argv[++i];
+        else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc)        mmproj_path = argv[++i];
+        else if (!strcmp(argv[i], "--whisper") && i + 1 < argc)       whisper_dir = argv[++i];
+        else if (!strcmp(argv[i], "--whisper-quant") && i + 1 < argc) whisper_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc)   draft_dir = argv[++i];
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc)          host = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc)          port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--model-id") && i + 1 < argc)      model_id_arg = argv[++i];
+        else if (!strcmp(argv[i], "--quant") && i + 1 < argc)         quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--draft-quant") && i + 1 < argc)   draft_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--emb-quant") && i + 1 < argc)     emb_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--kv-quant") && i + 1 < argc)      kv_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)    group_override = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc)       max_seq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kv-slots") && i + 1 < argc)      kv_slots = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--chunk-seq") && i + 1 < argc)     chunk_seq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--moe-offload"))                   moe_offload = 1;
+        else if (!strcmp(argv[i], "--paged-kv"))                      paged_kv = 1;
+        else if (!strcmp(argv[i], "--max-batch") && i + 1 < argc)   { max_batch = atoi(argv[++i]); paged_kv = 1; }
+        else if (!strcmp(argv[i], "--kv-blocks") && i + 1 < argc)   { kv_blocks = atoi(argv[++i]); paged_kv = 1; }
+        else if (!strcmp(argv[i], "--lora") && i + 1 < argc)          lora_def_arg = argv[++i];
         else if (!strcmp(argv[i], "--lora-named") && i + 1 < argc) {
             if (n_named_loras < SRV_MAX_LORAS) named_lora_args[n_named_loras++] = argv[++i];
         }
-        else if (!strcmp(argv[i], "--spec-k") && i + 1 < argc)      spec_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--spec-k") && i + 1 < argc)        spec_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--spec-ngram")) {
             spec_ngram = 5;
             if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) spec_ngram = atoi(argv[++i]);
         }
-        else if (!strcmp(argv[i], "--no-think"))                    no_think = 1;
-        else if (!strcmp(argv[i], "--split"))                       do_split = 1;
-        else if (!strcmp(argv[i], "--no-split"))                    do_split = 0;
-        else if (!strcmp(argv[i], "--max-requests") && i + 1 < argc) max_requests = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-think"))                      no_think = 1;
+        else if (!strcmp(argv[i], "--split"))                         do_split = 1;
+        else if (!strcmp(argv[i], "--no-split"))                      do_split = 0;
+        else if (!strcmp(argv[i], "--max-requests") && i + 1 < argc)  max_requests = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]);
             return 0;
         }
     }
-    if (!model_dir) {
+    if (!model_dir && !whisper_dir) {
         print_usage(argv[0]);
         return 1;
     }
@@ -2200,117 +2800,168 @@ int main(int argc, char **argv) {
     srv_mutex_init(&eng->queue.mu);
     srv_cond_init(&eng->queue.not_empty);
 
-    char cfg_path[512], tok_path[512];
-    snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
-    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
-    int is_gguf = hf_is_gguf_path(model_dir);
-    if (is_gguf) {
-        if (!hf_parse_gguf_config(model_dir, &eng->mcfg)) {
-            fprintf(stderr, "[Error] Failed to parse GGUF model: %s\n", model_dir);
-            return 1;
-        }
-    } else {
-        if (!hf_parse_config_json(cfg_path, &eng->mcfg)) {
-            fprintf(stderr, "[Error] Failed to parse config: %s\n", cfg_path);
-            return 1;
-        }
-        hf_inspect_safetensors_dir(model_dir, &eng->mcfg);
-    }
-    hf_apply_quant_flags(&eng->mcfg, quant_cli, emb_quant_cli, kv_quant_cli, group_override);
-
-    if (model_id_arg) {
-        snprintf(eng->model_id, sizeof(eng->model_id), "%s", model_id_arg);
-    } else {
-        const char *s1 = strrchr(model_dir, '/');
-        const char *s2 = strrchr(model_dir, '\\');
-        const char *base = (s1 && s2) ? (s1 > s2 ? s1 + 1 : s2 + 1) : (s1 ? s1 + 1 : (s2 ? s2 + 1 : model_dir));
-        snprintf(eng->model_id, sizeof(eng->model_id), "%s", base[0] ? base : eng->mcfg.model_type);
-    }
-
-    char init_lora_file[1024] = "";
-    if (lora_def_arg) {
-        eng->has_default_lora = 1;
-        hf_resolve_lora_paths(lora_def_arg, &eng->mcfg, init_lora_file, sizeof(init_lora_file));
-        snprintf(eng->loras[0].name, sizeof(eng->loras[0].name), "default");
-        snprintf(eng->loras[0].weights_file, sizeof(eng->loras[0].weights_file), "%s", init_lora_file);
-        eng->num_loras = 1;
-        snprintf(eng->active_lora, sizeof(eng->active_lora), "default");
-    }
-    for (int i = 0; i < n_named_loras && eng->num_loras < SRV_MAX_LORAS; i++) {
-        const char *eq = strchr(named_lora_args[i], '=');
-        if (!eq || eq == named_lora_args[i]) continue;
-        SrvLoraEntry *le = &eng->loras[eng->num_loras];
-        size_t nlen = (size_t)(eq - named_lora_args[i]);
-        if (nlen >= sizeof(le->name)) nlen = sizeof(le->name) - 1;
-        memcpy(le->name, named_lora_args[i], nlen);
-        le->name[nlen] = '\0';
-        hf_resolve_lora_paths(eq + 1, &eng->mcfg, le->weights_file, sizeof(le->weights_file));
-        if (!init_lora_file[0]) {
-            snprintf(init_lora_file, sizeof(init_lora_file), "%s", le->weights_file);
-            snprintf(eng->active_lora, sizeof(eng->active_lora), "%s", le->name);
-        }
-        eng->num_loras++;
-    }
-
-    eng->tok = hf_load_tokenizer_auto(model_dir);
-    if (!eng->tok) {
-        fprintf(stderr, "[Error] Failed to load tokenizer from %s\n", model_dir);
-        return 1;
-    }
-    hf_register_stop_tokens(eng->tok, &eng->mcfg);
-    eng->tmpl          = tkm_tokenizer_detect_chat_template(eng->tok);
-    eng->is_qwen3      = (!strcmp(eng->mcfg.model_type, "qwen3")) ? 1 : 0;
-    eng->vocab_trie    = tkm_vocab_trie_build(eng->tok);
-    eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
-    eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
-
-    printf("=== [Tokamak v10.0.0 Pure-C OpenAI Server (KV Slots=%d)] ===\n", kv_slots);
-    printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
-           eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
-           eng->mcfg.hidden_size, eng->mcfg.vocab_size);
     double t0 = hf_now_ms();
-    eng->rt = hf_compile_and_load_runtime(model_dir, &eng->mcfg, chunk_seq, max_seq, init_lora_file, NULL);
-    if (!eng->rt) {
-        fprintf(stderr, "[Error] Failed to ignite Tokamak runtime.\n");
-        return 1;
-    }
-    if (hf_parse_vision_config(cfg_path, &eng->mcfg, &eng->vcfg)) {
-        eng->vision_rt = hf_compile_and_load_vision_runtime(model_dir, &eng->vcfg, NULL);
-        if (!eng->vision_rt) {
-            fprintf(stderr, "[Error] Failed to ignite vision runtime.\n");
+    if (model_dir) {
+        char cfg_path[512];
+        snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
+        int is_gguf = hf_is_gguf_path(model_dir);
+        if (is_gguf) {
+            if (!hf_parse_gguf_config(model_dir, &eng->mcfg)) {
+                fprintf(stderr, "[Error] Failed to parse GGUF model: %s\n", model_dir);
+                return 1;
+            }
+        } else {
+            if (!hf_parse_config_json(cfg_path, &eng->mcfg)) {
+                fprintf(stderr, "[Error] Failed to parse config: %s\n", cfg_path);
+                return 1;
+            }
+            hf_inspect_safetensors_dir(model_dir, &eng->mcfg);
+        }
+        hf_apply_quant_flags(&eng->mcfg, quant_cli, emb_quant_cli, kv_quant_cli, group_override);
+        if (moe_offload) eng->mcfg.moe_host_offload = 1;
+
+        if (model_id_arg) {
+            snprintf(eng->model_id, sizeof(eng->model_id), "%s", model_id_arg);
+        } else {
+            const char *s1 = strrchr(model_dir, '/');
+            const char *s2 = strrchr(model_dir, '\\');
+            const char *base = (s1 && s2) ? (s1 > s2 ? s1 + 1 : s2 + 1) : (s1 ? s1 + 1 : (s2 ? s2 + 1 : model_dir));
+            snprintf(eng->model_id, sizeof(eng->model_id), "%s", base[0] ? base : eng->mcfg.model_type);
+        }
+
+        char init_lora_file[1024] = "";
+        if (lora_def_arg) {
+            eng->has_default_lora = 1;
+            hf_resolve_lora_paths(lora_def_arg, &eng->mcfg, init_lora_file, sizeof(init_lora_file));
+            snprintf(eng->loras[0].name, sizeof(eng->loras[0].name), "default");
+            snprintf(eng->loras[0].weights_file, sizeof(eng->loras[0].weights_file), "%s", init_lora_file);
+            eng->num_loras = 1;
+            snprintf(eng->active_lora, sizeof(eng->active_lora), "default");
+        }
+        for (int i = 0; i < n_named_loras && eng->num_loras < SRV_MAX_LORAS; i++) {
+            const char *eq = strchr(named_lora_args[i], '=');
+            if (!eq || eq == named_lora_args[i]) continue;
+            SrvLoraEntry *le = &eng->loras[eng->num_loras];
+            size_t nlen = (size_t)(eq - named_lora_args[i]);
+            if (nlen >= sizeof(le->name)) nlen = sizeof(le->name) - 1;
+            memcpy(le->name, named_lora_args[i], nlen);
+            le->name[nlen] = '\0';
+            hf_resolve_lora_paths(eq + 1, &eng->mcfg, le->weights_file, sizeof(le->weights_file));
+            if (!init_lora_file[0]) {
+                snprintf(init_lora_file, sizeof(init_lora_file), "%s", le->weights_file);
+                snprintf(eng->active_lora, sizeof(eng->active_lora), "%s", le->name);
+            }
+            eng->num_loras++;
+        }
+
+        eng->tok = hf_load_tokenizer_auto(model_dir);
+        if (!eng->tok) {
+            fprintf(stderr, "[Error] Failed to load tokenizer from %s\n", model_dir);
             return 1;
         }
-        eng->do_img_split = do_split;
-        printf("  Vision     : ViT+PixelShuffle (%dL, %dx%d, patch=%d, sf=%d, %d vis-tok/crop)\n",
-               eng->vcfg.vision_layers, eng->vcfg.image_size, eng->vcfg.image_size,
-               eng->vcfg.patch_size, eng->vcfg.scale_factor, eng->vcfg.image_seq_len);
+        hf_register_stop_tokens(eng->tok, &eng->mcfg);
+        eng->tmpl          = tkm_tokenizer_detect_chat_template(eng->tok);
+        eng->is_qwen3      = (!strcmp(eng->mcfg.model_type, "qwen3")) ? 1 : 0;
+        eng->vocab_trie    = tkm_vocab_trie_build(eng->tok);
+        eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
+        eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
+
+        printf("=== [Tokamak v11.0.0 Pure-C OpenAI Server (%s)] ===\n",
+               paged_kv ? "Paged-KV Continuous Batching" : "Multi-Slot KV");
+        printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
+               eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
+               eng->mcfg.hidden_size, eng->mcfg.vocab_size);
+        eng->rt = hf_compile_and_load_runtime(model_dir, &eng->mcfg, chunk_seq, max_seq, init_lora_file, NULL);
+        if (!eng->rt) {
+            fprintf(stderr, "[Error] Failed to ignite Tokamak runtime.\n");
+            return 1;
+        }
+
+        if (paged_kv) {
+            if (max_batch < 1) max_batch = 1;
+            if (max_batch > 64) max_batch = 64;
+            if (kv_blocks < 16) kv_blocks = 16;
+            TkmPagedKvCfg pcfg = tkm_paged_kv_cfg_default();
+            pcfg.num_blocks            = kv_blocks;
+            pcfg.max_sequences         = max_batch;
+            pcfg.max_seq_len           = max_seq;
+            pcfg.kv_quant              = (eng->mcfg.kv_quant_mode == TKM_KV_INT8) ? TKM_KV_INT8 : TKM_KV_FP16;
+            pcfg.enable_prefix_caching = 1;
+            if (!tkm_runtime_enable_paged_kv(eng->rt, &pcfg)) {
+                fprintf(stderr, "[Error] Failed to initialize Paged KV-Cache pool.\n");
+                return 1;
+            }
+            eng->paged_kv_enabled = 1;
+            eng->max_batch        = max_batch;
+            eng->kv_blocks        = kv_blocks;
+            printf("  Paged KV   : %d physical blocks (16 tok/blk) | max_batch=%d | CoW prefix cache=ON\n",
+                   kv_blocks, max_batch);
+        }
+
+        const char *vis_src = (mmproj_path && mmproj_path[0]) ? mmproj_path : model_dir;
+        int has_vis_cfg = (mmproj_path && mmproj_path[0])
+            ? hf_parse_mmproj_gguf_config(mmproj_path, &eng->mcfg, &eng->vcfg)
+            : (!is_gguf && hf_parse_vision_config(cfg_path, &eng->mcfg, &eng->vcfg));
+        if (has_vis_cfg) {
+            if (mmproj_path && mmproj_path[0]) hf_resolve_vlm_image_token_id(eng->tok, &eng->vcfg);
+            eng->vision_rt = hf_compile_and_load_vision_runtime(vis_src, &eng->vcfg, NULL);
+            if (!eng->vision_rt) {
+                fprintf(stderr, "[Error] Failed to ignite vision runtime.\n");
+                return 1;
+            }
+            eng->do_img_split = do_split;
+            printf("  Vision     : ViT+Connector (%dL, %dx%d, patch=%d, sf=%d, %d vis-tok/crop)\n",
+                   eng->vcfg.vision_layers, eng->vcfg.image_size, eng->vcfg.image_size,
+                   eng->vcfg.patch_size, eng->vcfg.scale_factor, eng->vcfg.image_seq_len);
+        }
+
+        if (draft_dir && !eng->paged_kv_enabled) {
+            char dcfg_path[512];
+            snprintf(dcfg_path, sizeof(dcfg_path), "%s/config.json", draft_dir);
+            HfModelConfig dcfg;
+            if (hf_parse_config_json(dcfg_path, &dcfg)) {
+                hf_inspect_safetensors_dir(draft_dir, &dcfg);
+                hf_apply_quant_flags(&dcfg, draft_quant_cli, "fp16", kv_quant_cli, group_override);
+                eng->draft_rt = hf_compile_and_load_runtime(draft_dir, &dcfg, chunk_seq, max_seq, NULL, NULL);
+            }
+        }
+        if (!eng->paged_kv_enabled && (eng->draft_rt || eng->spec_ngram > 0)) {
+            int32_t warm_in[2] = {0, 0}, warm_out[2] = {0, 0};
+            int warm_emit = 0;
+            tkm_runtime_verify_speculative_tokens(eng->rt, warm_in, 1, warm_out, &warm_emit);
+            tkm_runtime_reset_kv_cache(eng->rt);
+        }
+
+        if (!eng->paged_kv_enabled) {
+            for (int i = 0; i < eng->num_kv_slots; i++) {
+                eng->slots[i].tokens = (int32_t*)malloc((size_t)max_seq * sizeof(int32_t));
+                eng->slots[i].snap   = tkm_kv_snapshot_create(eng->rt, max_seq);
+                if (eng->draft_rt) eng->slots[i].draft_snap = tkm_kv_snapshot_create(eng->draft_rt, max_seq);
+            }
+        }
+    } else {
+        printf("=== [Tokamak v11.0.0 Pure-C OpenAI Whisper ASR Server] ===\n");
     }
-    printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings}\n",
+
+    if (whisper_dir && whisper_dir[0]) {
+        if (!hf_whisper_init(whisper_dir, whisper_quant_cli, kv_quant_cli, group_override, NULL, &eng->whisper)) {
+            fprintf(stderr, "[Error] Failed to initialize Whisper ASR from %s\n", whisper_dir);
+            return 1;
+        }
+        eng->has_whisper = 1;
+        const char *s1 = strrchr(whisper_dir, '/');
+        const char *s2 = strrchr(whisper_dir, '\\');
+        const char *wb = (s1 && s2) ? (s1 > s2 ? s1 + 1 : s2 + 1) : (s1 ? s1 + 1 : (s2 ? s2 + 1 : whisper_dir));
+        snprintf(eng->whisper_id, sizeof(eng->whisper_id), "%s", wb[0] ? wb : "whisper-1");
+        if (!eng->model_id[0]) snprintf(eng->model_id, sizeof(eng->model_id), "%s", eng->whisper_id);
+        printf("  Whisper ASR: %s (d=%d, enc=%dL, dec=%dL, mels=%d, vocab=%d)\n",
+               eng->whisper_id, eng->whisper.cfg.d_model, eng->whisper.cfg.encoder_layers,
+               eng->whisper.cfg.decoder_layers, eng->whisper.cfg.num_mel_bins, eng->whisper.cfg.vocab_size);
+    }
+
+    printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings,audio/transcriptions}\n",
            hf_now_ms() - t0, host, port);
     fflush(stdout);
-
-    if (draft_dir) {
-        char dcfg_path[512];
-        snprintf(dcfg_path, sizeof(dcfg_path), "%s/config.json", draft_dir);
-        HfModelConfig dcfg;
-        if (hf_parse_config_json(dcfg_path, &dcfg)) {
-            hf_inspect_safetensors_dir(draft_dir, &dcfg);
-            hf_apply_quant_flags(&dcfg, draft_quant_cli, "fp16", kv_quant_cli, group_override);
-            eng->draft_rt = hf_compile_and_load_runtime(draft_dir, &dcfg, chunk_seq, max_seq, NULL, NULL);
-        }
-    }
-    if (eng->draft_rt || eng->spec_ngram > 0) {
-        int32_t warm_in[2] = {0, 0}, warm_out[2] = {0, 0};
-        int warm_emit = 0;
-        tkm_runtime_verify_speculative_tokens(eng->rt, warm_in, 1, warm_out, &warm_emit);
-        tkm_runtime_reset_kv_cache(eng->rt);
-    }
-
-    for (int i = 0; i < eng->num_kv_slots; i++) {
-        eng->slots[i].tokens = (int32_t*)malloc((size_t)max_seq * sizeof(int32_t));
-        eng->slots[i].snap   = tkm_kv_snapshot_create(eng->rt, max_seq);
-        if (eng->draft_rt) eng->slots[i].draft_snap = tkm_kv_snapshot_create(eng->draft_rt, max_seq);
-    }
 
 #ifdef _WIN32
     HANDLE worker_thr = (HANDLE)_beginthreadex(NULL, 0, worker_thread_main, eng, 0, NULL);
@@ -2358,10 +3009,11 @@ int main(int argc, char **argv) {
         if (csock == TKM_INVALID_SOCK) continue;
         setsockopt(csock, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt_yes, sizeof(opt_yes));
 
-        char method[16] = "", path[256] = "";
+        char method[16] = "", path[256] = "", content_type[256] = "";
         char *body = NULL;
         size_t blen = 0;
-        if (!read_http_request(csock, method, sizeof(method), path, sizeof(path), &body, &blen)) {
+        if (!read_http_request(csock, method, sizeof(method), path, sizeof(path),
+                               content_type, sizeof(content_type), &body, &blen)) {
             tkm_close_sock(csock);
             continue;
         }
@@ -2379,14 +3031,28 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
-            int slots_used = 0;
-            for (int i = 0; i < eng->num_kv_slots; i++) {
-                if (eng->slots[i].used) slots_used++;
+            char hbuf[512];
+            if (eng->paged_kv_enabled && eng->rt) {
+                TkmPagedKvStats pst;
+                tkm_runtime_paged_get_stats(eng->rt, &pst);
+                snprintf(hbuf, sizeof(hbuf),
+                         "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":true,"
+                         "\"kv_blocks_used\":%d,\"kv_blocks_free\":%d,\"kv_blocks_total\":%d,"
+                         "\"active_sequences\":%d,\"prefix_cache_hits\":%zu,\"cow_copies\":%zu,\"whisper\":%s}",
+                         eng->model_id, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
+                         pst.active_sequences, pst.prefix_cache_hits, pst.cow_copies,
+                         eng->has_whisper ? "true" : "false");
+            } else {
+                int slots_used = 0;
+                for (int i = 0; i < eng->num_kv_slots; i++) {
+                    if (eng->slots[i].used) slots_used++;
+                }
+                snprintf(hbuf, sizeof(hbuf),
+                         "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
+                         "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s}",
+                         eng->model_id, eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0,
+                         slots_used, eng->num_kv_slots, eng->has_whisper ? "true" : "false");
             }
-            char hbuf[320];
-            snprintf(hbuf, sizeof(hbuf),
-                     "{\"status\":\"ok\",\"model\":\"%s\",\"kv_pos\":%d,\"kv_slots_used\":%d,\"kv_slots_total\":%d}",
-                     eng->model_id, tkm_runtime_get_kv_cache_pos(eng->rt), slots_used, eng->num_kv_slots);
             send_http_json(csock, 200, "OK", hbuf);
             free(body);
             tkm_close_sock(csock);
@@ -2394,15 +3060,26 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(method, "GET") && !strcmp(path, "/v1/models")) {
             SrvBuf mb = {NULL, 0, 0};
-            sbuf_append(&mb, "{\"object\":\"list\",\"data\":[{\"id\":");
-            sbuf_append_json_str(&mb, eng->model_id, strlen(eng->model_id));
-            sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak\"}");
-            for (int i = 0; i < eng->num_loras; i++) {
-                char lid[200];
-                snprintf(lid, sizeof(lid), "%s:%s", eng->model_id, eng->loras[i].name);
-                sbuf_append(&mb, ",{\"id\":");
-                sbuf_append_json_str(&mb, lid, strlen(lid));
-                sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak-lora\"}");
+            sbuf_append(&mb, "{\"object\":\"list\",\"data\":[");
+            int first = 1;
+            if (eng->rt) {
+                sbuf_append(&mb, "{\"id\":");
+                sbuf_append_json_str(&mb, eng->model_id, strlen(eng->model_id));
+                sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak\"}");
+                first = 0;
+                for (int i = 0; i < eng->num_loras; i++) {
+                    char lid[200];
+                    snprintf(lid, sizeof(lid), "%s:%s", eng->model_id, eng->loras[i].name);
+                    sbuf_append(&mb, ",{\"id\":");
+                    sbuf_append_json_str(&mb, lid, strlen(lid));
+                    sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak-lora\"}");
+                }
+            }
+            if (eng->has_whisper) {
+                if (!first) sbuf_append(&mb, ",");
+                sbuf_append(&mb, "{\"id\":");
+                sbuf_append_json_str(&mb, eng->whisper_id, strlen(eng->whisper_id));
+                sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak-whisper\"}");
             }
             sbuf_append(&mb, "]}");
             send_http_json(csock, 200, "OK", mb.data ? mb.data : "{}");
@@ -2411,8 +3088,13 @@ int main(int argc, char **argv) {
             tkm_close_sock(csock);
             continue;
         }
-        if (!strcmp(method, "POST") && (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/embeddings"))) {
-            int jkind = !strcmp(path, "/v1/embeddings") ? SRV_JOB_EMBEDDINGS : SRV_JOB_CHAT;
+        if (!strcmp(method, "POST") &&
+            (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/embeddings") ||
+             !strcmp(path, "/v1/audio/transcriptions") || !strcmp(path, "/v1/audio/translations"))) {
+            int jkind = SRV_JOB_CHAT;
+            if (!strcmp(path, "/v1/embeddings")) jkind = SRV_JOB_EMBEDDINGS;
+            else if (!strcmp(path, "/v1/audio/transcriptions")) jkind = SRV_JOB_AUDIO_TRANSCRIBE;
+            else if (!strcmp(path, "/v1/audio/translations"))   jkind = SRV_JOB_AUDIO_TRANSLATE;
             srv_mutex_lock(&eng->queue.mu);
             if (eng->queue.count >= SRV_QUEUE_CAP) {
                 srv_mutex_unlock(&eng->queue.mu);
@@ -2424,6 +3106,8 @@ int main(int argc, char **argv) {
             eng->queue.items[eng->queue.tail].sock     = csock;
             eng->queue.items[eng->queue.tail].body     = body;
             eng->queue.items[eng->queue.tail].body_len = blen;
+            snprintf(eng->queue.items[eng->queue.tail].content_type,
+                     sizeof(eng->queue.items[eng->queue.tail].content_type), "%s", content_type);
             eng->queue.items[eng->queue.tail].job_kind = jkind;
             eng->queue.tail = (eng->queue.tail + 1) % SRV_QUEUE_CAP;
             eng->queue.count++;
@@ -2453,14 +3137,15 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < eng->num_kv_slots; i++) {
         free(eng->slots[i].tokens);
-        tkm_kv_snapshot_free(eng->slots[i].snap);
-        tkm_kv_snapshot_free(eng->slots[i].draft_snap);
+        if (eng->slots[i].snap) tkm_kv_snapshot_free(eng->slots[i].snap);
+        if (eng->slots[i].draft_snap) tkm_kv_snapshot_free(eng->slots[i].draft_snap);
     }
-    tkm_vocab_trie_free(eng->vocab_trie);
+    if (eng->has_whisper) hf_whisper_free(&eng->whisper);
+    if (eng->vocab_trie) tkm_vocab_trie_free(eng->vocab_trie);
     if (eng->vision_rt) tkm_runtime_free(eng->vision_rt);
     if (eng->draft_rt) tkm_runtime_free(eng->draft_rt);
-    tkm_runtime_free(eng->rt);
-    tkm_tokenizer_free(eng->tok);
+    if (eng->rt) tkm_runtime_free(eng->rt);
+    if (eng->tok) tkm_tokenizer_free(eng->tok);
     srv_cond_free(&eng->queue.not_empty);
     srv_mutex_free(&eng->queue.mu);
     free(eng);

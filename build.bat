@@ -122,7 +122,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
-    examples\tkm_serve.c src\tkm_tokenizer.c src\tkm_grammar.c src\tkm_image.c tkm.lib ws2_32.lib ^
+    examples\tkm_serve.c src\tkm_tokenizer.c src\tkm_grammar.c src\tkm_image.c src\tkm_audio.c tkm.lib ws2_32.lib ^
     /Fe:tkm_serve.exe
 
 if %ERRORLEVEL% neq 0 (
@@ -136,6 +136,15 @@ cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude 
 
 if %ERRORLEVEL% neq 0 (
     echo [Error] hf_vlm_chat.exe build failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
+    examples\hf_whisper_asr.c src\tkm_tokenizer.c src\tkm_audio.c tkm.lib ^
+    /Fe:hf_whisper_asr.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] hf_whisper_asr.exe build failed!
     exit /b 1
 )
 
@@ -209,7 +218,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
-    examples\tkm_serve.c src\tkm_tokenizer.c src\tkm_grammar.c src\tkm_image.c tkm_static.lib ^
+    examples\tkm_serve.c src\tkm_tokenizer.c src\tkm_grammar.c src\tkm_image.c src\tkm_audio.c tkm_static.lib ^
     ws2_32.lib ^
     "%CUDA_PATH%\lib\x64\cudart.lib" ^
     "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
@@ -234,6 +243,20 @@ cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
 
 if %ERRORLEVEL% neq 0 (
     echo [Error] Static hf_vlm_chat C ABI link check failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
+    examples\hf_whisper_asr.c src\tkm_tokenizer.c src\tkm_audio.c tkm_static.lib ^
+    "%CUDA_PATH%\lib\x64\cudart.lib" ^
+    "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
+    "%CUDA_PATH%\lib\x64\cuda.lib" ^
+    "%CUDA_PATH%\lib\x64\cublas.lib" ^
+    "%CUDA_PATH%\lib\x64\cublasLt.lib" ^
+    /Fe:hf_whisper_asr_static.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] Static hf_whisper_asr C ABI link check failed!
     exit /b 1
 )
 
@@ -281,22 +304,19 @@ if %ERRORLEVEL% neq 0 (
 
 echo [Tokamak] 5/5 Building decoupled two-tier audit suite tkm_audit.exe...
 nvcc %FLAGS% -Itests %ARCH% ^
-    src\tkm_registry.c ^
-    src\tkm_core.c ^
-    src\tkm_codegen.c ^
-    src\tkm_safetensors.c ^
-    src\tkm_gguf.c ^
     src\tkm_tokenizer.c ^
     src\tkm_grammar.c ^
     src\tkm_image.c ^
-    src\tkm_gpu.cu ^
+    src\tkm_audio.c ^
     tests\tkm_cpu_ref.c ^
     tests\tkm_audit_engine.cu ^
     tests\tkm_audit_math.c ^
     tests\tkm_audit_grammar.c ^
     tests\tkm_audit_image.c ^
+    tests\tkm_audit_audio.c ^
     tests\audit_main.c ^
-    -lnvrtc -lcuda -lcublas ^
+    tkm_static.lib ^
+    -lnvrtc -lcuda -lcublas -lcublasLt ^
     -o tkm_audit.exe
 
 if %ERRORLEVEL% neq 0 (

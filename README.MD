@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v10.0.0</b></p>
+  <p><b>Current release: v11.0.0</b></p>
 </div>
 
 ---
@@ -13,6 +13,21 @@
 **Tokamak (`tkm`)** is an ultra-lightweight, high-performance deep learning JIT compiler designed for researchers and hackers who want to build custom neural network architectures like puzzle blocks—**without being forced into the heavy Python / PyTorch / Triton ecosystem.**
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
+
+### v11.0.0 highlights
+
+Tokamak 11.0.0 delivers **Block-Table Paged KV-Cache & Iteration-Level Continuous Batching, Token-Grouped & Host-Offloaded Sparse `MoE`, Pure-C Audio / OpenAI Whisper ASR + `mmproj.gguf` Vision, and Hybrid `GatedDeltaNet` Linear-Attention / State-Space Models**, expanding the verified operator registry to **72** operators:
+
+* **Block-Table Paged KV-Cache, Zero-Copy CoW Prefix Sharing & Continuous Batching (`include/tkm.h`, `src/tkm_v11_kernels.cuh`, `examples/tkm_serve.c`)**:
+  * Allocates a unified 16-token physical KV page pool (`FP16` or symmetric `INT8`) with 64-bit FNV-1a + exact token-verified Copy-on-Write (`CoW`) prefix caching, `tkm_runtime_paged_fork_seq` tail-page splitting, multi-sequence batched decode (`tkm_runtime_paged_decode_batch`), and per-sequence `TkmSampleCfg` + grammar bitmask GPU sampling (`tkm_runtime_paged_sample_batch`).
+  * Upgrades `tkm_serve` (`--paged-kv --max-batch B --kv-blocks N`) with an iteration-level Continuous Batching scheduler that admits new prompts between decode ticks, reaching **`1,671.1 tok/s`** aggregate decode across `B=8` concurrent clients (`5.62x` over `B=1`) with automatic CoW system-prompt block reuse.
+* **Advanced Sparse `MoE`: Token-Grouped Tensor Core GEMM, Shared Experts, MoE QLoRA & Pinned Host Offload (`src/tkm_gpu.cu`)**:
+  * Buckets routed `(token, slot)` pairs by expert ID (`rows >= 8`) to dispatch contiguous Tensor Core `cuBLAS` / `W4A16` WMMA GEMMs (`16,015.5 tok/s` `FP16` and `14,772.8 tok/s` `W4A16` grouped prefill), adds DeepSeek-MoE / Qwen2-MoE Shared Experts (`shared_interm`, `shared_gate=true|false`) and per-expert `MoE` LoRA/QLoRA (`FP16`/`W8A16`/`W4A16` with exact router-Jacobian `dX` gradients), and supports 2-stream double-buffered Pinned Host RAM expert offloading (`offload=host` / `tkm_runtime_enable_moe_host_offload`, cutting `FP16` MoE VRAM by **`70.0%`**).
+* **Pure-C Audio Codec, OpenAI Whisper ASR (`Conv1D` + `CrossGQA` + `PosEmbed1D`) & `mmproj-*.gguf` VLM (`src/tkm_audio.c`, `examples/hf_whisper_asr.c`)**:
+  * Standalone zero-dependency pure-C audio frontend (`include/tkm_audio.h`, `src/tkm_audio.c`—kept strictly outside `libtkm`): decodes RIFF/WAVE (`8/16/24/32-bit` PCM & `32/64-bit` IEEE float) and Base64 audio URIs, resamples arbitrary sample rates via a Blackman windowed-sinc filter, computes exact $N=400$ Stockham mixed-radix ($4\times 4\times 5\times 5$) RFFTs, and extracts 80/128-bin Slaney-normalized log-Mel spectrograms.
+  * Adds DSL `Conv1D` (`OP_CONV1D`, dense/grouped/depthwise causal + `TKM_ST_PERMUTE_CONV1D_OIK`), `PosEmbed1D`, and encoder-decoder `CrossGQA` (`OP_CROSS_ATTN` + `tkm_runtime_set_cross_context` / `tkm_runtime_get_cross_context_grads`), powering `hf_whisper_asr` (**`RTF = 0.0174x`** / `57.4x` real-time on `whisper-tiny` `W8A16`) and OpenAI `POST /v1/audio/transcriptions` & `/v1/audio/translations` in `tkm_serve`, alongside `mmproj-*.gguf` CLIP/SigLIP vision projector loading in `hf_vlm_chat` and `tkm_serve`.
+* **Hybrid Linear-Attention / State-Space Operator (`GatedDeltaNet` / `OP_GATED_DELTANET`, `models/tiny_hybrid_ssm.tkm`)**:
+  * Adds `GatedDeltaNet(heads=H, d=D)` (aliases `DeltaNet`, `SSM`) with L2-normalized key/query delta-rule recurrence $S_t = \gamma_t S_{t-1} + \beta_t (v_t - \gamma_t S_{t-1} k_t) k_t^\top$ in $O(1)$ recurrent state memory inside `decode_exec`, `spec_exec` (with speculative state rollback), and Paged-KV runtimes, 16-step checkpointed exact reverse-time adjoint backward (`< 1e-9` vs FP64 FD), `FP16`/`W8A16`/`W4A16` quantization, and LoRA/QLoRA.
 
 ### v10.0.0 highlights
 
@@ -285,43 +300,50 @@ flow:
 tkm/
 ├── include/
 │   ├── tkm.h               # Core IR, Unified ABI Signature table & Public C APIs
-│   ├── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel BPE Tokenizer API
+│   ├── tkm_tokenizer.h     # Optional Standalone Pure-C ByteLevel & SentencePiece BPE API
 │   ├── tkm_grammar.h       # Optional Standalone Pure-C EBNF & JSON Schema Grammar API
-│   └── tkm_image.h         # Optional Standalone Pure-C PNG/JPEG/BMP/PPM Codec & VLM API
+│   ├── tkm_image.h         # Optional Standalone Pure-C PNG/JPEG/BMP/PPM Codec & VLM API
+│   └── tkm_audio.h         # Optional Standalone Pure-C WAV/Resampler/RFFT/Slaney-Mel API
 ├── examples/
-│   ├── hf_common.h         # Shared HF LLM config, safetensors inspector & DSL synthesizer
-│   ├── hf_vlm_common.h     # Shared HF ViT/PixelShuffle config & multimodal encoder helpers
+│   ├── hf_common.h         # Shared HF/GGUF LLM config, safetensors inspector & DSL synthesizer
+│   ├── hf_vlm_common.h     # Shared HF & mmproj.gguf ViT config & multimodal encoder helpers
+│   ├── hf_whisper_common.h # Shared OpenAI Whisper Conv1D Encoder + CrossGQA Decoder helpers
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
-│   ├── hf_llm_chat.c       # Generic zero-Python HuggingFace runner (+ Speculative & Grammar)
-│   ├── hf_vlm_chat.c       # Zero-Python Multimodal VLM runner (PNG/JPEG/BMP/PPM + ViT + LLM)
-│   ├── tkm_serve.c         # Pure-C OpenAI Vision & Text Server (image_url, Prefix KV, Hot LoRA)
+│   ├── hf_llm_chat.c       # Generic zero-Python HF/GGUF runner (+ Speculative, Grammar, MoE)
+│   ├── hf_vlm_chat.c       # Zero-Python Multimodal VLM runner (HF & mmproj.gguf + PNG/JPEG)
+│   ├── hf_whisper_asr.c    # Zero-Python OpenAI Whisper Speech-to-Text runner (WAV -> Text)
+│   ├── tkm_serve.c         # Pure-C OpenAI Server (Continuous Batching, Paged KV, Vision, Whisper)
 │   ├── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
 │   ├── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
-│   └── align_finetune.c    # Zero-extra-VRAM Single-Base DPO / SimPO / Online GRPO aligner
+│   └── align_finetune.c    # Zero-extra-VRAM Single-Base SFT / DPO / SimPO / Online GRPO aligner
 ├── docs/
-│   ├── ARCHITECTURE.md     # Compiler passes, Liveness Arena, KV-Cache & Two-Tier Audit
-│   ├── C_API.md            # Host-side C ABI, Alignment, Multimodal, KV-Cache & Safetensors
+│   ├── ARCHITECTURE.md     # Compiler passes, Paged KV, MoE, Whisper, SSM & Two-Tier Audit
+│   ├── C_API.md            # Host-side C ABI, Paged KV, Alignment, Multimodal & Checkpoints
 │   ├── CONTRIBUTING_OP.md  # Formula-only & learnable w operator authoring guide
-│   ├── SPEC_DSL.md         # Complete .tkm language & 68-operator specification
+│   ├── SPEC_DSL.md         # Complete .tkm language & 72-operator specification
 │   └── TRADEMARK.md        # Branding and redistribution policy
 ├── src/
 │   ├── tkm_registry.c      # [Contributor Hub] Operator Specs & Fusion Rules
 │   ├── tkm_core.c          # DSL Parser, Hierarchical Scopes & Liveness Arena Planner
 │   ├── tkm_codegen.c       # Table-Driven Bi-Directional NVRTC CUDA C++ Generator
 │   ├── tkm_safetensors.c   # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
-│   ├── tkm_tokenizer.c     # Standalone Pure-C HuggingFace tokenizer.json BPE Engine
+│   ├── tkm_gguf.c          # Zero-Dependency Pure-C mmap .gguf v2/v3 Inspector & Loader
+│   ├── tkm_tokenizer.c     # Standalone Pure-C HuggingFace & GGUF BPE Engine
 │   ├── tkm_grammar.c       # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
 │   ├── tkm_image.c         # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
-│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, M-RoPE, VLM, DPO/GRPO & Graph Engine
+│   ├── tkm_audio.c         # Standalone Pure-C WAV Decoder, Sinc Resampler & Slaney Mel Frontend
+│   ├── tkm_v11_kernels.cuh # Paged KV-Cache, Grouped/Offloaded MoE, Conv1D, CrossGQA & GDN Kernels
+│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, Paged KV, MoE, VLM, SSM & Graph Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
-│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Fusion, VLM, M-RoPE & Graph Audit
+│   ├── tkm_audit_engine.cu # Layer 1: Zero-calculus NVRTC, Paged KV, MoE, SSM & Graph Audit
 │   ├── tkm_cpu_ref.c       # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
-│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Alignment (DPO/SimPO/GRPO), VLM & Tokenizer
+│   ├── tkm_audit_math.c    # Layer 2: GPU-vs-FP64, Alignment, VLM, mmproj, CrossGQA, GDN & MoE
 │   ├── tkm_audit_grammar.c # Standalone Constrained EBNF & JSON Schema PDA Audit
 │   ├── tkm_audit_image.c   # Standalone PNG/JPEG/BMP/PPM/Base64/SmolVLM Codec Audit
+│   ├── tkm_audit_audio.c   # Standalone WAV/Sinc-Resampler/RFFT-400/Slaney-Mel Audio Audit
 │   └── audit_main.c        # Unified CLI runner (tkm_audit.exe / tkm_audit)
 ├── models/
 │   ├── resnet_mnist.tkm    # ResNet-CNN markup for MNIST
@@ -329,6 +351,8 @@ tkm/
 │   ├── exotic_llama.tkm    # 4-Layer experimental GQA + SwiGLU transformer
 │   ├── tiny_llama_lm.tkm   # 4-Layer Token-LM with AdamW, Tied Embeddings & SoftmaxCE
 │   ├── tiny_qlora_lm.tkm   # 2-Layer W4A16+LoRA Token-LM for standalone QLoRA fine-tuning
+│   ├── tiny_moe_lm.tkm     # Reference Sparse Mixture-of-Experts Token-LM
+│   ├── tiny_hybrid_ssm.tkm # Reference Hybrid Causal Conv1D + GatedDeltaNet + Shared-MoE + GQA LM
 │   ├── tiny_vlm_encoder.tkm # Reference SigLIP/SmolVLM ViT + PosEmbed2D + PixelShuffle encoder
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
@@ -345,13 +369,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `hf_vlm_chat`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, `align_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `hf_vlm_chat`, `hf_whisper_asr`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, `align_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static`.
 
 ---
 
@@ -519,6 +543,26 @@ align_finetune.exe --model ./SmolVLM-256M-Instruct --image assets/logo.png --alg
 hf_vlm_chat.exe --model ./SmolVLM-256M-Instruct --image assets/logo.png --quant w4a16 --lora ./vlm_dpo_lora --prompt "Describe this image."
 ```
 
+### 11. Continuous Batching (`Paged KV`), Host-Offloaded `MoE`, Pure-C Whisper ASR & Hybrid `SSM` (v11.0.0)
+
+Serve concurrent multi-client batches over a CoW-shared Paged KV-Cache pool, offload Sparse `MoE` experts to Pinned Host RAM, transcribe WAV audio in pure C (`hf_whisper_asr` or OpenAI `/v1/audio/transcriptions`), load `mmproj-*.gguf` VLM projectors, or train Hybrid `GatedDeltaNet` + `MoE` + `GQA` architectures:
+```bash
+# 1. Block-Table Paged KV-Cache + Iteration-Level Continuous Batching + CoW Prefix Sharing
+tkm_serve.exe --model ./SmolLM2-135M-Instruct-Q8_0.gguf --quant w8a16 --group-size 32 --kv-quant int8 --paged-kv --max-batch 8 --kv-blocks 256 --port 18091
+
+# 2. Sparse MoE with 2-stream double-buffered Pinned Host RAM expert offloading & GGUF mmproj VLM
+hf_llm_chat.exe --model ./Qwen2-MoE.gguf --quant w4a16 --moe-offload --prompt "Explain Expert Offloading."
+hf_vlm_chat.exe --model ./llava-llama3.gguf --mmproj ./mmproj-model-f16.gguf --image assets/logo.png --prompt "Describe this logo."
+
+# 3. Pure-C OpenAI Whisper Speech-to-Text CLI & /v1/audio/transcriptions Server (zero Python/ffmpeg)
+hf_whisper_asr.exe --model ./whisper-tiny --audio ./jfk.wav --lang en --quant w8a16 --kv-quant int8
+tkm_serve.exe --whisper ./whisper-tiny --port 18092
+curl http://127.0.0.1:18092/v1/audio/transcriptions -F "file=@jfk.wav" -F "model=whisper-1" -F "response_format=verbose_json"
+
+# 4. Hybrid Causal Depthwise Conv1D + GatedDeltaNet + Shared-MoE + GQA Training (single CUDA Graph)
+tkm.exe run models/tiny_hybrid_ssm.tkm --batch 16 --steps 50
+```
+
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
 
 | Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
@@ -549,6 +593,11 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **Qwen3-0.6B-Q8_0.gguf** (`v10.0.0`) | Single-File `.gguf` (`0-ULP Q8_0 -> W8A16(32) + INT8 KV`) | `19.92 MB` Arena | — | — | `310` GGUF tensors; lossless `0-ULP` repack + split-half RoPE + `hd=128 QKNorm` |
 | **SmolVLM-256M-Instruct** (`v10.0.0`) | Multimodal `VLM SFT` & `VLM-DPO` (`64` img tok, `seq=192`) | `9.32 MB` LoRA | `3136.0 tok/s`* | **`74.7`** / **`163.6 ms/step`** | Single `cudaGraphExec_t` SFT (`74.7 ms`) & VLM-DPO (`163.6 ms`, Margin `+2.09`); `*`PEFT reload `230.4 tok/s` |
 | **tiny_moe_lm.tkm** (`v10.0.0`) | Sparse `MoE(E=4, k=2)` (`batch=16`, `Fwd+Bwd+AdamW`) | `3.38 MB` Arena | — | **`18.82 ms/step`** | `850.4 samples/s` in single captured `cudaGraphExec_t` |
+| **SmolLM2-135M-Q8_0.gguf** (`v11.0.0`) | `W8A16(32) + INT8 Paged KV` (`--paged-kv --max-batch 8`) | `256` KV Pages (`16 tok/pg`) | — | **`297.2 -> 1671.1 tok/s`** | `B=1: 297.2`, `B=4: 989.1`, **`B=8: 1671.1 tok/s`** (`5.62x`); `1760` CoW prefix tok hits |
+| **4L Sparse MoE (`108.6M`)** (`v11.0.0`) | `E=16, k=2, D=1024, Shared=512` (`FP16` vs Host Offload) | **`240.0 -> 72.0 MiB`** (`-70.0%`) | **`16015.5 tok/s`** | **`955.2`** / `239.5 tok/s` | Token-Grouped Tensor Core prefill; `-168.0 MiB` VRAM via 2-stream Pinned Offload |
+| **4L Sparse MoE (`108.6M`)** (`v11.0.0`) | `E=16, k=2, D=1024, Shared=512` (`W4A16` vs Host Offload) | **`84.0 -> 40.0 MiB`** (`-52.4%`) | **`14772.8 tok/s`** | **`2192.6`** / **`454.0 tok/s`** | `6.0x` smaller than `FP16`; grouped WMMA prefill + double-buffered offload |
+| **openai/whisper-tiny** (`v11.0.0`) | Pure-C WAV+Slaney-Mel + `Conv1D`/`CrossGQA` (`FP16` / `W8A16`) | `14.74 + 3.24 MB` Arena | `56.8 ms` Mel + `17.2 ms` Enc | **`195.4 tok/s`** (`117.7 ms`) | `11.0s` `jfk.wav` exact transcript in **`191.8 ms`** (**`RTF=0.0174x`**, `57.4x` real-time) + `/v1/audio/transcriptions` |
+| **tiny_hybrid_ssm.tkm** (`v11.0.0`) | Hybrid `Conv1D + GatedDeltaNet + SharedMoE + GQA` (`B=16`) | `3.00 MB` Arena | — | **`17.435 ms/step`** | **`917.7 samples/s`** (`Fwd+Bwd+AdamW` with 16-step checkpointed SSM adjoint) |
 
 ---
 

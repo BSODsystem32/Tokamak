@@ -4,6 +4,7 @@
 
 #include "tkm_audit.h"
 #include "tkm_tokenizer.h"
+#include "../examples/hf_vlm_common.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -78,9 +79,10 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
         if (g->nodes[nid].dead && g->nodes[nid].plasma_grp < 0) continue;
         TkmCpuNodeParams *p = &ref.params[nid];
         int C = g->nodes[nid].C;
+        int bn = p->bias_elems > 0 ? p->bias_elems : C;
         /* First sync initialized weights from GPU (catches LayerScale/xATLU init bugs separately below) */
         tkm_audit_pull_node_params(rt, nid, p, 0);
-        if (p->bias)  for (int c = 0; c < C; c++) p->bias[c]  = 0.1f * sin((double)(c + 1) * 0.43);
+        if (p->bias)  for (int c = 0; c < bn; c++) p->bias[c] = 0.1f * sin((double)(c + 1) * 0.43);
         if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.7f + 0.3f * cos((double)(c + 2) * 0.31);
         if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.05f * cos((double)(c + 3) * 0.29);
         tkm_audit_push_node_params(rt, nid, p);
@@ -165,16 +167,17 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     for (int nid = 1; nid < g->num_nodes; nid++) {
         const TkmCpuNodeParams *rp = &ref.params[nid];
         int C = g->nodes[nid].C;
+        int bn = rp->bias_elems > 0 ? rp->bias_elems : C;
         size_t wn = (size_t)rp->in_dim * rp->out_dim;
         double *gdW  = (rp->dW && wn > 0) ? (double*)calloc(wn, sizeof(double)) : NULL;
-        double *gdb  = (rp->dbias && C > 0) ? (double*)calloc((size_t)C, sizeof(double)) : NULL;
+        double *gdb  = (rp->dbias && bn > 0) ? (double*)calloc((size_t)bn, sizeof(double)) : NULL;
         double *gdw  = (rp->dw_vec && C > 0) ? (double*)calloc((size_t)C, sizeof(double)) : NULL;
         double *gdbt = (rp->dbeta && C > 0) ? (double*)calloc((size_t)C, sizeof(double)) : NULL;
         tkm_audit_pull_node_grads(rt, nid, gdW, gdb, gdw, gdbt);
 
         struct { const char *pname; const double *got; const double *exp; size_t len; } pchecks[4] = {
             { "dW",     gdW,  rp->dW,     wn },
-            { "dbias",  gdb,  rp->dbias,  (size_t)C },
+            { "dbias",  gdb,  rp->dbias,  (size_t)bn },
             { "dw_vec", gdw,  rp->dw_vec, (size_t)C },
             { "dbeta",  gdbt, rp->dbeta,  (size_t)C }
         };
@@ -287,7 +290,15 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
         { "Loss: SoftmaxMSE",               "input: 1x4x14\nflow:\n  s: SoftmaxMSE", 3, 5e-3, 1.5e-2 },
         { "MoE(E=4,k=2,norm=true) SwiGLU",  "input: 1x5x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=96, norm_topk=true)", 2, 2.5e-2, 3.5e-2 },
         { "MoE(E=4,k=2,norm=false) SwiGLU", "input: 1x5x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=96, norm_topk=false)", 2, 2.5e-2, 3.5e-2 },
-        { "ViT GQA(d=80,win2d=2)+RoPE2D",   "input: 4x4x160\nflow:\n  a: { q: FC(160)->RoPE(d=80, mode=2d), k: FC(160)->RoPE(d=80, mode=2d), v: FC(160) } -> GQA(q=2, kv=2, d=80, causal=false, window_2d=2)", 2, 2.5e-2, 3.5e-2 }
+        { "ViT GQA(d=80,win2d=2)+RoPE2D",   "input: 4x4x160\nflow:\n  a: { q: FC(160)->RoPE(d=80, mode=2d), k: FC(160)->RoPE(d=80, mode=2d), v: FC(160) } -> GQA(q=2, kv=2, d=80, causal=false, window_2d=2)", 2, 2.5e-2, 3.5e-2 },
+        { "PosEmbed1D(len=12)",             "input: 1x8x64\nflow:\n  p: PosEmbed1D(len=12) -> FC(32)", 2, 1.5e-2, 2.5e-2 },
+        { "Conv1D(k=3,s=1,p=1) Im2Col",     "input: 1x16x32\nflow:\n  c: Conv1D(c=48, k=3, s=1, p=1)", 2, 1.5e-2, 2.5e-2 },
+        { "Conv1D(k=3,s=2,groups=4)",       "input: 1x18x32\nflow:\n  c: Conv1D(c=64, k=3, s=2, p=1, groups=4)", 2, 1.5e-2, 2.5e-2 },
+        { "Conv1D(k=5,causal,dw)",          "input: 1x15x32\nflow:\n  c: Conv1D(c=32, k=5, causal=true, groups=32)", 2, 1.5e-2, 2.5e-2 },
+        { "CrossGQA(q=4,kv=2,d=64)",        "input: 1x11x128\nflow:\n  x: CrossGQA(q=4, kv=2, d=64, ctx_dim=128)", 2, 2.5e-2, 3.5e-2 },
+        { "GatedDeltaNet(h=4,d=32,T=21)",   "input: 1x21x128\nflow:\n  g: GatedDeltaNet(heads=4, d=32)", 2, 2.5e-2, 3.5e-2 },
+        { "MoE Shared(gate=false)",         "input: 1x6x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=64, shared_interm=32, norm_topk=true)", 2, 2.5e-2, 3.5e-2 },
+        { "MoE Shared(gate=true)",          "input: 1x6x64\nflow:\n  m: MoE(experts=4, top_k=2, interm=64, shared_interm=32, shared_gate=true, norm_topk=true)", 2, 2.5e-2, 3.5e-2 }
     };
 
     for (size_t i = 0; i < sizeof(arch_cases) / sizeof(arch_cases[0]); i++) {
@@ -2368,6 +2379,354 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
     return fails;
 }
 
+static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. External CrossGQA Encoder-Decoder Forward + Backward + Encoder Context Gradients */
+    {
+        const char *dsl =
+            "input: 1x7x64\n"
+            "flow:\n"
+            "  x: CrossGQA(q=2, kv=1, d=64, ctx_dim=96)";
+        int B = 2, S_q = 7, C_q = 64, S_kv = 13, C_ctx = 96;
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+        if (!rt) {
+            fails++;
+        } else {
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, g);
+            TkmCpuNodeParams *p = &cref.params[1];
+            tkm_audit_pull_node_params(rt, 1, p, 0);
+            for (int c = 0; c < p->bias_elems; c++) p->bias[c] = 0.08 * sin((double)(c + 1) * 0.37);
+            tkm_audit_push_node_params(rt, 1, p);
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+
+            size_t x_len = (size_t)B * S_q * C_q;
+            size_t c_len = (size_t)B * S_kv * C_ctx;
+            float  *xf = (float*)malloc(x_len * sizeof(float));
+            double *xd = (double*)malloc(x_len * sizeof(double));
+            float  *cf = (float*)malloc(c_len * sizeof(float));
+            double *cd = (double*)malloc(c_len * sizeof(double));
+            float  *df = (float*)malloc(x_len * sizeof(float));
+            double *dd = (double*)malloc(x_len * sizeof(double));
+            for (size_t i = 0; i < x_len; i++) {
+                float v = round_to_fp16_as_f32(0.45f * sinf((float)(i + 1) * 0.31f));
+                xf[i] = v; xd[i] = (double)v;
+                float dv = round_to_fp16_as_f32(0.35f * cosf((float)(i + 3) * 0.27f));
+                df[i] = dv; dd[i] = (double)dv;
+            }
+            for (size_t i = 0; i < c_len; i++) {
+                float v = round_to_fp16_as_f32(0.40f * cosf((float)(i + 2) * 0.23f));
+                cf[i] = v; cd[i] = (double)v;
+            }
+
+            tkm_runtime_set_cross_context(rt, cf, S_kv, C_ctx);
+            tkm_cpu_ref_set_cross_context(&cref, cd, S_kv, C_ctx);
+
+            float gloss = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 7u, &gloss);
+            tkm_cpu_ref_forward(&cref, xd, NULL, 0);
+            tkm_cpu_ref_backward(&cref, NULL, dd);
+
+            double *yg  = (double*)malloc(x_len * sizeof(double));
+            double *dxg = (double*)malloc(x_len * sizeof(double));
+            float  *dcf = (float*)calloc(c_len, sizeof(float));
+            double *dcd = (double*)malloc(c_len * sizeof(double));
+            tkm_audit_pull_arena_tensor(rt, 1, 0, yg, x_len);
+            tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, x_len);
+            tkm_runtime_get_cross_context_grads(rt, dcf, c_len);
+            for (size_t i = 0; i < c_len; i++) dcd[i] = (double)dcf[i];
+
+            TkmDiffStats sy, sdx, sdc;
+            tkm_compute_diff_stats(yg,  cref.acts[1],    x_len, &sy);
+            tkm_compute_diff_stats(dxg, cref.grads[0],   x_len, &sdx);
+            tkm_compute_diff_stats(dcd, cref.cross_dctx, c_len, &sdc);
+            if (!tkm_stats_pass(&sy, 2e-2, 3e-2, 0.999) ||
+                !tkm_stats_pass(&sdx, 3e-2, 4e-2, 0.998) ||
+                !tkm_stats_pass(&sdc, 3e-2, 4e-2, 0.998)) {
+                printf("  [L2.11 CrossGQA ExtCtx FAIL] FwdCos=%.5f dXCos=%.5f dCtxCos=%.5f\n",
+                       sy.cosine_sim, sdx.cosine_sim, sdc.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.11 CrossGQA ExtCtx PASS] FwdCos=%.6f dXCos=%.6f dCtxCos=%.6f\n",
+                       sy.cosine_sim, sdx.cosine_sim, sdc.cosine_sim);
+            }
+            free(xf); free(xd); free(cf); free(cd); free(df); free(dd);
+            free(yg); free(dxg); free(dcf); free(dcd);
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. GatedDeltaNet QLoRA (W4A16 + W8A16 + Multi-Chunk T=19) Forward & Backward Parity */
+    for (int qi = 0; qi < 2; qi++) {
+        const char *qm = (qi == 0) ? "w4a16(group=32)" : "w8a16(group=32)";
+        char dsl[256];
+        snprintf(dsl, sizeof(dsl),
+            "input: 1x19x64\n"
+            "quant: %s\n"
+            "lora: r=4, alpha=8\n"
+            "flow:\n"
+            "  g: GatedDeltaNet(heads=2, d=32)", qm);
+        int B = 2, T = 19, C = 64;
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+        if (!rt) { fails++; continue; }
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, g);
+        TkmCpuNodeParams *p = &cref.params[1];
+        tkm_audit_pull_node_params(rt, 1, p, 0);
+        for (int s = 0; s < p->lora_slices; s++) {
+            size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
+            size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
+            for (size_t k = 0; k < nA; k++) p->lora_A[s][k] = 0.18 * cos((double)(k + s * 5 + 1) * 0.37);
+            for (size_t k = 0; k < nB; k++) p->lora_B[s][k] = 0.14 * sin((double)(k + s * 7 + 3) * 0.29);
+        }
+        tkm_audit_push_node_params(rt, 1, p);
+        tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+
+        size_t tot = (size_t)B * T * C;
+        float  *xf = (float*)malloc(tot * sizeof(float));
+        double *xd = (double*)malloc(tot * sizeof(double));
+        float  *df = (float*)malloc(tot * sizeof(float));
+        double *dd = (double*)malloc(tot * sizeof(double));
+        for (size_t i = 0; i < tot; i++) {
+            float v = round_to_fp16_as_f32(0.4f * sinf((float)(i + 1) * 0.23f));
+            xf[i] = v; xd[i] = (double)v;
+            float dv = round_to_fp16_as_f32(0.3f * cosf((float)(i + 2) * 0.19f));
+            df[i] = dv; dd[i] = (double)dv;
+        }
+        float gloss = 0.0f;
+        tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 11u, &gloss);
+        tkm_cpu_ref_forward(&cref, xd, NULL, 0);
+        tkm_cpu_ref_backward(&cref, NULL, dd);
+
+        double *yg  = (double*)malloc(tot * sizeof(double));
+        double *dxg = (double*)malloc(tot * sizeof(double));
+        tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot);
+        tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot);
+        TkmDiffStats sy, sdx;
+        tkm_compute_diff_stats(yg,  cref.acts[1],  tot, &sy);
+        tkm_compute_diff_stats(dxg, cref.grads[0], tot, &sdx);
+
+        int lfail = (!tkm_stats_pass(&sy, 2.5e-2, 3.5e-2, 0.998) ||
+                     !tkm_stats_pass(&sdx, 3.5e-2, 4.5e-2, 0.997));
+        for (int s = 0; s < 2; s++) {
+            size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
+            size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
+            float  *fdA = (float*)calloc(nA, sizeof(float));
+            float  *fdB = (float*)calloc(nB, sizeof(float));
+            double *gdA = (double*)malloc(nA * sizeof(double));
+            double *gdB = (double*)malloc(nB * sizeof(double));
+            tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB);
+            for (size_t k = 0; k < nA; k++) gdA[k] = (double)fdA[k];
+            for (size_t k = 0; k < nB; k++) gdB[k] = (double)fdB[k];
+            TkmDiffStats sa, sb;
+            tkm_compute_diff_stats(gdA, p->lora_dA[s], nA, &sa);
+            tkm_compute_diff_stats(gdB, p->lora_dB[s], nB, &sb);
+            if (!tkm_stats_pass(&sa, 4e-2, 5e-2, 0.997) || !tkm_stats_pass(&sb, 4e-2, 5e-2, 0.997)) lfail = 1;
+            free(fdA); free(fdB); free(gdA); free(gdB);
+        }
+        if (lfail) {
+            printf("  [L2.11 GDN-QLoRA %s FAIL] FwdCos=%.5f dXCos=%.5f\n", qm, sy.cosine_sim, sdx.cosine_sim);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.11 GDN-QLoRA %-16s PASS] FwdCos=%.6f dXCos=%.6f\n", qm, sy.cosine_sim, sdx.cosine_sim);
+        }
+        free(xf); free(xd); free(df); free(dd); free(yg); free(dxg);
+        tkm_cpu_ref_free(&cref);
+        tkm_runtime_free(rt);
+    }
+
+    /* 3. MoE QLoRA + Shared Expert (W4A16 + SharedGate + Exact Router dX) Parity */
+    {
+        const char *dsl =
+            "input: 1x5x64\n"
+            "quant: w4a16(group=32)\n"
+            "lora: r=4, alpha=8\n"
+            "flow:\n"
+            "  m: MoE(experts=4, top_k=2, interm=64, shared_interm=32, shared_gate=true, norm_topk=true)";
+        int B = 2, S_len = 5, C = 64;
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+        if (!rt) {
+            fails++;
+        } else {
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, g);
+            TkmCpuNodeParams *p = &cref.params[1];
+            tkm_audit_pull_node_params(rt, 1, p, 0);
+            for (int s = 0; s < p->lora_slices; s++) {
+                size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
+                size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
+                for (size_t k = 0; k < nA; k++) p->lora_A[s][k] = 0.16 * cos((double)(k + s * 3 + 1) * 0.41);
+                for (size_t k = 0; k < nB; k++) p->lora_B[s][k] = 0.13 * sin((double)(k + s * 9 + 2) * 0.33);
+            }
+            tkm_audit_push_node_params(rt, 1, p);
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+
+            size_t tot = (size_t)B * S_len * C;
+            float  *xf = (float*)malloc(tot * sizeof(float));
+            double *xd = (double*)malloc(tot * sizeof(double));
+            float  *df = (float*)malloc(tot * sizeof(float));
+            double *dd = (double*)malloc(tot * sizeof(double));
+            for (size_t i = 0; i < tot; i++) {
+                float v = round_to_fp16_as_f32(0.45f * sinf((float)(i + 3) * 0.29f));
+                xf[i] = v; xd[i] = (double)v;
+                float dv = round_to_fp16_as_f32(0.35f * cosf((float)(i + 1) * 0.21f));
+                df[i] = dv; dd[i] = (double)dv;
+            }
+            float gloss = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 13u, &gloss);
+            tkm_cpu_ref_forward(&cref, xd, NULL, 0);
+            tkm_cpu_ref_backward(&cref, NULL, dd);
+
+            double *yg  = (double*)malloc(tot * sizeof(double));
+            double *dxg = (double*)malloc(tot * sizeof(double));
+            tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot);
+            tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot);
+            TkmDiffStats sy, sdx;
+            tkm_compute_diff_stats(yg,  cref.acts[1],  tot, &sy);
+            tkm_compute_diff_stats(dxg, cref.grads[0], tot, &sdx);
+            int mfail = (!tkm_stats_pass(&sy, 3e-2, 4e-2, 0.998) ||
+                         !tkm_stats_pass(&sdx, 4e-2, 5e-2, 0.997));
+            for (int s = 0; s < 2; s++) {
+                size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
+                size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
+                float  *fdA = (float*)calloc(nA, sizeof(float));
+                float  *fdB = (float*)calloc(nB, sizeof(float));
+                double *gdA = (double*)malloc(nA * sizeof(double));
+                double *gdB = (double*)malloc(nB * sizeof(double));
+                tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB);
+                for (size_t k = 0; k < nA; k++) gdA[k] = (double)fdA[k];
+                for (size_t k = 0; k < nB; k++) gdB[k] = (double)fdB[k];
+                TkmDiffStats sa, sb;
+                tkm_compute_diff_stats(gdA, p->lora_dA[s], nA, &sa);
+                tkm_compute_diff_stats(gdB, p->lora_dB[s], nB, &sb);
+                if (!tkm_stats_pass(&sa, 4e-2, 5e-2, 0.997) || !tkm_stats_pass(&sb, 4e-2, 5e-2, 0.997)) mfail = 1;
+                free(fdA); free(fdB); free(gdA); free(gdB);
+            }
+            if (mfail) {
+                printf("  [L2.11 MoE-QLoRA+Shared FAIL] FwdCos=%.5f dXCos=%.5f\n", sy.cosine_sim, sdx.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.11 MoE-QLoRA+Shared PASS] FwdCos=%.6f dXCos=%.6f\n", sy.cosine_sim, sdx.cosine_sim);
+            }
+            free(xf); free(xd); free(df); free(dd); free(yg); free(dxg);
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 4. Synthetic mmproj.gguf End-to-End Config Parse + ViT Synthesis + GGUF Load + Encode */
+    {
+        const char *mm_path = "_tkm_audit_v11_mmproj.gguf";
+        GgufTestBuf gb = {NULL, 0, 0};
+        gtb_push(&gb, "GGUF", 4);
+        gtb_u32(&gb, 3u);
+        gtb_u64(&gb, 23u); /* 23 tensors */
+        gtb_u64(&gb, 9u);  /* 9 metadata KVs */
+
+        gtb_kv_str(&gb, "general.architecture", "clip");
+        gtb_kv_str(&gb, "clip.projector_type", "mlp");
+        gtb_kv_i64(&gb, "clip.vision.image_size", 16);
+        gtb_kv_i64(&gb, "clip.vision.patch_size", 8);
+        gtb_kv_i64(&gb, "clip.vision.embedding_length", 64);
+        gtb_kv_i64(&gb, "clip.vision.feed_forward_length", 128);
+        gtb_kv_i64(&gb, "clip.vision.block_count", 1);
+        gtb_kv_i64(&gb, "clip.vision.attention.head_count", 1);
+        gtb_kv_i64(&gb, "clip.vision.projection_dim", 32);
+
+        float patch_w[64 * 3 * 8 * 8], patch_b[64], pos_w[4 * 64], post_w[64], post_b[64];
+        float mm0_w[32 * 64], mm0_b[32], mm2_w[32 * 32], mm2_b[32];
+        float ln_w[64], ln_b[64], qkv_w[64 * 64], qkv_b[64], ffn_u_w[128 * 64], ffn_u_b[128], ffn_d_w[64 * 128];
+        for (size_t i = 0; i < sizeof(patch_w) / 4; i++) patch_w[i] = 0.02f * sinf((float)(i + 1) * 0.13f);
+        for (int i = 0; i < 64; i++) { patch_b[i] = 0.01f; post_w[i] = 1.0f; post_b[i] = 0.0f; ln_w[i] = 1.0f; ln_b[i] = 0.0f; qkv_b[i] = 0.0f; }
+        for (int i = 0; i < 4 * 64; i++) pos_w[i] = 0.01f * cosf((float)i * 0.17f);
+        for (int i = 0; i < 32 * 64; i++) mm0_w[i] = 0.05f * sinf((float)(i + 2) * 0.11f);
+        for (int i = 0; i < 32; i++) { mm0_b[i] = 0.02f; mm2_b[i] = -0.01f; }
+        for (int i = 0; i < 32 * 32; i++) mm2_w[i] = 0.05f * cosf((float)(i + 3) * 0.19f);
+        for (int i = 0; i < 64 * 64; i++) qkv_w[i] = 0.04f * sinf((float)(i + 1) * 0.07f);
+        for (int i = 0; i < 128 * 64; i++) { ffn_u_w[i] = 0.03f * cosf((float)(i + 1) * 0.09f); ffn_d_w[i] = 0.03f * sinf((float)(i + 2) * 0.05f); }
+        for (int i = 0; i < 128; i++) ffn_u_b[i] = 0.0f;
+
+        struct { const char *name; int nd; int64_t ne[4]; const void *ptr; size_t sz; uint64_t off; } ts[23] = {
+            { "v.patch_embd.weight",     4, { 8, 8, 3, 64 }, patch_w, sizeof(patch_w), 0 },
+            { "v.patch_embd.bias",       1, { 64, 1, 1, 1 }, patch_b, sizeof(patch_b), 0 },
+            { "v.position_embd.weight",  2, { 64, 4, 1, 1 }, pos_w,   sizeof(pos_w),   0 },
+            { "v.post_ln.weight",        1, { 64, 1, 1, 1 }, post_w,  sizeof(post_w),  0 },
+            { "v.post_ln.bias",          1, { 64, 1, 1, 1 }, post_b,  sizeof(post_b),  0 },
+            { "mm.0.weight",             2, { 64, 32, 1, 1 }, mm0_w,  sizeof(mm0_w),   0 },
+            { "mm.0.bias",               1, { 32, 1, 1, 1 }, mm0_b,   sizeof(mm0_b),   0 },
+            { "mm.2.weight",             2, { 32, 32, 1, 1 }, mm2_w,  sizeof(mm2_w),   0 },
+            { "mm.2.bias",               1, { 32, 1, 1, 1 }, mm2_b,   sizeof(mm2_b),   0 },
+            { "v.blk.0.ln1.weight",      1, { 64, 1, 1, 1 }, ln_w,    sizeof(ln_w),    0 },
+            { "v.blk.0.ln1.bias",        1, { 64, 1, 1, 1 }, ln_b,    sizeof(ln_b),    0 },
+            { "v.blk.0.attn_q.weight",   2, { 64, 64, 1, 1 }, qkv_w,  sizeof(qkv_w),   0 },
+            { "v.blk.0.attn_q.bias",     1, { 64, 1, 1, 1 }, qkv_b,   sizeof(qkv_b),   0 },
+            { "v.blk.0.attn_k.weight",   2, { 64, 64, 1, 1 }, qkv_w,  sizeof(qkv_w),   0 },
+            { "v.blk.0.attn_k.bias",     1, { 64, 1, 1, 1 }, qkv_b,   sizeof(qkv_b),   0 },
+            { "v.blk.0.attn_v.weight",   2, { 64, 64, 1, 1 }, qkv_w,  sizeof(qkv_w),   0 },
+            { "v.blk.0.attn_v.bias",     1, { 64, 1, 1, 1 }, qkv_b,   sizeof(qkv_b),   0 },
+            { "v.blk.0.attn_out.weight", 2, { 64, 64, 1, 1 }, qkv_w,  sizeof(qkv_w),   0 },
+            { "v.blk.0.attn_out.bias",   1, { 64, 1, 1, 1 }, qkv_b,   sizeof(qkv_b),   0 },
+            { "v.blk.0.ln2.weight",      1, { 64, 1, 1, 1 }, ln_w,    sizeof(ln_w),    0 },
+            { "v.blk.0.ln2.bias",        1, { 64, 1, 1, 1 }, ln_b,    sizeof(ln_b),    0 },
+            { "v.blk.0.ffn_up.weight",   2, { 64, 128, 1, 1 }, ffn_u_w, sizeof(ffn_u_w), 0 },
+            { "v.blk.0.ffn_down.weight", 2, { 128, 64, 1, 1 }, ffn_d_w, sizeof(ffn_d_w), 0 }
+        };
+        uint64_t cur_off = 0;
+        for (int i = 0; i < 23; i++) {
+            cur_off = (cur_off + 31ULL) & ~31ULL;
+            ts[i].off = cur_off;
+            cur_off += (uint64_t)ts[i].sz;
+            gtb_str(&gb, ts[i].name);
+            gtb_u32(&gb, (uint32_t)ts[i].nd);
+            for (int d = 0; d < ts[i].nd; d++) gtb_u64(&gb, (uint64_t)ts[i].ne[d]);
+            gtb_u32(&gb, 0u); /* F32 */
+            gtb_u64(&gb, ts[i].off);
+        }
+        size_t data_base = (gb.len + 31u) & ~(size_t)31u;
+        while (gb.len < data_base) { uint8_t z = 0; gtb_push(&gb, &z, 1); }
+        for (int i = 0; i < 23; i++) {
+            size_t target = data_base + (size_t)ts[i].off;
+            while (gb.len < target) { uint8_t z = 0; gtb_push(&gb, &z, 1); }
+            gtb_push(&gb, ts[i].ptr, ts[i].sz);
+        }
+        FILE *fp = fopen(mm_path, "wb");
+        if (fp) { fwrite(gb.buf, 1, gb.len, fp); fclose(fp); }
+        free(gb.buf);
+
+        HfVisionConfig vcfg;
+        int ok = hf_parse_mmproj_gguf_config(mm_path, NULL, &vcfg);
+        TkmRuntime *vrt = ok ? hf_compile_and_load_vision_runtime(mm_path, &vcfg, NULL) : NULL;
+        float img[16 * 16 * 3], vout[4 * 32];
+        for (int i = 0; i < 16 * 16 * 3; i++) img[i] = 0.5f * sinf((float)i * 0.1f);
+        size_t got = vrt ? tkm_runtime_forward(vrt, img, vout, 4 * 32) : 0;
+        double vnorm = 0.0;
+        if (got == 4 * 32) {
+            for (int i = 0; i < 4 * 32; i++) {
+                if (!isfinite(vout[i])) vnorm = -1e9;
+                else vnorm += fabs((double)vout[i]);
+            }
+        }
+        if (vrt) tkm_runtime_free(vrt);
+        remove(mm_path);
+
+        if (!ok || got != 4 * 32 || !(vnorm > 0.0) || !vcfg.has_mm_2layer || vcfg.image_seq_len != 4) {
+            printf("  [L2.11 mmproj.gguf FAIL] ok=%d got=%zu vnorm=%.3f 2layer=%d seq=%d\n",
+                   ok, got, vnorm, vcfg.has_mm_2layer, vcfg.image_seq_len);
+            fails++;
+        } else if (verbose) {
+            printf("  [L2.11 mmproj.gguf PASS] Parsed 2-layer MLP CLIP ViT (seq=%d -> dim=%d, |out|=%.3f)\n",
+                   vcfg.image_seq_len, vcfg.text_hidden, vnorm);
+        }
+    }
+
+    return fails;
+}
+
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
@@ -2383,6 +2742,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
     fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
     fails += test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(strict_ieee, verbose);
+    fails += test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
