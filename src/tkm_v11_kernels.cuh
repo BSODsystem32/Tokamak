@@ -613,8 +613,7 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
 
     int act_t = T_run;
     if (d_active_rows) {
-        int ar = *d_active_rows;
-        int cand = (B > 0) ? (ar / B) : ar;
+        int cand = *d_active_rows;
         if (cand > 0 && cand < act_t) act_t = cand;
     }
 
@@ -953,6 +952,9 @@ static inline void launch_gdn_recur_bwd(
             QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
     } else if (D == 64) {
         k_gdn_recur_bwd<64><<<B * H, 128, 0, stream>>>(
+            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
+    } else if (D == 128) {
+        k_gdn_recur_bwd<128><<<B * H, 128, 0, stream>>>(
             QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
     } else {
         k_gdn_recur_bwd<0><<<B * H, 128, 0, stream>>>(

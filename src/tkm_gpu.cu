@@ -6227,7 +6227,7 @@ static void exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
     if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
         exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
                                 st->d_W_q4, st->d_W_q8, st->d_W_qscales, st->d_W_qzeros,
-                                rows, d_active_rows, C, 3 * inner, in_ptr, st->d_gdn_qkv);
+                                rows, (B_run == 1 ? d_active_rows : NULL), C, 3 * inner, in_ptr, st->d_gdn_qkv);
     } else {
         const __half *W_qkv = st->d_W_h + (size_t)C * (size_t)(2 * H);
         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -6482,14 +6482,24 @@ static void exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
         CUDA_CHECK(cudaMemsetAsync(out_ptr, 0, (size_t)rows * (size_t)C * sizeof(__half), rt->stream));
         CUDA_CHECK(cudaStreamSynchronize(rt->stream));
 
-        uint8_t seen[256] = {0};
-        int active_e[256];
+        uint8_t seen_stack[256];
+        int active_stack[256];
+        uint8_t *seen = seen_stack;
+        int *active_e = active_stack;
+        if (E <= 256) {
+            memset(seen_stack, 0, (size_t)E);
+        } else {
+            seen = (uint8_t*)calloc((size_t)E, sizeof(uint8_t));
+            active_e = (int*)malloc((size_t)E * sizeof(int));
+        }
         int n_act = 0;
-        for (int i = 0; i < total_rk; i++) {
-            int e = st->h_pin_moe_topk_idx[i];
-            if (e >= 0 && e < E && !seen[e]) {
-                seen[e] = 1;
-                active_e[n_act++] = e;
+        if (seen && active_e) {
+            for (int i = 0; i < total_rk; i++) {
+                int e = st->h_pin_moe_topk_idx[i];
+                if (e >= 0 && e < E && !seen[e]) {
+                    seen[e] = 1;
+                    active_e[n_act++] = e;
+                }
             }
         }
         if (n_act > 0) {
@@ -6533,6 +6543,8 @@ static void exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
                 CUDA_CHECK(cudaEventRecord(rt->moe_comp_done[s_cur], rt->stream));
             }
         }
+        if (seen != seen_stack) free(seen);
+        if (active_e != active_stack) free(active_e);
     } else if (rows >= 8 && !d_active_rows && !is_capturing && st->lora_r == 0 && rows <= st->moe_max_rows) {
         int total_rk = rows * K_top;
         CUDA_CHECK(cudaMemsetAsync(st->d_moe_grp_cnt, 0, (size_t)E * sizeof(int32_t), rt->stream));
@@ -13028,28 +13040,50 @@ static int paged_prepare_write_range(TkmRuntime *rt, int seq_id, int start_pos, 
     TkmPagedKv *pk = &rt->paged;
     if (start_pos + count > pk->max_seq_len) return 0;
     int32_t *bt = pk->h_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq;
+    int cow_slot = -1, cow_old_blk = -1, cow_new_blk = -1;
+    int first_new_slot = -1, num_new_slots = 0;
     for (int s = 0; s < count; s++) {
         int pos = start_pos + s;
         int blk_slot = pos >> 4;
         int blk_off  = pos & 15;
         if (blk_off == 0) {
             int nb = paged_alloc_phys_block(pk);
-            if (nb < 0) return 0;
+            if (nb < 0) goto fail_rollback;
             bt[blk_slot] = nb;
+            if (first_new_slot < 0) first_new_slot = blk_slot;
+            num_new_slots++;
         } else {
             int cur_blk = bt[blk_slot];
-            if (cur_blk < 0) return 0;
+            if (cur_blk < 0) goto fail_rollback;
             if (pk->h_block_ref_cnt[cur_blk] > 1 || pk->h_block_cached[cur_blk]) {
                 int nb = paged_alloc_phys_block(pk);
-                if (nb < 0) return 0;
+                if (nb < 0) goto fail_rollback;
                 paged_copy_block_layers(rt, cur_blk, nb, blk_off);
                 if (pk->h_block_ref_cnt[cur_blk] > 0) pk->h_block_ref_cnt[cur_blk]--;
                 bt[blk_slot] = nb;
                 pk->cow_copies++;
+                cow_slot = blk_slot;
+                cow_old_blk = cur_blk;
+                cow_new_blk = nb;
             }
         }
     }
     return 1;
+
+fail_rollback:
+    for (int k = 0; k < num_new_slots; k++) {
+        int slot = first_new_slot + k;
+        int blk = bt[slot];
+        if (blk >= 0 && pk->h_block_ref_cnt[blk] > 0) pk->h_block_ref_cnt[blk]--;
+        bt[slot] = -1;
+    }
+    if (cow_slot >= 0) {
+        if (cow_new_blk >= 0 && pk->h_block_ref_cnt[cow_new_blk] > 0) pk->h_block_ref_cnt[cow_new_blk]--;
+        bt[cow_slot] = cow_old_blk;
+        if (cow_old_blk >= 0) pk->h_block_ref_cnt[cow_old_blk]++;
+        if (pk->cow_copies > 0) pk->cow_copies--;
+    }
+    return 0;
 }
 
 static void init_sub_graph_for_batch_seq(const TkmGraph *src_g, TkmGraph *dst_g,
@@ -13095,7 +13129,7 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
     float sc = 1.0f / sqrtf((float)hd);
     dim3 grid_attn(B_run * n->q_heads, act_clen);
 
-    if (pk->kv_quant == TKM_KV_INT8 && (hd == 64 || hd == 128)) {
+    if (pk->kv_quant == TKM_KV_INT8 && (hd == 64 || hd == 128) && pk->d_k_pool_q8[slot]) {
         int wr_blks = (B_run * act_clen * n->kv_heads + 7) / 8;
         if (hd == 64) {
             k_paged_kv_write_q8<64><<<wr_blks, 256, 0, rt->stream>>>(
@@ -13303,6 +13337,17 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         }
     }
     if (num_kv == 0 && !has_rec) return 0;
+
+    if (c.kv_quant == TKM_KV_INT8) {
+        for (int l = 0; l < num_kv; l++) {
+            int hd = pk->kv_layer_hd[l];
+            if (hd != 64 && hd != 128) {
+                fprintf(stderr, "[tkm] Paged-KV INT8 supports head_dim 64/128 only (layer %d has head_dim=%d); falling back to FP16 KV pool.\n", l, hd);
+                c.kv_quant = TKM_KV_FP16;
+                break;
+            }
+        }
+    }
 
     pk->num_blocks            = c.num_blocks;
     pk->block_size            = TKM_PAGED_BLOCK_SIZE;
@@ -13763,6 +13808,8 @@ static int paged_exec_decode_batch_internal(
     int32_t h_rope[1 + TKM_MAX_PAGED_SEQS] = {0};
     h_rope[0] = -1;
 
+    int32_t prep_slot[TKM_MAX_PAGED_SEQS];
+    int32_t prep_prev_blk[TKM_MAX_PAGED_SEQS];
     for (int b = 0; b < batch_count; b++) {
         int sid = h_seq_ids[b];
         if (sid < 0 || sid >= pk->max_sequences || !pk->seq_active[sid] || seen_seq[sid]) return 0;
@@ -13772,7 +13819,29 @@ static int paged_exec_decode_batch_internal(
         h_bpos[b]     = pk->seq_len[sid];
         h_hlen[b]     = pk->seq_len[sid] + 1;
         h_rope[1 + b] = pk->seq_len[sid];
-        if (!paged_prepare_write_range(rt, sid, pk->seq_len[sid], 1)) return 0;
+        prep_slot[b]  = pk->seq_len[sid] >> 4;
+        prep_prev_blk[b] = pk->h_block_table[(size_t)sid * (size_t)pk->max_blocks_per_seq + (size_t)prep_slot[b]];
+    }
+    for (int b = 0; b < batch_count; b++) {
+        int sid = h_seq_ids[b];
+        if (!paged_prepare_write_range(rt, sid, pk->seq_len[sid], 1)) {
+            for (int j = b - 1; j >= 0; j--) {
+                int jsid = h_seq_ids[j];
+                int32_t *jbt = pk->h_block_table + (size_t)jsid * (size_t)pk->max_blocks_per_seq;
+                int slot = prep_slot[j];
+                int32_t prev = prep_prev_blk[j];
+                int32_t cur  = jbt[slot];
+                if (cur != prev) {
+                    if (cur >= 0 && pk->h_block_ref_cnt[cur] > 0) pk->h_block_ref_cnt[cur]--;
+                    jbt[slot] = prev;
+                    if (prev >= 0) {
+                        pk->h_block_ref_cnt[prev]++;
+                        if (pk->cow_copies > 0) pk->cow_copies--;
+                    }
+                }
+            }
+            return 0;
+        }
     }
 
     size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;

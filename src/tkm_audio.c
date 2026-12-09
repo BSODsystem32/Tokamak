@@ -9,6 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -70,10 +76,11 @@ int tkm_audio_load_wav_memory(const uint8_t *data, size_t len, TkmAudio *out_aud
                 /* WAVE_FORMAT_EXTENSIBLE: subformat GUID first uint16_t */
                 fmt_tag = (int)aud_rd_u16(data + pos + 24);
             }
+            if (pcm_ptr) break;
         } else if (memcmp(cid, "data", 4) == 0) {
             pcm_ptr   = data + pos;
             pcm_bytes = body_sz;
-            break;
+            if (fmt_tag != 0) break;
         }
         size_t adv = (size_t)csz + ((csz & 1u) ? 1u : 0u);
         if (adv > len - pos) break;
@@ -332,16 +339,47 @@ typedef struct {
 } TkmRfft400Tables;
 
 static TkmRfft400Tables g_rfft400;
+#ifdef _WIN32
+static volatile LONG g_rfft400_state = 0; /* 0=uninit, 1=init, 2=ready */
+#else
+static int g_rfft400_state = 0;
+#endif
 
 static void ensure_rfft400_tables(void) {
-    if (g_rfft400.init) return;
-    for (int k = 0; k < 400; k++) {
-        double ang = -2.0 * M_PI * (double)k / 400.0;
-        g_rfft400.w_re[k] = cos(ang);
-        g_rfft400.w_im[k] = sin(ang);
-        g_rfft400.hann[k] = (float)(0.5 * (1.0 - cos(2.0 * M_PI * (double)k / 400.0)));
+#ifdef _WIN32
+    if (InterlockedCompareExchange(&g_rfft400_state, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&g_rfft400_state, 1, 0) == 0) {
+        for (int k = 0; k < 400; k++) {
+            double ang = -2.0 * M_PI * (double)k / 400.0;
+            g_rfft400.w_re[k] = cos(ang);
+            g_rfft400.w_im[k] = sin(ang);
+            g_rfft400.hann[k] = (float)(0.5 * (1.0 - cos(2.0 * M_PI * (double)k / 400.0)));
+        }
+        g_rfft400.init = 1;
+        InterlockedExchange(&g_rfft400_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_rfft400_state, 0, 0) != 2) {
+            SwitchToThread();
+        }
     }
-    g_rfft400.init = 1;
+#else
+    if (__atomic_load_n(&g_rfft400_state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_rfft400_state, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (int k = 0; k < 400; k++) {
+            double ang = -2.0 * M_PI * (double)k / 400.0;
+            g_rfft400.w_re[k] = cos(ang);
+            g_rfft400.w_im[k] = sin(ang);
+            g_rfft400.hann[k] = (float)(0.5 * (1.0 - cos(2.0 * M_PI * (double)k / 400.0)));
+        }
+        g_rfft400.init = 1;
+        __atomic_store_n(&g_rfft400_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_rfft400_state, __ATOMIC_ACQUIRE) != 2) {
+        }
+    }
+#endif
 }
 
 static void stockham_stage_400(const double *src_re, const double *src_im,
@@ -517,7 +555,10 @@ int tkm_audio_whisper_log_mel(
         x_pad[pad + target_samples + (size_t)i] = x_pad[pad + (size_t)r_off];
     }
 
-    tkm_audio_slaney_mel_filters(n_mels, TKM_WHISPER_SAMPLE_RATE, TKM_WHISPER_N_FFT, fb);
+    if (!tkm_audio_slaney_mel_filters(n_mels, TKM_WHISPER_SAMPLE_RATE, TKM_WHISPER_N_FFT, fb)) {
+        free(x_pad); free(fb); free(mel);
+        return 0;
+    }
 
     float global_max = -1e30f;
     float win_frame[400], fre[201], fim[201], pwr[201];

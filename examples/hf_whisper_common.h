@@ -699,6 +699,23 @@ static int hf_whisper_transcribe_audio(
                     wpos += nch;
                     out_text[wpos] = '\0';
                 }
+            } else if (with_timestamps && ctx->cfg.first_timestamp_token_id > 0 &&
+                       cur_tok >= ctx->cfg.first_timestamp_token_id) {
+                char flush_buf[16];
+                size_t flen = tkm_utf8_stream_flush(&u8s, flush_buf, sizeof(flush_buf));
+                if (flen > 0 && wpos + flen + 1 < out_cap) {
+                    memcpy(out_text + wpos, flush_buf, flen);
+                    wpos += flen;
+                    out_text[wpos] = '\0';
+                }
+                char ts_tag[32];
+                double sec = (double)(cur_tok - ctx->cfg.first_timestamp_token_id) * 0.02;
+                int tlen = snprintf(ts_tag, sizeof(ts_tag), "<|%.2f|>", sec);
+                if (tlen > 0 && wpos + (size_t)tlen + 1 < out_cap) {
+                    memcpy(out_text + wpos, ts_tag, (size_t)tlen);
+                    wpos += (size_t)tlen;
+                    out_text[wpos] = '\0';
+                }
             }
             step++;
             sum_gen++;
