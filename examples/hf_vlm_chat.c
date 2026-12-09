@@ -9,10 +9,11 @@
 #include "tkm_grammar.h"
 
 static void print_vlm_usage(const char *argv0) {
-    printf("Tokamak Pure-C Multimodal VLM Runner (v10.0.0)\n"
-           "Usage: %s --model <hf_dir> --image <img_path> [options]\n\n"
+    printf("Tokamak Pure-C Multimodal VLM Runner (v11.0.0)\n"
+           "Usage: %s --model <hf_dir_or_gguf> [--mmproj <mmproj.gguf>] --image <img_path> [options]\n\n"
            "Options:\n"
-           "  --model <dir>        HuggingFace VLM directory (SmolVLM / Idefics3 / Qwen2.5-VL)\n"
+           "  --model <path>       HuggingFace VLM directory or single-file LLM .gguf\n"
+           "  --mmproj <path>      Optional GGUF vision projector (mmproj-*.gguf)\n"
            "  --image <path>       Input image file (PNG, Baseline JPEG, BMP, or PPM/PGM)\n"
            "  --prompt <text>      Single-turn visual prompt (omit for interactive REPL)\n"
            "  --system <text>      Optional system prompt\n"
@@ -166,7 +167,7 @@ static int run_vlm_turn(
 
 int main(int argc, char **argv) {
     hf_setup_utf8_console(&argc, &argv);
-    const char *model_dir = NULL, *img_path = NULL, *prompt_arg = NULL;
+    const char *model_dir = NULL, *mmproj_path = NULL, *img_path = NULL, *prompt_arg = NULL;
     const char *sys_prompt = "You are a helpful vision-language assistant.";
     const char *quant_cli = NULL, *emb_quant_cli = NULL, *kv_quant_cli = NULL;
     const char *lora_path = NULL, *emit_dsl = NULL;
@@ -178,6 +179,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "--model") || !strcmp(argv[i], "--model-dir")) && i + 1 < argc) model_dir = argv[++i];
+        else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) mmproj_path = argv[++i];
         else if (!strcmp(argv[i], "--image") && i + 1 < argc) img_path = argv[++i];
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt_arg = argv[++i];
         else if (!strcmp(argv[i], "--system") && i + 1 < argc) sys_prompt = argv[++i];
@@ -203,29 +205,43 @@ int main(int argc, char **argv) {
     }
     if (!model_dir) { print_vlm_usage(argv[0]); return 1; }
 
-    char cfg_path[1024], tok_path[1024];
+    char cfg_path[1024];
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
-    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
 
     HfModelConfig mcfg;
     HfVisionConfig vcfg;
-    if (!hf_parse_config_json(cfg_path, &mcfg)) {
-        fprintf(stderr, "[Error] Failed to parse %s\n", cfg_path);
-        return 1;
+    int is_gguf = hf_is_gguf_path(model_dir);
+    if (is_gguf) {
+        if (!hf_parse_gguf_config(model_dir, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse GGUF LLM %s\n", model_dir);
+            return 1;
+        }
+    } else {
+        if (!hf_parse_config_json(cfg_path, &mcfg)) {
+            fprintf(stderr, "[Error] Failed to parse %s\n", cfg_path);
+            return 1;
+        }
+        hf_inspect_safetensors_dir(model_dir, &mcfg);
     }
-    hf_inspect_safetensors_dir(model_dir, &mcfg);
     hf_apply_quant_flags(&mcfg, quant_cli, emb_quant_cli, kv_quant_cli, group_ovr);
 
     char lora_wf[1024] = "";
     hf_resolve_lora_paths(lora_path, &mcfg, lora_wf, sizeof(lora_wf));
 
-    if (!hf_parse_vision_config(cfg_path, &mcfg, &vcfg)) {
-        fprintf(stderr, "[Error] Model does not expose vision_config in %s\n", cfg_path);
+    const char *vis_src_path = (mmproj_path && mmproj_path[0]) ? mmproj_path : model_dir;
+    if (mmproj_path && mmproj_path[0]) {
+        if (!hf_parse_mmproj_gguf_config(mmproj_path, &mcfg, &vcfg)) {
+            fprintf(stderr, "[Error] Failed to parse mmproj GGUF %s\n", mmproj_path);
+            return 1;
+        }
+    } else if (!hf_parse_vision_config(cfg_path, &mcfg, &vcfg)) {
+        fprintf(stderr, "[Error] Model does not expose vision_config in %s (pass --mmproj <mmproj.gguf> for GGUF VLM)\n", cfg_path);
         return 1;
     }
 
-    TkmTokenizer *tok = tkm_tokenizer_load(tok_path);
-    if (!tok) { fprintf(stderr, "[Error] Failed to load %s\n", tok_path); return 1; }
+    TkmTokenizer *tok = hf_load_tokenizer_auto(model_dir);
+    if (!tok) { fprintf(stderr, "[Error] Failed to load tokenizer from %s\n", model_dir); return 1; }
+    if (mmproj_path && mmproj_path[0]) hf_resolve_vlm_image_token_id(tok, &vcfg);
     hf_register_stop_tokens(tok, &mcfg);
     TkmChatTemplate tmpl = tkm_tokenizer_detect_chat_template(tok);
 
@@ -257,7 +273,7 @@ int main(int argc, char **argv) {
            mcfg.quant_mode == TKM_QUANT_W4A16 ? "W4A16" : (mcfg.quant_mode == TKM_QUANT_W8A16 ? "W8A16" : "FP16"),
            mcfg.kv_quant_mode == TKM_KV_INT4 ? "INT4" : (mcfg.kv_quant_mode == TKM_KV_INT8 ? "INT8" : "FP16"));
 
-    TkmRuntime *vision_rt = hf_compile_and_load_vision_runtime(model_dir, &vcfg, emit_vis);
+    TkmRuntime *vision_rt = hf_compile_and_load_vision_runtime(vis_src_path, &vcfg, emit_vis);
     TkmRuntime *llm_rt    = hf_compile_and_load_runtime(model_dir, &mcfg, chunk_seq, max_seq, lora_wf, emit_llm);
     if (!vision_rt || !llm_rt) {
         fprintf(stderr, "[Error] Failed to initialize VLM runtimes.\n");

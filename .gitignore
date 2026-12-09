@@ -26,6 +26,8 @@ qlora_finetune
 qlora_finetune_static
 hf_vlm_chat
 hf_vlm_chat_static
+hf_whisper_asr
+hf_whisper_asr_static
 tkm_serve
 tkm_serve_static
 align_finetune

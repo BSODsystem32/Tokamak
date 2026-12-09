@@ -135,6 +135,7 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->rope_high_freq_factor = 4.0f;
     n->rope_original_context_length = 8192.0f;
     n->moe_norm_topk = 1;
+    n->conv_groups = 1;
     n->rng_type = RNG_DEFAULT;
     snprintf(n->tag, sizeof(n->tag), "%s_%d", tag ? tag : (spec ? spec->dsl_name : "input"), id);
     assign_unique_scope(g, n, scope_path);
@@ -189,6 +190,8 @@ static void parse_args(const char **p, TkmNode *n) {
                 read_label_ident(p, mv, sizeof(mv));
                 if (n->op == OP_ROPE && (!strcmp(mv, "2d") || !strcmp(mv, "spatial2d") || !strcmp(mv, "vision2d"))) {
                     n->rope_2d = 1;
+                } else if (!strcmp(mv, "1d") || !strcmp(mv, "seq") || !strcmp(mv, "sequence")) {
+                    n->pos2d_mode = 2;
                 } else {
                     n->pos2d_mode = (!strcmp(mv, "bucket") || !strcmp(mv, "navit")) ? 1 : 0;
                 }
@@ -196,26 +199,39 @@ static void parse_args(const char **p, TkmNode *n) {
                 char bv[32];
                 read_label_ident(p, bv, sizeof(bv));
                 n->moe_norm_topk = (!strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
+            } else if (!strcmp(key, "shared_gate")) {
+                char bv[32];
+                read_label_ident(p, bv, sizeof(bv));
+                n->moe_shared_gate = (!strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
+            } else if (!strcmp(key, "offload")) {
+                char bv[32];
+                read_label_ident(p, bv, sizeof(bv));
+                n->moe_host_offload = (!strcmp(bv, "host") || !strcmp(bv, "pinned") ||
+                                       !strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
             } else if (!strcmp(key, "spatial_2d") || !strcmp(key, "rope_2d")) {
                 char bv[32];
                 read_label_ident(p, bv, sizeof(bv));
                 n->rope_2d = (!strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
             } else {
                 float v = read_num(p);
-                if (!strcmp(key, "c") || !strcmp(key, "out") || (!strcmp(key, "dim") && n->op != OP_MOE_FFN)) n->c_out = (int)v;
+                if (!strcmp(key, "c") || !strcmp(key, "out") || (!strcmp(key, "dim") && n->op != OP_MOE_FFN && n->op != OP_GATED_DELTANET)) n->c_out = (int)v;
                 else if (!strcmp(key, "vocab") || !strcmp(key, "v")) n->vocab_size = (int)v;
                 else if (!strcmp(key, "k") && n->op == OP_MOE_FFN) n->moe_top_k = (int)v;
-                else if (!strcmp(key, "k") || !strcmp(key, "grid") || !strcmp(key, "grid_size") || !strcmp(key, "scale_factor")) n->k = (int)v;
+                else if (!strcmp(key, "k") || !strcmp(key, "grid") || !strcmp(key, "grid_size") ||
+                         !strcmp(key, "scale_factor") || !strcmp(key, "len") || !strcmp(key, "max_len")) n->k = (int)v;
                 else if (!strcmp(key, "s")) n->s = (int)v;
                 else if (!strcmp(key, "p")) n->p = (int)v;
-                else if (!strcmp(key, "q")) n->q_heads = (int)v;
+                else if (!strcmp(key, "groups")) n->conv_groups = (int)v;
+                else if (!strcmp(key, "q") || !strcmp(key, "heads") || !strcmp(key, "num_heads")) n->q_heads = (int)v;
                 else if (!strcmp(key, "kv")) n->kv_heads = (int)v;
+                else if (!strcmp(key, "ctx_dim") || !strcmp(key, "enc_dim") || !strcmp(key, "kv_dim")) n->ctx_dim = (int)v;
                 else if (!strcmp(key, "d") && n->op == OP_MOE_FFN) n->moe_interm = (int)v;
-                else if (!strcmp(key, "d")) n->head_dim = (int)v;
+                else if (!strcmp(key, "d") || (!strcmp(key, "dim") && n->op == OP_GATED_DELTANET)) n->head_dim = (int)v;
                 else if (!strcmp(key, "experts") || !strcmp(key, "num_experts") || !strcmp(key, "e")) n->moe_experts = (int)v;
                 else if (!strcmp(key, "top_k") || !strcmp(key, "topk")) n->moe_top_k = (int)v;
                 else if (!strcmp(key, "interm") || !strcmp(key, "intermediate") || !strcmp(key, "ffn_dim") ||
                          (!strcmp(key, "dim") && n->op == OP_MOE_FFN)) n->moe_interm = (int)v;
+                else if (!strcmp(key, "shared_interm") || !strcmp(key, "shared") || !strcmp(key, "shared_dim")) n->moe_shared_interm = (int)v;
                 else if (!strcmp(key, "window_2d") || !strcmp(key, "win2d")) n->window_2d = (int)v;
                 else if (!strcmp(key, "group") || !strcmp(key, "group_size")) n->quant_group_size = (int)v;
                 else if (!strcmp(key, "lora_r")) { n->lora_r = (int)v; n->lora_explicit = 1; }
@@ -241,15 +257,17 @@ static void parse_args(const char **p, TkmNode *n) {
             *p = save;
             float v = read_num(p);
             if (pos == 0) {
-                if (n->op == OP_FC || n->op == OP_CONV) n->c_out = (int)v;
+                if (n->op == OP_FC || n->op == OP_CONV || n->op == OP_CONV1D) n->c_out = (int)v;
                 else if (n->op == OP_EMBEDDING) n->vocab_size = (int)v;
                 else if (n->op == OP_MOE_FFN) n->moe_experts = (int)v;
+                else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->q_heads = (int)v;
                 else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL ||
                          n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE) n->k = (int)v;
                 else n->fval = v;
             } else if (pos == 1) {
                 if (n->op == OP_EMBEDDING) n->c_out = (int)v;
                 else if (n->op == OP_MOE_FFN) n->moe_top_k = (int)v;
+                else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->head_dim = (int)v;
                 else n->fval2 = v;
             } else if (pos == 2) {
                 if (n->op == OP_MOE_FFN) n->moe_interm = (int)v;
@@ -365,8 +383,11 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     }
 
     int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
+    if (!strcmp(op_s, "PosEmbed1D") || !strcmp(op_s, "PosEmbed")) {
+        g->nodes[nid].pos2d_mode = 2;
+    }
     parse_args(p, &g->nodes[nid]);
-    if ((spec->op == OP_CONV || spec->op == OP_FC) && !g->nodes[nid].no_bias) {
+    if ((spec->op == OP_CONV || spec->op == OP_CONV1D || spec->op == OP_FC) && !g->nodes[nid].no_bias) {
         int bid = new_node(g, tkm_find_spec_by_op(OP_BIAS), nid, -1, -1, tag, scope_path);
         /* Pair Bias directly with its owning Conv/FC scope so they expose <scope>.weight and <scope>.bias */
         snprintf(g->nodes[bid].scope_name, sizeof(g->nodes[bid].scope_name), "%s", g->nodes[nid].scope_name);
@@ -612,7 +633,9 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
                 (cj->in1 >= 0 && reach[cj->in1]) ||
                 (cj->in2 >= 0 && reach[cj->in2])) {
                 reach[j] = 1;
-                if (cj->op == OP_FC || cj->op == OP_CONV || cj->op == OP_GQA_ATTN || cj->op == OP_MOE_FFN ||
+                if (cj->op == OP_FC || cj->op == OP_CONV || cj->op == OP_CONV1D ||
+                    cj->op == OP_GQA_ATTN || cj->op == OP_CROSS_ATTN ||
+                    cj->op == OP_MOE_FFN || cj->op == OP_GATED_DELTANET ||
                     cj->op == OP_ADD || cj->op == OP_MUL || cj->cat == CAT_NORM) {
                     trunk_consumer = 1;
                     break;
@@ -641,11 +664,18 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
                 nd->lora_alpha = g->default_lora_alpha;
             }
             if (nd->lora_r > 0) g->freeze_base = 1;
-        } else if (nd->op == OP_MOE_FFN) {
+        } else if (nd->op == OP_MOE_FFN || nd->op == OP_GATED_DELTANET) {
             if (!nd->quant_explicit) nd->quant_type = g->default_quant;
             if ((nd->quant_type == TKM_QUANT_W4A16 || nd->quant_type == TKM_QUANT_W8A16) && nd->quant_group_size <= 0) {
                 nd->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
             }
+            if (!nd->lora_explicit) {
+                nd->lora_r = g->default_lora_r;
+                if (nd->lora_alpha <= 0.0f) nd->lora_alpha = g->default_lora_alpha;
+            } else if (nd->lora_r > 0 && nd->lora_alpha <= 0.0f) {
+                nd->lora_alpha = g->default_lora_alpha;
+            }
+            if (nd->lora_r > 0) g->freeze_base = 1;
         }
     }
 }
@@ -673,6 +703,13 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->W = (in0->W + 2 * n->p - n->k) / n->s + 1;
                 n->C = n->c_out;
                 break;
+            case OP_CONV1D: {
+                int pad_total = n->causal ? ((n->k > 0 ? n->k : 1) - 1) : (2 * n->p);
+                n->H = in0->H;
+                n->W = (n->s > 0) ? ((in0->W + pad_total - n->k) / n->s + 1) : 0;
+                n->C = n->c_out;
+                break;
+            }
             case OP_EMBEDDING:
                 if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16) {
                     if (n->quant_group_size <= 0) {
@@ -778,8 +815,9 @@ void tkm_infer_shapes(TkmGraph *g) {
                         int cur = roots[br];
                         for (int hop = 0; hop < 8 && cur > 0; hop++) {
                             TkmNode *un = &g->nodes[cur];
-                            if (un->op == OP_FC || un->op == OP_CONV || un->op == OP_GQA_ATTN ||
-                                un->op == OP_ADD || un->op == OP_MUL) break;
+                            if (un->op == OP_FC || un->op == OP_CONV || un->op == OP_CONV1D ||
+                                un->op == OP_GQA_ATTN || un->op == OP_CROSS_ATTN ||
+                                un->op == OP_GATED_DELTANET || un->op == OP_ADD || un->op == OP_MUL) break;
                             if ((un->op == OP_ROPE || un->op == OP_QKNORM) && un->head_dim == 0) {
                                 un->head_dim = n->head_dim;
                             }
@@ -788,6 +826,30 @@ void tkm_infer_shapes(TkmGraph *g) {
                     }
                 }
                 break;
+            case OP_CROSS_ATTN:
+                if (n->kv_heads <= 0) n->kv_heads = n->q_heads;
+                if (n->ctx_dim <= 0)  n->ctx_dim  = in0->C;
+                n->c_out = in0->C;
+                n->C     = in0->C;
+                break;
+            case OP_GATED_DELTANET: {
+                int inner = n->q_heads * n->head_dim;
+                n->c_out = in0->C;
+                n->C     = in0->C;
+                if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16) {
+                    if (n->quant_group_size <= 0) {
+                        n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
+                    }
+                    if (n->quant_group_size % 8 != 0 ||
+                        (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0 ||
+                        inner <= 0 || (inner % n->quant_group_size) != 0 || (inner % 8) != 0) {
+                        fprintf(stderr, "[TKM Shape Error] GatedDeltaNet node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and C(%d), heads*d(%d) divisible by group.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C, inner);
+                        exit(1);
+                    }
+                }
+                break;
+            }
             case OP_MOE_FFN:
                 n->c_out = in0->C;
                 n->C     = in0->C;
@@ -797,9 +859,10 @@ void tkm_infer_shapes(TkmGraph *g) {
                     }
                     if (n->quant_group_size % 8 != 0 ||
                         (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0 ||
-                        (n->moe_interm % n->quant_group_size) != 0 || (n->moe_interm % 8) != 0) {
-                        fprintf(stderr, "[TKM Shape Error] MoE node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and C(%d), interm(%d) divisible by group.\n",
-                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C, n->moe_interm);
+                        (n->moe_interm % n->quant_group_size) != 0 || (n->moe_interm % 8) != 0 ||
+                        (n->moe_shared_interm > 0 && ((n->moe_shared_interm % n->quant_group_size) != 0 || (n->moe_shared_interm % 8) != 0))) {
+                        fprintf(stderr, "[TKM Shape Error] MoE node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and C(%d), interm(%d), shared(%d) divisible by group.\n",
+                                i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C, n->moe_interm, n->moe_shared_interm);
                         exit(1);
                     }
                 }
@@ -998,10 +1061,43 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             if (n->moe_experts < 2 || n->moe_experts > 256 ||
                 n->moe_top_k < 1 || n->moe_top_k > n->moe_experts || n->moe_top_k > 16 ||
                 n->moe_interm < 2 || (n->moe_interm % 2) != 0 ||
+                n->moe_shared_interm < 0 || (n->moe_shared_interm > 0 && (n->moe_shared_interm < 2 || (n->moe_shared_interm % 2) != 0)) ||
                 n->C < 2 || (n->C % 2) != 0) {
                 fprintf(stderr,
-                        "[TKM Shape Error] MoE node #%d (%s) requires 2<=experts<=256, 1<=top_k<=min(experts,16), and even C/interm>=2 (got E=%d, k=%d, interm=%d, C=%d).\n",
-                        i, n->tag, n->moe_experts, n->moe_top_k, n->moe_interm, n->C);
+                        "[TKM Shape Error] MoE node #%d (%s) requires 2<=experts<=256, 1<=top_k<=min(experts,16), and even C/interm/shared>=2 (got E=%d, k=%d, interm=%d, shared=%d, C=%d).\n",
+                        i, n->tag, n->moe_experts, n->moe_top_k, n->moe_interm, n->moe_shared_interm, n->C);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_CONV1D) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            if (in0->H != 1 || n->k <= 0 || n->s <= 0 || n->p < 0 ||
+                n->conv_groups < 1 || in0->C <= 0 || n->C <= 0 || (n->C % 2) != 0 ||
+                (in0->C % n->conv_groups) != 0 || (n->C % n->conv_groups) != 0 ||
+                n->W <= 0 || (n->causal && (n->p != 0 || n->s != 1))) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Conv1D node #%d (%s) requires H=1, k>0, s>0, p>=0, divisible groups, even C_out, and (for causal=true) s=1,p=0.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_CROSS_ATTN) {
+            if ((n->head_dim != 64 && n->head_dim != 80 && n->head_dim != 96 && n->head_dim != 128) ||
+                n->q_heads <= 0 || n->kv_heads <= 0 || (n->q_heads % n->kv_heads) != 0 ||
+                n->ctx_dim < 2 || (n->ctx_dim % 2) != 0 ||
+                n->C < 2 || (n->C % 2) != 0 || n->H != 1) {
+                fprintf(stderr,
+                        "[TKM Shape Error] CrossGQA node #%d (%s) requires H=1, head_dim in {64,80,96,128}, divisible q/kv heads, and even C/ctx_dim>=2.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_GATED_DELTANET) {
+            if (n->q_heads < 1 || n->head_dim < 4 || (n->head_dim % 2) != 0 || n->head_dim > 128 ||
+                n->C < 2 || (n->C % 2) != 0 || n->H != 1) {
+                fprintf(stderr,
+                        "[TKM Shape Error] GatedDeltaNet node #%d (%s) requires H=1, heads>=1, even 4<=d<=128, and even C>=2 (got heads=%d, d=%d, C=%d).\n",
+                        i, n->tag, n->q_heads, n->head_dim, n->C);
                 exit(1);
             }
         }
@@ -1345,7 +1441,10 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
                     case OP_FC_TWIN_FUSED:
                     case OP_FC_QKV_FUSED:
                     case OP_MOE_FFN:
+                    case OP_GATED_DELTANET:
+                    case OP_CROSS_ATTN:
                     case OP_CONV:
+                    case OP_CONV1D:
                     case OP_POS_EMBED_2D:
                     case OP_PIXEL_SHUFFLE:
                     case OP_EMBEDDING:

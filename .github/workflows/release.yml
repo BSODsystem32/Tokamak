@@ -54,7 +54,7 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
+          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
           test -f tkm
           test -f libtkm.a
           test -f tkm_audit
@@ -64,13 +64,13 @@ jobs:
           ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
           mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src
-          cp tkm libtkm.so hf_llm_chat hf_vlm_chat tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
+          cp tkm libtkm.so hf_llm_chat hf_vlm_chat hf_whisper_asr tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
           cp README* dist/
           tar -czvf tkm-linux-x64.tar.gz -C dist .
-          cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h dist-sdk/include/
-          cp src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c dist-sdk/src/
+          cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
+          cp src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c dist-sdk/src/
           cp libtkm.a dist-sdk/lib/
           cp -a /usr/local/cuda-12.6/lib64/lib{cudart,nvrtc,nvrtc-builtins,cublas,cublasLt}.so* dist-sdk/lib/
           cp -L /usr/local/cuda-12.6/lib64/stubs/libcuda.so dist-sdk/lib/
@@ -121,6 +121,7 @@ jobs:
           copy tkm.lib dist\
           copy hf_llm_chat.exe dist\
           copy hf_vlm_chat.exe dist\
+          copy hf_whisper_asr.exe dist\
           copy tkm_serve.exe dist\
           copy tiny_llm_train.exe dist\
           copy qlora_finetune.exe dist\
@@ -146,9 +147,11 @@ jobs:
           copy include\tkm_tokenizer.h dist-sdk\include\
           copy include\tkm_grammar.h dist-sdk\include\
           copy include\tkm_image.h dist-sdk\include\
+          copy include\tkm_audio.h dist-sdk\include\
           copy src\tkm_tokenizer.c dist-sdk\src\
           copy src\tkm_grammar.c dist-sdk\src\
           copy src\tkm_image.c dist-sdk\src\
+          copy src\tkm_audio.c dist-sdk\src\
           copy tkm_static.lib dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\cudart.lib" dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\nvrtc.lib" dist-sdk\lib\

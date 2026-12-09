@@ -32,6 +32,7 @@
 /* Internal runtime hooks exported by src/tkm_gpu.cu */
 const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt);
 int tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
+int tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);
 int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, const float *h_bias,
                                  const float *h_w_vec, const float *h_beta);
 int tkm_st_node_has_params(const TkmRuntime *rt, int nid,
@@ -54,6 +55,17 @@ int tkm_st_write_moe_expert_w4a16(TkmRuntime *rt, int nid, int expert_idx,
 int tkm_st_write_moe_expert_w8a16(TkmRuntime *rt, int nid, int expert_idx,
                                   const int8_t *h_gu_q8, const uint16_t *h_gu_sc,
                                   const int8_t *h_dn_q8, const uint16_t *h_dn_sc);
+int tkm_st_node_moe_shared_info(const TkmRuntime *rt, int nid, int *shared_interm, int *shared_gate);
+int tkm_st_write_moe_shared_fp32(TkmRuntime *rt, int nid,
+                                 const float *h_sh_gu_cs2, const float *h_sh_dn_sc, const float *h_sh_gate_c);
+int tkm_st_write_moe_shared_w4a16(TkmRuntime *rt, int nid,
+                                  const uint32_t *h_gu_q4, const uint16_t *h_gu_sc, const uint8_t *h_gu_zp,
+                                  const uint32_t *h_dn_q4, const uint16_t *h_dn_sc, const uint8_t *h_dn_zp,
+                                  const float *h_sh_gate_c);
+int tkm_st_write_moe_shared_w8a16(TkmRuntime *rt, int nid,
+                                  const int8_t *h_gu_q8, const uint16_t *h_gu_sc,
+                                  const int8_t *h_dn_q8, const uint16_t *h_dn_sc,
+                                  const float *h_sh_gate_c);
 
 /* =========================================================================
    Cross-Platform Read-Only Memory Mapped File
@@ -1077,6 +1089,75 @@ static int decode_gguf_2d_to_f32(const TkmGgufFile *gf, const GgufTensorEntry *t
     size_t rb = ggml_row_bytes(te->ggml_type, ne0);
     if (rb == 0) return 0;
 
+    if (te->ndims == 5 && (flags & TKM_ST_SUM_TEMPORAL_PAIR) && te->ne[2] == 2) {
+        int kW = (int)te->ne[0], kH = (int)te->ne[1], C_in = (int)te->ne[3], C_out = (int)te->ne[4];
+        if (C_out != exp_cols || kW * kH * C_in != exp_rows) return 0;
+        size_t n_rows_raw = (size_t)kH * 2u * (size_t)C_in * (size_t)C_out;
+        float *raw = (float*)malloc(n_rows_raw * ne0 * sizeof(float));
+        if (!raw) return 0;
+        for (size_t r = 0; r < n_rows_raw; r++) {
+            if (!decode_ggml_row_f32(base + r * rb, te->ggml_type, ne0, raw + r * ne0)) { free(raw); return 0; }
+        }
+        for (int co = 0; co < C_out; co++) {
+            for (int ci = 0; ci < C_in; ci++) {
+                for (int ky = 0; ky < kH; ky++) {
+                    for (int kx = 0; kx < kW; kx++) {
+                        size_t s0_i = ((((size_t)co * (size_t)C_in + (size_t)ci) * 2u + 0u) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
+                        size_t s1_i = ((((size_t)co * (size_t)C_in + (size_t)ci) * 2u + 1u) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
+                        size_t d_i  = ((size_t)(ky * kW + kx) * (size_t)C_in + (size_t)ci) * (size_t)C_out + (size_t)co;
+                        dst[d_i] = raw[s0_i] + raw[s1_i];
+                    }
+                }
+            }
+        }
+        free(raw);
+        return 1;
+    }
+    if (te->ndims == 4 && (flags & TKM_ST_PERMUTE_CONV_OIHW)) {
+        int kW = (int)te->ne[0], kH = (int)te->ne[1], C_in = (int)te->ne[2], C_out = (int)te->ne[3];
+        if (C_out != exp_cols || kW * kH * C_in != exp_rows) return 0;
+        size_t n_rows_raw = (size_t)kH * (size_t)C_in * (size_t)C_out;
+        float *raw = (float*)malloc(n_rows_raw * ne0 * sizeof(float));
+        if (!raw) return 0;
+        for (size_t r = 0; r < n_rows_raw; r++) {
+            if (!decode_ggml_row_f32(base + r * rb, te->ggml_type, ne0, raw + r * ne0)) { free(raw); return 0; }
+        }
+        for (int co = 0; co < C_out; co++) {
+            for (int ci = 0; ci < C_in; ci++) {
+                for (int ky = 0; ky < kH; ky++) {
+                    for (int kx = 0; kx < kW; kx++) {
+                        size_t s_i = (((size_t)co * (size_t)C_in + (size_t)ci) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
+                        size_t d_i = ((size_t)(ky * kW + kx) * (size_t)C_in + (size_t)ci) * (size_t)C_out + (size_t)co;
+                        dst[d_i] = raw[s_i];
+                    }
+                }
+            }
+        }
+        free(raw);
+        return 1;
+    }
+    if (te->ndims == 3 && (flags & TKM_ST_PERMUTE_CONV1D_OIK)) {
+        int kW = (int)te->ne[0], Cin_g = (int)te->ne[1], C_out = (int)te->ne[2];
+        if (C_out != exp_cols || kW * Cin_g != exp_rows) return 0;
+        size_t n_rows_raw = (size_t)Cin_g * (size_t)C_out;
+        float *raw = (float*)malloc(n_rows_raw * ne0 * sizeof(float));
+        if (!raw) return 0;
+        for (size_t r = 0; r < n_rows_raw; r++) {
+            if (!decode_ggml_row_f32(base + r * rb, te->ggml_type, ne0, raw + r * ne0)) { free(raw); return 0; }
+        }
+        for (int co = 0; co < C_out; co++) {
+            for (int ci = 0; ci < Cin_g; ci++) {
+                for (int kx = 0; kx < kW; kx++) {
+                    size_t s_i = ((size_t)co * (size_t)Cin_g + (size_t)ci) * (size_t)kW + (size_t)kx;
+                    size_t d_i = ((size_t)kx * (size_t)Cin_g + (size_t)ci) * (size_t)C_out + (size_t)co;
+                    dst[d_i] = raw[s_i];
+                }
+            }
+        }
+        free(raw);
+        return 1;
+    }
+
     if (te->ndims == 1) {
         int total = exp_rows * exp_cols;
         if ((flags & TKM_ST_TILE_HEADS) && ne0 > 0 && (total % (int)ne0) == 0) {
@@ -1322,6 +1403,107 @@ static int load_gguf_moe_node(TkmRuntime *rt, const TkmGgufFile *gf, int nid,
         }
         if (loaded_count) (*loaded_count) += 3;
     }
+
+    int S = 0, has_sg = 0;
+    if (tkm_st_node_moe_shared_info(rt, nid, &S, &has_sg) && S > 0) {
+        uint32_t gf_f = TKM_ST_NONE, uf_f = TKM_ST_NONE, df_f = TKM_ST_NONE, gtf_f = TKM_ST_NONE;
+        int g_sl = 0, g_r0 = 0, g_r1 = 0, u_sl = 0, u_r0 = 0, u_r1 = 0, d_sl = 0, d_r0 = 0, d_r1 = 0, gt_sl = 0, gt_r0 = 0, gt_r1 = 0;
+        snprintf(key, sizeof(key), "%s.shared_expert.gate.weight", scope);
+        const GgufTensorEntry *gte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &gf_f, &g_sl, &g_r0, &g_r1);
+        if (!gte) {
+            snprintf(key, sizeof(key), "%s.gate_shexp.weight", scope);
+            gte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &gf_f, &g_sl, &g_r0, &g_r1);
+        }
+        snprintf(key, sizeof(key), "%s.shared_expert.up.weight", scope);
+        const GgufTensorEntry *ute = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &uf_f, &u_sl, &u_r0, &u_r1);
+        if (!ute) {
+            snprintf(key, sizeof(key), "%s.up_shexp.weight", scope);
+            ute = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &uf_f, &u_sl, &u_r0, &u_r1);
+        }
+        snprintf(key, sizeof(key), "%s.shared_expert.down.weight", scope);
+        const GgufTensorEntry *dte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &df_f, &d_sl, &d_r0, &d_r1);
+        if (!dte) {
+            snprintf(key, sizeof(key), "%s.down_shexp.weight", scope);
+            dte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &df_f, &d_sl, &d_r0, &d_r1);
+        }
+        if (!gte || !ute || !dte) return 0;
+
+        float *h_sgt = NULL;
+        if (has_sg) {
+            snprintf(key, sizeof(key), "%s.shared_expert_gate.weight", scope);
+            const GgufTensorEntry *sgte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &gtf_f, &gt_sl, &gt_r0, &gt_r1);
+            if (!sgte) {
+                snprintf(key, sizeof(key), "%s.gate_inp_shexp.weight", scope);
+                sgte = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &gtf_f, &gt_sl, &gt_r0, &gt_r1);
+            }
+            if (!sgte) return 0;
+            h_sgt = (float*)malloc((size_t)C * sizeof(float));
+            if (!h_sgt || !decode_gguf_2d_to_f32(gf, sgte, gt_sl, gt_r0, gt_r1, C, 1, gtf_f, 0, h_sgt)) {
+                free(h_sgt);
+                return 0;
+            }
+            if (loaded_count) (*loaded_count)++;
+        }
+
+        int ok = 1;
+        if (qt == TKM_QUANT_NONE) {
+            float *h_g = (float*)malloc((size_t)C * (size_t)S * sizeof(float));
+            float *h_u = (float*)malloc((size_t)C * (size_t)S * sizeof(float));
+            float *h_gu = (float*)malloc((size_t)C * (size_t)(2 * S) * sizeof(float));
+            float *h_dn = (float*)malloc((size_t)S * (size_t)C * sizeof(float));
+            if (!h_g || !h_u || !h_gu || !h_dn) { free(h_g); free(h_u); free(h_gu); free(h_dn); free(h_sgt); return 0; }
+            uint32_t tf_g = custom_map ? gf_f : TKM_ST_TRANSPOSE_2D;
+            uint32_t tf_u = custom_map ? uf_f : TKM_ST_TRANSPOSE_2D;
+            uint32_t tf_d = custom_map ? df_f : TKM_ST_TRANSPOSE_2D;
+            ok = decode_gguf_2d_to_f32(gf, gte, g_sl, g_r0, g_r1, C, S, tf_g, 0, h_g) &&
+                 decode_gguf_2d_to_f32(gf, ute, u_sl, u_r0, u_r1, C, S, tf_u, 0, h_u) &&
+                 decode_gguf_2d_to_f32(gf, dte, d_sl, d_r0, d_r1, S, C, tf_d, 0, h_dn);
+            if (ok) {
+                for (int c = 0; c < C; c++) {
+                    memcpy(h_gu + (size_t)c * (size_t)(2 * S), h_g + (size_t)c * (size_t)S, (size_t)S * sizeof(float));
+                    memcpy(h_gu + (size_t)c * (size_t)(2 * S) + (size_t)S, h_u + (size_t)c * (size_t)S, (size_t)S * sizeof(float));
+                }
+                ok = tkm_st_write_moe_shared_fp32(rt, nid, h_gu, h_dn, h_sgt);
+            }
+            free(h_g); free(h_u); free(h_gu); free(h_dn);
+        } else {
+            float *h_gu_nk = (float*)malloc((size_t)(2 * S) * (size_t)C * sizeof(float));
+            float *h_dn_nk = (float*)malloc((size_t)C * (size_t)S * sizeof(float));
+            if (!h_gu_nk || !h_dn_nk) { free(h_gu_nk); free(h_dn_nk); free(h_sgt); return 0; }
+            ok = decode_gguf_2d_to_f32(gf, gte, g_sl, g_r0, g_r1, S, C, TKM_ST_NONE, 0, h_gu_nk) &&
+                 decode_gguf_2d_to_f32(gf, ute, u_sl, u_r0, u_r1, S, C, TKM_ST_NONE, 0, h_gu_nk + (size_t)S * (size_t)C) &&
+                 decode_gguf_2d_to_f32(gf, dte, d_sl, d_r0, d_r1, C, S, TKM_ST_NONE, 0, h_dn_nk);
+            if (ok && qt == TKM_QUANT_W4A16) {
+                uint32_t *gq4 = (uint32_t*)malloc((size_t)(2 * S) * (size_t)(C / 8) * sizeof(uint32_t));
+                uint16_t *gsc = (uint16_t*)malloc((size_t)(2 * S) * (size_t)(C / gs) * sizeof(uint16_t));
+                uint8_t  *gzp = (uint8_t*)malloc((size_t)(2 * S) * (size_t)(C / gs) * sizeof(uint8_t));
+                uint32_t *dq4 = (uint32_t*)malloc((size_t)C * (size_t)(S / 8) * sizeof(uint32_t));
+                uint16_t *dsc = (uint16_t*)malloc((size_t)C * (size_t)(S / gs) * sizeof(uint16_t));
+                uint8_t  *dzp = (uint8_t*)malloc((size_t)C * (size_t)(S / gs) * sizeof(uint8_t));
+                if (gq4 && gsc && gzp && dq4 && dsc && dzp) {
+                    quantize_rows_f32_to_w4a16(h_gu_nk, 2 * S, C, gs, gq4, gsc, gzp);
+                    quantize_rows_f32_to_w4a16(h_dn_nk, C, S, gs, dq4, dsc, dzp);
+                    ok = tkm_st_write_moe_shared_w4a16(rt, nid, gq4, gsc, gzp, dq4, dsc, dzp, h_sgt);
+                } else ok = 0;
+                free(gq4); free(gsc); free(gzp); free(dq4); free(dsc); free(dzp);
+            } else if (ok && qt == TKM_QUANT_W8A16) {
+                int8_t   *gq8 = (int8_t*)malloc((size_t)(2 * S) * (size_t)C * sizeof(int8_t));
+                uint16_t *gsc = (uint16_t*)malloc((size_t)(2 * S) * (size_t)(C / gs) * sizeof(uint16_t));
+                int8_t   *dq8 = (int8_t*)malloc((size_t)C * (size_t)S * sizeof(int8_t));
+                uint16_t *dsc = (uint16_t*)malloc((size_t)C * (size_t)(S / gs) * sizeof(uint16_t));
+                if (gq8 && gsc && dq8 && dsc) {
+                    quantize_rows_f32_to_w8a16(h_gu_nk, 2 * S, C, gs, gq8, gsc);
+                    quantize_rows_f32_to_w8a16(h_dn_nk, C, S, gs, dq8, dsc);
+                    ok = tkm_st_write_moe_shared_w8a16(rt, nid, gq8, gsc, dq8, dsc, h_sgt);
+                } else ok = 0;
+                free(gq8); free(gsc); free(dq8); free(dsc);
+            }
+            free(h_gu_nk); free(h_dn_nk);
+        }
+        free(h_sgt);
+        if (!ok) return 0;
+        if (loaded_count) (*loaded_count) += 3;
+    }
     return 1;
 }
 
@@ -1425,13 +1607,42 @@ int tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
                     off += widths[sl];
                     loaded_count++;
                 }
+            } else if (n->op == OP_CROSS_ATTN) {
+                const char *sc = gguf_node_scope(g, nid);
+                int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : n->C;
+                int hd  = n->head_dim > 0 ? n->head_dim : 64;
+                int qh  = n->q_heads;
+                int kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+                int Q_dim = qh * hd, KV_dim = kvh * hd;
+                const char *sub_w[4] = { "q_proj.weight", "k_proj.weight", "v_proj.weight", "out_proj.weight" };
+                int r_dims[4] = { n->C, C_ctx, C_ctx, Q_dim };
+                int c_dims[4] = { Q_dim, KV_dim, KV_dim, n->C };
+                size_t w_offs[4] = {
+                    0,
+                    (size_t)n->C * (size_t)Q_dim,
+                    (size_t)n->C * (size_t)Q_dim + (size_t)C_ctx * (size_t)KV_dim,
+                    (size_t)n->C * (size_t)Q_dim + 2u * (size_t)C_ctx * (size_t)KV_dim
+                };
+                for (int p = 0; ok && p < 4; p++) {
+                    snprintf(key, sizeof(key), "%s.%s", sc, sub_w[p]);
+                    uint32_t fl = TKM_ST_NONE; int hs = 0, r0 = 0, r1 = 0;
+                    const GgufTensorEntry *te = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &fl, &hs, &r0, &r1);
+                    if (!te) { ok = 0; break; }
+                    if (!custom_map) fl |= TKM_ST_TRANSPOSE_2D;
+                    if (!decode_gguf_2d_to_f32(gf, te, hs, r0, r1, r_dims[p], c_dims[p], fl, 0, h_W + w_offs[p])) { ok = 0; break; }
+                    loaded_count++;
+                }
             } else {
                 snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, nid));
                 uint32_t fl = TKM_ST_NONE; int hs = 0, r0 = 0, r1 = 0;
                 const GgufTensorEntry *te = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &fl, &hs, &r0, &r1);
                 if (!te) { ok = 0; }
                 else {
-                    if (!custom_map && n->op != OP_EMBEDDING) fl |= TKM_ST_TRANSPOSE_2D;
+                    if (!custom_map) {
+                        if (n->op == OP_CONV)        fl |= TKM_ST_PERMUTE_CONV_OIHW;
+                        else if (n->op == OP_CONV1D) fl |= TKM_ST_PERMUTE_CONV1D_OIK;
+                        else if (n->op != OP_EMBEDDING && n->op != OP_POS_EMBED_2D) fl |= TKM_ST_TRANSPOSE_2D;
+                    }
                     if (!decode_gguf_2d_to_f32(gf, te, hs, r0, r1, in_dim, out_dim, fl, r_hd, h_W)) ok = 0;
                     else loaded_count++;
                 }
@@ -1439,9 +1650,28 @@ int tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
         }
 
         if (ok && has_bias) {
-            int C = n->C;
-            h_bias = (float*)calloc((size_t)C, sizeof(float));
-            if (n->op == OP_QKNORM && n->q_c > 0 && n->orig_fc_ids[0] >= 0) {
+            int bn = tkm_audit_get_node_bias_elems(rt, nid);
+            if (bn <= 0) bn = n->C;
+            h_bias = (float*)calloc((size_t)bn, sizeof(float));
+            if (n->op == OP_CROSS_ATTN) {
+                const char *sc = gguf_node_scope(g, nid);
+                int hd  = n->head_dim > 0 ? n->head_dim : 64;
+                int qh  = n->q_heads;
+                int kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+                int Q_dim = qh * hd, KV_dim = kvh * hd;
+                const char *sub_b[4] = { "q_proj.bias", "k_proj.bias", "v_proj.bias", "out_proj.bias" };
+                int b_dims[4] = { Q_dim, KV_dim, KV_dim, n->C };
+                int b_offs[4] = { 0, Q_dim, Q_dim + KV_dim, Q_dim + 2 * KV_dim };
+                for (int p = 0; p < 4; p++) {
+                    snprintf(key, sizeof(key), "%s.%s", sc, sub_b[p]);
+                    uint32_t fl = TKM_ST_NONE; int hs = 0, r0 = 0, r1 = 0;
+                    const GgufTensorEntry *te = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &fl, &hs, &r0, &r1);
+                    if (te) {
+                        decode_gguf_2d_to_f32(gf, te, hs, r0, r1, 1, b_dims[p], fl, 0, h_bias + b_offs[p]);
+                        loaded_count++;
+                    }
+                }
+            } else if (n->op == OP_QKNORM && n->q_c > 0 && n->orig_fc_ids[0] >= 0) {
                 int widths[3] = { n->q_c, n->k_c, n->v_c };
                 int qk_hd = (n->head_dim > 0) ? n->head_dim : 64;
                 int off = 0;
@@ -1461,7 +1691,7 @@ int tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
                 uint32_t fl = TKM_ST_NONE; int hs = 0, r0 = 0, r1 = 0;
                 const GgufTensorEntry *te = resolve_gguf_tensor(gf, custom_map, num_map_entries, key, &fl, &hs, &r0, &r1);
                 if (te) {
-                    decode_gguf_2d_to_f32(gf, te, hs, r0, r1, 1, C, fl, 0, h_bias);
+                    decode_gguf_2d_to_f32(gf, te, hs, r0, r1, 1, bn, fl, 0, h_bias);
                     loaded_count++;
                 }
             }

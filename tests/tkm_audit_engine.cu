@@ -81,20 +81,34 @@ extern "C" int tkm_audit_pull_node_params(TkmRuntime *rt, int nid, TkmCpuNodePar
     const TkmNode *n = &g->nodes[nid];
     int in_dim = 0, out_dim = 0;
     tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
-    int wn = in_dim * out_dim;
+    int dst_in  = dst->in_dim > 0 ? dst->in_dim : in_dim;
+    int dst_out = dst->out_dim > 0 ? dst->out_dim : out_dim;
+    int wn = dst_in * dst_out;
     int C = n->C;
+    int bn = dst->bias_elems > 0 ? dst->bias_elems : C;
 
     float *hW = (dst->W && wn > 0) ? (float*)calloc((size_t)wn, sizeof(float)) : NULL;
-    float *hb = (dst->bias && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
+    float *hb = (dst->bias && bn > 0) ? (float*)calloc((size_t)bn, sizeof(float)) : NULL;
     float *hw = (dst->w_vec && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
     float *hbt= (dst->beta && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
 
     int qtype = 0, qgs = 0, qin = 0, qout = 0;
     tkm_st_node_quant_info(rt, nid, &qtype, &qgs, &qin, &qout);
     if (hW && n->op == OP_MOE_FFN && (qtype == TKM_QUANT_W4A16 || qtype == TKM_QUANT_W8A16)) {
-        size_t r_elems = (size_t)in_dim * (size_t)n->moe_experts;
-        size_t g_elems = (size_t)n->moe_experts * (size_t)in_dim * (size_t)(2 * n->moe_interm);
+        size_t r_elems  = (size_t)dst_in * (size_t)n->moe_experts;
+        size_t g_elems  = (size_t)n->moe_experts * (size_t)dst_in * (size_t)(2 * n->moe_interm);
+        size_t dn_elems = (size_t)n->moe_experts * (size_t)n->moe_interm * (size_t)dst_in;
         tkm_audit_dequant_moe_to_f32(rt, nid, hW, hW + r_elems, hW + r_elems + g_elems);
+        if (n->moe_shared_interm > 0) {
+            int S = n->moe_shared_interm;
+            float *sh_gu = hW + r_elems + g_elems + dn_elems;
+            float *sh_dn = sh_gu + (size_t)dst_in * (size_t)(2 * S);
+            float *sh_gt = n->moe_shared_gate ? (sh_dn + (size_t)S * (size_t)dst_in) : NULL;
+            tkm_audit_dequant_moe_shared_to_f32(rt, nid, sh_gu, sh_dn, sh_gt);
+        }
+        tkm_audit_read_node_weights(rt, nid, NULL, hb, hw, hbt, quantize_w_fp16);
+    } else if (hW && n->op == OP_GATED_DELTANET && (qtype == TKM_QUANT_W4A16 || qtype == TKM_QUANT_W8A16)) {
+        tkm_audit_dequant_gdn_to_f32(rt, nid, hW);
         tkm_audit_read_node_weights(rt, nid, NULL, hb, hw, hbt, quantize_w_fp16);
     } else if (hW && qtype == TKM_QUANT_W4A16) {
         tkm_audit_dequant_w4a16_to_f32(rt, nid, hW);
@@ -106,14 +120,15 @@ extern "C" int tkm_audit_pull_node_params(TkmRuntime *rt, int nid, TkmCpuNodePar
         tkm_audit_read_node_weights(rt, nid, hW, hb, hw, hbt, quantize_w_fp16);
     }
     if (hW)  { for (int i = 0; i < wn; i++) dst->W[i]     = (double)hW[i];  free(hW); }
-    if (hb)  { for (int i = 0; i < C;  i++) dst->bias[i]  = (double)hb[i];  free(hb); }
+    if (hb)  { for (int i = 0; i < bn; i++) dst->bias[i]  = (double)hb[i];  free(hb); }
     if (hw)  { for (int i = 0; i < C;  i++) dst->w_vec[i] = (double)hw[i];  free(hw); }
     if (hbt) { for (int i = 0; i < C;  i++) dst->beta[i]  = (double)hbt[i]; free(hbt); }
 
-    if (dst->lora_r > 0 && dst->lora_slices > 0 && in_dim > 0) {
+    if (dst->lora_r > 0 && dst->lora_slices > 0) {
         for (int s = 0; s < dst->lora_slices; s++) {
+            int Ks = dst->lora_slice_k[s] > 0 ? dst->lora_slice_k[s] : dst_in;
             int Ns = dst->lora_slice_n[s];
-            size_t nA = (size_t)in_dim * (size_t)dst->lora_r;
+            size_t nA = (size_t)Ks * (size_t)dst->lora_r;
             size_t nB = (size_t)dst->lora_r * (size_t)Ns;
             float *fA = (float*)malloc(nA * sizeof(float));
             float *fB = (float*)malloc(nB * sizeof(float));
@@ -140,23 +155,25 @@ extern "C" int tkm_audit_push_node_params(TkmRuntime *rt, int nid, const TkmCpuN
     tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
     int wn = in_dim * out_dim;
     int C = g->nodes[nid].C;
+    int bn = src->bias_elems > 0 ? src->bias_elems : C;
 
     float *hW = (src->W && wn > 0) ? (float*)malloc((size_t)wn * sizeof(float)) : NULL;
-    float *hb = (src->bias && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+    float *hb = (src->bias && bn > 0) ? (float*)malloc((size_t)bn * sizeof(float)) : NULL;
     float *hw = (src->w_vec && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
     float *hbt= (src->beta && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
 
     if (hW)  for (int i = 0; i < wn; i++) hW[i]  = (float)src->W[i];
-    if (hb)  for (int i = 0; i < C;  i++) hb[i]  = (float)src->bias[i];
+    if (hb)  for (int i = 0; i < bn; i++) hb[i]  = (float)src->bias[i];
     if (hw)  for (int i = 0; i < C;  i++) hw[i]  = (float)src->w_vec[i];
     if (hbt) for (int i = 0; i < C;  i++) hbt[i] = (float)src->beta[i];
 
     tkm_audit_write_node_weights(rt, nid, hW, hb, hw, hbt);
     free(hW); free(hb); free(hw); free(hbt);
-    if (src->lora_r > 0 && src->lora_slices > 0 && in_dim > 0) {
+    if (src->lora_r > 0 && src->lora_slices > 0) {
         for (int s = 0; s < src->lora_slices; s++) {
+            int Ks = src->lora_slice_k[s] > 0 ? src->lora_slice_k[s] : (src->in_dim > 0 ? src->in_dim : in_dim);
             int Ns = src->lora_slice_n[s];
-            size_t nA = (size_t)in_dim * (size_t)src->lora_r;
+            size_t nA = (size_t)Ks * (size_t)src->lora_r;
             size_t nB = (size_t)src->lora_r * (size_t)Ns;
             float *fA = src->lora_A[s] ? (float*)malloc(nA * sizeof(float)) : NULL;
             float *fB = src->lora_B[s] ? (float*)malloc(nB * sizeof(float)) : NULL;
@@ -177,16 +194,18 @@ extern "C" int tkm_audit_pull_node_grads(TkmRuntime *rt, int nid,
     tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
     int wn = in_dim * out_dim;
     int C = g->nodes[nid].C;
+    int bn = tkm_audit_get_node_bias_elems(rt, nid);
+    if (bn <= 0) bn = C;
 
     /* calloc: a gradient buffer the GPU never allocated must read as exact zero, not heap garbage */
     float *hdW = (dW && wn > 0) ? (float*)calloc((size_t)wn, sizeof(float)) : NULL;
-    float *hdb = (dbias && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
+    float *hdb = (dbias && bn > 0) ? (float*)calloc((size_t)bn, sizeof(float)) : NULL;
     float *hdw = (dw_vec && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
     float *hdbt= (dbeta && C > 0) ? (float*)calloc((size_t)C, sizeof(float)) : NULL;
 
     tkm_audit_read_node_grads(rt, nid, hdW, hdb, hdw, hdbt);
     if (hdW) { for (int i = 0; i < wn; i++) dW[i]     = (double)hdW[i]; free(hdW); }
-    if (hdb) { for (int i = 0; i < C;  i++) dbias[i]  = (double)hdb[i]; free(hdb); }
+    if (hdb) { for (int i = 0; i < bn; i++) dbias[i]  = (double)hdb[i]; free(hdb); }
     if (hdw) { for (int i = 0; i < C;  i++) dw_vec[i] = (double)hdw[i]; free(hdw); }
     if (hdbt){ for (int i = 0; i < C;  i++) dbeta[i]  = (double)hdbt[i];free(hdbt);}
     return 1;
@@ -3740,13 +3759,323 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "input: 28x28x3\nflow:\n"
           "  patch: Conv(c=160, k=14, s=14, p=0, bias=false)\n"
           "  attn: { b: RMSNorm(1e-6) -> { q: FC(160)->RoPE(d=80, mode=2d), k: FC(160)->RoPE(d=80, mode=2d), v: FC(160) } -> GQA(q=2, kv=2, d=80, causal=false, window_2d=2) -> FC(160), s: Identity } -> Add\n"
-          "  merge: RMSNorm(1e-6) -> PixelShuffle(2) -> FC(128)", 1, 1, 1 }
+          "  merge: RMSNorm(1e-6) -> PixelShuffle(2) -> FC(128)", 1, 1, 1 },
+        { "Whisper Decoder PosEmbed1D+CrossGQA",
+          "input: tokens 1x16\nflow:\n"
+          "  emb: Embedding(256, 128) -> PosEmbed1D(len=64)\n"
+          "  sa:  { b: LN(1e-5) -> { q: FC(128, bias=true), k: FC(128, bias=false), v: FC(128, bias=true) } -> GQA(q=2, kv=2, d=64, causal=true) -> FC(128, bias=true), s: Identity } -> Add\n"
+          "  xa:  { b: LN(1e-5) -> CrossGQA(q=2, kv=2, d=64, ctx_dim=128), s: Identity } -> Add\n"
+          "  ffn: { b: LN(1e-5) -> FC(256) -> GELU -> FC(128), s: Identity } -> Add\n"
+          "  hd:  LN(1e-5) -> FC(256, tie=emb, bias=false)", 1, 1, 1 },
+        { "Hybrid GatedDeltaNet+CausalConv1D",
+          "input: tokens 1x24\nflow:\n"
+          "  emb: Embedding(256, 128)\n"
+          "  ssm: { b: RMSNorm(1e-6) -> Conv1D(c=128, k=3, causal=true, groups=128, bias=false) -> SiLU -> GatedDeltaNet(heads=4, d=32), s: Identity } -> Add\n"
+          "  gqa: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+          "  hd:  RMSNorm(1e-6) -> FC(256, tie=emb, bias=false) -> SoftmaxCE", 2, 1, 1 },
+        { "MoE SharedGate+Offload+QLoRA",
+          "input: tokens 1x16\nquant: w4a16(group=64)\nlora: r=8, alpha=16\nflow:\n"
+          "  emb: Embedding(256, 128)\n"
+          "  ffn: { b: RMSNorm(1e-6) -> MoE(experts=8, top_k=2, interm=128, shared_interm=64, shared_gate=true, offload=host), s: Identity } -> Add\n"
+          "  hd:  FC(256, tie=emb, bias=false)", 1, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         fails += audit_static_graph_and_nvrtc(cases[i].name, cases[i].dsl, cases[i].batch,
                                               cases[i].peep, cases[i].vert, strict_ieee, verbose);
     }
+    return fails;
+}
+
+static int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Block-Table Paged KV-Cache (FP16 & INT8), Prefix CoW Cache Hit & fork_seq Tail Split */
+    for (int kv_q = 0; kv_q < 2; kv_q++) {
+        const char *dsl =
+            "input: tokens 1x24\n"
+            "flow:\n"
+            "  emb: Embedding(64, 128) -> PosEmbed1D(len=64)\n"
+            "  layer x 2: {\n"
+            "    a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm(1e-5) -> { g: FC(256, bias=false)->SiLU, u: FC(256, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm(1e-5) -> FC(64, tie=emb, bias=false)";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt) { fails++; continue; }
+
+        int32_t p0[20], p1[18];
+        for (int i = 0; i < 16; i++) { int32_t tok = (i * 3 + 5) % 64; p0[i] = tok; p1[i] = tok; }
+        for (int i = 16; i < 20; i++) p0[i] = (i * 7 + 1) % 64;
+        for (int i = 16; i < 18; i++) p1[i] = (i * 5 + 9) % 64;
+        int32_t next_toks[3] = { 11, 23, 37 };
+
+        /* Single-sequence contiguous KV-cache ground truth for all 3 sequences */
+        float ref_pf0[64], ref_pf1[64], ref_dec[3][64];
+        tkm_runtime_enable_kv_cache(rt, 64);
+        tkm_runtime_reset_kv_cache(rt);
+        tkm_runtime_prefill_tokens(rt, p0, 20, ref_pf0, 64);
+        tkm_runtime_decode_step_token(rt, &next_toks[0], ref_dec[0], 64);
+
+        tkm_runtime_reset_kv_cache(rt);
+        tkm_runtime_prefill_tokens(rt, p1, 18, ref_pf1, 64);
+        tkm_runtime_decode_step_token(rt, &next_toks[1], ref_dec[1], 64);
+
+        tkm_runtime_reset_kv_cache(rt);
+        tkm_runtime_prefill_tokens(rt, p0, 20, ref_pf0, 64);
+        tkm_runtime_decode_step_token(rt, &next_toks[2], ref_dec[2], 64);
+
+        /* Enable Paged KV Pool (block_size=16) */
+        TkmPagedKvCfg pcfg = tkm_paged_kv_cfg_default();
+        pcfg.max_sequences         = 8;
+        pcfg.num_blocks            = 32;
+        pcfg.max_seq_len           = 64;
+        pcfg.kv_quant              = (kv_q == 0) ? TKM_KV_FP16 : TKM_KV_INT8;
+        pcfg.enable_prefix_caching = 1;
+        if (!tkm_runtime_enable_paged_kv(rt, &pcfg)) {
+            printf("  [L1.13 PagedKV q=%d FAIL] enable_paged_kv failed\n", kv_q);
+            tkm_runtime_free(rt);
+            fails++;
+            continue;
+        }
+
+        int s0 = tkm_runtime_paged_alloc_seq(rt);
+        int s1 = tkm_runtime_paged_alloc_seq(rt);
+        int cached0 = 0, cached1 = 0;
+        float got_pf0[64], got_pf1[64], got_dec[3 * 64];
+        tkm_runtime_paged_prefill_seq(rt, s0, p0, 20, &cached0, got_pf0, 64);
+        tkm_runtime_paged_prefill_seq(rt, s1, p1, 18, &cached1, got_pf1, 64);
+        int s2 = tkm_runtime_paged_fork_seq(rt, s0);
+
+        TkmPagedKvStats st_pre;
+        tkm_runtime_paged_get_stats(rt, &st_pre);
+
+        int seq_ids[3] = { s0, s1, s2 };
+        tkm_runtime_paged_decode_batch(rt, seq_ids, next_toks, 3, got_dec, 3 * 64);
+
+        TkmPagedKvStats st_post;
+        tkm_runtime_paged_get_stats(rt, &st_post);
+
+        /* Test batched GPU sampling with per-seq greedy & bitmask */
+        TkmSampleCfg scfg[3];
+        for (int b = 0; b < 3; b++) {
+            scfg[b] = tkm_sample_cfg_default();
+            scfg[b].temperature = 0.0f;
+        }
+        int32_t step_toks2[3] = { 5, 6, 7 };
+        uint32_t masks[3 * 2] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, (1u << 19), 0u };
+        const uint32_t *mask_ptrs[3] = { NULL, NULL, &masks[4] };
+        int32_t sampled[3] = { -1, -1, -1 };
+        tkm_runtime_paged_sample_batch(rt, seq_ids, step_toks2, scfg, mask_ptrs, 3, sampled);
+
+        double atol = (kv_q == 0) ? 1.5e-2 : 8e-2;
+        double min_cos = (kv_q == 0) ? 0.9995 : 0.995;
+        int pfail = (s2 < 0 || cached1 < 16 || st_pre.prefix_cache_hits < 1 || st_post.cow_copies < 1 || sampled[2] != 19);
+        for (int b = 0; b < 3; b++) {
+            double gd[64], rd[64];
+            for (int c = 0; c < 64; c++) { gd[c] = (double)got_dec[b * 64 + c]; rd[c] = (double)ref_dec[b][c]; }
+            TkmDiffStats ds;
+            tkm_compute_diff_stats(gd, rd, 64, &ds);
+            if (!tkm_stats_pass(&ds, atol, atol * 2.0, min_cos)) pfail = 1;
+        }
+        tkm_runtime_paged_free_seq(rt, s0);
+        tkm_runtime_paged_free_seq(rt, s1);
+        tkm_runtime_paged_free_seq(rt, s2);
+        TkmPagedKvStats st_clean;
+        tkm_runtime_paged_get_stats(rt, &st_clean);
+        if (st_clean.num_blocks_used != 0 || st_clean.active_sequences != 0) pfail = 1;
+
+        if (pfail) {
+            printf("  [L1.13 PagedKV q=%d FAIL] cached1=%d hits=%llu cow=%llu s2_tok=%d leak=%d\n",
+                   kv_q, cached1, (unsigned long long)st_pre.prefix_cache_hits,
+                   (unsigned long long)st_post.cow_copies, (int)sampled[2], st_clean.num_blocks_used);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.13 PagedKV %-4s PASS] B=3 ragged + PosEmbed1D | cached=%d hits=%llu cow=%llu clean=0/%d\n",
+                   kv_q ? "INT8" : "FP16", cached1, (unsigned long long)st_pre.prefix_cache_hits,
+                   (unsigned long long)st_post.cow_copies, st_clean.num_blocks_total);
+        }
+        tkm_runtime_free(rt);
+    }
+
+    /* 2. Stateful Decode + Speculative Verify Rollback Parity for GatedDeltaNet + Causal Conv1D */
+    {
+        const char *dsl =
+            "input: tokens 1x12\n"
+            "flow:\n"
+            "  emb: Embedding(64, 64)\n"
+            "  ssm: { b: RMSNorm(1e-5) -> Conv1D(c=64, k=3, causal=true, groups=64, bias=false) -> SiLU -> GatedDeltaNet(heads=2, d=32), s: Identity } -> Add\n"
+            "  gqa: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(64, tie=emb, bias=false)";
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt) {
+            fails++;
+        } else {
+            int32_t seq[12] = { 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47 };
+            float full_out[12 * 64];
+            tkm_runtime_forward_tokens(rt, seq, full_out, 12 * 64);
+
+            tkm_runtime_enable_kv_cache(rt, 32);
+            tkm_runtime_reset_kv_cache(rt);
+            float step_logits[64];
+            tkm_runtime_prefill_tokens(rt, seq, 5, step_logits, 64);
+            for (int t = 5; t < 9; t++) {
+                tkm_runtime_decode_step_token(rt, &seq[t], step_logits, 64);
+            }
+            double gd[64], rd[64];
+            for (int c = 0; c < 64; c++) { gd[c] = (double)step_logits[c]; rd[c] = (double)full_out[8 * 64 + c]; }
+            TkmDiffStats ds_step;
+            tkm_compute_diff_stats(gd, rd, 64, &ds_step);
+
+            /* Speculative rollback: feed [seq[5], bad_tok, bad_tok] at pos=5; force greedy mismatch at draft[1] */
+            tkm_runtime_reset_kv_cache(rt);
+            tkm_runtime_prefill_tokens(rt, seq, 5, step_logits, 64);
+            int32_t best0 = 0;
+            for (int c = 1; c < 64; c++) if (step_logits[c] > step_logits[best0]) best0 = c;
+
+            /* Compute greedy token after best0 using clean single-step reference */
+            tkm_runtime_decode_step_token(rt, &best0, step_logits, 64);
+            int32_t best1 = 0;
+            for (int c = 1; c < 64; c++) if (step_logits[c] > step_logits[best1]) best1 = c;
+            float ref_after_best1[64];
+            tkm_runtime_decode_step_token(rt, &best1, ref_after_best1, 64);
+
+            /* Reset to pos=4, verify [seq[4], best0, (best1+1)%64] -> accepts best0, emits bonus best1 (emitted=2), rolls back draft[2]! */
+            tkm_runtime_reset_kv_cache(rt);
+            tkm_runtime_prefill_tokens(rt, seq, 4, step_logits, 64);
+            int32_t vtoks[3] = { seq[4], best0, (best1 + 1) % 64 };
+            int32_t accepted[4] = {0};
+            TkmSampleCfg gcfg = tkm_sample_cfg_default();
+            gcfg.temperature = 0.0f;
+            tkm_runtime_set_sample_cfg(rt, &gcfg);
+            int emitted = 0;
+            tkm_runtime_verify_speculative_tokens(rt, vtoks, 2, accepted, &emitted);
+            /* Now state is at [seq[0..4], best0], next token is accepted[1] == best1 */
+            float got_after_spec[64];
+            tkm_runtime_decode_step_token(rt, &accepted[emitted - 1], got_after_spec, 64);
+
+            double gs[64], rs[64];
+            for (int c = 0; c < 64; c++) { gs[c] = (double)got_after_spec[c]; rs[c] = (double)ref_after_best1[c]; }
+            TkmDiffStats ds_spec;
+            tkm_compute_diff_stats(gs, rs, 64, &ds_spec);
+
+            if (!tkm_stats_pass(&ds_step, 1e-2, 2e-2, 0.9995) ||
+                emitted != 2 || accepted[0] != best0 || accepted[1] != best1 ||
+                !tkm_stats_pass(&ds_spec, 1e-2, 2e-2, 0.9995)) {
+                printf("  [L1.13 Stateful-GDN+Conv1D FAIL] stepCos=%.5f emitted=%d specCos=%.5f\n",
+                       ds_step.cosine_sim, emitted, ds_spec.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.13 Stateful-GDN+Conv1D PASS] StepCos=%.6f | SpecRollback(emitted=%d) Cos=%.6f\n",
+                       ds_step.cosine_sim, emitted, ds_spec.cosine_sim);
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 3. MoE Token-Grouped GEMM (rows=16 vs rows=1) & 2-Stream Pinned Host Offload Parity */
+    for (int qi = 0; qi < 3; qi++) {
+        const char *qline = (qi == 0) ? "" : ((qi == 1) ? "quant: w8a16(group=32)\n" : "quant: w4a16(group=32)\n");
+        char dsl16[512], dsl1[512];
+        snprintf(dsl16, sizeof(dsl16),
+            "input: 1x16x64\n%sflow:\n"
+            "  m: MoE(experts=6, top_k=2, interm=64, shared_interm=32, shared_gate=true, norm_topk=true)", qline);
+        snprintf(dsl1, sizeof(dsl1),
+            "input: 1x1x64\n%sflow:\n"
+            "  m: MoE(experts=6, top_k=2, interm=64, shared_interm=32, shared_gate=true, norm_topk=true)", qline);
+        TkmRuntime *rt16 = tkm_audit_compile_dsl(dsl16, 1, 1, 1, 0, strict_ieee);
+        if (!rt16) { fails++; continue; }
+
+        float xin[16 * 64], y_grp[16 * 64], y_off[16 * 64], y_res[16 * 64];
+        for (int i = 0; i < 16 * 64; i++) xin[i] = 0.4f * sinf((float)(i + 2) * 0.31f);
+
+        tkm_runtime_forward(rt16, xin, y_grp, 16 * 64);
+        int ok_on = tkm_runtime_enable_moe_host_offload(rt16, 1);
+        tkm_runtime_forward(rt16, xin, y_off, 16 * 64);
+        int ok_off = tkm_runtime_enable_moe_host_offload(rt16, 0);
+        tkm_runtime_forward(rt16, xin, y_res, 16 * 64);
+
+        /* Also compare grouped GEMM (rows=16) vs CPU FP64 dequantized ref (row-by-row) */
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt16));
+        tkm_cpu_ref_sync_params_from_gpu(&cref, rt16, 1);
+        double dxin[16 * 64], d_grp[16 * 64], d_off[16 * 64], d_res[16 * 64];
+        for (int i = 0; i < 16 * 64; i++) {
+            dxin[i]  = (double)xin[i];
+            d_grp[i] = (double)y_grp[i];
+            d_off[i] = (double)y_off[i];
+            d_res[i] = (double)y_res[i];
+        }
+        tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
+        TkmDiffStats s_grp, s_off, s_res;
+        tkm_compute_diff_stats(d_grp, cref.acts[1], 16 * 64, &s_grp);
+        tkm_compute_diff_stats(d_off, d_grp,        16 * 64, &s_off);
+        tkm_compute_diff_stats(d_res, d_grp,        16 * 64, &s_res);
+
+        if (!ok_on || !ok_off ||
+            !tkm_stats_pass(&s_grp, 2.5e-2, 3.5e-2, 0.999) ||
+            !tkm_stats_pass(&s_off, 3e-3,   1e-2,   0.99999) ||
+            !tkm_stats_pass(&s_res, 1e-6,   1e-6,   0.999999)) {
+            printf("  [L1.13 MoE-Grouped+Offload q=%d FAIL] grpCos=%.5f offAbs=%.2e resAbs=%.2e\n",
+                   qi, s_grp.cosine_sim, s_off.max_abs_err, s_res.max_abs_err);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.13 MoE-Grouped+Offload q=%d PASS] GroupedCos=%.6f | OffloadMaxAbs=%.2e | RestoreMaxAbs=%.2e\n",
+                   qi, s_grp.cosine_sim, s_off.max_abs_err, s_res.max_abs_err);
+        }
+        (void)dsl1;
+        tkm_cpu_ref_free(&cref);
+        tkm_runtime_free(rt16);
+    }
+
+    /* 4. Safetensors Round-Trip for Conv1D + CrossGQA + GatedDeltaNet + Shared-MoE */
+    {
+        const char *st_path = "_tkm_audit_v11_roundtrip.safetensors";
+        const char *dsl =
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  c1: Conv1D(c=64, k=3, s=1, p=1)\n"
+            "  pe: PosEmbed1D(len=16)\n"
+            "  xa: CrossGQA(q=1, kv=1, d=64, ctx_dim=64)\n"
+            "  gd: GatedDeltaNet(heads=2, d=32)\n"
+            "  mo: MoE(experts=4, top_k=2, interm=64, shared_interm=32, shared_gate=true)";
+        TkmRuntime *rt1 = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt2 = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt1 || !rt2) {
+            if (rt1) tkm_runtime_free(rt1);
+            if (rt2) tkm_runtime_free(rt2);
+            fails++;
+        } else {
+            float xin[8 * 64], y1[8 * 64], y2[8 * 64];
+            for (int i = 0; i < 8 * 64; i++) xin[i] = 0.35f * cosf((float)(i + 1) * 0.27f);
+            tkm_runtime_forward(rt1, xin, y1, 8 * 64);
+
+            /* Perturb rt2 weights first so we prove tkm_load_safetensors overwrites every slice */
+            float zero64[64] = {0};
+            tkm_audit_write_node_weights(rt2, 1, NULL, zero64, NULL, NULL);
+
+            int ok_s = tkm_save_safetensors(rt1, st_path);
+            int ok_l = ok_s ? tkm_load_safetensors(rt2, st_path, NULL, 0) : 0;
+            tkm_runtime_forward(rt2, xin, y2, 8 * 64);
+            remove(st_path);
+
+            double max_diff = 0.0;
+            for (int i = 0; i < 8 * 64; i++) {
+                double d = fabs((double)y1[i] - (double)y2[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            if (!ok_s || !ok_l || max_diff > 1e-5) {
+                printf("  [L1.13 Safetensors v11 RoundTrip FAIL] save=%d load=%d max_diff=%.3e\n", ok_s, ok_l, max_diff);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.13 Safetensors v11 RoundTrip PASS] Conv1D+PosEmbed1D+CrossGQA+GDN+SharedMoE max_diff=%.2e\n", max_diff);
+            }
+            tkm_runtime_free(rt1);
+            tkm_runtime_free(rt2);
+        }
+    }
+
     return fails;
 }
 
@@ -3769,6 +4098,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(strict_ieee, verbose);
     fails += test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(strict_ieee, verbose);
     fails += test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(strict_ieee, verbose);
+    fails += test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

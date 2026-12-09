@@ -3387,6 +3387,7 @@ void k_moe_gu_silu_fwd_w8(const __half * __restrict__ X,
                           const __half * __restrict__ W_sc,
                           const int32_t * __restrict__ topk_idx,
                           __half * __restrict__ out_h,
+                          float * __restrict__ out_uv,
                           const int32_t * __restrict__ d_active_rows,
                           int max_rows, int C, int D, int K_top, int group_size) {
     int d = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -3424,6 +3425,10 @@ void k_moe_gu_silu_fwd_w8(const __half * __restrict__ X,
     if (lane == 0) {
         float sig = 1.0f / (1.0f + expf(-acc_u));
         out_h[(size_t)rk * (size_t)D + (size_t)d] = __float2half((acc_u * sig) * acc_v);
+        if (out_uv) {
+            out_uv[(size_t)rk * (size_t)(2 * D) + (size_t)d]     = acc_u;
+            out_uv[(size_t)rk * (size_t)(2 * D) + (size_t)(D + d)] = acc_v;
+        }
     }
 }
 
@@ -3434,6 +3439,7 @@ void k_moe_gu_silu_fwd_w4(const __half * __restrict__ X,
                           const uint8_t * __restrict__ W_zp,
                           const int32_t * __restrict__ topk_idx,
                           __half * __restrict__ out_h,
+                          float * __restrict__ out_uv,
                           const int32_t * __restrict__ d_active_rows,
                           int max_rows, int C, int D, int K_top, int group_size) {
     int d = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -3482,6 +3488,10 @@ void k_moe_gu_silu_fwd_w4(const __half * __restrict__ X,
     if (lane == 0) {
         float sig = 1.0f / (1.0f + expf(-acc_u));
         out_h[(size_t)rk * (size_t)D + (size_t)d] = __float2half((acc_u * sig) * acc_v);
+        if (out_uv) {
+            out_uv[(size_t)rk * (size_t)(2 * D) + (size_t)d]     = acc_u;
+            out_uv[(size_t)rk * (size_t)(2 * D) + (size_t)(D + d)] = acc_v;
+        }
     }
 }
 
@@ -3626,15 +3636,19 @@ void k_moe_bwd_w_and_dg(const __half * __restrict__ dOut,
     float dw_loc[16];
     for (int m = 0; m < K_top; m++) {
         size_t rk = (size_t)r * (size_t)K_top + (size_t)m;
-        const float *yer = ye + rk * (size_t)C;
-        float acc = 0.0f;
-        for (int c = lane; c < C; c += 32) {
-            acc = fmaf(__half2float(__ldg(&dyr[c])), yer[c], acc);
+        if (ye) {
+            const float *yer = ye + rk * (size_t)C;
+            float acc = 0.0f;
+            for (int c = lane; c < C; c += 32) {
+                acc = fmaf(__half2float(__ldg(&dyr[c])), yer[c], acc);
+            }
+            #pragma unroll
+            for (int sh = 16; sh >= 1; sh >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, sh);
+            dw_loc[m] = acc;
+            if (lane == 0) out_dw_tok[rk] = acc;
+        } else {
+            dw_loc[m] = out_dw_tok[rk];
         }
-        #pragma unroll
-        for (int sh = 16; sh >= 1; sh >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, sh);
-        dw_loc[m] = acc;
-        if (lane == 0) out_dw_tok[rk] = acc;
     }
 
     float dp_loc[16];
@@ -4342,8 +4356,11 @@ static const char *NVRTC_STANDALONE_PRELUDE =
 "    return fmaf(ay, bot - top, top);\n"
 "}\n\n";
 
+#include "tkm_v11_kernels.cuh"
+
 struct NodeGpuState {
     int       in_dim, out_dim;
+    int       bias_elems;
     int       aliased_weights;
     float    *d_W_master, *d_vW, *d_v2W, *d_dW;
     __half   *d_W_h;
@@ -4370,15 +4387,51 @@ struct NodeGpuState {
     float    *d_moe_dg;
     float    *d_moe_duv;
 
+    /* v11.0.0 MoE Shared Expert, Grouped GEMM & Host Offload State */
+    uint32_t *d_moe_sh_gu_q4, *d_moe_sh_dn_q4;
+    int8_t   *d_moe_sh_gu_q8, *d_moe_sh_dn_q8;
+    __half   *d_moe_sh_gu_sc, *d_moe_sh_dn_sc;
+    uint8_t  *d_moe_sh_gu_zp, *d_moe_sh_dn_zp;
+    __half   *d_moe_sh_gu, *d_moe_sh_h, *d_moe_sh_y;
+    __half   *d_moe_sh_dgu, *d_moe_sh_dh, *d_moe_sh_dy;
+    float    *d_moe_sh_uv, *d_moe_sh_ys, *d_moe_sh_gprob;
+    int32_t  *d_moe_grp_cnt, *d_moe_grp_off, *d_moe_grp_rk, *d_moe_rk_to_pos;
+    int32_t  *h_pin_grp_off;
+    __half   *d_moe_grp_x, *d_moe_grp_gu, *d_moe_grp_h, *d_moe_grp_y;
+    int       moe_offloaded;
+    void     *h_pin_moe_gu, *h_pin_moe_gu_sc, *h_pin_moe_gu_zp;
+    void     *h_pin_moe_dn, *h_pin_moe_dn_sc, *h_pin_moe_dn_zp;
+    void     *d_moe_stage_gu[2], *d_moe_stage_gu_sc[2], *d_moe_stage_gu_zp[2];
+    void     *d_moe_stage_dn[2], *d_moe_stage_dn_sc[2], *d_moe_stage_dn_zp[2];
+    int32_t  *h_pin_moe_topk_idx;
+
     int       lora_r;
     float     lora_alpha;
     float    *d_lora_scale;
     int       lora_slices;
     int       lora_slice_n[3];
+    int       lora_slice_k[3];
     float    *d_lora_A_master[3], *d_lora_vA[3], *d_lora_v2A[3], *d_lora_dA[3];
     __half   *d_lora_A_h[3];
     float    *d_lora_B_master[3], *d_lora_vB[3], *d_lora_v2B[3], *d_lora_dB[3];
     __half   *d_lora_B_h[3];
+
+    /* v11.0.0 Causal Conv1D, CrossGQA & GatedDeltaNet State */
+    __half   *d_conv1d_state;
+    __half   *d_conv1d_spec_in;
+    int       cross_max_q_rows;
+    int       cross_kv_cap;
+    __half   *d_cross_q, *d_cross_k, *d_cross_v, *d_cross_o;
+    __half   *d_cross_dq, *d_cross_dk, *d_cross_dv, *d_cross_do;
+    float    *d_cross_lse;
+    int       gdn_max_rows;
+    int       gdn_state_slots;
+    __half   *d_gdn_qkv, *d_gdn_ba, *d_gdn_o;
+    __half   *d_gdn_dqkv, *d_gdn_dba, *d_gdn_do;
+    float    *d_gdn_state;
+    float    *d_gdn_spec_states;
+    float    *d_gdn_chk_states;
+    float    *d_gdn_chunk_ws;
 
     float    *d_bias,  *d_vbias,  *d_v2bias,  *d_dbias;
     float    *d_w_vec, *d_vw_vec, *d_v2w_vec, *d_dw_vec;
@@ -4492,6 +4545,76 @@ struct TkmKvCache {
     float          *d_splitkv_acc;
 };
 
+#define TKM_MAX_PAGED_SEQS 64
+
+struct TkmPagedKv {
+    int             enabled;
+    int             num_blocks;
+    int             block_size;
+    int             max_sequences;
+    int             max_seq_len;
+    int             max_blocks_per_seq;
+    int             enable_prefix_caching;
+    int             has_recurrent_nodes;
+    TkmKvQuantType  kv_quant;
+
+    int             logits_nid;
+    int             num_kv_layers;
+    int             node_to_kv_slot[TKM_MAX_NODES];
+    int             kv_layer_heads[TKM_MAX_KV_LAYERS];
+    int             kv_layer_hd[TKM_MAX_KV_LAYERS];
+
+    __half         *d_k_pool_h[TKM_MAX_KV_LAYERS];
+    __half         *d_v_pool_h[TKM_MAX_KV_LAYERS];
+    int8_t         *d_k_pool_q8[TKM_MAX_KV_LAYERS];
+    int8_t         *d_v_pool_q8[TKM_MAX_KV_LAYERS];
+    __half         *d_k_pool_sc[TKM_MAX_KV_LAYERS];
+    __half         *d_v_pool_sc[TKM_MAX_KV_LAYERS];
+
+    int32_t        *h_block_ref_cnt;
+    uint8_t        *h_block_cached;
+    int32_t        *h_block_parent;
+    uint64_t       *h_block_hash;
+    uint64_t       *h_block_lru;
+    int32_t        *h_block_tokens;
+    uint64_t        lru_clock;
+
+    uint8_t         seq_active[TKM_MAX_PAGED_SEQS];
+    int32_t         seq_len[TKM_MAX_PAGED_SEQS];
+    uint64_t        seq_last_seed[TKM_MAX_PAGED_SEQS];
+    int32_t        *h_block_table;
+    int32_t        *d_block_table;
+    size_t          prefix_cache_hits;
+    size_t          cow_copies;
+
+    int             prefill_chunk_cap;
+    TkmGraph        prefill_graph;
+    CUmodule        prefill_mod;
+    CUfunction      prefill_fwd_funcs[TKM_MAX_GROUPS];
+    uint8_t        *d_prefill_arena;
+
+    TkmGraph        batch_graph;
+    CUmodule        batch_mod;
+    CUfunction      batch_fwd_funcs[TKM_MAX_GROUPS];
+    uint8_t        *d_batch_arena;
+
+    int             paged_pos_active;
+    int32_t        *d_rope_pos;
+    int32_t        *d_seq_ids;
+    int32_t        *d_base_pos;
+    int32_t        *d_hist_lens;
+    int32_t        *d_tok_in_i32;
+    float          *d_logits_f32;
+    float          *d_sample_ws_f32;
+    TkmSampleCfg   *d_sample_cfgs;
+    uint64_t       *d_rng_states;
+    int32_t        *d_history;
+    int32_t        *d_sampled_tok;
+    int             mask_words;
+    uint32_t       *d_bitmasks;
+    int32_t        *d_mask_active;
+};
+
 struct TkmRuntime {
     TkmGraph        graph;
     int             training_enabled;
@@ -4550,6 +4673,19 @@ struct TkmRuntime {
     float           last_lr;
 
     TkmKvCache      kv;
+    TkmPagedKv      paged;
+    int             has_moe_offload;
+    cudaStream_t    moe_xfer_stream;
+    cudaEvent_t     moe_xfer_done[2];
+    cudaEvent_t     moe_comp_done[2];
+    int             cross_ctx_active;
+    int             cross_ctx_len;
+    int             cross_ctx_dim;
+    int             cross_ctx_cap_len;
+    int32_t        *d_cross_ctx_len;
+    __half         *d_cross_ctx_h;
+    __half         *d_cross_ctx_grad_h;
+    float          *d_cross_ctx_grad_f32;
     NodeGpuState    nstate[TKM_MAX_NODES];
 };
 
@@ -4810,17 +4946,23 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
         int E = n->moe_experts;
         int K_top = n->moe_top_k;
         int D = n->moe_interm;
+        int S = n->moe_shared_interm;
+        int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
         st->in_dim = in_c;
-        st->out_dim = E * (1 + 3 * D);
+        st->out_dim = E * (1 + 3 * D) + ((S > 0) ? (3 * S + has_sg) : 0);
         size_t router_elems = (size_t)in_c * (size_t)E;
         size_t gu_elems = (size_t)E * (size_t)in_c * (size_t)(2 * D);
         size_t down_elems = (size_t)E * (size_t)D * (size_t)in_c;
+        size_t sh_gu_elems = (S > 0) ? ((size_t)in_c * (size_t)(2 * S)) : 0;
+        size_t sh_dn_elems = (S > 0) ? ((size_t)S * (size_t)in_c) : 0;
+        size_t sh_gt_elems = has_sg ? (size_t)in_c : 0;
         if (n->quant_type == TKM_QUANT_W4A16) {
             int gs = (n->quant_group_size > 0) ? n->quant_group_size :
                      (rt->graph.default_quant_group > 0 ? rt->graph.default_quant_group : 128);
             st->quant_type = TKM_QUANT_W4A16;
             st->quant_group_size = gs;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)router_elems, sqrtf(2.0f / (float)in_c), 0.0f);
+            st->out_dim = E + has_sg;
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
             int N_gu = E * 2 * D;
             size_t gu_words = (size_t)N_gu * (size_t)(in_c / 8);
             size_t gu_grp = (size_t)N_gu * (size_t)(in_c / gs);
@@ -4843,13 +4985,30 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
             if (blks_dn < 1) blks_dn = 1;
             k_w4a16_init_default<<<blks_dn, 256>>>(st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros,
                                                    D, N_dn, gs, sqrtf(2.0f / (float)D) * 0.5f);
+            if (S > 0) {
+                size_t sgu_w = (size_t)(2 * S) * (size_t)(in_c / 8);
+                size_t sgu_g = (size_t)(2 * S) * (size_t)(in_c / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu_q4, sgu_w * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu_sc, sgu_g * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu_zp, sgu_g * sizeof(uint8_t)));
+                k_w4a16_init_default<<<(int)((sgu_w + 255) / 256), 256>>>(
+                    st->d_moe_sh_gu_q4, st->d_moe_sh_gu_sc, st->d_moe_sh_gu_zp, in_c, 2 * S, gs, sqrtf(2.0f / (float)in_c) * 0.5f);
+                size_t sdn_w = (size_t)in_c * (size_t)(S / 8);
+                size_t sdn_g = (size_t)in_c * (size_t)(S / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dn_q4, sdn_w * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dn_sc, sdn_g * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dn_zp, sdn_g * sizeof(uint8_t)));
+                k_w4a16_init_default<<<(int)((sdn_w + 255) / 256), 256>>>(
+                    st->d_moe_sh_dn_q4, st->d_moe_sh_dn_sc, st->d_moe_sh_dn_zp, S, in_c, gs, sqrtf(2.0f / (float)S) * 0.5f);
+            }
             CUDA_CHECK(cudaStreamSynchronize(0));
         } else if (n->quant_type == TKM_QUANT_W8A16) {
             int gs = (n->quant_group_size > 0) ? n->quant_group_size :
                      (rt->graph.default_quant_group > 0 ? rt->graph.default_quant_group : 128);
             st->quant_type = TKM_QUANT_W8A16;
             st->quant_group_size = gs;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)router_elems, sqrtf(2.0f / (float)in_c), 0.0f);
+            st->out_dim = E + has_sg;
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
             int N_gu = E * 2 * D;
             size_t gu_elems_q = (size_t)N_gu * (size_t)in_c;
             size_t gu_grp = (size_t)N_gu * (size_t)(in_c / gs);
@@ -4868,9 +5027,21 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
             if (blks_dn > 65535) blks_dn = 65535;
             if (blks_dn < 1) blks_dn = 1;
             k_w8a16_init_default<<<blks_dn, 256>>>(st->d_moe_down_q8, st->d_moe_down_qscales, D, N_dn, gs, sqrtf(2.0f / (float)D));
+            if (S > 0) {
+                size_t sgu_q = (size_t)(2 * S) * (size_t)in_c;
+                size_t sgu_g = (size_t)(2 * S) * (size_t)(in_c / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu_q8, sgu_q * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu_sc, sgu_g * sizeof(__half)));
+                k_w8a16_init_default<<<(int)((sgu_q + 255) / 256), 256>>>(st->d_moe_sh_gu_q8, st->d_moe_sh_gu_sc, in_c, 2 * S, gs, sqrtf(2.0f / (float)in_c));
+                size_t sdn_q = (size_t)in_c * (size_t)S;
+                size_t sdn_g = (size_t)in_c * (size_t)(S / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dn_q8, sdn_q * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dn_sc, sdn_g * sizeof(__half)));
+                k_w8a16_init_default<<<(int)((sdn_q + 255) / 256), 256>>>(st->d_moe_sh_dn_q8, st->d_moe_sh_dn_sc, S, in_c, gs, sqrtf(2.0f / (float)S));
+            }
             CUDA_CHECK(cudaStreamSynchronize(0));
         } else {
-            size_t total_fp16 = router_elems + gu_elems + down_elems;
+            size_t total_fp16 = router_elems + gu_elems + down_elems + sh_gu_elems + sh_dn_elems + sh_gt_elems;
             if (train_base) {
                 alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                          (int)total_fp16, sqrtf(2.0f / (float)in_c), 0.0f);
@@ -4878,24 +5049,80 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
                 alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)total_fp16, sqrtf(2.0f / (float)in_c), 0.0f);
             }
         }
+        if (n->lora_r > 0) {
+            st->lora_r = n->lora_r;
+            st->lora_alpha = n->lora_alpha > 0.0f ? n->lora_alpha : (float)n->lora_r;
+            float sc = st->lora_alpha / (float)st->lora_r;
+            CUDA_CHECK(cudaMalloc(&st->d_lora_scale, sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(st->d_lora_scale, &sc, sizeof(float), cudaMemcpyHostToDevice));
+            st->lora_slices     = 2;
+            st->lora_slice_k[0] = in_c;   st->lora_slice_n[0] = E * 2 * D;
+            st->lora_slice_k[1] = E * D;  st->lora_slice_n[1] = in_c;
+            for (int s = 0; s < 2; s++) {
+                int Ks = st->lora_slice_k[s], Ns = st->lora_slice_n[s];
+                float init_a = (s == 0) ? (1.0f / sqrtf((float)in_c)) : (1.0f / sqrtf((float)D));
+                if (rt->training_enabled) {
+                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                                             &st->d_lora_A_master[s], &st->d_lora_A_h[s],
+                                             &st->d_lora_vA[s], &st->d_lora_v2A[s], &st->d_lora_dA[s],
+                                             Ks * st->lora_r, init_a, 0.0f);
+                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                                             &st->d_lora_B_master[s], &st->d_lora_B_h[s],
+                                             &st->d_lora_vB[s], &st->d_lora_v2B[s], &st->d_lora_dB[s],
+                                             st->lora_r * Ns, 0.0f, 0.0f);
+                } else {
+                    alloc_inference_param(sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, init_a, 0.0f);
+                    alloc_inference_param(sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
+                }
+            }
+        }
         int max_moe_rows = rows;
         if (rt->graph.batch_size * 8 > max_moe_rows) max_moe_rows = rt->graph.batch_size * 8;
-        if (max_moe_rows < 1) max_moe_rows = 1;
+        if (64 > max_moe_rows) max_moe_rows = 64;
         st->moe_max_rows = max_moe_rows;
-        CUDA_CHECK(cudaMalloc(&st->d_moe_topk_idx, (size_t)max_moe_rows * (size_t)K_top * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&st->d_moe_topk_w,   (size_t)max_moe_rows * (size_t)K_top * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&st->d_moe_h,        (size_t)max_moe_rows * (size_t)K_top * (size_t)D * sizeof(__half)));
+        size_t max_rk = (size_t)max_moe_rows * (size_t)K_top;
+        CUDA_CHECK(cudaMalloc(&st->d_moe_topk_idx, max_rk * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_topk_w,   max_rk * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_h,        max_rk * (size_t)D * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_cnt,  (size_t)E * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_off,  (size_t)(E + 1) * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_rk,   max_rk * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_rk_to_pos,max_rk * sizeof(int32_t)));
+        CUDA_CHECK(cudaHostAlloc(&st->h_pin_grp_off, (size_t)(E + 1) * sizeof(int32_t), cudaHostAllocDefault));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_x,    max_rk * (size_t)in_c * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_gu,   max_rk * (size_t)(2 * D) * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_h,    max_rk * (size_t)D * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_moe_grp_y,    max_rk * (size_t)in_c * sizeof(__half)));
+        if (S > 0) {
+            CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gu, (size_t)max_moe_rows * (size_t)(2 * S) * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_sh_h,  (size_t)max_moe_rows * (size_t)S * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_sh_y,  (size_t)max_moe_rows * (size_t)in_c * sizeof(__half)));
+            if (has_sg) {
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_gprob, (size_t)max_moe_rows * sizeof(float)));
+            }
+            if (rt->training_enabled) {
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_uv,  (size_t)max_moe_rows * (size_t)(2 * S) * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dgu, (size_t)max_moe_rows * (size_t)(2 * S) * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dh,  (size_t)max_moe_rows * (size_t)S * sizeof(__half)));
+                if (has_sg) {
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_sh_ys, (size_t)max_moe_rows * (size_t)in_c * sizeof(float)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_sh_dy, (size_t)max_moe_rows * (size_t)in_c * sizeof(__half)));
+                }
+            }
+        }
+        if (rt->training_enabled || st->lora_r > 0) {
+            CUDA_CHECK(cudaMalloc(&st->d_moe_uv, max_rk * (size_t)(2 * D) * sizeof(float)));
+        }
         if (rt->training_enabled) {
             CUDA_CHECK(cudaMalloc(&st->d_moe_probs,  (size_t)max_moe_rows * (size_t)E * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&st->d_moe_uv,     (size_t)max_moe_rows * (size_t)K_top * (size_t)(2 * D) * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&st->d_moe_ye,     (size_t)max_moe_rows * (size_t)K_top * (size_t)in_c * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&st->d_moe_dw_tok, (size_t)max_moe_rows * (size_t)K_top * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_ye,     max_rk * (size_t)in_c * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_dw_tok, max_rk * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&st->d_moe_dg,     (size_t)max_moe_rows * (size_t)E * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&st->d_moe_duv,    (size_t)max_moe_rows * (size_t)K_top * (size_t)(2 * D) * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_duv,    max_rk * (size_t)(2 * D) * sizeof(float)));
         }
     } else if (n->op == OP_POS_EMBED_2D) {
         int G = n->k > 0 ? n->k : 1;
-        st->in_dim = G * G; st->out_dim = C;
+        st->in_dim = (n->pos2d_mode == 2) ? G : (G * G); st->out_dim = C;
         if (train_base) {
             alloc_and_register_param(sgd, is_adamw, 1, 1, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      st->in_dim * C, 0.02f, 0.0f);
@@ -4912,6 +5139,204 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
         } else {
             alloc_inference_param(base_sgd, NULL, &st->d_W_h, st->in_dim * C,
                                   sqrtf(2.0f / (float)st->in_dim), 0.0f);
+        }
+    } else if (n->op == OP_CONV1D) {
+        int in_c = rt->graph.nodes[n->in0].C;
+        int kw = n->k > 0 ? n->k : 3;
+        int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+        st->in_dim = kw * (in_c / groups);
+        st->out_dim = C;
+        if (train_base) {
+            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+                                     st->in_dim * C, sqrtf(2.0f / (float)st->in_dim), 0.0f);
+        } else {
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, st->in_dim * C,
+                                  sqrtf(2.0f / (float)st->in_dim), 0.0f);
+        }
+        if (n->causal && kw > 1) {
+            int max_seqs = (rt->graph.batch_size > 64) ? rt->graph.batch_size : 64;
+            size_t sbytes = (size_t)max_seqs * (size_t)(kw - 1) * (size_t)in_c * sizeof(__half);
+            CUDA_CHECK(cudaMalloc(&st->d_conv1d_state, sbytes));
+            CUDA_CHECK(cudaMemset(st->d_conv1d_state, 0, sbytes));
+            size_t spec_bytes = (size_t)(TKM_MAX_SPEC_DRAFT + 1) * (size_t)rt->graph.batch_size * (size_t)in_c * sizeof(__half);
+            CUDA_CHECK(cudaMalloc(&st->d_conv1d_spec_in, spec_bytes));
+            CUDA_CHECK(cudaMemset(st->d_conv1d_spec_in, 0, spec_bytes));
+        }
+    } else if (n->op == OP_CROSS_ATTN) {
+        int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+        int hd = n->head_dim > 0 ? n->head_dim : 64;
+        int qh = n->q_heads;
+        int kvh = n->kv_heads > 0 ? n->kv_heads : qh;
+        int Q_dim = qh * hd, KV_dim = kvh * hd;
+        st->in_dim  = 2;
+        st->out_dim = C * Q_dim + C_ctx * KV_dim;
+        int wn = st->in_dim * st->out_dim;
+        if (train_base) {
+            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+                                     wn, sqrtf(2.0f / (float)C), 0.0f);
+        } else {
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
+        }
+        if (!n->no_bias) {
+            int bn = Q_dim + 2 * KV_dim + C;
+            st->bias_elems = bn;
+            if (train_base) {
+                alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
+                                         bn, 0.0f, 0.0f);
+            } else {
+                alloc_inference_param(base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
+                if (rt->training_enabled) {
+                    CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)bn * sizeof(float)));
+                    CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)bn * sizeof(float)));
+                }
+            }
+        }
+        int max_q = rows;
+        if (rt->graph.batch_size * 8 > max_q) max_q = rt->graph.batch_size * 8;
+        if (64 > max_q) max_q = 64;
+        int kv_cap = 2048;
+        if (n->W > kv_cap) kv_cap = n->W;
+        st->cross_max_q_rows = max_q;
+        st->cross_kv_cap     = kv_cap;
+        CUDA_CHECK(cudaMalloc(&st->d_cross_q, (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_cross_o, (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_cross_k, (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_cross_v, (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
+        if (rt->training_enabled) {
+            CUDA_CHECK(cudaMalloc(&st->d_cross_lse, (size_t)max_q * (size_t)qh * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_cross_dq,  (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_cross_do,  (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_cross_dk,  (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_cross_dv,  (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
+        }
+    } else if (n->op == OP_GATED_DELTANET) {
+        int H = n->q_heads, D = n->head_dim, inner = H * D;
+        int bn = 2 * H;
+        st->bias_elems = bn;
+        if (n->quant_type == TKM_QUANT_W4A16) {
+            int gs = (n->quant_group_size > 0) ? n->quant_group_size :
+                     (rt->graph.default_quant_group > 0 ? rt->graph.default_quant_group : 128);
+            st->quant_type = TKM_QUANT_W4A16;
+            st->quant_group_size = gs;
+            st->in_dim  = C;
+            st->out_dim = 2 * H;
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
+            int N_qkv = 3 * inner;
+            size_t qkv_words = (size_t)N_qkv * (size_t)(C / 8);
+            size_t qkv_grp   = (size_t)N_qkv * (size_t)(C / gs);
+            CUDA_CHECK(cudaMalloc(&st->d_W_q4,      qkv_words * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&st->d_W_qscales, qkv_grp   * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_W_qzeros,  qkv_grp   * sizeof(uint8_t)));
+            k_w4a16_init_default<<<(int)((qkv_words + 255) / 256), 256>>>(
+                st->d_W_q4, st->d_W_qscales, st->d_W_qzeros, C, N_qkv, gs, sqrtf(2.0f / (float)C) * 0.5f);
+            size_t out_words = (size_t)C * (size_t)(inner / 8);
+            size_t out_grp   = (size_t)C * (size_t)(inner / gs);
+            CUDA_CHECK(cudaMalloc(&st->d_moe_down_q4,      out_words * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_down_qscales, out_grp   * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_down_qzeros,  out_grp   * sizeof(uint8_t)));
+            k_w4a16_init_default<<<(int)((out_words + 255) / 256), 256>>>(
+                st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros, inner, C, gs, sqrtf(2.0f / (float)inner) * 0.5f);
+            CUDA_CHECK(cudaStreamSynchronize(0));
+        } else if (n->quant_type == TKM_QUANT_W8A16) {
+            int gs = (n->quant_group_size > 0) ? n->quant_group_size :
+                     (rt->graph.default_quant_group > 0 ? rt->graph.default_quant_group : 128);
+            st->quant_type = TKM_QUANT_W8A16;
+            st->quant_group_size = gs;
+            st->in_dim  = C;
+            st->out_dim = 2 * H;
+            alloc_inference_param(base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
+            int N_qkv = 3 * inner;
+            size_t qkv_elems = (size_t)N_qkv * (size_t)C;
+            size_t qkv_grp   = (size_t)N_qkv * (size_t)(C / gs);
+            CUDA_CHECK(cudaMalloc(&st->d_W_q8,      qkv_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&st->d_W_qscales, qkv_grp   * sizeof(__half)));
+            k_w8a16_init_default<<<(int)((qkv_elems + 255) / 256), 256>>>(
+                st->d_W_q8, st->d_W_qscales, C, N_qkv, gs, sqrtf(2.0f / (float)C));
+            size_t out_elems = (size_t)C * (size_t)inner;
+            size_t out_grp   = (size_t)C * (size_t)(inner / gs);
+            CUDA_CHECK(cudaMalloc(&st->d_moe_down_q8,      out_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&st->d_moe_down_qscales, out_grp   * sizeof(__half)));
+            k_w8a16_init_default<<<(int)((out_elems + 255) / 256), 256>>>(
+                st->d_moe_down_q8, st->d_moe_down_qscales, inner, C, gs, sqrtf(2.0f / (float)inner));
+            CUDA_CHECK(cudaStreamSynchronize(0));
+        } else {
+            st->in_dim  = C;
+            st->out_dim = 2 * H + 4 * inner;
+            int wn = st->in_dim * st->out_dim;
+            if (train_base) {
+                alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+                                         wn, sqrtf(2.0f / (float)C), 0.0f);
+            } else {
+                alloc_inference_param(base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
+            }
+        }
+        if (train_base) {
+            alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
+                                     bn, 0.0f, 0.0f);
+        } else {
+            alloc_inference_param(base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
+            if (rt->training_enabled) {
+                CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)bn * sizeof(float)));
+                CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)bn * sizeof(float)));
+            }
+        }
+        {
+            float *hb = (float*)malloc((size_t)bn * sizeof(float));
+            if (hb) {
+                for (int h = 0; h < H; h++) { hb[h] = -1.0f; hb[H + h] = 2.0f; }
+                CUDA_CHECK(cudaMemcpy(st->d_bias, hb, (size_t)bn * sizeof(float), cudaMemcpyHostToDevice));
+                free(hb);
+            }
+        }
+        if (n->lora_r > 0) {
+            st->lora_r = n->lora_r;
+            st->lora_alpha = n->lora_alpha > 0.0f ? n->lora_alpha : (float)n->lora_r;
+            float sc = st->lora_alpha / (float)st->lora_r;
+            CUDA_CHECK(cudaMalloc(&st->d_lora_scale, sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(st->d_lora_scale, &sc, sizeof(float), cudaMemcpyHostToDevice));
+            st->lora_slices     = 2;
+            st->lora_slice_k[0] = C;     st->lora_slice_n[0] = 3 * inner;
+            st->lora_slice_k[1] = inner; st->lora_slice_n[1] = C;
+            for (int s = 0; s < 2; s++) {
+                int Ks = st->lora_slice_k[s], Ns = st->lora_slice_n[s];
+                if (rt->training_enabled) {
+                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                                             &st->d_lora_A_master[s], &st->d_lora_A_h[s],
+                                             &st->d_lora_vA[s], &st->d_lora_v2A[s], &st->d_lora_dA[s],
+                                             Ks * st->lora_r, 1.0f / sqrtf((float)Ks), 0.0f);
+                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                                             &st->d_lora_B_master[s], &st->d_lora_B_h[s],
+                                             &st->d_lora_vB[s], &st->d_lora_v2B[s], &st->d_lora_dB[s],
+                                             st->lora_r * Ns, 0.0f, 0.0f);
+                } else {
+                    alloc_inference_param(sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, 1.0f / sqrtf((float)Ks), 0.0f);
+                    alloc_inference_param(sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
+                }
+            }
+        }
+        int max_r = rows;
+        if (rt->graph.batch_size * 8 > max_r) max_r = rt->graph.batch_size * 8;
+        if (64 > max_r) max_r = 64;
+        st->gdn_max_rows    = max_r;
+        st->gdn_state_slots = (rt->graph.batch_size > 64) ? rt->graph.batch_size : 64;
+        CUDA_CHECK(cudaMalloc(&st->d_gdn_qkv, (size_t)max_r * (size_t)(3 * inner) * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_gdn_ba,  (size_t)max_r * (size_t)(2 * H)     * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&st->d_gdn_o,   (size_t)max_r * (size_t)inner       * sizeof(__half)));
+        size_t state_elems = (size_t)st->gdn_state_slots * (size_t)H * (size_t)D * (size_t)D;
+        CUDA_CHECK(cudaMalloc(&st->d_gdn_state, state_elems * sizeof(float)));
+        CUDA_CHECK(cudaMemset(st->d_gdn_state, 0, state_elems * sizeof(float)));
+        size_t spec_elems = (size_t)(TKM_MAX_SPEC_DRAFT + 1) * (size_t)rt->graph.batch_size * (size_t)H * (size_t)D * (size_t)D;
+        CUDA_CHECK(cudaMalloc(&st->d_gdn_spec_states, spec_elems * sizeof(float)));
+        if (rt->training_enabled) {
+            int num_chk = (n->W + TKM_GDN_CHK - 1) / TKM_GDN_CHK;
+            if (num_chk < 1) num_chk = 1;
+            CUDA_CHECK(cudaMalloc(&st->d_gdn_chk_states,
+                                  (size_t)rt->graph.batch_size * (size_t)num_chk * (size_t)H * (size_t)D * (size_t)D * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_gdn_chunk_ws,
+                                  (size_t)rt->graph.batch_size * (size_t)H * (size_t)TKM_GDN_CHK * (size_t)D * (size_t)D * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&st->d_gdn_dqkv, (size_t)max_r * (size_t)(3 * inner) * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_gdn_dba,  (size_t)max_r * (size_t)(2 * H)     * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_gdn_do,   (size_t)max_r * (size_t)inner       * sizeof(__half)));
         }
     } else if (n->op == OP_MIXPOOL) {
         size_t msz = (size_t)rows * (C / 2) * sizeof(uint16_t);
@@ -5080,6 +5505,45 @@ static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cud
             size_t csz = (size_t)g->batch_size * cn->H * cn->W * kh * kh * in0->C;
             if (csz > max_col) max_col = csz;
         }
+        if (cn->op == OP_CONV1D && (cn->conv_groups <= 1) && in0) {
+            int kw = cn->k > 0 ? cn->k : 3;
+            size_t csz = (size_t)g->batch_size * cn->W * kw * in0->C;
+            if (csz > max_col) max_col = csz;
+        }
+        if (cn->op == OP_GATED_DELTANET && in0) {
+            int inner = cn->q_heads * cn->head_dim;
+            if (cn->quant_type == TKM_QUANT_W4A16 || cn->quant_type == TKM_QUANT_W8A16) {
+                size_t n1 = 3u * (size_t)inner;
+                if (n1 > TKM_DEQUANT_N_TILE) n1 = TKM_DEQUANT_N_TILE;
+                size_t w1 = (size_t)in0->C * n1;
+                size_t w2 = (size_t)inner * ((size_t)cn->C > TKM_DEQUANT_N_TILE ? TKM_DEQUANT_N_TILE : (size_t)cn->C);
+                if (w1 > max_w4_ws) max_w4_ws = w1;
+                if (w2 > max_w4_ws) max_w4_ws = w2;
+            }
+            if (cn->lora_r > 0) {
+                int mr = g->batch_size * cn->H * cn->W;
+                if (64 > mr) mr = 64;
+                size_t lsz = (size_t)mr * (size_t)cn->lora_r;
+                if (lsz > max_lora_ws) max_lora_ws = lsz;
+            }
+        }
+        if (cn->op == OP_MOE_FFN && in0) {
+            int D = cn->moe_interm, S = cn->moe_shared_interm;
+            if (cn->quant_type == TKM_QUANT_W4A16 || cn->quant_type == TKM_QUANT_W8A16) {
+                size_t mx_d = (size_t)(2 * (D > S ? D : S));
+                if (mx_d > TKM_DEQUANT_N_TILE) mx_d = TKM_DEQUANT_N_TILE;
+                size_t w1 = (size_t)in0->C * mx_d;
+                size_t w2 = (size_t)(D > S ? D : S) * (size_t)in0->C;
+                if (w1 > max_w4_ws) max_w4_ws = w1;
+                if (w2 > max_w4_ws) max_w4_ws = w2;
+            }
+            if (cn->lora_r > 0) {
+                int mr = g->batch_size * cn->H * cn->W;
+                if (64 > mr) mr = 64;
+                size_t lsz = (size_t)mr * (size_t)cn->lora_r;
+                if (lsz > max_lora_ws) max_lora_ws = lsz;
+            }
+        }
         if ((cn->op == OP_FC || cn->op == OP_FC_TWIN_FUSED || cn->op == OP_FC_QKV_FUSED) && in0) {
             if (cn->quant_type == TKM_QUANT_W4A16 || cn->quant_type == TKM_QUANT_W8A16) {
                 int need_ws = 1;
@@ -5183,6 +5647,17 @@ static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cud
     CUDA_CHECK(cudaMalloc(&rt->d_sgd, sizeof(SgdTensorList)));
     CUDA_CHECK(cudaMemcpy(rt->d_sgd, &rt->h_sgd, sizeof(SgdTensorList), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    if (!training_enabled) {
+        int want_offload = 0;
+        for (int i = 1; i < rt->graph.num_nodes; i++) {
+            if (!rt->graph.nodes[i].dead && rt->graph.nodes[i].op == OP_MOE_FFN && rt->graph.nodes[i].moe_host_offload) {
+                want_offload = 1;
+                break;
+            }
+        }
+        if (want_offload) tkm_runtime_enable_moe_host_offload(rt, 1);
+    }
 
     printf("  [TKM GPU Engine] Ignited %d NVRTC Kernels | %d Learnable Tensors (%d params) | %.2f MB Arena\n",
            g->num_groups * 2, rt->h_sgd.count, rt->total_sgd_elems, g->total_arena_bytes / (1024.0 * 1024.0));
@@ -5346,6 +5821,1104 @@ static void exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode 
 static void exec_fc_or_quant_lora_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
                                       int rows, const void *in_ptr, void *out_ptr) {
     exec_fc_or_quant_lora_fwd_ex(rt, nid, n, rows, NULL, in_ptr, out_ptr);
+}
+
+static void exec_raw_quant_proj_fwd(TkmRuntime *rt, int quant_type, int gs,
+                                    const uint32_t *d_q4, const int8_t *d_q8,
+                                    const __half *d_sc, const uint8_t *d_zp,
+                                    int rows, const int32_t *d_active_rows,
+                                    int K, int N_out, const void *in_ptr, void *out_ptr) {
+    if (quant_type == TKM_QUANT_W4A16) {
+        if (rows == 1 && !d_active_rows) {
+            dim3 g4((N_out + 7) / 8, 1);
+            k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, 1, K, N_out, gs);
+        } else if (rows <= 8) {
+            k_w4a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, d_active_rows, rows, K, N_out, gs);
+        } else if (rows <= 256) {
+            dim3 gwm((N_out + 63) / 64, (rows + 31) / 32);
+            k_w4a16_wmma_gemm_fwd_h<<<gwm, 128, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, rows, K, N_out, gs);
+        } else {
+            int K8 = K >> 3, ng = K / gs;
+            for (int n0 = 0; n0 < N_out; n0 += TKM_DEQUANT_N_TILE) {
+                int cur_n = (N_out - n0 < TKM_DEQUANT_N_TILE) ? (N_out - n0) : TKM_DEQUANT_N_TILE;
+                dim3 gd((cur_n + 255) / 256, K8);
+                k_w4a16_dequant_to_f16<<<gd, 256, 0, rt->stream>>>(
+                    d_q4 + (size_t)n0 * (size_t)K8, d_sc + (size_t)n0 * (size_t)ng,
+                    d_zp + (size_t)n0 * (size_t)ng, rt->d_w4_dequant_ws, K, cur_n, gs);
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    cur_n, rows, K, rt->d_one,
+                    rt->d_w4_dequant_ws, CUDA_R_16F, cur_n,
+                    in_ptr, CUDA_R_16F, K,
+                    rt->d_zero, ((__half*)out_ptr) + n0, CUDA_R_16F, N_out,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+    } else if (quant_type == TKM_QUANT_W8A16) {
+        if (rows == 1 && !d_active_rows) {
+            dim3 g8((N_out + 7) / 8, 1);
+            k_w8a16_gemv_fwd_h<<<g8, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q8, d_sc, (__half*)out_ptr, 1, K, N_out, gs);
+        } else if (rows <= 8) {
+            k_w8a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q8, d_sc, (__half*)out_ptr, d_active_rows, rows, K, N_out, gs);
+        } else {
+            int ng = K / gs;
+            for (int n0 = 0; n0 < N_out; n0 += TKM_DEQUANT_N_TILE) {
+                int cur_n = (N_out - n0 < TKM_DEQUANT_N_TILE) ? (N_out - n0) : TKM_DEQUANT_N_TILE;
+                dim3 gd((cur_n + 255) / 256, K >> 3);
+                k_w8a16_dequant_to_f16<<<gd, 256, 0, rt->stream>>>(
+                    d_q8 + (size_t)n0 * (size_t)K, d_sc + (size_t)n0 * (size_t)ng,
+                    rt->d_w4_dequant_ws, K, cur_n, gs);
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    cur_n, rows, K, rt->d_one,
+                    rt->d_w4_dequant_ws, CUDA_R_16F, cur_n,
+                    in_ptr, CUDA_R_16F, K,
+                    rt->d_zero, ((__half*)out_ptr) + n0, CUDA_R_16F, N_out,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+    }
+}
+
+static void exec_raw_quant_proj_bwd_dx(TkmRuntime *rt, int quant_type, int gs,
+                                       const uint32_t *d_q4, const int8_t *d_q8,
+                                       const __half *d_sc, const uint8_t *d_zp,
+                                       int rows, int K, int N_out,
+                                       const void *dout, void *din, const float *din_beta) {
+    if (quant_type == TKM_QUANT_W4A16) {
+        int K8 = K >> 3, ng = K / gs;
+        for (int n0 = 0; n0 < N_out; n0 += TKM_DEQUANT_N_TILE) {
+            int cur_n = (N_out - n0 < TKM_DEQUANT_N_TILE) ? (N_out - n0) : TKM_DEQUANT_N_TILE;
+            dim3 gd((cur_n + 255) / 256, K8);
+            k_w4a16_dequant_to_f16<<<gd, 256, 0, rt->stream>>>(
+                d_q4 + (size_t)n0 * (size_t)K8, d_sc + (size_t)n0 * (size_t)ng,
+                d_zp + (size_t)n0 * (size_t)ng, rt->d_w4_dequant_ws, K, cur_n, gs);
+            const float *bt = (n0 == 0) ? din_beta : rt->d_one;
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                K, rows, cur_n, rt->d_one,
+                rt->d_w4_dequant_ws, CUDA_R_16F, cur_n,
+                ((const __half*)dout) + n0, CUDA_R_16F, N_out,
+                bt, din, CUDA_R_16F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    } else if (quant_type == TKM_QUANT_W8A16) {
+        int ng = K / gs;
+        for (int n0 = 0; n0 < N_out; n0 += TKM_DEQUANT_N_TILE) {
+            int cur_n = (N_out - n0 < TKM_DEQUANT_N_TILE) ? (N_out - n0) : TKM_DEQUANT_N_TILE;
+            dim3 gd((cur_n + 255) / 256, K >> 3);
+            k_w8a16_dequant_to_f16<<<gd, 256, 0, rt->stream>>>(
+                d_q8 + (size_t)n0 * (size_t)K, d_sc + (size_t)n0 * (size_t)ng,
+                rt->d_w4_dequant_ws, K, cur_n, gs);
+            const float *bt = (n0 == 0) ? din_beta : rt->d_one;
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                K, rows, cur_n, rt->d_one,
+                rt->d_w4_dequant_ws, CUDA_R_16F, cur_n,
+                ((const __half*)dout) + n0, CUDA_R_16F, N_out,
+                bt, din, CUDA_R_16F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+}
+
+static void exec_conv1d_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
+                            int B_run, int T_run, int T_cap,
+                            const int32_t *d_active_len, const int32_t *d_seq_slots,
+                            int stateful, int spec_mode,
+                            const void *in_ptr, void *out_ptr) {
+    const NodeGpuState *st = &rt->nstate[nid];
+    int in_c   = rt->graph.nodes[n->in0].C;
+    int kw     = n->k > 0 ? n->k : 3;
+    int stride = n->s > 0 ? n->s : 1;
+    int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+    if (stateful && n->causal) {
+        if (spec_mode && kw > 1 && st->d_conv1d_spec_in) {
+            CUDA_CHECK(cudaMemcpyAsync(st->d_conv1d_spec_in, in_ptr,
+                                       (size_t)B_run * (size_t)T_cap * (size_t)in_c * sizeof(__half),
+                                       cudaMemcpyDeviceToDevice, rt->stream));
+        }
+        int tot = B_run * T_run * n->C;
+        k_conv1d_causal_state_fwd_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, st->d_W_h, st->d_conv1d_state,
+            d_seq_slots, d_active_len, (__half*)out_ptr,
+            B_run, T_run, T_cap, in_c, n->C, kw, groups, !spec_mode);
+        if (!spec_mode && kw > 1 && st->d_conv1d_state) {
+            int ctot = B_run * in_c;
+            k_conv1d_causal_state_commit_h<<<(ctot + 255) / 256, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, st->d_conv1d_state, d_seq_slots, NULL,
+                B_run, T_run, T_cap, in_c, kw - 1);
+        }
+        return;
+    }
+    int W_in  = rt->graph.nodes[n->in0].W;
+    int W_out = n->W;
+    int pad_l = n->causal ? (kw - 1) : n->p;
+    if (groups == 1) {
+        int col_elems = B_run * W_out * in_c;
+        k_im2col_1d_h<<<(col_elems + 255) / 256, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, rt->d_col_ws, B_run, W_in, in_c, W_out, kw, stride, pad_l);
+        int K = st->in_dim, N_out = st->out_dim;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            N_out, B_run * W_out, K, rt->d_one,
+            st->d_W_h, CUDA_R_16F, N_out,
+            rt->d_col_ws, CUDA_R_16F, K,
+            rt->d_zero, out_ptr, CUDA_R_16F, N_out,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        int tot = B_run * W_out * n->C;
+        k_conv1d_grouped_fwd_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, st->d_W_h, (__half*)out_ptr,
+            B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups);
+    }
+}
+
+static void exec_conv1d_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
+                            const void *in_act, const void *dout, void *din, int accum_param) {
+    NodeGpuState *st = &rt->nstate[nid];
+    const TkmNode *in0 = &rt->graph.nodes[n->in0];
+    int in_c   = in0->C;
+    int kw     = n->k > 0 ? n->k : 3;
+    int stride = n->s > 0 ? n->s : 1;
+    int groups = n->conv_groups > 0 ? n->conv_groups : 1;
+    int W_in   = in0->W;
+    int W_out  = n->W;
+    int pad_l  = n->causal ? (kw - 1) : n->p;
+    int rows   = B_run * W_out;
+    const float *beta_p = accum_param ? rt->d_one : rt->d_zero;
+    if (groups == 1) {
+        int K = st->in_dim, N_out = st->out_dim;
+        if (st->d_dW) {
+            int col_elems = B_run * W_out * in_c;
+            k_im2col_1d_h<<<(col_elems + 255) / 256, 256, 0, rt->stream>>>(
+                (const __half*)in_act, rt->d_col_ws, B_run, W_in, in_c, W_out, kw, stride, pad_l);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                N_out, K, rows, rt->d_one,
+                dout, CUDA_R_16F, N_out, rt->d_col_ws, CUDA_R_16F, K,
+                beta_p, st->d_dW, CUDA_R_32F, N_out,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        if (din && in0->cat != CAT_COORD) {
+            int in_elems = B_run * W_in * in_c;
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                K, rows, N_out, rt->d_one,
+                st->d_W_h, CUDA_R_16F, N_out, dout, CUDA_R_16F, N_out,
+                rt->d_zero, rt->d_col_ws, CUDA_R_16F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_col2im_1d_h<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
+                rt->d_col_ws, (__half*)din, B_run, W_in, in_c, W_out, kw, stride, pad_l);
+        }
+    } else {
+        if (st->d_dW) {
+            int dw_tot = st->in_dim * st->out_dim;
+            k_conv1d_grouped_bwd_dw_h<<<(dw_tot + 255) / 256, 256, 0, rt->stream>>>(
+                (const __half*)in_act, (const __half*)dout, st->d_dW,
+                B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+        }
+        if (din && in0->cat != CAT_COORD) {
+            int dx_tot = B_run * W_in * in_c;
+            k_conv1d_grouped_bwd_dx_h<<<(dx_tot + 255) / 256, 256, 0, rt->stream>>>(
+                (const __half*)dout, st->d_W_h, (__half*)din,
+                B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups);
+        }
+    }
+}
+
+static void project_cross_kv_node(TkmRuntime *rt, int nid, const TkmNode *n,
+                                  const __half *ctx_ptr, int B_run, int kv_len) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+    int hd    = n->head_dim > 0 ? n->head_dim : 64;
+    int qh    = n->q_heads;
+    int kvh   = n->kv_heads > 0 ? n->kv_heads : qh;
+    int Q_dim = qh * hd, KV_dim = kvh * hd;
+    const __half *W_k = st->d_W_h + (size_t)C * (size_t)Q_dim;
+    const __half *W_v = W_k + (size_t)C_ctx * (size_t)KV_dim;
+    int kv_rows = B_run * kv_len;
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        KV_dim, kv_rows, C_ctx, rt->d_one,
+        W_k, CUDA_R_16F, KV_dim, ctx_ptr, CUDA_R_16F, C_ctx,
+        rt->d_zero, st->d_cross_k, CUDA_R_16F, KV_dim,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        KV_dim, kv_rows, C_ctx, rt->d_one,
+        W_v, CUDA_R_16F, KV_dim, ctx_ptr, CUDA_R_16F, C_ctx,
+        rt->d_zero, st->d_cross_v, CUDA_R_16F, KV_dim,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (st->d_bias) {
+        const float *b_k = st->d_bias + Q_dim;
+        const float *b_v = b_k + KV_dim;
+        int tot = kv_rows * KV_dim;
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_k, b_k, NULL, kv_rows, KV_dim);
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_v, b_v, NULL, kv_rows, KV_dim);
+    }
+}
+
+static void exec_cross_attn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
+                                int B_run, int q_len_cap, const int32_t *d_active_q_rows,
+                                int save_for_bwd, const void *in_ptr, void *out_ptr) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int C_ctx = n->ctx_dim > 0 ? n->ctx_dim : C;
+    int hd    = n->head_dim > 0 ? n->head_dim : 64;
+    int qh    = n->q_heads;
+    int kvh   = n->kv_heads > 0 ? n->kv_heads : qh;
+    int Q_dim = qh * hd, KV_dim = kvh * hd;
+    int q_rows = B_run * q_len_cap;
+
+    const __half *W_q = st->d_W_h;
+    const __half *W_o = W_q + (size_t)C * (size_t)Q_dim + 2u * (size_t)C_ctx * (size_t)KV_dim;
+
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        Q_dim, q_rows, C, rt->d_one,
+        W_q, CUDA_R_16F, Q_dim, in_ptr, CUDA_R_16F, C,
+        rt->d_zero, st->d_cross_q, CUDA_R_16F, Q_dim,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (st->d_bias) {
+        int tot = q_rows * Q_dim;
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_bias, d_active_q_rows, q_rows, Q_dim);
+    }
+
+    int kv_len_fb = rt->cross_ctx_active ? rt->cross_ctx_len : q_len_cap;
+    const int32_t *d_kv_len = rt->cross_ctx_active ? rt->d_cross_ctx_len : NULL;
+    if (save_for_bwd || !rt->cross_ctx_active) {
+        const __half *ctx_src = rt->cross_ctx_active ? rt->d_cross_ctx_h : (const __half*)in_ptr;
+        project_cross_kv_node(rt, nid, n, ctx_src, B_run, kv_len_fb);
+    }
+
+    int total_warps = q_rows * qh;
+    float sc = 1.0f / sqrtf((float)hd);
+    k_cross_attn_fwd_h<<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
+        st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
+        save_for_bwd ? st->d_cross_lse : NULL,
+        d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, sc);
+
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        C, q_rows, Q_dim, rt->d_one,
+        W_o, CUDA_R_16F, C, st->d_cross_o, CUDA_R_16F, Q_dim,
+        rt->d_zero, out_ptr, CUDA_R_16F, C,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (st->d_bias) {
+        const float *b_o = st->d_bias + Q_dim + 2 * KV_dim;
+        int tot = q_rows * C;
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
+            (__half*)out_ptr, b_o, d_active_q_rows, q_rows, C);
+    }
+}
+
+static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
+                                const void *in_act, const void *dout, void *din, int accum_param) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C      = n->C;
+    int C_ctx  = n->ctx_dim > 0 ? n->ctx_dim : C;
+    int hd     = n->head_dim > 0 ? n->head_dim : 64;
+    int qh     = n->q_heads;
+    int kvh    = n->kv_heads > 0 ? n->kv_heads : qh;
+    int Q_dim  = qh * hd, KV_dim = kvh * hd;
+    int q_len  = n->W;
+    int q_rows = B_run * q_len;
+    int kv_len = rt->cross_ctx_active ? rt->cross_ctx_len : q_len;
+    int kv_rows = B_run * kv_len;
+    const float *beta_p = accum_param ? rt->d_one : rt->d_zero;
+
+    const __half *W_q = st->d_W_h;
+    const __half *W_k = W_q + (size_t)C * (size_t)Q_dim;
+    const __half *W_v = W_k + (size_t)C_ctx * (size_t)KV_dim;
+    const __half *W_o = W_v + (size_t)C_ctx * (size_t)KV_dim;
+    const __half *ctx_act = rt->cross_ctx_active ? rt->d_cross_ctx_h : (const __half*)in_act;
+
+    if (st->d_dbias) {
+        float *db_o = st->d_dbias + Q_dim + 2 * KV_dim;
+        k_reduce_bias_bwd_h<<<(C + 255) / 256, 256, 0, rt->stream>>>(
+            (const __half*)dout, db_o, q_rows, C, accum_param);
+    }
+    if (st->d_dW) {
+        float *dW_o = st->d_dW + (size_t)C * (size_t)Q_dim + 2u * (size_t)C_ctx * (size_t)KV_dim;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            C, Q_dim, q_rows, rt->d_one,
+            dout, CUDA_R_16F, C, st->d_cross_o, CUDA_R_16F, Q_dim,
+            beta_p, dW_o, CUDA_R_32F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        Q_dim, q_rows, C, rt->d_one,
+        W_o, CUDA_R_16F, C, dout, CUDA_R_16F, C,
+        rt->d_zero, st->d_cross_do, CUDA_R_16F, Q_dim,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    float sc = 1.0f / sqrtf((float)hd);
+    int q_warps  = q_rows * qh;
+    int kv_warps = kv_rows * kvh;
+    k_cross_attn_bwd_dq_h<<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
+        st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+        st->d_cross_dq, B_run, q_len, kv_len, qh, kvh, hd, sc);
+    k_cross_attn_bwd_dkv_h<<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
+        st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+        st->d_cross_dk, st->d_cross_dv, B_run, q_len, kv_len, qh, kvh, hd, sc);
+
+    if (st->d_dbias) {
+        k_reduce_bias_bwd_h<<<(Q_dim  + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dq, st->d_dbias,                     q_rows,  Q_dim,  accum_param);
+        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dk, st->d_dbias + Q_dim,             kv_rows, KV_dim, accum_param);
+        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dv, st->d_dbias + Q_dim + KV_dim,    kv_rows, KV_dim, accum_param);
+    }
+    if (st->d_dW) {
+        float *dW_q = st->d_dW;
+        float *dW_k = dW_q + (size_t)C * (size_t)Q_dim;
+        float *dW_v = dW_k + (size_t)C_ctx * (size_t)KV_dim;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            Q_dim, C, q_rows, rt->d_one,
+            st->d_cross_dq, CUDA_R_16F, Q_dim, in_act, CUDA_R_16F, C,
+            beta_p, dW_q, CUDA_R_32F, Q_dim,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            KV_dim, C_ctx, kv_rows, rt->d_one,
+            st->d_cross_dk, CUDA_R_16F, KV_dim, ctx_act, CUDA_R_16F, C_ctx,
+            beta_p, dW_k, CUDA_R_32F, KV_dim,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            KV_dim, C_ctx, kv_rows, rt->d_one,
+            st->d_cross_dv, CUDA_R_16F, KV_dim, ctx_act, CUDA_R_16F, C_ctx,
+            beta_p, dW_v, CUDA_R_32F, KV_dim,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    if (din && rt->graph.nodes[n->in0].cat != CAT_COORD) {
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            C, q_rows, Q_dim, rt->d_one,
+            W_q, CUDA_R_16F, Q_dim, st->d_cross_dq, CUDA_R_16F, Q_dim,
+            rt->d_one, din, CUDA_R_16F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    __half *dctx_dst = rt->cross_ctx_active ? rt->d_cross_ctx_grad_h : (__half*)din;
+    if (dctx_dst && (rt->cross_ctx_active || rt->graph.nodes[n->in0].cat != CAT_COORD)) {
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            C_ctx, kv_rows, KV_dim, rt->d_one,
+            W_k, CUDA_R_16F, KV_dim, st->d_cross_dk, CUDA_R_16F, KV_dim,
+            rt->d_one, dctx_dst, CUDA_R_16F, C_ctx,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            C_ctx, kv_rows, KV_dim, rt->d_one,
+            W_v, CUDA_R_16F, KV_dim, st->d_cross_dv, CUDA_R_16F, KV_dim,
+            rt->d_one, dctx_dst, CUDA_R_16F, C_ctx,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+}
+
+static void exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
+                         int B_run, int T_run, int T_cap,
+                         const int32_t *d_active_rows, const int32_t *d_seq_slots,
+                         int stateful, int spec_mode, int save_for_bwd,
+                         const void *in_ptr, void *out_ptr) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int H     = n->q_heads;
+    int D     = n->head_dim;
+    int inner = H * D;
+    int rows  = B_run * T_cap;
+
+    CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+        2 * H, rows, C, rt->d_one,
+        st->d_W_h, CUDA_R_16F, 2 * H, in_ptr, CUDA_R_16F, C,
+        rt->d_zero, st->d_gdn_ba, CUDA_R_16F, 2 * H,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+        exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
+                                st->d_W_q4, st->d_W_q8, st->d_W_qscales, st->d_W_qzeros,
+                                rows, d_active_rows, C, 3 * inner, in_ptr, st->d_gdn_qkv);
+    } else {
+        const __half *W_qkv = st->d_W_h + (size_t)C * (size_t)(2 * H);
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            3 * inner, rows, C, rt->d_one,
+            W_qkv, CUDA_R_16F, 3 * inner, in_ptr, CUDA_R_16F, C,
+            rt->d_zero, st->d_gdn_qkv, CUDA_R_16F, 3 * inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws) {
+        int r = st->lora_r;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            r, rows, C, rt->d_one,
+            st->d_lora_A_h[0], CUDA_R_16F, r, in_ptr, CUDA_R_16F, C,
+            rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            3 * inner, rows, r, st->d_lora_scale,
+            st->d_lora_B_h[0], CUDA_R_16F, 3 * inner, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            rt->d_one, st->d_gdn_qkv, CUDA_R_16F, 3 * inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    k_gdn_recur_fwd<<<B_run * H, 128, 0, rt->stream>>>(
+        st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_o,
+        stateful ? st->d_gdn_state : NULL,
+        spec_mode ? st->d_gdn_spec_states : NULL,
+        save_for_bwd ? st->d_gdn_chk_states : NULL,
+        d_active_rows, d_seq_slots,
+        B_run, T_run, T_cap, H, D, stateful ? 1 : 0);
+
+    if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+        exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
+                                st->d_moe_down_q4, st->d_moe_down_q8,
+                                st->d_moe_down_qscales, st->d_moe_down_qzeros,
+                                rows, d_active_rows, inner, C, st->d_gdn_o, out_ptr);
+    } else {
+        const __half *W_out = st->d_W_h + (size_t)C * (size_t)(2 * H + 3 * inner);
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            C, rows, inner, rt->d_one,
+            W_out, CUDA_R_16F, C, st->d_gdn_o, CUDA_R_16F, inner,
+            rt->d_zero, out_ptr, CUDA_R_16F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws) {
+        int r = st->lora_r;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            r, rows, inner, rt->d_one,
+            st->d_lora_A_h[1], CUDA_R_16F, r, st->d_gdn_o, CUDA_R_16F, inner,
+            rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            C, rows, r, st->d_lora_scale,
+            st->d_lora_B_h[1], CUDA_R_16F, C, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            rt->d_one, out_ptr, CUDA_R_16F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+}
+
+static void exec_gdn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
+                         const void *in_act, const void *dout, void *din, int accum_param) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int H     = n->q_heads;
+    int D     = n->head_dim;
+    int inner = H * D;
+    int T     = n->W;
+    int rows  = B_run * T;
+    const float *beta_p = accum_param ? rt->d_one : rt->d_zero;
+
+    if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+        exec_raw_quant_proj_bwd_dx(rt, st->quant_type, st->quant_group_size,
+                                   st->d_moe_down_q4, st->d_moe_down_q8,
+                                   st->d_moe_down_qscales, st->d_moe_down_qzeros,
+                                   rows, inner, C, dout, st->d_gdn_do, rt->d_zero);
+    } else {
+        const __half *W_out = st->d_W_h + (size_t)C * (size_t)(2 * H + 3 * inner);
+        if (st->d_dW) {
+            float *dW_out = st->d_dW + (size_t)C * (size_t)(2 * H + 3 * inner);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                C, inner, rows, rt->d_one,
+                dout, CUDA_R_16F, C, st->d_gdn_o, CUDA_R_16F, inner,
+                beta_p, dW_out, CUDA_R_32F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            inner, rows, C, rt->d_one,
+            W_out, CUDA_R_16F, C, dout, CUDA_R_16F, C,
+            rt->d_zero, st->d_gdn_do, CUDA_R_16F, inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws && rt->d_lora_dtmp_ws) {
+        int r = st->lora_r;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            r, rows, inner, rt->d_one,
+            st->d_lora_A_h[1], CUDA_R_16F, r, st->d_gdn_o, CUDA_R_16F, inner,
+            rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            C, r, rows, st->d_lora_scale,
+            dout, CUDA_R_16F, C, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            beta_p, st->d_lora_dB[1], CUDA_R_32F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            r, rows, C, st->d_lora_scale,
+            st->d_lora_B_h[1], CUDA_R_16F, C, dout, CUDA_R_16F, C,
+            rt->d_zero, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            r, inner, rows, rt->d_one,
+            rt->d_lora_dtmp_ws, CUDA_R_16F, r, st->d_gdn_o, CUDA_R_16F, inner,
+            beta_p, st->d_lora_dA[1], CUDA_R_32F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            inner, rows, r, rt->d_one,
+            st->d_lora_A_h[1], CUDA_R_16F, r, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+            rt->d_one, st->d_gdn_do, CUDA_R_16F, inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    if (st->d_dbias && !accum_param) {
+        CUDA_CHECK(cudaMemsetAsync(st->d_dbias, 0, (size_t)(2 * H) * sizeof(float), rt->stream));
+    }
+    k_gdn_recur_bwd<<<B_run * H, 128, 0, rt->stream>>>(
+        st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_do,
+        st->d_gdn_chk_states, st->d_gdn_chunk_ws,
+        st->d_gdn_dqkv, st->d_gdn_dba, st->d_dbias, B_run, T, H, D);
+
+    if (st->d_dW && st->quant_type == TKM_QUANT_NONE) {
+        float *dW_ba  = st->d_dW;
+        float *dW_qkv = st->d_dW + (size_t)C * (size_t)(2 * H);
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            2 * H, C, rows, rt->d_one,
+            st->d_gdn_dba, CUDA_R_16F, 2 * H, in_act, CUDA_R_16F, C,
+            beta_p, dW_ba, CUDA_R_32F, 2 * H,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            3 * inner, C, rows, rt->d_one,
+            st->d_gdn_dqkv, CUDA_R_16F, 3 * inner, in_act, CUDA_R_16F, C,
+            beta_p, dW_qkv, CUDA_R_32F, 3 * inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    if (din && rt->graph.nodes[n->in0].cat != CAT_COORD) {
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            C, rows, 2 * H, rt->d_one,
+            st->d_W_h, CUDA_R_16F, 2 * H, st->d_gdn_dba, CUDA_R_16F, 2 * H,
+            rt->d_one, din, CUDA_R_16F, C,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+            exec_raw_quant_proj_bwd_dx(rt, st->quant_type, st->quant_group_size,
+                                       st->d_W_q4, st->d_W_q8, st->d_W_qscales, st->d_W_qzeros,
+                                       rows, C, 3 * inner, st->d_gdn_dqkv, din, rt->d_one);
+        } else {
+            const __half *W_qkv = st->d_W_h + (size_t)C * (size_t)(2 * H);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                C, rows, 3 * inner, rt->d_one,
+                W_qkv, CUDA_R_16F, 3 * inner, st->d_gdn_dqkv, CUDA_R_16F, 3 * inner,
+                rt->d_one, din, CUDA_R_16F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+    if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws && rt->d_lora_dtmp_ws) {
+        int r = st->lora_r;
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+            r, rows, C, rt->d_one,
+            st->d_lora_A_h[0], CUDA_R_16F, r, in_act, CUDA_R_16F, C,
+            rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            3 * inner, r, rows, st->d_lora_scale,
+            st->d_gdn_dqkv, CUDA_R_16F, 3 * inner, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+            beta_p, st->d_lora_dB[0], CUDA_R_32F, 3 * inner,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            r, rows, 3 * inner, st->d_lora_scale,
+            st->d_lora_B_h[0], CUDA_R_16F, 3 * inner, st->d_gdn_dqkv, CUDA_R_16F, 3 * inner,
+            rt->d_zero, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+            r, C, rows, rt->d_one,
+            rt->d_lora_dtmp_ws, CUDA_R_16F, r, in_act, CUDA_R_16F, C,
+            beta_p, st->d_lora_dA[0], CUDA_R_32F, r,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (din && rt->graph.nodes[n->in0].cat != CAT_COORD) {
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                C, rows, r, rt->d_one,
+                st->d_lora_A_h[0], CUDA_R_16F, r, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+                rt->d_one, din, CUDA_R_16F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+}
+
+static void stage_moe_expert_h2d(TkmRuntime *rt, const NodeGpuState *st,
+                                 int C, int D, int expert_idx, int slot) {
+    cudaStream_t xs = rt->moe_xfer_stream;
+    if (st->quant_type == TKM_QUANT_W4A16) {
+        int gs = st->quant_group_size;
+        size_t gu_w = (size_t)(2 * D) * (size_t)(C / 8);
+        size_t gu_g = (size_t)(2 * D) * (size_t)(C / gs);
+        size_t dn_w = (size_t)C * (size_t)(D / 8);
+        size_t dn_g = (size_t)C * (size_t)(D / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu[slot],    (const uint32_t*)st->h_pin_moe_gu    + (size_t)expert_idx * gu_w, gu_w * sizeof(uint32_t), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu_sc[slot], (const __half*)st->h_pin_moe_gu_sc   + (size_t)expert_idx * gu_g, gu_g * sizeof(__half),   cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu_zp[slot], (const uint8_t*)st->h_pin_moe_gu_zp  + (size_t)expert_idx * gu_g, gu_g * sizeof(uint8_t),  cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn[slot],    (const uint32_t*)st->h_pin_moe_dn    + (size_t)expert_idx * dn_w, dn_w * sizeof(uint32_t), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn_sc[slot], (const __half*)st->h_pin_moe_dn_sc   + (size_t)expert_idx * dn_g, dn_g * sizeof(__half),   cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn_zp[slot], (const uint8_t*)st->h_pin_moe_dn_zp  + (size_t)expert_idx * dn_g, dn_g * sizeof(uint8_t),  cudaMemcpyHostToDevice, xs));
+    } else if (st->quant_type == TKM_QUANT_W8A16) {
+        int gs = st->quant_group_size;
+        size_t gu_e = (size_t)(2 * D) * (size_t)C;
+        size_t gu_g = (size_t)(2 * D) * (size_t)(C / gs);
+        size_t dn_e = (size_t)C * (size_t)D;
+        size_t dn_g = (size_t)C * (size_t)(D / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu[slot],    (const int8_t*)st->h_pin_moe_gu    + (size_t)expert_idx * gu_e, gu_e * sizeof(int8_t), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu_sc[slot], (const __half*)st->h_pin_moe_gu_sc + (size_t)expert_idx * gu_g, gu_g * sizeof(__half), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn[slot],    (const int8_t*)st->h_pin_moe_dn    + (size_t)expert_idx * dn_e, dn_e * sizeof(int8_t), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn_sc[slot], (const __half*)st->h_pin_moe_dn_sc + (size_t)expert_idx * dn_g, dn_g * sizeof(__half), cudaMemcpyHostToDevice, xs));
+    } else {
+        size_t gu_e = (size_t)C * (size_t)(2 * D);
+        size_t dn_e = (size_t)D * (size_t)C;
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_gu[slot], (const __half*)st->h_pin_moe_gu + (size_t)expert_idx * gu_e, gu_e * sizeof(__half), cudaMemcpyHostToDevice, xs));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_stage_dn[slot], (const __half*)st->h_pin_moe_dn + (size_t)expert_idx * dn_e, dn_e * sizeof(__half), cudaMemcpyHostToDevice, xs));
+    }
+}
+
+static void exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
+                            int rows, const int32_t *d_active_rows,
+                            int save_for_bwd, const void *in_ptr, void *out_ptr) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int E     = n->moe_experts;
+    int K_top = n->moe_top_k;
+    int D     = n->moe_interm;
+    int S     = n->moe_shared_interm;
+    int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(rt->stream, &cap_st);
+    int is_capturing = (cap_st != cudaStreamCaptureStatusNone);
+
+    int blk_r = (rows + 7) / 8;
+    if (blk_r < 1) blk_r = 1;
+    k_moe_router_topk_fwd<<<blk_r, 256, 0, rt->stream>>>(
+        (const __half*)in_ptr, st->d_W_h,
+        st->d_moe_topk_idx, st->d_moe_topk_w, save_for_bwd ? st->d_moe_probs : NULL,
+        d_active_rows, rows, C, E, K_top, n->moe_norm_topk);
+
+    if (st->moe_offloaded && !is_capturing) {
+        int total_rk = rows * K_top;
+        CUDA_CHECK(cudaMemcpyAsync(st->h_pin_moe_topk_idx, st->d_moe_topk_idx,
+                                   (size_t)total_rk * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
+        CUDA_CHECK(cudaMemsetAsync(out_ptr, 0, (size_t)rows * (size_t)C * sizeof(__half), rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+
+        uint8_t seen[256] = {0};
+        int active_e[256];
+        int n_act = 0;
+        for (int i = 0; i < total_rk; i++) {
+            int e = st->h_pin_moe_topk_idx[i];
+            if (e >= 0 && e < E && !seen[e]) {
+                seen[e] = 1;
+                active_e[n_act++] = e;
+            }
+        }
+        if (n_act > 0) {
+            stage_moe_expert_h2d(rt, st, C, D, active_e[0], 0);
+            CUDA_CHECK(cudaEventRecord(rt->moe_xfer_done[0], rt->moe_xfer_stream));
+            dim3 grid_gu((D + 7) / 8, total_rk);
+            dim3 grid_dn((C + 7) / 8, rows);
+            for (int u = 0; u < n_act; u++) {
+                int s_cur = u & 1;
+                int s_nxt = s_cur ^ 1;
+                if (u + 1 < n_act) {
+                    if (u >= 1) CUDA_CHECK(cudaStreamWaitEvent(rt->moe_xfer_stream, rt->moe_comp_done[s_nxt], 0));
+                    stage_moe_expert_h2d(rt, st, C, D, active_e[u + 1], s_nxt);
+                    CUDA_CHECK(cudaEventRecord(rt->moe_xfer_done[s_nxt], rt->moe_xfer_stream));
+                }
+                CUDA_CHECK(cudaStreamWaitEvent(rt->stream, rt->moe_xfer_done[s_cur], 0));
+                int te = active_e[u];
+                if (st->quant_type == TKM_QUANT_NONE) {
+                    k_moe_staged_gu_silu_f16<<<grid_gu, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr, (const __half*)st->d_moe_stage_gu[s_cur],
+                        st->d_moe_topk_idx, st->d_moe_h, rows, C, D, K_top, te);
+                    k_moe_staged_down_accum_f16<<<grid_dn, 256, 0, rt->stream>>>(
+                        st->d_moe_h, (const __half*)st->d_moe_stage_dn[s_cur],
+                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr, rows, C, D, K_top, te);
+                } else {
+                    k_moe_staged_gu_silu_quant<<<grid_gu, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr,
+                        st->quant_type == TKM_QUANT_W4A16 ? (const uint32_t*)st->d_moe_stage_gu[s_cur] : NULL,
+                        st->quant_type == TKM_QUANT_W8A16 ? (const int8_t*)st->d_moe_stage_gu[s_cur] : NULL,
+                        (const __half*)st->d_moe_stage_gu_sc[s_cur],
+                        (const uint8_t*)st->d_moe_stage_gu_zp[s_cur],
+                        st->d_moe_topk_idx, st->d_moe_h, rows, C, D, K_top, st->quant_type, st->quant_group_size, te);
+                    k_moe_staged_down_accum_quant<<<grid_dn, 256, 0, rt->stream>>>(
+                        st->d_moe_h,
+                        st->quant_type == TKM_QUANT_W4A16 ? (const uint32_t*)st->d_moe_stage_dn[s_cur] : NULL,
+                        st->quant_type == TKM_QUANT_W8A16 ? (const int8_t*)st->d_moe_stage_dn[s_cur] : NULL,
+                        (const __half*)st->d_moe_stage_dn_sc[s_cur],
+                        (const uint8_t*)st->d_moe_stage_dn_zp[s_cur],
+                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr, rows, C, D, K_top, st->quant_type, st->quant_group_size, te);
+                }
+                CUDA_CHECK(cudaEventRecord(rt->moe_comp_done[s_cur], rt->stream));
+            }
+        }
+    } else if (rows >= 8 && !d_active_rows && !is_capturing && st->lora_r == 0 && rows <= st->moe_max_rows) {
+        int total_rk = rows * K_top;
+        CUDA_CHECK(cudaMemsetAsync(st->d_moe_grp_cnt, 0, (size_t)E * sizeof(int32_t), rt->stream));
+        k_moe_group_hist<<<(total_rk + 255) / 256, 256, 0, rt->stream>>>(st->d_moe_topk_idx, st->d_moe_grp_cnt, total_rk, E);
+        k_moe_group_scan<<<1, 256, 0, rt->stream>>>(st->d_moe_grp_cnt, st->d_moe_grp_off, E);
+        k_moe_group_gather_x<<<total_rk, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, st->d_moe_topk_idx, st->d_moe_grp_off, st->d_moe_grp_cnt,
+            st->d_moe_grp_rk, st->d_moe_rk_to_pos, st->d_moe_grp_x, rows, C, K_top, E);
+        CUDA_CHECK(cudaMemcpyAsync(st->h_pin_grp_off, st->d_moe_grp_off,
+                                   (size_t)(E + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+
+        for (int e = 0; e < E; e++) {
+            int r0 = st->h_pin_grp_off[e], m_e = st->h_pin_grp_off[e + 1] - r0;
+            if (m_e <= 0) continue;
+            const __half *xe  = st->d_moe_grp_x  + (size_t)r0 * (size_t)C;
+            __half       *gue = st->d_moe_grp_gu + (size_t)r0 * (size_t)(2 * D);
+            if (st->quant_type == TKM_QUANT_W4A16) {
+                size_t ro = (size_t)e * (size_t)(2 * D);
+                exec_raw_quant_proj_fwd(rt, TKM_QUANT_W4A16, st->quant_group_size,
+                                        st->d_W_q4 + ro * (size_t)(C / 8), NULL,
+                                        st->d_W_qscales + ro * (size_t)(C / st->quant_group_size),
+                                        st->d_W_qzeros  + ro * (size_t)(C / st->quant_group_size),
+                                        m_e, NULL, C, 2 * D, xe, gue);
+            } else if (st->quant_type == TKM_QUANT_W8A16) {
+                size_t ro = (size_t)e * (size_t)(2 * D);
+                exec_raw_quant_proj_fwd(rt, TKM_QUANT_W8A16, st->quant_group_size,
+                                        NULL, st->d_W_q8 + ro * (size_t)C,
+                                        st->d_W_qscales + ro * (size_t)(C / st->quant_group_size), NULL,
+                                        m_e, NULL, C, 2 * D, xe, gue);
+            } else {
+                const __half *W_gu_e = st->d_W_h + (size_t)C * (size_t)E + (size_t)e * (size_t)C * (size_t)(2 * D);
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    2 * D, m_e, C, rt->d_one,
+                    W_gu_e, CUDA_R_16F, 2 * D, xe, CUDA_R_16F, C,
+                    rt->d_zero, gue, CUDA_R_16F, 2 * D,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+        k_moe_grouped_swiglu_h<<<(total_rk * D + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_grp_gu, st->d_moe_grp_rk, st->d_moe_grp_h,
+            save_for_bwd ? st->d_moe_h : NULL, save_for_bwd ? st->d_moe_uv : NULL, total_rk, D);
+
+        for (int e = 0; e < E; e++) {
+            int r0 = st->h_pin_grp_off[e], m_e = st->h_pin_grp_off[e + 1] - r0;
+            if (m_e <= 0) continue;
+            const __half *he = st->d_moe_grp_h + (size_t)r0 * (size_t)D;
+            __half       *ye = st->d_moe_grp_y + (size_t)r0 * (size_t)C;
+            if (st->quant_type == TKM_QUANT_W4A16) {
+                size_t ro = (size_t)e * (size_t)C;
+                exec_raw_quant_proj_fwd(rt, TKM_QUANT_W4A16, st->quant_group_size,
+                                        st->d_moe_down_q4 + ro * (size_t)(D / 8), NULL,
+                                        st->d_moe_down_qscales + ro * (size_t)(D / st->quant_group_size),
+                                        st->d_moe_down_qzeros  + ro * (size_t)(D / st->quant_group_size),
+                                        m_e, NULL, D, C, he, ye);
+            } else if (st->quant_type == TKM_QUANT_W8A16) {
+                size_t ro = (size_t)e * (size_t)C;
+                exec_raw_quant_proj_fwd(rt, TKM_QUANT_W8A16, st->quant_group_size,
+                                        NULL, st->d_moe_down_q8 + ro * (size_t)D,
+                                        st->d_moe_down_qscales + ro * (size_t)(D / st->quant_group_size), NULL,
+                                        m_e, NULL, D, C, he, ye);
+            } else {
+                const __half *W_dn_e = st->d_W_h + (size_t)C * (size_t)E + (size_t)E * (size_t)C * (size_t)(2 * D) +
+                                       (size_t)e * (size_t)D * (size_t)C;
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    C, m_e, D, rt->d_one,
+                    W_dn_e, CUDA_R_16F, C, he, CUDA_R_16F, D,
+                    rt->d_zero, ye, CUDA_R_16F, C,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+        k_moe_grouped_combine_h<<<(rows * C + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_grp_y, st->d_moe_rk_to_pos, st->d_moe_topk_w,
+            (__half*)out_ptr, save_for_bwd ? st->d_moe_ye : NULL, rows, C, K_top);
+    } else {
+        dim3 grid_gu((D + 7) / 8, rows * K_top);
+        dim3 grid_dn((C + 7) / 8, rows);
+        float *uv_buf = (save_for_bwd || st->lora_r > 0) ? st->d_moe_uv : NULL;
+        if (st->quant_type == TKM_QUANT_W4A16) {
+            k_moe_gu_silu_fwd_w4<<<grid_gu, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
+                st->d_moe_topk_idx, st->d_moe_h, uv_buf, d_active_rows, rows, C, D, K_top, st->quant_group_size);
+        } else if (st->quant_type == TKM_QUANT_W8A16) {
+            k_moe_gu_silu_fwd_w8<<<grid_gu, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
+                st->d_moe_topk_idx, st->d_moe_h, uv_buf, d_active_rows, rows, C, D, K_top, st->quant_group_size);
+        } else {
+            const __half *W_gu = st->d_W_h + (size_t)C * (size_t)E;
+            k_moe_gu_silu_fwd_f16<<<grid_gu, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, W_gu, st->d_moe_topk_idx, st->d_moe_h,
+                uv_buf, d_active_rows, rows, C, D, K_top);
+        }
+        if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws) {
+            int r = st->lora_r;
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                r, rows, C, rt->d_one,
+                st->d_lora_A_h[0], CUDA_R_16F, r, in_ptr, CUDA_R_16F, C,
+                rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            int tot_rkd = rows * K_top * D;
+            k_moe_lora_add_uv_recompute_h<<<(tot_rkd + 255) / 256, 256, 0, rt->stream>>>(
+                rt->d_lora_tmp_ws, st->d_lora_B_h[0], st->d_lora_scale,
+                st->d_moe_topk_idx, st->d_moe_uv, st->d_moe_h,
+                d_active_rows, rows, E, D, K_top, r);
+        }
+        if (st->quant_type == TKM_QUANT_W4A16) {
+            k_moe_down_combine_fwd_w4<<<grid_dn, 256, 0, rt->stream>>>(
+                st->d_moe_h, st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros,
+                st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
+                d_active_rows, rows, C, D, K_top, st->quant_group_size);
+        } else if (st->quant_type == TKM_QUANT_W8A16) {
+            k_moe_down_combine_fwd_w8<<<grid_dn, 256, 0, rt->stream>>>(
+                st->d_moe_h, st->d_moe_down_q8, st->d_moe_down_qscales,
+                st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
+                d_active_rows, rows, C, D, K_top, st->quant_group_size);
+        } else {
+            const __half *W_dn = st->d_W_h + (size_t)C * (size_t)E + (size_t)E * (size_t)C * (size_t)(2 * D);
+            k_moe_down_combine_fwd_f16<<<grid_dn, 256, 0, rt->stream>>>(
+                st->d_moe_h, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
+                save_for_bwd ? st->d_moe_ye : NULL, d_active_rows, rows, C, D, K_top);
+        }
+        if (st->lora_r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws) {
+            int r = st->lora_r;
+            int tot_rj = rows * r;
+            k_moe_lora_down_proj_a_h<<<(tot_rj + 7) / 8, 256, 0, rt->stream>>>(
+                st->d_moe_h, st->d_lora_A_h[1], st->d_moe_topk_idx, st->d_moe_topk_w,
+                rt->d_lora_tmp_ws, d_active_rows, rows, E, D, K_top, r);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                C, rows, r, st->d_lora_scale,
+                st->d_lora_B_h[1], CUDA_R_16F, C, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+                rt->d_one, out_ptr, CUDA_R_16F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+
+    if (S > 0) {
+        size_t router_elems = (size_t)C * (size_t)E;
+        size_t routed_fp16  = router_elems + (st->moe_offloaded ? 0 : ((size_t)E * (size_t)C * (size_t)(3 * D)));
+        if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+            exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
+                                    st->d_moe_sh_gu_q4, st->d_moe_sh_gu_q8,
+                                    st->d_moe_sh_gu_sc, st->d_moe_sh_gu_zp,
+                                    rows, d_active_rows, C, 2 * S, in_ptr, st->d_moe_sh_gu);
+        } else {
+            const __half *W_sh_gu = st->d_W_h + routed_fp16;
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                2 * S, rows, C, rt->d_one,
+                W_sh_gu, CUDA_R_16F, 2 * S, in_ptr, CUDA_R_16F, C,
+                rt->d_zero, st->d_moe_sh_gu, CUDA_R_16F, 2 * S,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        k_moe_shared_swiglu_fwd_h<<<(rows * S + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_sh_gu, st->d_moe_sh_h, save_for_bwd ? st->d_moe_sh_uv : NULL,
+            d_active_rows, rows, S);
+        if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
+            exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
+                                    st->d_moe_sh_dn_q4, st->d_moe_sh_dn_q8,
+                                    st->d_moe_sh_dn_sc, st->d_moe_sh_dn_zp,
+                                    rows, d_active_rows, S, C, st->d_moe_sh_h, st->d_moe_sh_y);
+        } else {
+            const __half *W_sh_dn = st->d_W_h + routed_fp16 + (size_t)C * (size_t)(2 * S);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                C, rows, S, rt->d_one,
+                W_sh_dn, CUDA_R_16F, C, st->d_moe_sh_h, CUDA_R_16F, S,
+                rt->d_zero, st->d_moe_sh_y, CUDA_R_16F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        if (has_sg) {
+            const __half *w_sg = (st->quant_type == TKM_QUANT_NONE)
+                ? (st->d_W_h + routed_fp16 + (size_t)C * (size_t)(3 * S))
+                : (st->d_W_h + router_elems);
+            k_moe_shared_gate_fwd_h<<<blk_r, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, w_sg, st->d_moe_sh_gprob, d_active_rows, rows, C);
+        }
+        k_moe_shared_accum_fwd_h<<<(rows * C + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_sh_y, st->d_moe_sh_gprob, (__half*)out_ptr,
+            (save_for_bwd && has_sg) ? st->d_moe_sh_ys : NULL,
+            d_active_rows, rows, C, has_sg);
+    }
+}
+
+static void exec_moe_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int rows,
+                         const void *in_act, const void *dout, void *din, int accum_param) {
+    NodeGpuState *st = &rt->nstate[nid];
+    int C     = n->C;
+    int E     = n->moe_experts;
+    int K_top = n->moe_top_k;
+    int D     = n->moe_interm;
+    int S     = n->moe_shared_interm;
+    int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
+    const float *beta_p = accum_param ? rt->d_one : rt->d_zero;
+    int has_din = (din && rt->graph.nodes[n->in0].cat != CAT_COORD) ? 1 : 0;
+
+    size_t router_elems = (size_t)C * (size_t)E;
+    size_t gu_elems     = (size_t)E * (size_t)C * (size_t)(2 * D);
+    size_t down_elems   = (size_t)E * (size_t)D * (size_t)C;
+    size_t sh_gu_elems  = (S > 0) ? ((size_t)C * (size_t)(2 * S)) : 0;
+    size_t sh_dn_elems  = (S > 0) ? ((size_t)S * (size_t)C) : 0;
+    size_t sh_gt_elems  = has_sg ? (size_t)C : 0;
+
+    if (st->d_dW && !accum_param) {
+        size_t tot_w = router_elems + gu_elems + down_elems + sh_gu_elems + sh_dn_elems + sh_gt_elems;
+        CUDA_CHECK(cudaMemsetAsync(st->d_dW, 0, tot_w * sizeof(float), rt->stream));
+    }
+
+    int blk_r = (rows + 7) / 8;
+    if (blk_r < 1) blk_r = 1;
+
+    if (st->quant_type == TKM_QUANT_NONE && st->lora_r == 0) {
+        const __half *W_router = st->d_W_h;
+        const __half *W_gu     = st->d_W_h + router_elems;
+        const __half *W_dn     = W_gu + gu_elems;
+        k_moe_bwd_w_and_dg<<<blk_r, 256, 0, rt->stream>>>(
+            (const __half*)dout, st->d_moe_ye, st->d_moe_probs,
+            st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_dw_tok, st->d_moe_dg,
+            rows, C, E, K_top, n->moe_norm_topk);
+        dim3 grid_duv((D + 7) / 8, rows * K_top);
+        k_moe_bwd_duv_f16<<<grid_duv, 256, 0, rt->stream>>>(
+            (const __half*)dout, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w,
+            st->d_moe_uv, st->d_moe_duv, rows, C, D, K_top);
+        if (has_din) {
+            dim3 grid_dx((C + 7) / 8, rows);
+            k_moe_bwd_dx_f16<<<grid_dx, 256, 0, rt->stream>>>(
+                W_router, W_gu, st->d_moe_topk_idx, st->d_moe_dg, st->d_moe_duv,
+                (__half*)din, rows, C, D, E, K_top);
+        }
+        if (st->d_dW) {
+            float *dW_router = st->d_dW;
+            float *dW_gu     = st->d_dW + router_elems;
+            float *dW_dn     = dW_gu + gu_elems;
+            k_moe_bwd_dw_router<<<(int)((router_elems + 255) / 256), 256, 0, rt->stream>>>(
+                (const __half*)in_act, st->d_moe_dg, dW_router, rows, C, E);
+            k_moe_bwd_dw_gu<<<(int)((gu_elems + 255) / 256), 256, 0, rt->stream>>>(
+                (const __half*)in_act, st->d_moe_topk_idx, st->d_moe_duv, dW_gu, rows, C, D, E, K_top);
+            k_moe_bwd_dw_down<<<(int)((down_elems + 255) / 256), 256, 0, rt->stream>>>(
+                st->d_moe_h, (const __half*)dout, st->d_moe_topk_idx, st->d_moe_topk_w,
+                dW_dn, rows, C, D, E, K_top);
+        }
+    } else if (st->lora_r > 0 || st->quant_type != TKM_QUANT_NONE) {
+        int r = st->lora_r;
+        int has_lora = (r > 0 && st->lora_slices >= 2 && rt->d_lora_tmp_ws && rt->d_lora_dtmp_ws) ? 1 : 0;
+        if (has_lora) {
+            /* Down LoRA: HA = proj_a(H, A1); dB1 = scale * dout^T * HA; dHA = scale * dout * B1^T */
+            k_moe_lora_down_proj_a_h<<<(rows * r + 7) / 8, 256, 0, rt->stream>>>(
+                st->d_moe_h, st->d_lora_A_h[1], st->d_moe_topk_idx, st->d_moe_topk_w,
+                rt->d_lora_tmp_ws, NULL, rows, E, D, K_top, r);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                C, r, rows, st->d_lora_scale,
+                dout, CUDA_R_16F, C, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+                beta_p, st->d_lora_dB[1], CUDA_R_32F, C,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                r, rows, C, st->d_lora_scale,
+                st->d_lora_B_h[1], CUDA_R_16F, C, dout, CUDA_R_16F, C,
+                rt->d_zero, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_moe_lora_down_da1<<<(E * D * r + 255) / 256, 256, 0, rt->stream>>>(
+                st->d_moe_h, rt->d_lora_dtmp_ws, st->d_moe_topk_idx, st->d_moe_topk_w,
+                st->d_lora_dA[1], rows, E, D, K_top, r, accum_param);
+        }
+
+        if (has_din && st->d_moe_dw_tok) {
+            CUDA_CHECK(cudaMemsetAsync(st->d_moe_dw_tok, 0, (size_t)rows * (size_t)K_top * sizeof(float), rt->stream));
+        }
+        const __half *W_dn_f16 = (st->quant_type == TKM_QUANT_NONE)
+            ? (st->d_W_h + router_elems + gu_elems) : NULL;
+        dim3 grid_duv((D + 7) / 8, rows * K_top);
+        k_moe_bwd_duv_quant<<<grid_duv, 256, 0, rt->stream>>>(
+            (const __half*)dout, st->d_moe_h, W_dn_f16, st->d_moe_down_q4, st->d_moe_down_q8,
+            st->d_moe_down_qscales, st->d_moe_down_qzeros,
+            has_lora ? rt->d_lora_dtmp_ws : NULL, has_lora ? st->d_lora_A_h[1] : NULL,
+            st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_uv, st->d_moe_duv,
+            has_din ? st->d_moe_dw_tok : NULL,
+            rows, C, D, K_top, st->quant_type, st->quant_group_size, has_lora ? r : 0);
+
+        if (has_din && st->d_moe_dw_tok && st->d_moe_dg && st->d_moe_probs) {
+            k_moe_bwd_w_and_dg<<<blk_r, 256, 0, rt->stream>>>(
+                (const __half*)dout, NULL, st->d_moe_probs,
+                st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_dw_tok, st->d_moe_dg,
+                rows, C, E, K_top, n->moe_norm_topk);
+        }
+
+        if (has_lora) {
+            /* Gate+Up LoRA: XA = X * A0; dB0 & dXA from duv */
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                r, rows, C, rt->d_one,
+                st->d_lora_A_h[0], CUDA_R_16F, r, in_act, CUDA_R_16F, C,
+                rt->d_zero, rt->d_lora_tmp_ws, CUDA_R_16F, r,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            if (!accum_param) {
+                CUDA_CHECK(cudaMemsetAsync(st->d_lora_dB[0], 0, (size_t)r * (size_t)(E * 2 * D) * sizeof(float), rt->stream));
+            }
+            k_moe_lora_gu_db0_dxa<<<(rows * r + 7) / 8, 256, 0, rt->stream>>>(
+                rt->d_lora_tmp_ws, st->d_lora_B_h[0], st->d_lora_scale,
+                st->d_moe_topk_idx, st->d_moe_duv, st->d_lora_dB[0], rt->d_lora_dtmp_ws,
+                rows, E, D, K_top, r);
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                r, C, rows, rt->d_one,
+                rt->d_lora_dtmp_ws, CUDA_R_16F, r, in_act, CUDA_R_16F, C,
+                beta_p, st->d_lora_dA[0], CUDA_R_32F, r,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            if (has_din) {
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    C, rows, r, rt->d_one,
+                    st->d_lora_A_h[0], CUDA_R_16F, r, rt->d_lora_dtmp_ws, CUDA_R_16F, r,
+                    rt->d_one, din, CUDA_R_16F, C,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        }
+        if (has_din) {
+            if (st->quant_type == TKM_QUANT_NONE) {
+                dim3 grid_dx((C + 7) / 8, rows);
+                k_moe_bwd_dx_f16<<<grid_dx, 256, 0, rt->stream>>>(
+                    st->d_W_h, st->d_W_h + router_elems, st->d_moe_topk_idx,
+                    st->d_moe_dg, st->d_moe_duv, (__half*)din, rows, C, D, E, K_top);
+            } else {
+                dim3 grid_dx((C + 7) / 8, rows);
+                k_moe_bwd_dx_quant<<<grid_dx, 256, 0, rt->stream>>>(
+                    st->d_W_h, st->d_W_q4, st->d_W_q8, st->d_W_qscales, st->d_W_qzeros,
+                    st->d_moe_topk_idx, st->d_moe_dg, st->d_moe_duv, (__half*)din,
+                    rows, C, D, E, K_top, st->quant_type, st->quant_group_size);
+            }
+        }
+    }
+
+    /* Shared Expert Backward */
+    if (S > 0) {
+        size_t routed_fp16 = router_elems + gu_elems + down_elems;
+        const __half *d_sh_dout = (const __half*)dout;
+        if (has_sg) {
+            const __half *w_sg = (st->quant_type == TKM_QUANT_NONE)
+                ? (st->d_W_h + routed_fp16 + sh_gu_elems + sh_dn_elems)
+                : (st->d_W_h + router_elems);
+            float *dw_sg = (st->d_dW && st->quant_type == TKM_QUANT_NONE)
+                ? (st->d_dW + routed_fp16 + sh_gu_elems + sh_dn_elems) : NULL;
+            k_moe_shared_gate_bwd_h<<<blk_r, 256, 0, rt->stream>>>(
+                (const __half*)in_act, (const __half*)dout, st->d_moe_sh_ys, st->d_moe_sh_gprob,
+                w_sg, st->d_moe_sh_dy, has_din ? (__half*)din : NULL, dw_sg, rows, C);
+            d_sh_dout = st->d_moe_sh_dy;
+        }
+        if (st->quant_type == TKM_QUANT_NONE) {
+            const __half *W_sh_gu = st->d_W_h + routed_fp16;
+            const __half *W_sh_dn = W_sh_gu + sh_gu_elems;
+            if (st->d_dW) {
+                float *dW_sh_dn = st->d_dW + routed_fp16 + sh_gu_elems;
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                    C, S, rows, rt->d_one,
+                    d_sh_dout, CUDA_R_16F, C, st->d_moe_sh_h, CUDA_R_16F, S,
+                    beta_p, dW_sh_dn, CUDA_R_32F, C,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                S, rows, C, rt->d_one,
+                W_sh_dn, CUDA_R_16F, C, d_sh_dout, CUDA_R_16F, C,
+                rt->d_zero, st->d_moe_sh_dh, CUDA_R_16F, S,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_moe_shared_swiglu_bwd_h<<<(rows * S + 255) / 256, 256, 0, rt->stream>>>(
+                st->d_moe_sh_dh, st->d_moe_sh_uv, st->d_moe_sh_dgu, rows, S);
+            if (st->d_dW) {
+                float *dW_sh_gu = st->d_dW + routed_fp16;
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                    2 * S, C, rows, rt->d_one,
+                    st->d_moe_sh_dgu, CUDA_R_16F, 2 * S, in_act, CUDA_R_16F, C,
+                    beta_p, dW_sh_gu, CUDA_R_32F, 2 * S,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+            if (has_din) {
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    C, rows, 2 * S, rt->d_one,
+                    W_sh_gu, CUDA_R_16F, 2 * S, st->d_moe_sh_dgu, CUDA_R_16F, 2 * S,
+                    rt->d_one, din, CUDA_R_16F, C,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
+        } else if (has_din) {
+            exec_raw_quant_proj_bwd_dx(rt, st->quant_type, st->quant_group_size,
+                                       st->d_moe_sh_dn_q4, st->d_moe_sh_dn_q8,
+                                       st->d_moe_sh_dn_sc, st->d_moe_sh_dn_zp,
+                                       rows, S, C, d_sh_dout, st->d_moe_sh_dh, rt->d_zero);
+            k_moe_shared_swiglu_bwd_h<<<(rows * S + 255) / 256, 256, 0, rt->stream>>>(
+                st->d_moe_sh_dh, st->d_moe_sh_uv, st->d_moe_sh_dgu, rows, S);
+            exec_raw_quant_proj_bwd_dx(rt, st->quant_type, st->quant_group_size,
+                                       st->d_moe_sh_gu_q4, st->d_moe_sh_gu_q8,
+                                       st->d_moe_sh_gu_sc, st->d_moe_sh_gu_zp,
+                                       rows, C, 2 * S, st->d_moe_sh_dgu, din, rt->d_one);
+        }
+    }
 }
 
 static void launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
@@ -5726,9 +7299,16 @@ static void execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_exa
                 int C2 = n->C / 2;
                 int total = rows * C2;
                 int G = (n->k > 0) ? n->k : 1;
-                k_pos_embed_2d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
-                    (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr,
-                    B, n->H, n->W, G, C2, n->pos2d_mode);
+                if (n->pos2d_mode == 2) {
+                    const int32_t *poff = (rt->kv.enabled && rt->kv.prefill_active) ? rt->kv.d_kv_pos : NULL;
+                    k_pos_embed_1d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr,
+                        poff, B, n->H * n->W, G, C2);
+                } else {
+                    k_pos_embed_2d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr,
+                        B, n->H, n->W, G, C2, n->pos2d_mode);
+                }
                 break;
             }
             case OP_PIXEL_SHUFFLE: {
@@ -5741,44 +7321,8 @@ static void execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_exa
                 break;
             }
             case OP_MOE_FFN: {
-                const NodeGpuState *st = &rt->nstate[i];
-                int C = n->C, E = n->moe_experts, K_top = n->moe_top_k, D = n->moe_interm;
-                int blk_r = (rows + 7) / 8;
-                if (blk_r < 1) blk_r = 1;
-                k_moe_router_topk_fwd<<<blk_r, 256, 0, rt->stream>>>(
-                    (const __half*)in_ptr, st->d_W_h,
-                    st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_probs,
-                    NULL, rows, C, E, K_top, n->moe_norm_topk);
-                dim3 grid_gu((D + 7) / 8, rows * K_top);
-                dim3 grid_dn((C + 7) / 8, rows);
-                if (st->quant_type == TKM_QUANT_W4A16) {
-                    k_moe_gu_silu_fwd_w4<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_h, NULL, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w4<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, rows, C, D, K_top, st->quant_group_size);
-                } else if (st->quant_type == TKM_QUANT_W8A16) {
-                    k_moe_gu_silu_fwd_w8<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
-                        st->d_moe_topk_idx, st->d_moe_h, NULL, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w8<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q8, st->d_moe_down_qscales,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, rows, C, D, K_top, st->quant_group_size);
-                } else {
-                    const __half *W_gu = st->d_W_h + (size_t)C * (size_t)E;
-                    const __half *W_dn = W_gu + (size_t)E * (size_t)C * (size_t)(2 * D);
-                    k_moe_gu_silu_fwd_f16<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, W_gu, st->d_moe_topk_idx, st->d_moe_h,
-                        rt->training_enabled ? st->d_moe_uv : NULL,
-                        NULL, rows, C, D, K_top);
-                    k_moe_down_combine_fwd_f16<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        rt->training_enabled ? st->d_moe_ye : NULL,
-                        NULL, rows, C, D, K_top);
-                }
+                int act_rows = (rt->kv.enabled && rt->kv.prefill_active) ? (B * rt->kv.prefill_chunk_len) : rows;
+                exec_moe_fwd_ex(rt, i, n, act_rows, NULL, (!is_eval && rt->training_enabled), in_ptr, out_ptr);
                 break;
             }
             case OP_FC:
@@ -5802,6 +7346,24 @@ static void execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_exa
                     break;
                 }
                 exec_fc_or_quant_lora_fwd(rt, i, n, rows, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CONV1D: {
+                int stateful = (rt->kv.enabled && rt->kv.prefill_active && n->causal) ? 1 : 0;
+                int t_run    = stateful ? rt->kv.prefill_chunk_len : n->W;
+                exec_conv1d_fwd(rt, i, n, B, t_run, n->W, NULL, NULL, stateful, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                int q_cap = n->W;
+                exec_cross_attn_fwd(rt, i, n, B, q_cap, NULL, (!is_eval && rt->training_enabled), in_ptr, out_ptr);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                int stateful = (rt->kv.enabled && rt->kv.prefill_active) ? 1 : 0;
+                int t_run    = stateful ? rt->kv.prefill_chunk_len : n->W;
+                exec_gdn_fwd(rt, i, n, B, t_run, n->W, NULL, NULL, stateful, 0,
+                             (!is_eval && !stateful && rt->training_enabled), in_ptr, out_ptr);
                 break;
             }
             case OP_CONV: {
@@ -6004,13 +7566,20 @@ static void execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_pa
                 int C2 = n->C / 2;
                 int total = rows * C2;
                 int G = (n->k > 0) ? n->k : 1;
+                int n_pos = (n->pos2d_mode == 2) ? G : (G * G);
                 if (rt->nstate[i].d_dW && !accum_param) {
                     CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dW, 0,
-                                               (size_t)G * G * (size_t)n->C * sizeof(float), rt->stream));
+                                               (size_t)n_pos * (size_t)n->C * sizeof(float), rt->stream));
                 }
-                k_pos_embed_2d_bwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
-                    (const __half2*)dout, (__half2*)din, rt->nstate[i].d_dW,
-                    B, n->H, n->W, G, C2, n->pos2d_mode);
+                if (n->pos2d_mode == 2) {
+                    k_pos_embed_1d_bwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        (const __half2*)dout, (__half2*)din, rt->nstate[i].d_dW,
+                        B, n->H * n->W, G, C2);
+                } else {
+                    k_pos_embed_2d_bwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        (const __half2*)dout, (__half2*)din, rt->nstate[i].d_dW,
+                        B, n->H, n->W, G, C2, n->pos2d_mode);
+                }
                 break;
             }
             case OP_PIXEL_SHUFFLE: {
@@ -6023,47 +7592,19 @@ static void execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_pa
                 break;
             }
             case OP_MOE_FFN: {
-                NodeGpuState *st = &rt->nstate[i];
-                if (st->quant_type != TKM_QUANT_NONE) break;
-                int C = n->C, E = n->moe_experts, K_top = n->moe_top_k, D = n->moe_interm;
-                size_t router_elems = (size_t)C * (size_t)E;
-                size_t gu_elems = (size_t)E * (size_t)C * (size_t)(2 * D);
-                size_t down_elems = (size_t)E * (size_t)D * (size_t)C;
-                const __half *W_router = st->d_W_h;
-                const __half *W_gu = st->d_W_h + router_elems;
-                const __half *W_dn = W_gu + gu_elems;
-                int blk_r = (rows + 7) / 8;
-                if (blk_r < 1) blk_r = 1;
-                k_moe_bwd_w_and_dg<<<blk_r, 256, 0, rt->stream>>>(
-                    (const __half*)dout, st->d_moe_ye, st->d_moe_probs,
-                    st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_dw_tok, st->d_moe_dg,
-                    rows, C, E, K_top, n->moe_norm_topk);
-                dim3 grid_duv((D + 7) / 8, rows * K_top);
-                k_moe_bwd_duv_f16<<<grid_duv, 256, 0, rt->stream>>>(
-                    (const __half*)dout, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w,
-                    st->d_moe_uv, st->d_moe_duv, rows, C, D, K_top);
-                if (din && g->nodes[n->in0].cat != CAT_COORD) {
-                    dim3 grid_dx((C + 7) / 8, rows);
-                    k_moe_bwd_dx_f16<<<grid_dx, 256, 0, rt->stream>>>(
-                        W_router, W_gu, st->d_moe_topk_idx, st->d_moe_dg, st->d_moe_duv,
-                        (__half*)din, rows, C, D, E, K_top);
-                }
-                if (st->d_dW) {
-                    if (!accum_param) {
-                        CUDA_CHECK(cudaMemsetAsync(st->d_dW, 0,
-                                                   (router_elems + gu_elems + down_elems) * sizeof(float), rt->stream));
-                    }
-                    float *dW_router = st->d_dW;
-                    float *dW_gu = st->d_dW + router_elems;
-                    float *dW_dn = dW_gu + gu_elems;
-                    k_moe_bwd_dw_router<<<(int)((router_elems + 255) / 256), 256, 0, rt->stream>>>(
-                        (const __half*)in_act, st->d_moe_dg, dW_router, rows, C, E);
-                    k_moe_bwd_dw_gu<<<(int)((gu_elems + 255) / 256), 256, 0, rt->stream>>>(
-                        (const __half*)in_act, st->d_moe_topk_idx, st->d_moe_duv, dW_gu, rows, C, D, E, K_top);
-                    k_moe_bwd_dw_down<<<(int)((down_elems + 255) / 256), 256, 0, rt->stream>>>(
-                        st->d_moe_h, (const __half*)dout, st->d_moe_topk_idx, st->d_moe_topk_w,
-                        dW_dn, rows, C, D, E, K_top);
-                }
+                exec_moe_bwd(rt, i, n, rows, in_act, dout, din, accum_param);
+                break;
+            }
+            case OP_CONV1D: {
+                exec_conv1d_bwd(rt, i, n, B, in_act, dout, din, accum_param);
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                exec_cross_attn_bwd(rt, i, n, B, in_act, dout, din, accum_param);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                exec_gdn_bwd(rt, i, n, B, in_act, dout, din, accum_param);
                 break;
             }
             case OP_FC:
@@ -7036,10 +8577,50 @@ static void free_kv_cache(TkmRuntime *rt) {
     memset(kv, 0, sizeof(*kv));
 }
 
+static void free_paged_kv(TkmRuntime *rt) {
+    if (!rt) return;
+    TkmPagedKv *pk = &rt->paged;
+    if (pk->prefill_mod)     cuModuleUnload(pk->prefill_mod);
+    if (pk->batch_mod)       cuModuleUnload(pk->batch_mod);
+    if (pk->d_prefill_arena) cudaFree(pk->d_prefill_arena);
+    if (pk->d_batch_arena)   cudaFree(pk->d_batch_arena);
+    if (pk->d_block_table)   cudaFree(pk->d_block_table);
+    if (pk->d_rope_pos)      cudaFree(pk->d_rope_pos);
+    if (pk->d_seq_ids)       cudaFree(pk->d_seq_ids);
+    if (pk->d_base_pos)      cudaFree(pk->d_base_pos);
+    if (pk->d_hist_lens)     cudaFree(pk->d_hist_lens);
+    if (pk->d_tok_in_i32)    cudaFree(pk->d_tok_in_i32);
+    if (pk->d_logits_f32)    cudaFree(pk->d_logits_f32);
+    if (pk->d_sample_ws_f32) cudaFree(pk->d_sample_ws_f32);
+    if (pk->d_sample_cfgs)   cudaFree(pk->d_sample_cfgs);
+    if (pk->d_rng_states)    cudaFree(pk->d_rng_states);
+    if (pk->d_history)       cudaFree(pk->d_history);
+    if (pk->d_sampled_tok)   cudaFree(pk->d_sampled_tok);
+    if (pk->d_bitmasks)      cudaFree(pk->d_bitmasks);
+    if (pk->d_mask_active)   cudaFree(pk->d_mask_active);
+    for (int l = 0; l < pk->num_kv_layers; l++) {
+        if (pk->d_k_pool_h[l])  cudaFree(pk->d_k_pool_h[l]);
+        if (pk->d_v_pool_h[l])  cudaFree(pk->d_v_pool_h[l]);
+        if (pk->d_k_pool_q8[l]) cudaFree(pk->d_k_pool_q8[l]);
+        if (pk->d_v_pool_q8[l]) cudaFree(pk->d_v_pool_q8[l]);
+        if (pk->d_k_pool_sc[l]) cudaFree(pk->d_k_pool_sc[l]);
+        if (pk->d_v_pool_sc[l]) cudaFree(pk->d_v_pool_sc[l]);
+    }
+    free(pk->h_block_ref_cnt);
+    free(pk->h_block_cached);
+    free(pk->h_block_parent);
+    free(pk->h_block_hash);
+    free(pk->h_block_lru);
+    free(pk->h_block_tokens);
+    free(pk->h_block_table);
+    memset(pk, 0, sizeof(*pk));
+}
+
 void tkm_runtime_free(TkmRuntime *rt) {
     if (!rt) return;
     cudaStreamSynchronize(rt->stream);
     free_kv_cache(rt);
+    free_paged_kv(rt);
     if (rt->nvrtc_mod)    cuModuleUnload(rt->nvrtc_mod);
     if (rt->step_exec)    cudaGraphExecDestroy(rt->step_exec);
     if (rt->step_graph)   cudaGraphDestroy(rt->step_graph);
@@ -7074,8 +8655,41 @@ void tkm_runtime_free(TkmRuntime *rt) {
     if (rt->d_seed)          cudaFree(rt->d_seed);
     if (rt->h_pin_loss)      cudaFreeHost(rt->h_pin_loss);
     if (rt->h_pin_lr)        cudaFreeHost(rt->h_pin_lr);
+    if (rt->d_cross_ctx_len)      cudaFree(rt->d_cross_ctx_len);
+    if (rt->d_cross_ctx_h)        cudaFree(rt->d_cross_ctx_h);
+    if (rt->d_cross_ctx_grad_h)   cudaFree(rt->d_cross_ctx_grad_h);
+    if (rt->d_cross_ctx_grad_f32) cudaFree(rt->d_cross_ctx_grad_f32);
+    if (rt->moe_xfer_stream) {
+        cudaStreamSynchronize(rt->moe_xfer_stream);
+        cudaStreamDestroy(rt->moe_xfer_stream);
+    }
+    for (int s = 0; s < 2; s++) {
+        if (rt->moe_xfer_done[s]) cudaEventDestroy(rt->moe_xfer_done[s]);
+        if (rt->moe_comp_done[s]) cudaEventDestroy(rt->moe_comp_done[s]);
+    }
     for (int i = 0; i < TKM_MAX_NODES; i++) {
         NodeGpuState *st = &rt->nstate[i];
+        if (st->d_conv1d_state)    cudaFree(st->d_conv1d_state);
+        if (st->d_conv1d_spec_in)  cudaFree(st->d_conv1d_spec_in);
+        if (st->d_cross_q)         cudaFree(st->d_cross_q);
+        if (st->d_cross_k)         cudaFree(st->d_cross_k);
+        if (st->d_cross_v)         cudaFree(st->d_cross_v);
+        if (st->d_cross_o)         cudaFree(st->d_cross_o);
+        if (st->d_cross_dq)        cudaFree(st->d_cross_dq);
+        if (st->d_cross_dk)        cudaFree(st->d_cross_dk);
+        if (st->d_cross_dv)        cudaFree(st->d_cross_dv);
+        if (st->d_cross_do)        cudaFree(st->d_cross_do);
+        if (st->d_cross_lse)       cudaFree(st->d_cross_lse);
+        if (st->d_gdn_qkv)         cudaFree(st->d_gdn_qkv);
+        if (st->d_gdn_ba)          cudaFree(st->d_gdn_ba);
+        if (st->d_gdn_o)           cudaFree(st->d_gdn_o);
+        if (st->d_gdn_dqkv)        cudaFree(st->d_gdn_dqkv);
+        if (st->d_gdn_dba)         cudaFree(st->d_gdn_dba);
+        if (st->d_gdn_do)          cudaFree(st->d_gdn_do);
+        if (st->d_gdn_state)       cudaFree(st->d_gdn_state);
+        if (st->d_gdn_spec_states) cudaFree(st->d_gdn_spec_states);
+        if (st->d_gdn_chk_states)  cudaFree(st->d_gdn_chk_states);
+        if (st->d_gdn_chunk_ws)    cudaFree(st->d_gdn_chunk_ws);
         if (!st->aliased_weights) {
             if (st->d_W_master) cudaFree(st->d_W_master);
             if (st->d_W_h)      cudaFree(st->d_W_h);
@@ -7090,16 +8704,57 @@ void tkm_runtime_free(TkmRuntime *rt) {
             if (st->d_moe_down_q8)      cudaFree(st->d_moe_down_q8);
             if (st->d_moe_down_qscales) cudaFree(st->d_moe_down_qscales);
             if (st->d_moe_down_qzeros)  cudaFree(st->d_moe_down_qzeros);
+            if (st->d_moe_sh_gu_q4)     cudaFree(st->d_moe_sh_gu_q4);
+            if (st->d_moe_sh_dn_q4)     cudaFree(st->d_moe_sh_dn_q4);
+            if (st->d_moe_sh_gu_q8)     cudaFree(st->d_moe_sh_gu_q8);
+            if (st->d_moe_sh_dn_q8)     cudaFree(st->d_moe_sh_dn_q8);
+            if (st->d_moe_sh_gu_sc)     cudaFree(st->d_moe_sh_gu_sc);
+            if (st->d_moe_sh_dn_sc)     cudaFree(st->d_moe_sh_dn_sc);
+            if (st->d_moe_sh_gu_zp)     cudaFree(st->d_moe_sh_gu_zp);
+            if (st->d_moe_sh_dn_zp)     cudaFree(st->d_moe_sh_dn_zp);
         }
-        if (st->d_moe_topk_idx) cudaFree(st->d_moe_topk_idx);
-        if (st->d_moe_topk_w)   cudaFree(st->d_moe_topk_w);
-        if (st->d_moe_h)        cudaFree(st->d_moe_h);
-        if (st->d_moe_probs)    cudaFree(st->d_moe_probs);
-        if (st->d_moe_uv)       cudaFree(st->d_moe_uv);
-        if (st->d_moe_ye)       cudaFree(st->d_moe_ye);
-        if (st->d_moe_dw_tok)   cudaFree(st->d_moe_dw_tok);
-        if (st->d_moe_dg)       cudaFree(st->d_moe_dg);
-        if (st->d_moe_duv)      cudaFree(st->d_moe_duv);
+        if (st->d_moe_topk_idx)  cudaFree(st->d_moe_topk_idx);
+        if (st->d_moe_topk_w)    cudaFree(st->d_moe_topk_w);
+        if (st->d_moe_h)         cudaFree(st->d_moe_h);
+        if (st->d_moe_probs)     cudaFree(st->d_moe_probs);
+        if (st->d_moe_uv)        cudaFree(st->d_moe_uv);
+        if (st->d_moe_ye)        cudaFree(st->d_moe_ye);
+        if (st->d_moe_dw_tok)    cudaFree(st->d_moe_dw_tok);
+        if (st->d_moe_dg)        cudaFree(st->d_moe_dg);
+        if (st->d_moe_duv)       cudaFree(st->d_moe_duv);
+        if (st->d_moe_sh_gu)     cudaFree(st->d_moe_sh_gu);
+        if (st->d_moe_sh_h)      cudaFree(st->d_moe_sh_h);
+        if (st->d_moe_sh_y)      cudaFree(st->d_moe_sh_y);
+        if (st->d_moe_sh_dgu)    cudaFree(st->d_moe_sh_dgu);
+        if (st->d_moe_sh_dh)     cudaFree(st->d_moe_sh_dh);
+        if (st->d_moe_sh_dy)     cudaFree(st->d_moe_sh_dy);
+        if (st->d_moe_sh_uv)     cudaFree(st->d_moe_sh_uv);
+        if (st->d_moe_sh_ys)     cudaFree(st->d_moe_sh_ys);
+        if (st->d_moe_sh_gprob)  cudaFree(st->d_moe_sh_gprob);
+        if (st->d_moe_grp_cnt)   cudaFree(st->d_moe_grp_cnt);
+        if (st->d_moe_grp_off)   cudaFree(st->d_moe_grp_off);
+        if (st->d_moe_grp_rk)    cudaFree(st->d_moe_grp_rk);
+        if (st->d_moe_rk_to_pos) cudaFree(st->d_moe_rk_to_pos);
+        if (st->h_pin_grp_off)   cudaFreeHost(st->h_pin_grp_off);
+        if (st->d_moe_grp_x)     cudaFree(st->d_moe_grp_x);
+        if (st->d_moe_grp_gu)    cudaFree(st->d_moe_grp_gu);
+        if (st->d_moe_grp_h)     cudaFree(st->d_moe_grp_h);
+        if (st->d_moe_grp_y)     cudaFree(st->d_moe_grp_y);
+        if (st->h_pin_moe_gu)       cudaFreeHost(st->h_pin_moe_gu);
+        if (st->h_pin_moe_gu_sc)    cudaFreeHost(st->h_pin_moe_gu_sc);
+        if (st->h_pin_moe_gu_zp)    cudaFreeHost(st->h_pin_moe_gu_zp);
+        if (st->h_pin_moe_dn)       cudaFreeHost(st->h_pin_moe_dn);
+        if (st->h_pin_moe_dn_sc)    cudaFreeHost(st->h_pin_moe_dn_sc);
+        if (st->h_pin_moe_dn_zp)    cudaFreeHost(st->h_pin_moe_dn_zp);
+        if (st->h_pin_moe_topk_idx) cudaFreeHost(st->h_pin_moe_topk_idx);
+        for (int s = 0; s < 2; s++) {
+            if (st->d_moe_stage_gu[s])    cudaFree(st->d_moe_stage_gu[s]);
+            if (st->d_moe_stage_gu_sc[s]) cudaFree(st->d_moe_stage_gu_sc[s]);
+            if (st->d_moe_stage_gu_zp[s]) cudaFree(st->d_moe_stage_gu_zp[s]);
+            if (st->d_moe_stage_dn[s])    cudaFree(st->d_moe_stage_dn[s]);
+            if (st->d_moe_stage_dn_sc[s]) cudaFree(st->d_moe_stage_dn_sc[s]);
+            if (st->d_moe_stage_dn_zp[s]) cudaFree(st->d_moe_stage_dn_zp[s]);
+        }
         if (st->d_lora_scale)   cudaFree(st->d_lora_scale);
         for (int s = 0; s < 3; s++) {
             if (st->d_lora_A_master[s]) cudaFree(st->d_lora_A_master[s]);
@@ -7150,7 +8805,14 @@ int tkm_audit_check_runtime_pointers(const TkmRuntime *rt) {
     for (int i = 1; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
-        if ((n->op == OP_CONV || n->op == OP_POS_EMBED_2D) && rt->nstate[i].d_W_h == NULL) errs++;
+        if ((n->op == OP_CONV || n->op == OP_CONV1D || n->op == OP_POS_EMBED_2D || n->op == OP_CROSS_ATTN) &&
+            rt->nstate[i].d_W_h == NULL) errs++;
+        if (n->op == OP_GATED_DELTANET) {
+            const NodeGpuState *st = &rt->nstate[i];
+            if (!st->d_W_h || !st->d_bias || !st->d_gdn_state) errs++;
+            if (n->quant_type == TKM_QUANT_W4A16 && (!st->d_W_q4 || !st->d_moe_down_q4)) errs++;
+            if (n->quant_type == TKM_QUANT_W8A16 && (!st->d_W_q8 || !st->d_moe_down_q8)) errs++;
+        }
         if (n->op == OP_EMBEDDING) {
             const NodeGpuState *st = &rt->nstate[i];
             if (n->quant_type == TKM_QUANT_W4A16) {
@@ -7210,6 +8872,7 @@ int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bi
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
+    int bn = st->bias_elems > 0 ? st->bias_elems : C;
     int wn = st->in_dim * st->out_dim;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     if (h_W && wn > 0) {
@@ -7224,9 +8887,9 @@ int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bi
             CUDA_CHECK(cudaMemcpy(h_W, st->d_W_master, (size_t)wn * sizeof(float), cudaMemcpyDeviceToHost));
         }
     }
-    if (h_bias  && st->d_bias  && C > 0) CUDA_CHECK(cudaMemcpy(h_bias,  st->d_bias,  (size_t)C * sizeof(float), cudaMemcpyDeviceToHost));
-    if (h_w_vec && st->d_w_vec && C > 0) CUDA_CHECK(cudaMemcpy(h_w_vec, st->d_w_vec, (size_t)C * sizeof(float), cudaMemcpyDeviceToHost));
-    if (h_beta  && st->d_beta  && C > 0) CUDA_CHECK(cudaMemcpy(h_beta,  st->d_beta,  (size_t)C * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_bias  && st->d_bias  && bn > 0) CUDA_CHECK(cudaMemcpy(h_bias,  st->d_bias,  (size_t)bn * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_w_vec && st->d_w_vec && C > 0)  CUDA_CHECK(cudaMemcpy(h_w_vec, st->d_w_vec, (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_beta  && st->d_beta  && C > 0)  CUDA_CHECK(cudaMemcpy(h_beta,  st->d_beta,  (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
     return 1;
 }
 
@@ -7235,6 +8898,7 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
+    int bn = st->bias_elems > 0 ? st->bias_elems : C;
     int wn = st->in_dim * st->out_dim;
     if (h_W && wn > 0) {
         if (st->d_W_master)
@@ -7254,9 +8918,9 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
             }
         }
     }
-    if (h_bias  && st->d_bias  && C > 0) CUDA_CHECK(cudaMemcpyAsync(st->d_bias,  h_bias,  (size_t)C * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
-    if (h_w_vec && st->d_w_vec && C > 0) CUDA_CHECK(cudaMemcpyAsync(st->d_w_vec, h_w_vec, (size_t)C * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
-    if (h_beta  && st->d_beta  && C > 0) CUDA_CHECK(cudaMemcpyAsync(st->d_beta,  h_beta,  (size_t)C * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    if (h_bias  && st->d_bias  && bn > 0) CUDA_CHECK(cudaMemcpyAsync(st->d_bias,  h_bias,  (size_t)bn * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    if (h_w_vec && st->d_w_vec && C > 0)  CUDA_CHECK(cudaMemcpyAsync(st->d_w_vec, h_w_vec, (size_t)C  * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    if (h_beta  && st->d_beta  && C > 0)  CUDA_CHECK(cudaMemcpyAsync(st->d_beta,  h_beta,  (size_t)C  * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     return 1;
 }
@@ -7266,10 +8930,11 @@ int tkm_audit_read_node_grads(TkmRuntime *rt, int nid, float *h_dW, float *h_dbi
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
+    int bn = st->bias_elems > 0 ? st->bias_elems : C;
     int wn = st->in_dim * st->out_dim;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     if (h_dW     && st->d_dW     && wn > 0) CUDA_CHECK(cudaMemcpy(h_dW,     st->d_dW,     (size_t)wn * sizeof(float), cudaMemcpyDeviceToHost));
-    if (h_dbias  && st->d_dbias  && C > 0)  CUDA_CHECK(cudaMemcpy(h_dbias,  st->d_dbias,  (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_dbias  && st->d_dbias  && bn > 0) CUDA_CHECK(cudaMemcpy(h_dbias,  st->d_dbias,  (size_t)bn * sizeof(float), cudaMemcpyDeviceToHost));
     if (h_dw_vec && st->d_dw_vec && C > 0)  CUDA_CHECK(cudaMemcpy(h_dw_vec, st->d_dw_vec, (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
     if (h_dbeta  && st->d_dbeta  && C > 0)  CUDA_CHECK(cudaMemcpy(h_dbeta,  st->d_dbeta,  (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
     return 1;
@@ -7689,7 +9354,7 @@ static void *resolve_sub_arg_ptr(TkmRuntime *rt, const TkmGraph *sub_g, uint8_t 
         case KARG_SAVE_XHAT:   return rt->nstate[nid].d_save_xhat;
         case KARG_SAVE_MASK:   return rt->nstate[nid].d_save_mask;
         case KARG_STEP_SEED:   return rt->d_seed;
-        case KARG_POS_OFFSET:  return rt->kv.d_kv_pos;
+        case KARG_POS_OFFSET:  return rt->paged.paged_pos_active ? rt->paged.d_rope_pos : rt->kv.d_kv_pos;
         case KARG_MROPE_POS:   return rt->d_mrope_pos ? (void*)rt->d_mrope_pos : (void*)rt->d_zero_i32;
         default:               return NULL;
     }
@@ -7817,49 +9482,33 @@ static void record_decode_step_stream(TkmRuntime *rt) {
                 }
                 break;
             }
-            case OP_MOE_FFN: {
+            case OP_POS_EMBED_2D: {
                 const NodeGpuState *st = &rt->nstate[i];
-                int C = n->C, E = n->moe_experts, K_top = n->moe_top_k, D = n->moe_interm;
-                int blk_r = (rows + 7) / 8;
-                if (blk_r < 1) blk_r = 1;
-                k_moe_router_topk_fwd<<<blk_r, 256, 0, rt->stream>>>(
-                    (const __half*)in_ptr, st->d_W_h,
-                    st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_probs,
-                    NULL, rows, C, E, K_top, n->moe_norm_topk);
-                dim3 grid_gu((D + 7) / 8, rows * K_top);
-                dim3 grid_dn((C + 7) / 8, rows);
-                if (st->quant_type == TKM_QUANT_W4A16) {
-                    k_moe_gu_silu_fwd_w4<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_h, NULL, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w4<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, rows, C, D, K_top, st->quant_group_size);
-                } else if (st->quant_type == TKM_QUANT_W8A16) {
-                    k_moe_gu_silu_fwd_w8<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
-                        st->d_moe_topk_idx, st->d_moe_h, NULL, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w8<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q8, st->d_moe_down_qscales,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, rows, C, D, K_top, st->quant_group_size);
-                } else {
-                    const __half *W_gu = st->d_W_h + (size_t)C * (size_t)E;
-                    const __half *W_dn = W_gu + (size_t)E * (size_t)C * (size_t)(2 * D);
-                    k_moe_gu_silu_fwd_f16<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, W_gu, st->d_moe_topk_idx, st->d_moe_h,
-                        NULL, NULL, rows, C, D, K_top);
-                    k_moe_down_combine_fwd_f16<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, NULL, rows, C, D, K_top);
-                }
+                int C2 = n->C / 2, total = rows * C2, G = (n->k > 0) ? n->k : 1;
+                k_pos_embed_1d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                    (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr, rt->kv.d_kv_pos, B, 1, G, C2);
+                break;
+            }
+            case OP_MOE_FFN: {
+                exec_moe_fwd_ex(rt, i, n, rows, NULL, 0, in_ptr, out_ptr);
                 break;
             }
             case OP_FC:
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED: {
                 exec_fc_or_quant_lora_fwd(rt, i, n, rows, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CONV1D: {
+                exec_conv1d_fwd(rt, i, n, B, 1, 1, NULL, NULL, 1, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                exec_cross_attn_fwd(rt, i, n, B, 1, NULL, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                exec_gdn_fwd(rt, i, n, B, 1, 1, NULL, NULL, 1, 0, 0, in_ptr, out_ptr);
                 break;
             }
             case OP_GQA_ATTN: {
@@ -7918,11 +9567,13 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     if (logits_nid <= 0 || g->nodes[logits_nid].out_buf_id < 0) return 0;
 
     int num_kv = 0;
+    int num_stateful = 0;
     for (int i = 1; i <= logits_nid; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
         if (n->cat == CAT_COORD || n->op == OP_MIXPOOL || n->op == OP_AVGPOOL ||
-            n->op == OP_CONV || n->op == OP_BN || n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE) {
+            n->op == OP_CONV || (n->op == OP_CONV1D && !n->causal) ||
+            n->op == OP_BN || (n->op == OP_POS_EMBED_2D && n->pos2d_mode != 2) || n->op == OP_PIXEL_SHUFFLE) {
             fprintf(stderr, "[TKM KV-Cache Error] Node #%d (%s) is not compatible with sequence KV-Cache decoding.\n", i, n->tag);
             return 0;
         }
@@ -7933,10 +9584,13 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
             }
             if (num_kv >= TKM_MAX_KV_LAYERS) return 0;
             num_kv++;
+            num_stateful++;
+        } else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN || (n->op == OP_CONV1D && n->causal)) {
+            num_stateful++;
         }
     }
-    if (num_kv == 0) {
-        fprintf(stderr, "[TKM KV-Cache Error] Graph has no GQA attention layers to cache.\n");
+    if (num_stateful == 0) {
+        fprintf(stderr, "[TKM KV-Cache Error] Graph has no GQA, GatedDeltaNet, CrossGQA, or causal Conv1D layers to cache.\n");
         return 0;
     }
 
@@ -8094,12 +9748,18 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     CUDA_CHECK(cudaMemsetAsync(kv->d_decode_arena, 0, d_arena_sz, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
 
-    CUDA_CHECK(cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal));
-    record_decode_step_stream(rt);
-    CUDA_CHECK(cudaStreamEndCapture(rt->stream, &kv->decode_cgraph));
-    CUDA_CHECK(tkm_graph_instantiate(&kv->decode_exec, kv->decode_cgraph));
-    kv->decode_captured = 1;
-    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (rt->has_moe_offload) {
+        kv->decode_cgraph = NULL;
+        kv->decode_exec   = NULL;
+        kv->decode_captured = 1;
+    } else {
+        CUDA_CHECK(cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal));
+        record_decode_step_stream(rt);
+        CUDA_CHECK(cudaStreamEndCapture(rt->stream, &kv->decode_cgraph));
+        CUDA_CHECK(tkm_graph_instantiate(&kv->decode_exec, kv->decode_cgraph));
+        kv->decode_captured = 1;
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    }
     return 1;
 }
 
@@ -8111,6 +9771,20 @@ void tkm_runtime_reset_kv_cache(TkmRuntime *rt) {
     if (!rt || !rt->kv.enabled) return;
     rt->kv.cur_pos = 0;
     CUDA_CHECK(cudaMemsetAsync(rt->kv.d_kv_pos, 0, sizeof(int32_t), rt->stream));
+    for (int i = 1; i < rt->graph.num_nodes; i++) {
+        const TkmNode *n = &rt->graph.nodes[i];
+        if (n->dead) continue;
+        NodeGpuState *st = &rt->nstate[i];
+        if (n->op == OP_GATED_DELTANET && st->d_gdn_state) {
+            size_t se = (size_t)st->gdn_state_slots * (size_t)n->q_heads * (size_t)n->head_dim * (size_t)n->head_dim;
+            CUDA_CHECK(cudaMemsetAsync(st->d_gdn_state, 0, se * sizeof(float), rt->stream));
+        } else if (n->op == OP_CONV1D && n->causal && st->d_conv1d_state && n->k > 1) {
+            int max_seqs = (rt->graph.batch_size > 64) ? rt->graph.batch_size : 64;
+            int in_c = rt->graph.nodes[n->in0].C;
+            CUDA_CHECK(cudaMemsetAsync(st->d_conv1d_state, 0,
+                                       (size_t)max_seqs * (size_t)(n->k - 1) * (size_t)in_c * sizeof(__half), rt->stream));
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
 }
 
@@ -8257,7 +9931,11 @@ size_t tkm_runtime_decode_step(TkmRuntime *rt, const float *h_step_input,
         k_f32_to_i32_clamp<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
             rt->kv.d_decode_in_f32, rt->kv.d_decode_tok_i32, in_elems, emb_v);
     }
-    CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    if (rt->kv.decode_exec) {
+        CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    } else {
+        record_decode_step_stream(rt);
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_logits, rt->kv.d_decode_logits_f32,
                                out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -8280,7 +9958,11 @@ size_t tkm_runtime_decode_step_token(TkmRuntime *rt, const int32_t *h_step_token
 
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_decode_tok_i32, h_step_tokens,
                                (size_t)B * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    if (rt->kv.decode_exec) {
+        CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    } else {
+        record_decode_step_stream(rt);
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_logits, rt->kv.d_decode_logits_f32,
                                out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -8397,7 +10079,11 @@ int tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_step_tokens
         CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_decode_tok_i32, rt->kv.d_sampled_tok_i32,
                                    (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToDevice, rt->stream));
     }
-    CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    if (rt->kv.decode_exec) {
+        CUDA_CHECK(cudaGraphLaunch(rt->kv.decode_exec, rt->stream));
+    } else {
+        record_decode_step_stream(rt);
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_next_tokens, rt->kv.d_sampled_tok_i32,
                                (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -8497,49 +10183,33 @@ static void record_spec_verify_stream(TkmRuntime *rt) {
                 }
                 break;
             }
-            case OP_MOE_FFN: {
+            case OP_POS_EMBED_2D: {
                 const NodeGpuState *st = &rt->nstate[i];
-                int C = n->C, E = n->moe_experts, K_top = n->moe_top_k, D = n->moe_interm;
-                int blk_r = (rows + 7) / 8;
-                if (blk_r < 1) blk_r = 1;
-                k_moe_router_topk_fwd<<<blk_r, 256, 0, rt->stream>>>(
-                    (const __half*)in_ptr, st->d_W_h,
-                    st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_probs,
-                    kv->d_spec_m, rows, C, E, K_top, n->moe_norm_topk);
-                dim3 grid_gu((D + 7) / 8, rows * K_top);
-                dim3 grid_dn((C + 7) / 8, rows);
-                if (st->quant_type == TKM_QUANT_W4A16) {
-                    k_moe_gu_silu_fwd_w4<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_h, kv->d_spec_m, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w4<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q4, st->d_moe_down_qscales, st->d_moe_down_qzeros,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        kv->d_spec_m, rows, C, D, K_top, st->quant_group_size);
-                } else if (st->quant_type == TKM_QUANT_W8A16) {
-                    k_moe_gu_silu_fwd_w8<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
-                        st->d_moe_topk_idx, st->d_moe_h, kv->d_spec_m, rows, C, D, K_top, st->quant_group_size);
-                    k_moe_down_combine_fwd_w8<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, st->d_moe_down_q8, st->d_moe_down_qscales,
-                        st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        kv->d_spec_m, rows, C, D, K_top, st->quant_group_size);
-                } else {
-                    const __half *W_gu = st->d_W_h + (size_t)C * (size_t)E;
-                    const __half *W_dn = W_gu + (size_t)E * (size_t)C * (size_t)(2 * D);
-                    k_moe_gu_silu_fwd_f16<<<grid_gu, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, W_gu, st->d_moe_topk_idx, st->d_moe_h,
-                        NULL, kv->d_spec_m, rows, C, D, K_top);
-                    k_moe_down_combine_fwd_f16<<<grid_dn, 256, 0, rt->stream>>>(
-                        st->d_moe_h, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w, (__half*)out_ptr,
-                        NULL, kv->d_spec_m, rows, C, D, K_top);
-                }
+                int C2 = n->C / 2, total = rows * C2, G = (n->k > 0) ? n->k : 1;
+                k_pos_embed_1d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                    (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr, kv->d_kv_pos, B, seq_cap, G, C2);
+                break;
+            }
+            case OP_MOE_FFN: {
+                exec_moe_fwd_ex(rt, i, n, rows, kv->d_spec_m, 0, in_ptr, out_ptr);
                 break;
             }
             case OP_FC:
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED: {
                 exec_fc_or_quant_lora_fwd_ex(rt, i, n, rows, kv->d_spec_m, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CONV1D: {
+                exec_conv1d_fwd(rt, i, n, B, seq_cap, seq_cap, kv->d_spec_m, NULL, 1, 1, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                exec_cross_attn_fwd(rt, i, n, B, seq_cap, kv->d_spec_m, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                exec_gdn_fwd(rt, i, n, B, seq_cap, seq_cap, kv->d_spec_m, NULL, 1, 1, 0, in_ptr, out_ptr);
                 break;
             }
             case OP_GQA_ATTN: {
@@ -8575,10 +10245,26 @@ static void record_spec_verify_stream(TkmRuntime *rt) {
         kv->d_vocab_bitmask, kv->d_vocab_mask_active,
         kv->d_spec_out_i32, kv->d_spec_num_draft,
         0, 1, C_out, kv->max_seq_len);
+    for (int i = 1; i <= kv->logits_nid; i++) {
+        const TkmNode *n = &sg->nodes[i];
+        if (n->dead) continue;
+        NodeGpuState *st = &rt->nstate[i];
+        if (n->op == OP_GATED_DELTANET && st->d_gdn_state && st->d_gdn_spec_states) {
+            size_t tot = (size_t)B * (size_t)n->q_heads * (size_t)n->head_dim * (size_t)n->head_dim;
+            k_gdn_commit_spec_state<<<(int)((tot + 255) / 256), 256, 0, rt->stream>>>(
+                st->d_gdn_state, st->d_gdn_spec_states, kv->d_spec_out_i32,
+                B, n->q_heads, n->head_dim, seq_cap);
+        } else if (n->op == OP_CONV1D && n->causal && n->k > 1 && st->d_conv1d_state && st->d_conv1d_spec_in) {
+            int in_c = sg->nodes[n->in0].C;
+            k_conv1d_causal_state_commit_h<<<(B * in_c + 255) / 256, 256, 0, rt->stream>>>(
+                st->d_conv1d_spec_in, st->d_conv1d_state, NULL, kv->d_spec_out_i32,
+                B, seq_cap, seq_cap, in_c, n->k - 1);
+        }
+    }
 }
 
 static int ensure_spec_verify_graph(TkmRuntime *rt) {
-    if (!rt || !rt->kv.enabled || rt->kv.spec_seq_cap < 2) return 0;
+    if (!rt || !rt->kv.enabled || rt->kv.spec_seq_cap < 2 || rt->has_moe_offload) return 0;
     TkmKvCache *kv = &rt->kv;
     if (kv->spec_captured) return 1;
 
@@ -10027,7 +11713,8 @@ int tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, f
     const NodeGpuState *st = &rt->nstate[nid];
     if (st->lora_r <= 0 || slice_idx < 0 || slice_idx >= st->lora_slices) return 0;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
-    int nA = st->in_dim * st->lora_r;
+    int k_in = (st->lora_slice_k[slice_idx] > 0) ? st->lora_slice_k[slice_idx] : st->in_dim;
+    int nA = k_in * st->lora_r;
     int nB = st->lora_r * st->lora_slice_n[slice_idx];
     read_param_f32_or_f16(rt->stream, st->d_lora_A_master[slice_idx], st->d_lora_A_h[slice_idx], nA, h_A);
     read_param_f32_or_f16(rt->stream, st->d_lora_B_master[slice_idx], st->d_lora_B_h[slice_idx], nB, h_B);
@@ -10038,7 +11725,8 @@ int tkm_st_write_lora_slice(TkmRuntime *rt, int nid, int slice_idx, const float 
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
     NodeGpuState *st = &rt->nstate[nid];
     if (st->lora_r <= 0 || slice_idx < 0 || slice_idx >= st->lora_slices) return 0;
-    int nA = st->in_dim * st->lora_r;
+    int k_in = (st->lora_slice_k[slice_idx] > 0) ? st->lora_slice_k[slice_idx] : st->in_dim;
+    int nA = k_in * st->lora_r;
     int nB = st->lora_r * st->lora_slice_n[slice_idx];
     write_param_f32_or_f16(rt->stream, st->d_lora_A_master[slice_idx], st->d_lora_A_h[slice_idx], nA, h_A);
     write_param_f32_or_f16(rt->stream, st->d_lora_B_master[slice_idx], st->d_lora_B_h[slice_idx], nB, h_B);
@@ -10051,7 +11739,8 @@ int tkm_audit_read_lora_grads(TkmRuntime *rt, int nid, int slice_idx, float *h_d
     const NodeGpuState *st = &rt->nstate[nid];
     if (st->lora_r <= 0 || slice_idx < 0 || slice_idx >= st->lora_slices) return 0;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
-    int nA = st->in_dim * st->lora_r;
+    int k_in = (st->lora_slice_k[slice_idx] > 0) ? st->lora_slice_k[slice_idx] : st->in_dim;
+    int nA = k_in * st->lora_r;
     int nB = st->lora_r * st->lora_slice_n[slice_idx];
     if (h_dA && st->d_lora_dA[slice_idx]) {
         CUDA_CHECK(cudaMemcpy(h_dA, st->d_lora_dA[slice_idx], (size_t)nA * sizeof(float), cudaMemcpyDeviceToHost));
@@ -10263,6 +11952,218 @@ int tkm_st_node_moe_info(const TkmRuntime *rt, int nid,
     return 1;
 }
 
+int tkm_runtime_enable_moe_host_offload(TkmRuntime *rt, int enable) {
+    if (!rt) return 0;
+    if (enable && rt->training_enabled) return 0;
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+
+    int any_moe = 0;
+    for (int nid = 1; nid < rt->graph.num_nodes; nid++) {
+        const TkmNode *n = &rt->graph.nodes[nid];
+        if (n->dead || n->op != OP_MOE_FFN) continue;
+        any_moe = 1;
+        NodeGpuState *st = &rt->nstate[nid];
+        int C = st->in_dim, E = n->moe_experts, K_top = n->moe_top_k;
+        int D = n->moe_interm, S = n->moe_shared_interm;
+        int has_sg = (S > 0 && n->moe_shared_gate) ? 1 : 0;
+
+        if (enable && !st->moe_offloaded) {
+            if (!rt->moe_xfer_stream) {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&rt->moe_xfer_stream, cudaStreamNonBlocking));
+                for (int s = 0; s < 2; s++) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rt->moe_xfer_done[s], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rt->moe_comp_done[s], cudaEventDisableTiming));
+                }
+            }
+            if (!st->h_pin_moe_topk_idx) {
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_topk_idx,
+                                         (size_t)st->moe_max_rows * (size_t)K_top * sizeof(int32_t),
+                                         cudaHostAllocDefault));
+            }
+            if (st->quant_type == TKM_QUANT_W4A16) {
+                int gs = st->quant_group_size;
+                size_t gu_w = (size_t)(2 * D) * (size_t)(C / 8);
+                size_t gu_g = (size_t)(2 * D) * (size_t)(C / gs);
+                size_t dn_w = (size_t)C * (size_t)(D / 8);
+                size_t dn_g = (size_t)C * (size_t)(D / gs);
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu,    (size_t)E * gu_w * sizeof(uint32_t), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu_sc, (size_t)E * gu_g * sizeof(__half),   cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu_zp, (size_t)E * gu_g * sizeof(uint8_t),  cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn,    (size_t)E * dn_w * sizeof(uint32_t), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn_sc, (size_t)E * dn_g * sizeof(__half),   cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn_zp, (size_t)E * dn_g * sizeof(uint8_t),  cudaHostAllocDefault));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu,    st->d_W_q4,          (size_t)E * gu_w * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu_sc, st->d_W_qscales,     (size_t)E * gu_g * sizeof(__half),   cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu_zp, st->d_W_qzeros,      (size_t)E * gu_g * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn,    st->d_moe_down_q4,   (size_t)E * dn_w * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn_sc, st->d_moe_down_qscales,(size_t)E * dn_g * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn_zp, st->d_moe_down_qzeros, (size_t)E * dn_g * sizeof(uint8_t),cudaMemcpyDeviceToHost));
+                cudaFree(st->d_W_q4);          st->d_W_q4 = NULL;
+                cudaFree(st->d_W_qscales);     st->d_W_qscales = NULL;
+                cudaFree(st->d_W_qzeros);      st->d_W_qzeros = NULL;
+                cudaFree(st->d_moe_down_q4);   st->d_moe_down_q4 = NULL;
+                cudaFree(st->d_moe_down_qscales); st->d_moe_down_qscales = NULL;
+                cudaFree(st->d_moe_down_qzeros);  st->d_moe_down_qzeros = NULL;
+                for (int s = 0; s < 2; s++) {
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu[s],    gu_w * sizeof(uint32_t)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu_sc[s], gu_g * sizeof(__half)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu_zp[s], gu_g * sizeof(uint8_t)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn[s],    dn_w * sizeof(uint32_t)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn_sc[s], dn_g * sizeof(__half)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn_zp[s], dn_g * sizeof(uint8_t)));
+                }
+            } else if (st->quant_type == TKM_QUANT_W8A16) {
+                int gs = st->quant_group_size;
+                size_t gu_e = (size_t)(2 * D) * (size_t)C;
+                size_t gu_g = (size_t)(2 * D) * (size_t)(C / gs);
+                size_t dn_e = (size_t)C * (size_t)D;
+                size_t dn_g = (size_t)C * (size_t)(D / gs);
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu,    (size_t)E * gu_e * sizeof(int8_t), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu_sc, (size_t)E * gu_g * sizeof(__half), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn,    (size_t)E * dn_e * sizeof(int8_t), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn_sc, (size_t)E * dn_g * sizeof(__half), cudaHostAllocDefault));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu,    st->d_W_q8,            (size_t)E * gu_e * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu_sc, st->d_W_qscales,       (size_t)E * gu_g * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn,    st->d_moe_down_q8,     (size_t)E * dn_e * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn_sc, st->d_moe_down_qscales,(size_t)E * dn_g * sizeof(__half), cudaMemcpyDeviceToHost));
+                cudaFree(st->d_W_q8);             st->d_W_q8 = NULL;
+                cudaFree(st->d_W_qscales);        st->d_W_qscales = NULL;
+                cudaFree(st->d_moe_down_q8);      st->d_moe_down_q8 = NULL;
+                cudaFree(st->d_moe_down_qscales); st->d_moe_down_qscales = NULL;
+                for (int s = 0; s < 2; s++) {
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu[s],    gu_e * sizeof(int8_t)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu_sc[s], gu_g * sizeof(__half)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn[s],    dn_e * sizeof(int8_t)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn_sc[s], dn_g * sizeof(__half)));
+                }
+            } else {
+                size_t r_elems  = (size_t)C * (size_t)E;
+                size_t gu_e     = (size_t)C * (size_t)(2 * D);
+                size_t dn_e     = (size_t)D * (size_t)C;
+                size_t gu_elems = (size_t)E * gu_e;
+                size_t dn_elems = (size_t)E * dn_e;
+                size_t sh_elems = (S > 0) ? ((size_t)C * (size_t)(3 * S + has_sg)) : 0;
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_gu, gu_elems * sizeof(__half), cudaHostAllocDefault));
+                CUDA_CHECK(cudaHostAlloc(&st->h_pin_moe_dn, dn_elems * sizeof(__half), cudaHostAllocDefault));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_gu, st->d_W_h + r_elems,            gu_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(st->h_pin_moe_dn, st->d_W_h + r_elems + gu_elems, dn_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+                __half *new_W_h = NULL;
+                CUDA_CHECK(cudaMalloc(&new_W_h, (r_elems + sh_elems) * sizeof(__half)));
+                CUDA_CHECK(cudaMemcpy(new_W_h, st->d_W_h, r_elems * sizeof(__half), cudaMemcpyDeviceToDevice));
+                if (sh_elems > 0) {
+                    CUDA_CHECK(cudaMemcpy(new_W_h + r_elems, st->d_W_h + r_elems + gu_elems + dn_elems,
+                                          sh_elems * sizeof(__half), cudaMemcpyDeviceToDevice));
+                }
+                cudaFree(st->d_W_h);
+                st->d_W_h = new_W_h;
+                for (int s = 0; s < 2; s++) {
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_gu[s], gu_e * sizeof(__half)));
+                    CUDA_CHECK(cudaMalloc(&st->d_moe_stage_dn[s], dn_e * sizeof(__half)));
+                }
+            }
+            st->moe_offloaded = 1;
+        } else if (!enable && st->moe_offloaded) {
+            if (st->quant_type == TKM_QUANT_W4A16) {
+                int gs = st->quant_group_size;
+                size_t gu_w = (size_t)E * (size_t)(2 * D) * (size_t)(C / 8);
+                size_t gu_g = (size_t)E * (size_t)(2 * D) * (size_t)(C / gs);
+                size_t dn_w = (size_t)E * (size_t)C * (size_t)(D / 8);
+                size_t dn_g = (size_t)E * (size_t)C * (size_t)(D / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_W_q4,             gu_w * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_W_qscales,        gu_g * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_W_qzeros,         gu_g * sizeof(uint8_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_down_q4,      dn_w * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_down_qscales, dn_g * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_down_qzeros,  dn_g * sizeof(uint8_t)));
+                CUDA_CHECK(cudaMemcpy(st->d_W_q4,             st->h_pin_moe_gu,    gu_w * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_W_qscales,        st->h_pin_moe_gu_sc, gu_g * sizeof(__half),   cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_W_qzeros,         st->h_pin_moe_gu_zp, gu_g * sizeof(uint8_t),  cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_moe_down_q4,      st->h_pin_moe_dn,    dn_w * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_moe_down_qscales, st->h_pin_moe_dn_sc, dn_g * sizeof(__half),   cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_moe_down_qzeros,  st->h_pin_moe_dn_zp, dn_g * sizeof(uint8_t),  cudaMemcpyHostToDevice));
+            } else if (st->quant_type == TKM_QUANT_W8A16) {
+                int gs = st->quant_group_size;
+                size_t gu_e = (size_t)E * (size_t)(2 * D) * (size_t)C;
+                size_t gu_g = (size_t)E * (size_t)(2 * D) * (size_t)(C / gs);
+                size_t dn_e = (size_t)E * (size_t)C * (size_t)D;
+                size_t dn_g = (size_t)E * (size_t)C * (size_t)(D / gs);
+                CUDA_CHECK(cudaMalloc(&st->d_W_q8,             gu_e * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_W_qscales,        gu_g * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_down_q8,      dn_e * sizeof(int8_t)));
+                CUDA_CHECK(cudaMalloc(&st->d_moe_down_qscales, dn_g * sizeof(__half)));
+                CUDA_CHECK(cudaMemcpy(st->d_W_q8,             st->h_pin_moe_gu,    gu_e * sizeof(int8_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_W_qscales,        st->h_pin_moe_gu_sc, gu_g * sizeof(__half), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_moe_down_q8,      st->h_pin_moe_dn,    dn_e * sizeof(int8_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(st->d_moe_down_qscales, st->h_pin_moe_dn_sc, dn_g * sizeof(__half), cudaMemcpyHostToDevice));
+            } else {
+                size_t r_elems  = (size_t)C * (size_t)E;
+                size_t gu_elems = (size_t)E * (size_t)C * (size_t)(2 * D);
+                size_t dn_elems = (size_t)E * (size_t)D * (size_t)C;
+                size_t sh_elems = (S > 0) ? ((size_t)C * (size_t)(3 * S + has_sg)) : 0;
+                __half *full_W_h = NULL;
+                CUDA_CHECK(cudaMalloc(&full_W_h, (r_elems + gu_elems + dn_elems + sh_elems) * sizeof(__half)));
+                CUDA_CHECK(cudaMemcpy(full_W_h, st->d_W_h, r_elems * sizeof(__half), cudaMemcpyDeviceToDevice));
+                CUDA_CHECK(cudaMemcpy(full_W_h + r_elems, st->h_pin_moe_gu, gu_elems * sizeof(__half), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(full_W_h + r_elems + gu_elems, st->h_pin_moe_dn, dn_elems * sizeof(__half), cudaMemcpyHostToDevice));
+                if (sh_elems > 0) {
+                    CUDA_CHECK(cudaMemcpy(full_W_h + r_elems + gu_elems + dn_elems, st->d_W_h + r_elems,
+                                          sh_elems * sizeof(__half), cudaMemcpyDeviceToDevice));
+                }
+                cudaFree(st->d_W_h);
+                st->d_W_h = full_W_h;
+            }
+            if (st->h_pin_moe_gu)    { cudaFreeHost(st->h_pin_moe_gu);    st->h_pin_moe_gu = NULL; }
+            if (st->h_pin_moe_gu_sc) { cudaFreeHost(st->h_pin_moe_gu_sc); st->h_pin_moe_gu_sc = NULL; }
+            if (st->h_pin_moe_gu_zp) { cudaFreeHost(st->h_pin_moe_gu_zp); st->h_pin_moe_gu_zp = NULL; }
+            if (st->h_pin_moe_dn)    { cudaFreeHost(st->h_pin_moe_dn);    st->h_pin_moe_dn = NULL; }
+            if (st->h_pin_moe_dn_sc) { cudaFreeHost(st->h_pin_moe_dn_sc); st->h_pin_moe_dn_sc = NULL; }
+            if (st->h_pin_moe_dn_zp) { cudaFreeHost(st->h_pin_moe_dn_zp); st->h_pin_moe_dn_zp = NULL; }
+            for (int s = 0; s < 2; s++) {
+                if (st->d_moe_stage_gu[s])    { cudaFree(st->d_moe_stage_gu[s]);    st->d_moe_stage_gu[s] = NULL; }
+                if (st->d_moe_stage_gu_sc[s]) { cudaFree(st->d_moe_stage_gu_sc[s]); st->d_moe_stage_gu_sc[s] = NULL; }
+                if (st->d_moe_stage_gu_zp[s]) { cudaFree(st->d_moe_stage_gu_zp[s]); st->d_moe_stage_gu_zp[s] = NULL; }
+                if (st->d_moe_stage_dn[s])    { cudaFree(st->d_moe_stage_dn[s]);    st->d_moe_stage_dn[s] = NULL; }
+                if (st->d_moe_stage_dn_sc[s]) { cudaFree(st->d_moe_stage_dn_sc[s]); st->d_moe_stage_dn_sc[s] = NULL; }
+                if (st->d_moe_stage_dn_zp[s]) { cudaFree(st->d_moe_stage_dn_zp[s]); st->d_moe_stage_dn_zp[s] = NULL; }
+            }
+            st->moe_offloaded = 0;
+        }
+    }
+    if (!any_moe) return 0;
+
+    rt->has_moe_offload = enable ? 1 : 0;
+    if (rt->kv.enabled) {
+        if (enable) {
+            if (rt->kv.decode_exec)   { cudaGraphExecDestroy(rt->kv.decode_exec); rt->kv.decode_exec = NULL; }
+            if (rt->kv.decode_cgraph) { cudaGraphDestroy(rt->kv.decode_cgraph);   rt->kv.decode_cgraph = NULL; }
+            if (rt->kv.spec_exec)     { cudaGraphExecDestroy(rt->kv.spec_exec);   rt->kv.spec_exec = NULL; }
+            if (rt->kv.spec_cgraph)   { cudaGraphDestroy(rt->kv.spec_cgraph);     rt->kv.spec_cgraph = NULL; }
+            rt->kv.spec_captured = 0;
+        } else if (!rt->kv.decode_exec && rt->kv.decode_captured) {
+            CUDA_CHECK(cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal));
+            record_decode_step_stream(rt);
+            CUDA_CHECK(cudaStreamEndCapture(rt->stream, &rt->kv.decode_cgraph));
+            CUDA_CHECK(tkm_graph_instantiate(&rt->kv.decode_exec, rt->kv.decode_cgraph));
+            CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+        }
+    }
+    return 1;
+}
+
+int tkm_runtime_is_moe_host_offloaded(const TkmRuntime *rt) {
+    return (rt && rt->has_moe_offload) ? 1 : 0;
+}
+
+int tkm_st_node_moe_shared_info(const TkmRuntime *rt, int nid,
+                                int *shared_interm, int *shared_gate) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN) return 0;
+    if (shared_interm) *shared_interm = n->moe_shared_interm;
+    if (shared_gate)   *shared_gate   = (n->moe_shared_interm > 0 && n->moe_shared_gate) ? 1 : 0;
+    return 1;
+}
+
 int tkm_st_read_moe_fp32(TkmRuntime *rt, int nid,
                          float *h_router_ce, float *h_gu_ecd2, float *h_down_edc) {
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
@@ -10279,6 +12180,17 @@ int tkm_st_read_moe_fp32(TkmRuntime *rt, int nid,
         read_param_f32_or_f16(rt->stream,
                               st->d_W_master ? st->d_W_master : NULL,
                               st->d_W_h, (int)r_elems, h_router_ce);
+    }
+    if (st->moe_offloaded) {
+        if (h_gu_ecd2 && st->h_pin_moe_gu) {
+            const uint16_t *src = (const uint16_t*)st->h_pin_moe_gu;
+            for (size_t i = 0; i < g_elems; i++) h_gu_ecd2[i] = st_half_bits_to_f32(src[i]);
+        }
+        if (h_down_edc && st->h_pin_moe_dn) {
+            const uint16_t *src = (const uint16_t*)st->h_pin_moe_dn;
+            for (size_t i = 0; i < d_elems; i++) h_down_edc[i] = st_half_bits_to_f32(src[i]);
+        }
+        return 1;
     }
     if (h_gu_ecd2) {
         read_param_f32_or_f16(rt->stream,
@@ -10319,6 +12231,20 @@ int tkm_st_write_moe_expert_fp32(TkmRuntime *rt, int nid, int expert_idx,
     size_t gu_e_elems = (size_t)C * (size_t)(2 * D);
     size_t dn_e_elems = (size_t)D * (size_t)C;
     size_t g_elems = (size_t)E * gu_e_elems;
+    if (st->moe_offloaded) {
+        if (h_gu_cd2 && st->h_pin_moe_gu && st->d_moe_stage_gu[0]) {
+            write_param_f32_or_f16(rt->stream, NULL, (__half*)st->d_moe_stage_gu[0], (int)gu_e_elems, h_gu_cd2);
+            CUDA_CHECK(cudaMemcpyAsync((__half*)st->h_pin_moe_gu + (size_t)expert_idx * gu_e_elems,
+                                       st->d_moe_stage_gu[0], gu_e_elems * sizeof(__half), cudaMemcpyDeviceToHost, rt->stream));
+        }
+        if (h_down_dc && st->h_pin_moe_dn && st->d_moe_stage_dn[0]) {
+            write_param_f32_or_f16(rt->stream, NULL, (__half*)st->d_moe_stage_dn[0], (int)dn_e_elems, h_down_dc);
+            CUDA_CHECK(cudaMemcpyAsync((__half*)st->h_pin_moe_dn + (size_t)expert_idx * dn_e_elems,
+                                       st->d_moe_stage_dn[0], dn_e_elems * sizeof(__half), cudaMemcpyDeviceToHost, rt->stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+        return 1;
+    }
     if (h_gu_cd2) {
         size_t off = r_elems + (size_t)expert_idx * gu_e_elems;
         write_param_f32_or_f16(rt->stream,
@@ -10347,6 +12273,23 @@ int tkm_st_write_moe_expert_w4a16(TkmRuntime *rt, int nid, int expert_idx,
     NodeGpuState *st = &rt->nstate[nid];
     if (st->quant_type != TKM_QUANT_W4A16) return 0;
     int C = st->in_dim, D = n->moe_interm, gs = st->quant_group_size;
+    if (st->moe_offloaded) {
+        if (h_gu_q4 && h_gu_sc && h_gu_zp && st->h_pin_moe_gu) {
+            size_t rows_e = (size_t)(2 * D), row_off = (size_t)expert_idx * rows_e;
+            size_t k8 = (size_t)(C / 8), ng = (size_t)(C / gs);
+            memcpy((uint32_t*)st->h_pin_moe_gu + row_off * k8, h_gu_q4, rows_e * k8 * sizeof(uint32_t));
+            memcpy((uint16_t*)st->h_pin_moe_gu_sc + row_off * ng, h_gu_sc, rows_e * ng * sizeof(uint16_t));
+            memcpy((uint8_t*)st->h_pin_moe_gu_zp + row_off * ng, h_gu_zp, rows_e * ng * sizeof(uint8_t));
+        }
+        if (h_dn_q4 && h_dn_sc && h_dn_zp && st->h_pin_moe_dn) {
+            size_t rows_e = (size_t)C, row_off = (size_t)expert_idx * rows_e;
+            size_t k8 = (size_t)(D / 8), ng = (size_t)(D / gs);
+            memcpy((uint32_t*)st->h_pin_moe_dn + row_off * k8, h_dn_q4, rows_e * k8 * sizeof(uint32_t));
+            memcpy((uint16_t*)st->h_pin_moe_dn_sc + row_off * ng, h_dn_sc, rows_e * ng * sizeof(uint16_t));
+            memcpy((uint8_t*)st->h_pin_moe_dn_zp + row_off * ng, h_dn_zp, rows_e * ng * sizeof(uint8_t));
+        }
+        return 1;
+    }
     if (h_gu_q4 && h_gu_sc && h_gu_zp) {
         size_t rows_e = (size_t)(2 * D);
         size_t row_off = (size_t)expert_idx * rows_e;
@@ -10377,6 +12320,19 @@ int tkm_st_write_moe_expert_w8a16(TkmRuntime *rt, int nid, int expert_idx,
     NodeGpuState *st = &rt->nstate[nid];
     if (st->quant_type != TKM_QUANT_W8A16) return 0;
     int C = st->in_dim, D = n->moe_interm, gs = st->quant_group_size;
+    if (st->moe_offloaded) {
+        if (h_gu_q8 && h_gu_sc && st->h_pin_moe_gu) {
+            size_t rows_e = (size_t)(2 * D), row_off = (size_t)expert_idx * rows_e, ng = (size_t)(C / gs);
+            memcpy((int8_t*)st->h_pin_moe_gu + row_off * (size_t)C, h_gu_q8, rows_e * (size_t)C * sizeof(int8_t));
+            memcpy((uint16_t*)st->h_pin_moe_gu_sc + row_off * ng, h_gu_sc, rows_e * ng * sizeof(uint16_t));
+        }
+        if (h_dn_q8 && h_dn_sc && st->h_pin_moe_dn) {
+            size_t rows_e = (size_t)C, row_off = (size_t)expert_idx * rows_e, ng = (size_t)(D / gs);
+            memcpy((int8_t*)st->h_pin_moe_dn + row_off * (size_t)D, h_dn_q8, rows_e * (size_t)D * sizeof(int8_t));
+            memcpy((uint16_t*)st->h_pin_moe_dn_sc + row_off * ng, h_dn_sc, rows_e * ng * sizeof(uint16_t));
+        }
+        return 1;
+    }
     if (h_gu_q8 && h_gu_sc) {
         size_t rows_e = (size_t)(2 * D);
         size_t row_off = (size_t)expert_idx * rows_e;
@@ -10390,6 +12346,131 @@ int tkm_st_write_moe_expert_w8a16(TkmRuntime *rt, int nid, int expert_idx,
         size_t ng = (size_t)(D / gs);
         CUDA_CHECK(cudaMemcpyAsync(st->d_moe_down_q8 + row_off * (size_t)D, h_dn_q8, rows_e * (size_t)D * sizeof(int8_t), cudaMemcpyHostToDevice, rt->stream));
         CUDA_CHECK(cudaMemcpyAsync(st->d_moe_down_qscales + row_off * ng, h_dn_sc, rows_e * ng * sizeof(uint16_t), cudaMemcpyHostToDevice, rt->stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_st_read_moe_shared_fp32(TkmRuntime *rt, int nid,
+                                float *h_sh_gu_cs2, float *h_sh_dn_sc, float *h_sh_gate_c) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN || n->moe_shared_interm <= 0) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    if (st->quant_type != TKM_QUANT_NONE) return 0;
+    int C = st->in_dim, E = n->moe_experts, D = n->moe_interm, S = n->moe_shared_interm;
+    int has_sg = n->moe_shared_gate ? 1 : 0;
+    size_t routed = (size_t)C * (size_t)E + (st->moe_offloaded ? 0 : ((size_t)E * (size_t)C * (size_t)(3 * D)));
+    size_t gu_s = (size_t)C * (size_t)(2 * S);
+    size_t dn_s = (size_t)S * (size_t)C;
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (h_sh_gu_cs2) {
+        read_param_f32_or_f16(rt->stream,
+                              st->d_W_master ? (st->d_W_master + routed) : NULL,
+                              st->d_W_h + routed, (int)gu_s, h_sh_gu_cs2);
+    }
+    if (h_sh_dn_sc) {
+        read_param_f32_or_f16(rt->stream,
+                              st->d_W_master ? (st->d_W_master + routed + gu_s) : NULL,
+                              st->d_W_h + routed + gu_s, (int)dn_s, h_sh_dn_sc);
+    }
+    if (h_sh_gate_c && has_sg) {
+        read_param_f32_or_f16(rt->stream,
+                              st->d_W_master ? (st->d_W_master + routed + gu_s + dn_s) : NULL,
+                              st->d_W_h + routed + gu_s + dn_s, C, h_sh_gate_c);
+    }
+    return 1;
+}
+
+int tkm_st_write_moe_shared_fp32(TkmRuntime *rt, int nid,
+                                 const float *h_sh_gu_cs2, const float *h_sh_dn_sc, const float *h_sh_gate_c) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN || n->moe_shared_interm <= 0) return 0;
+    NodeGpuState *st = &rt->nstate[nid];
+    int C = st->in_dim, E = n->moe_experts, D = n->moe_interm, S = n->moe_shared_interm;
+    int has_sg = n->moe_shared_gate ? 1 : 0;
+    if (st->quant_type != TKM_QUANT_NONE) {
+        if (h_sh_gate_c && has_sg && st->d_W_h) {
+            write_param_f32_or_f16(rt->stream, NULL, st->d_W_h + (size_t)C * (size_t)E, C, h_sh_gate_c);
+            CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+            return 1;
+        }
+        return 0;
+    }
+    size_t routed = (size_t)C * (size_t)E + (st->moe_offloaded ? 0 : ((size_t)E * (size_t)C * (size_t)(3 * D)));
+    size_t gu_s = (size_t)C * (size_t)(2 * S);
+    size_t dn_s = (size_t)S * (size_t)C;
+    if (h_sh_gu_cs2) {
+        write_param_f32_or_f16(rt->stream,
+                               st->d_W_master ? (st->d_W_master + routed) : NULL,
+                               st->d_W_h + routed, (int)gu_s, h_sh_gu_cs2);
+    }
+    if (h_sh_dn_sc) {
+        write_param_f32_or_f16(rt->stream,
+                               st->d_W_master ? (st->d_W_master + routed + gu_s) : NULL,
+                               st->d_W_h + routed + gu_s, (int)dn_s, h_sh_dn_sc);
+    }
+    if (h_sh_gate_c && has_sg) {
+        write_param_f32_or_f16(rt->stream,
+                               st->d_W_master ? (st->d_W_master + routed + gu_s + dn_s) : NULL,
+                               st->d_W_h + routed + gu_s + dn_s, C, h_sh_gate_c);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_st_write_moe_shared_w4a16(TkmRuntime *rt, int nid,
+                                  const uint32_t *h_gu_q4, const uint16_t *h_gu_sc, const uint8_t *h_gu_zp,
+                                  const uint32_t *h_dn_q4, const uint16_t *h_dn_sc, const uint8_t *h_dn_zp,
+                                  const float *h_sh_gate_c) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN || n->moe_shared_interm <= 0) return 0;
+    NodeGpuState *st = &rt->nstate[nid];
+    if (st->quant_type != TKM_QUANT_W4A16) return 0;
+    int C = st->in_dim, E = n->moe_experts, S = n->moe_shared_interm, gs = st->quant_group_size;
+    if (h_gu_q4 && h_gu_sc && h_gu_zp && st->d_moe_sh_gu_q4) {
+        size_t sgu_w = (size_t)(2 * S) * (size_t)(C / 8), sgu_g = (size_t)(2 * S) * (size_t)(C / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_gu_q4, h_gu_q4, sgu_w * sizeof(uint32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_gu_sc, h_gu_sc, sgu_g * sizeof(uint16_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_gu_zp, h_gu_zp, sgu_g * sizeof(uint8_t),  cudaMemcpyHostToDevice, rt->stream));
+    }
+    if (h_dn_q4 && h_dn_sc && h_dn_zp && st->d_moe_sh_dn_q4) {
+        size_t sdn_w = (size_t)C * (size_t)(S / 8), sdn_g = (size_t)C * (size_t)(S / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_dn_q4, h_dn_q4, sdn_w * sizeof(uint32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_dn_sc, h_dn_sc, sdn_g * sizeof(uint16_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_dn_zp, h_dn_zp, sdn_g * sizeof(uint8_t),  cudaMemcpyHostToDevice, rt->stream));
+    }
+    if (h_sh_gate_c && n->moe_shared_gate && st->d_W_h) {
+        write_param_f32_or_f16(rt->stream, NULL, st->d_W_h + (size_t)C * (size_t)E, C, h_sh_gate_c);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_st_write_moe_shared_w8a16(TkmRuntime *rt, int nid,
+                                  const int8_t *h_gu_q8, const uint16_t *h_gu_sc,
+                                  const int8_t *h_dn_q8, const uint16_t *h_dn_sc,
+                                  const float *h_sh_gate_c) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN || n->moe_shared_interm <= 0) return 0;
+    NodeGpuState *st = &rt->nstate[nid];
+    if (st->quant_type != TKM_QUANT_W8A16) return 0;
+    int C = st->in_dim, E = n->moe_experts, S = n->moe_shared_interm, gs = st->quant_group_size;
+    if (h_gu_q8 && h_gu_sc && st->d_moe_sh_gu_q8) {
+        size_t sgu_q = (size_t)(2 * S) * (size_t)C, sgu_g = (size_t)(2 * S) * (size_t)(C / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_gu_q8, h_gu_q8, sgu_q * sizeof(int8_t),   cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_gu_sc, h_gu_sc, sgu_g * sizeof(uint16_t), cudaMemcpyHostToDevice, rt->stream));
+    }
+    if (h_dn_q8 && h_dn_sc && st->d_moe_sh_dn_q8) {
+        size_t sdn_q = (size_t)C * (size_t)S, sdn_g = (size_t)C * (size_t)(S / gs);
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_dn_q8, h_dn_q8, sdn_q * sizeof(int8_t),   cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(st->d_moe_sh_dn_sc, h_dn_sc, sdn_g * sizeof(uint16_t), cudaMemcpyHostToDevice, rt->stream));
+    }
+    if (h_sh_gate_c && n->moe_shared_gate && st->d_W_h) {
+        write_param_f32_or_f16(rt->stream, NULL, st->d_W_h + (size_t)C * (size_t)E, C, h_sh_gate_c);
     }
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     return 1;
@@ -10410,16 +12491,22 @@ int tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
         read_param_f32_or_f16(rt->stream, NULL, st->d_W_h, C * E, h_router_ce);
     }
     if (st->quant_type == TKM_QUANT_W4A16) {
-        if (h_gu_ecd2 && st->d_W_q4) {
+        if (h_gu_ecd2 && (st->d_W_q4 || st->moe_offloaded)) {
             int N = E * 2 * D, K = C;
             size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
             uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
             uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
             uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
             if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
-            CUDA_CHECK(cudaMemcpy(hq, st->d_W_q4, (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hz, st->d_W_qzeros, (size_t)N * ng * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+            if (st->moe_offloaded) {
+                memcpy(hq, st->h_pin_moe_gu,    (size_t)N * k8 * sizeof(uint32_t));
+                memcpy(hs, st->h_pin_moe_gu_sc, (size_t)N * ng * sizeof(uint16_t));
+                memcpy(hz, st->h_pin_moe_gu_zp, (size_t)N * ng * sizeof(uint8_t));
+            } else {
+                CUDA_CHECK(cudaMemcpy(hq, st->d_W_q4,       (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales,  (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hz, st->d_W_qzeros,   (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            }
             for (int e = 0; e < E; e++) {
                 for (int row = 0; row < 2 * D; row++) {
                     int n_idx = e * (2 * D) + row;
@@ -10438,16 +12525,22 @@ int tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
             }
             free(hq); free(hs); free(hz);
         }
-        if (h_down_edc && st->d_moe_down_q4) {
+        if (h_down_edc && (st->d_moe_down_q4 || st->moe_offloaded)) {
             int N = E * C, K = D;
             size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
             uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
             uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
             uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
             if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
-            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q4, (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hz, st->d_moe_down_qzeros, (size_t)N * ng * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+            if (st->moe_offloaded) {
+                memcpy(hq, st->h_pin_moe_dn,    (size_t)N * k8 * sizeof(uint32_t));
+                memcpy(hs, st->h_pin_moe_dn_sc, (size_t)N * ng * sizeof(uint16_t));
+                memcpy(hz, st->h_pin_moe_dn_zp, (size_t)N * ng * sizeof(uint8_t));
+            } else {
+                CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q4,      (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hz, st->d_moe_down_qzeros,  (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            }
             for (int e = 0; e < E; e++) {
                 for (int row = 0; row < C; row++) {
                     int n_idx = e * C + row;
@@ -10469,14 +12562,19 @@ int tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
         return 1;
     }
     if (st->quant_type == TKM_QUANT_W8A16) {
-        if (h_gu_ecd2 && st->d_W_q8) {
+        if (h_gu_ecd2 && (st->d_W_q8 || st->moe_offloaded)) {
             int N = E * 2 * D, K = C;
             size_t ng = (size_t)(K / gs);
             int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
             uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
             if (!hq || !hs) { free(hq); free(hs); return 0; }
-            CUDA_CHECK(cudaMemcpy(hq, st->d_W_q8, (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (st->moe_offloaded) {
+                memcpy(hq, st->h_pin_moe_gu,    (size_t)N * (size_t)K * sizeof(int8_t));
+                memcpy(hs, st->h_pin_moe_gu_sc, (size_t)N * ng * sizeof(uint16_t));
+            } else {
+                CUDA_CHECK(cudaMemcpy(hq, st->d_W_q8,      (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            }
             for (int e = 0; e < E; e++) {
                 for (int row = 0; row < 2 * D; row++) {
                     int n_idx = e * (2 * D) + row;
@@ -10490,14 +12588,19 @@ int tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
             }
             free(hq); free(hs);
         }
-        if (h_down_edc && st->d_moe_down_q8) {
+        if (h_down_edc && (st->d_moe_down_q8 || st->moe_offloaded)) {
             int N = E * C, K = D;
             size_t ng = (size_t)(K / gs);
             int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
             uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
             if (!hq || !hs) { free(hq); free(hs); return 0; }
-            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q8, (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (st->moe_offloaded) {
+                memcpy(hq, st->h_pin_moe_dn,    (size_t)N * (size_t)K * sizeof(int8_t));
+                memcpy(hs, st->h_pin_moe_dn_sc, (size_t)N * ng * sizeof(uint16_t));
+            } else {
+                CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q8,      (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            }
             for (int e = 0; e < E; e++) {
                 for (int row = 0; row < C; row++) {
                     int n_idx = e * C + row;
@@ -10514,6 +12617,1258 @@ int tkm_audit_dequant_moe_to_f32(TkmRuntime *rt, int nid,
         return 1;
     }
     return 0;
+}
+
+int tkm_audit_dequant_moe_shared_to_f32(TkmRuntime *rt, int nid,
+                                        float *h_sh_gu_cs2, float *h_sh_dn_sc, float *h_sh_gate_c) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_MOE_FFN || n->moe_shared_interm <= 0) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    if (st->quant_type == TKM_QUANT_NONE) {
+        return tkm_st_read_moe_shared_fp32(rt, nid, h_sh_gu_cs2, h_sh_dn_sc, h_sh_gate_c);
+    }
+    int C = st->in_dim, E = n->moe_experts, S = n->moe_shared_interm, gs = st->quant_group_size;
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (h_sh_gate_c && n->moe_shared_gate && st->d_W_h) {
+        read_param_f32_or_f16(rt->stream, NULL, st->d_W_h + (size_t)C * (size_t)E, C, h_sh_gate_c);
+    }
+    if (st->quant_type == TKM_QUANT_W4A16) {
+        if (h_sh_gu_cs2 && st->d_moe_sh_gu_q4) {
+            int N = 2 * S, K = C;
+            size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
+            uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
+            if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_sh_gu_q4, (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_sh_gu_sc, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hz, st->d_moe_sh_gu_zp, (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k_w = 0; k_w < (int)k8; k_w++) {
+                    uint32_t pq = hq[(size_t)row * k8 + (size_t)k_w];
+                    int g = (k_w << 3) / gs;
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)g]);
+                    float zp = (float)hz[(size_t)row * ng + (size_t)g];
+                    for (int q = 0; q < 8; q++) {
+                        int k = (k_w << 3) + q;
+                        h_sh_gu_cs2[(size_t)k * (size_t)N + (size_t)row] = ((float)((pq >> (4 * q)) & 0xFu) - zp) * sc;
+                    }
+                }
+            }
+            free(hq); free(hs); free(hz);
+        }
+        if (h_sh_dn_sc && st->d_moe_sh_dn_q4) {
+            int N = C, K = S;
+            size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
+            uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
+            if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_sh_dn_q4, (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_sh_dn_sc, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hz, st->d_moe_sh_dn_zp, (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k_w = 0; k_w < (int)k8; k_w++) {
+                    uint32_t pq = hq[(size_t)row * k8 + (size_t)k_w];
+                    int g = (k_w << 3) / gs;
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)g]);
+                    float zp = (float)hz[(size_t)row * ng + (size_t)g];
+                    for (int q = 0; q < 8; q++) {
+                        int k = (k_w << 3) + q;
+                        h_sh_dn_sc[(size_t)k * (size_t)N + (size_t)row] = ((float)((pq >> (4 * q)) & 0xFu) - zp) * sc;
+                    }
+                }
+            }
+            free(hq); free(hs); free(hz);
+        }
+        return 1;
+    }
+    if (st->quant_type == TKM_QUANT_W8A16) {
+        if (h_sh_gu_cs2 && st->d_moe_sh_gu_q8) {
+            int N = 2 * S, K = C;
+            size_t ng = (size_t)(K / gs);
+            int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            if (!hq || !hs) { free(hq); free(hs); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_sh_gu_q8, (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_sh_gu_sc, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k = 0; k < K; k++) {
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)(k / gs)]);
+                    h_sh_gu_cs2[(size_t)k * (size_t)N + (size_t)row] = (float)hq[(size_t)row * (size_t)K + (size_t)k] * sc;
+                }
+            }
+            free(hq); free(hs);
+        }
+        if (h_sh_dn_sc && st->d_moe_sh_dn_q8) {
+            int N = C, K = S;
+            size_t ng = (size_t)(K / gs);
+            int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            if (!hq || !hs) { free(hq); free(hs); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_sh_dn_q8, (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_sh_dn_sc, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k = 0; k < K; k++) {
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)(k / gs)]);
+                    h_sh_dn_sc[(size_t)k * (size_t)N + (size_t)row] = (float)hq[(size_t)row * (size_t)K + (size_t)k] * sc;
+                }
+            }
+            free(hq); free(hs);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    if (!st->d_bias) return 0;
+    return st->bias_elems > 0 ? st->bias_elems : rt->graph.nodes[nid].C;
+}
+
+int tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full) {
+    if (!rt || !h_W_full || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const TkmNode *n = &rt->graph.nodes[nid];
+    if (n->dead || n->op != OP_GATED_DELTANET) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    int C = n->C, H = n->q_heads, D = n->head_dim, inner = H * D;
+    int gs = st->quant_group_size;
+    if (st->quant_type == TKM_QUANT_NONE) {
+        return tkm_audit_read_node_weights(rt, nid, h_W_full, NULL, NULL, NULL, 1);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    float *h_ba  = h_W_full;
+    float *h_qkv = h_ba  + (size_t)C * (size_t)(2 * H);
+    float *h_out = h_qkv + (size_t)C * (size_t)(3 * inner);
+    if (st->d_W_h) {
+        read_param_f32_or_f16(rt->stream, NULL, st->d_W_h, C * (2 * H), h_ba);
+    }
+    if (st->quant_type == TKM_QUANT_W4A16) {
+        if (st->d_W_q4) {
+            int N = 3 * inner, K = C;
+            size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
+            uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
+            if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_W_q4,      (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hz, st->d_W_qzeros,  (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k_w = 0; k_w < (int)k8; k_w++) {
+                    uint32_t pq = hq[(size_t)row * k8 + (size_t)k_w];
+                    int g = (k_w << 3) / gs;
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)g]);
+                    float zp = (float)hz[(size_t)row * ng + (size_t)g];
+                    for (int q = 0; q < 8; q++) {
+                        int k = (k_w << 3) + q;
+                        h_qkv[(size_t)k * (size_t)N + (size_t)row] = ((float)((pq >> (4 * q)) & 0xFu) - zp) * sc;
+                    }
+                }
+            }
+            free(hq); free(hs); free(hz);
+        }
+        if (st->d_moe_down_q4) {
+            int N = C, K = inner;
+            size_t k8 = (size_t)(K / 8), ng = (size_t)(K / gs);
+            uint32_t *hq = (uint32_t*)malloc((size_t)N * k8 * sizeof(uint32_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            uint8_t  *hz = (uint8_t*)malloc((size_t)N * ng * sizeof(uint8_t));
+            if (!hq || !hs || !hz) { free(hq); free(hs); free(hz); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q4,      (size_t)N * k8 * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hz, st->d_moe_down_qzeros,  (size_t)N * ng * sizeof(uint8_t),  cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k_w = 0; k_w < (int)k8; k_w++) {
+                    uint32_t pq = hq[(size_t)row * k8 + (size_t)k_w];
+                    int g = (k_w << 3) / gs;
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)g]);
+                    float zp = (float)hz[(size_t)row * ng + (size_t)g];
+                    for (int q = 0; q < 8; q++) {
+                        int k = (k_w << 3) + q;
+                        h_out[(size_t)k * (size_t)N + (size_t)row] = ((float)((pq >> (4 * q)) & 0xFu) - zp) * sc;
+                    }
+                }
+            }
+            free(hq); free(hs); free(hz);
+        }
+        return 1;
+    }
+    if (st->quant_type == TKM_QUANT_W8A16) {
+        if (st->d_W_q8) {
+            int N = 3 * inner, K = C;
+            size_t ng = (size_t)(K / gs);
+            int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            if (!hq || !hs) { free(hq); free(hs); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_W_q8,      (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_W_qscales, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k = 0; k < K; k++) {
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)(k / gs)]);
+                    h_qkv[(size_t)k * (size_t)N + (size_t)row] = (float)hq[(size_t)row * (size_t)K + (size_t)k] * sc;
+                }
+            }
+            free(hq); free(hs);
+        }
+        if (st->d_moe_down_q8) {
+            int N = C, K = inner;
+            size_t ng = (size_t)(K / gs);
+            int8_t   *hq = (int8_t*)malloc((size_t)N * (size_t)K * sizeof(int8_t));
+            uint16_t *hs = (uint16_t*)malloc((size_t)N * ng * sizeof(uint16_t));
+            if (!hq || !hs) { free(hq); free(hs); return 0; }
+            CUDA_CHECK(cudaMemcpy(hq, st->d_moe_down_q8,      (size_t)N * (size_t)K * sizeof(int8_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(hs, st->d_moe_down_qscales, (size_t)N * ng * sizeof(uint16_t),     cudaMemcpyDeviceToHost));
+            for (int row = 0; row < N; row++) {
+                for (int k = 0; k < K; k++) {
+                    float sc = st_half_bits_to_f32(hs[(size_t)row * ng + (size_t)(k / gs)]);
+                    h_out[(size_t)k * (size_t)N + (size_t)row] = (float)hq[(size_t)row * (size_t)K + (size_t)k] * sc;
+                }
+            }
+            free(hq); free(hs);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden, int enc_seq_len, int enc_dim) {
+    if (!rt || !h_encoder_hidden || enc_seq_len <= 0 || enc_dim <= 0) return 0;
+    int B = rt->graph.batch_size;
+    if (B <= 0) return 0;
+
+    if (!rt->d_cross_ctx_len) {
+        CUDA_CHECK(cudaMalloc(&rt->d_cross_ctx_len, sizeof(int32_t)));
+    }
+    if (enc_seq_len > rt->cross_ctx_cap_len || enc_dim != rt->cross_ctx_dim || !rt->d_cross_ctx_h) {
+        int new_cap = (enc_seq_len > 2048) ? enc_seq_len : 2048;
+        if (rt->d_cross_ctx_h)        { cudaFree(rt->d_cross_ctx_h);        rt->d_cross_ctx_h = NULL; }
+        if (rt->d_cross_ctx_grad_h)   { cudaFree(rt->d_cross_ctx_grad_h);   rt->d_cross_ctx_grad_h = NULL; }
+        if (rt->d_cross_ctx_grad_f32) { cudaFree(rt->d_cross_ctx_grad_f32); rt->d_cross_ctx_grad_f32 = NULL; }
+        size_t tot = (size_t)B * (size_t)new_cap * (size_t)enc_dim;
+        CUDA_CHECK(cudaMalloc(&rt->d_cross_ctx_h, tot * sizeof(__half)));
+        if (rt->training_enabled) {
+            CUDA_CHECK(cudaMalloc(&rt->d_cross_ctx_grad_h,   tot * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&rt->d_cross_ctx_grad_f32, tot * sizeof(float)));
+        }
+        rt->cross_ctx_cap_len = new_cap;
+    }
+
+    size_t elems = (size_t)B * (size_t)enc_seq_len * (size_t)enc_dim;
+    float *d_tmp = NULL;
+    CUDA_CHECK(cudaMalloc(&d_tmp, elems * sizeof(float)));
+    CUDA_CHECK(cudaMemcpyAsync(d_tmp, h_encoder_hidden, elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    k_f32_to_f16<<<(int)((elems + 255) / 256), 256, 0, rt->stream>>>(d_tmp, rt->d_cross_ctx_h, (int)elems);
+    int32_t el = (int32_t)enc_seq_len;
+    CUDA_CHECK(cudaMemcpyAsync(rt->d_cross_ctx_len, &el, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    if (rt->training_enabled && rt->d_cross_ctx_grad_h) {
+        CUDA_CHECK(cudaMemsetAsync(rt->d_cross_ctx_grad_h, 0, elems * sizeof(__half), rt->stream));
+    }
+
+    rt->cross_ctx_active = 1;
+    rt->cross_ctx_len    = enc_seq_len;
+    rt->cross_ctx_dim    = enc_dim;
+
+    for (int i = 1; i < rt->graph.num_nodes; i++) {
+        const TkmNode *n = &rt->graph.nodes[i];
+        if (n->dead || n->op != OP_CROSS_ATTN) continue;
+        NodeGpuState *st = &rt->nstate[i];
+        int hd  = n->head_dim > 0 ? n->head_dim : 64;
+        int kvh = n->kv_heads > 0 ? n->kv_heads : n->q_heads;
+        int KV_dim = kvh * hd;
+        if (enc_seq_len > st->cross_kv_cap && !rt->kv.decode_captured && !rt->kv.spec_captured) {
+            if (st->d_cross_k)  cudaFree(st->d_cross_k);
+            if (st->d_cross_v)  cudaFree(st->d_cross_v);
+            if (st->d_cross_dk) { cudaFree(st->d_cross_dk); st->d_cross_dk = NULL; }
+            if (st->d_cross_dv) { cudaFree(st->d_cross_dv); st->d_cross_dv = NULL; }
+            st->cross_kv_cap = enc_seq_len;
+            CUDA_CHECK(cudaMalloc(&st->d_cross_k, (size_t)B * (size_t)enc_seq_len * (size_t)KV_dim * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&st->d_cross_v, (size_t)B * (size_t)enc_seq_len * (size_t)KV_dim * sizeof(__half)));
+            if (rt->training_enabled) {
+                CUDA_CHECK(cudaMalloc(&st->d_cross_dk, (size_t)B * (size_t)enc_seq_len * (size_t)KV_dim * sizeof(__half)));
+                CUDA_CHECK(cudaMalloc(&st->d_cross_dv, (size_t)B * (size_t)enc_seq_len * (size_t)KV_dim * sizeof(__half)));
+            }
+        }
+        project_cross_kv_node(rt, i, n, rt->d_cross_ctx_h, B, enc_seq_len);
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    CUDA_CHECK(cudaFree(d_tmp));
+    return 1;
+}
+
+void tkm_runtime_clear_cross_context(TkmRuntime *rt) {
+    if (!rt) return;
+    rt->cross_ctx_active = 0;
+    rt->cross_ctx_len    = 0;
+    if (rt->d_cross_ctx_len) {
+        CUDA_CHECK(cudaMemsetAsync(rt->d_cross_ctx_len, 0, sizeof(int32_t), rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    }
+}
+
+int tkm_runtime_get_cross_context_grads(TkmRuntime *rt, float *h_out_enc_grads, size_t grad_capacity) {
+    if (!rt || !h_out_enc_grads || !rt->cross_ctx_active || !rt->d_cross_ctx_grad_h || !rt->d_cross_ctx_grad_f32) return 0;
+    size_t elems = (size_t)rt->graph.batch_size * (size_t)rt->cross_ctx_len * (size_t)rt->cross_ctx_dim;
+    if (grad_capacity < elems) return 0;
+    k_f16_to_f32<<<(int)((elems + 255) / 256), 256, 0, rt->stream>>>(
+        rt->d_cross_ctx_grad_h, rt->d_cross_ctx_grad_f32, (int)elems);
+    CUDA_CHECK(cudaMemcpyAsync(h_out_enc_grads, rt->d_cross_ctx_grad_f32,
+                               elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+/* =========================================================================
+   v11.0.0 Block-Table Paged KV-Cache (CoW Prefix Sharing) & Batch Decode
+   ========================================================================= */
+TkmPagedKvCfg tkm_paged_kv_cfg_default(void) {
+    TkmPagedKvCfg cfg;
+    cfg.num_blocks            = 256;
+    cfg.block_size            = TKM_PAGED_BLOCK_SIZE;
+    cfg.max_sequences         = 16;
+    cfg.max_seq_len           = 4096;
+    cfg.kv_quant              = TKM_KV_FP16;
+    cfg.enable_prefix_caching = 1;
+    return cfg;
+}
+
+static uint64_t paged_hash_block16(uint64_t parent_hash, const int32_t *toks16) {
+    uint64_t h = parent_hash ? parent_hash : 14695981039346656037ULL;
+    const uint8_t *bytes = (const uint8_t*)toks16;
+    for (size_t i = 0; i < 16u * sizeof(int32_t); i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void paged_invalidate_dependents(TkmPagedKv *pk, int evicted_blk) {
+    pk->h_block_cached[evicted_blk] = 0;
+    pk->h_block_parent[evicted_blk] = -2;
+    pk->h_block_hash[evicted_blk]   = 0;
+    for (int p = 0; p < pk->num_blocks; p++) {
+        if (pk->h_block_cached[p] && pk->h_block_parent[p] == evicted_blk) {
+            if (pk->h_block_ref_cnt[p] == 0) {
+                paged_invalidate_dependents(pk, p);
+            } else {
+                pk->h_block_cached[p] = 0;
+                pk->h_block_parent[p] = -2;
+            }
+        }
+    }
+}
+
+static int paged_alloc_phys_block(TkmPagedKv *pk) {
+    for (int p = 0; p < pk->num_blocks; p++) {
+        if (pk->h_block_ref_cnt[p] == 0 && !pk->h_block_cached[p]) {
+            pk->h_block_ref_cnt[p] = 1;
+            pk->h_block_parent[p]  = -2;
+            pk->h_block_hash[p]    = 0;
+            pk->h_block_lru[p]     = ++pk->lru_clock;
+            return p;
+        }
+    }
+    int best_leaf = -1;
+    uint64_t best_leaf_lru = UINT64_MAX;
+    int best_any = -1;
+    uint64_t best_any_lru = UINT64_MAX;
+    for (int p = 0; p < pk->num_blocks; p++) {
+        if (pk->h_block_ref_cnt[p] == 0 && pk->h_block_cached[p]) {
+            int has_child = 0;
+            for (int c = 0; c < pk->num_blocks; c++) {
+                if (c != p && (pk->h_block_cached[c] || pk->h_block_ref_cnt[c] > 0) && pk->h_block_parent[c] == p) {
+                    has_child = 1;
+                    break;
+                }
+            }
+            if (!has_child && pk->h_block_lru[p] < best_leaf_lru) {
+                best_leaf_lru = pk->h_block_lru[p];
+                best_leaf = p;
+            }
+            if (pk->h_block_lru[p] < best_any_lru) {
+                best_any_lru = pk->h_block_lru[p];
+                best_any = p;
+            }
+        }
+    }
+    int victim = (best_leaf >= 0) ? best_leaf : best_any;
+    if (victim < 0) return -1;
+    paged_invalidate_dependents(pk, victim);
+    pk->h_block_ref_cnt[victim] = 1;
+    pk->h_block_lru[victim]     = ++pk->lru_clock;
+    return victim;
+}
+
+static void paged_copy_block_layers(TkmRuntime *rt, int src_blk, int dst_blk, int num_toks) {
+    TkmPagedKv *pk = &rt->paged;
+    if (num_toks <= 0) return;
+    for (int l = 0; l < pk->num_kv_layers; l++) {
+        int KV_H = pk->kv_layer_heads[l];
+        int hd   = pk->kv_layer_hd[l];
+        if (pk->kv_quant == TKM_KV_INT8) {
+            int tot = num_toks * KV_H * hd;
+            k_paged_kv_copy_block_q8<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
+                pk->d_k_pool_q8[l], pk->d_v_pool_q8[l], pk->d_k_pool_sc[l], pk->d_v_pool_sc[l],
+                pk->d_k_pool_q8[l], pk->d_v_pool_q8[l], pk->d_k_pool_sc[l], pk->d_v_pool_sc[l],
+                src_blk, dst_blk, num_toks, KV_H, hd);
+        } else {
+            int tot_h2 = num_toks * KV_H * (hd / 2);
+            k_paged_kv_copy_block_h<<<(tot_h2 + 255) / 256, 256, 0, rt->stream>>>(
+                pk->d_k_pool_h[l], pk->d_v_pool_h[l], pk->d_k_pool_h[l], pk->d_v_pool_h[l],
+                src_blk, dst_blk, num_toks, KV_H, hd);
+        }
+    }
+}
+
+static int paged_prepare_write_range(TkmRuntime *rt, int seq_id, int start_pos, int count) {
+    TkmPagedKv *pk = &rt->paged;
+    if (start_pos + count > pk->max_seq_len) return 0;
+    int32_t *bt = pk->h_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq;
+    for (int s = 0; s < count; s++) {
+        int pos = start_pos + s;
+        int blk_slot = pos >> 4;
+        int blk_off  = pos & 15;
+        if (blk_off == 0) {
+            int nb = paged_alloc_phys_block(pk);
+            if (nb < 0) return 0;
+            bt[blk_slot] = nb;
+        } else {
+            int cur_blk = bt[blk_slot];
+            if (cur_blk < 0) return 0;
+            if (pk->h_block_ref_cnt[cur_blk] > 1 || pk->h_block_cached[cur_blk]) {
+                int nb = paged_alloc_phys_block(pk);
+                if (nb < 0) return 0;
+                paged_copy_block_layers(rt, cur_blk, nb, blk_off);
+                if (pk->h_block_ref_cnt[cur_blk] > 1) pk->h_block_ref_cnt[cur_blk]--;
+                bt[blk_slot] = nb;
+                pk->cow_copies++;
+            }
+        }
+    }
+    return 1;
+}
+
+static void init_sub_graph_for_batch_seq(const TkmGraph *src_g, TkmGraph *dst_g,
+                                         int logits_nid, int batch_sz, int seq_len) {
+    *dst_g = *src_g;
+    dst_g->batch_size = batch_sz;
+    for (int i = logits_nid + 1; i < dst_g->num_nodes; i++) {
+        dst_g->nodes[i].dead = 1;
+    }
+    for (int i = 0; i < dst_g->num_nodes; i++) {
+        dst_g->nodes[i].H = 1;
+        dst_g->nodes[i].W = seq_len;
+    }
+    for (int gid = 0; gid < dst_g->num_groups; gid++) {
+        PlasmaGroup *pg = &dst_g->groups[gid];
+        pg->H = 1; pg->W = seq_len;
+        int rows = batch_sz * seq_len;
+        int C2 = pg->C / 2;
+        int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
+        int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
+        if (cta_norm_mode) {
+            pg->fwd_sig.grid_x = rows;
+            pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+        } else {
+            int rows_per_blk = subwarp_mode ? (256 / C2) : 16;
+            pg->fwd_sig.grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
+            pg->bwd_sig.grid_x = pg->fwd_sig.grid_x;
+            if (subwarp_mode && pg->bwd_sig.grid_x > 256) pg->bwd_sig.grid_x = 256;
+        }
+    }
+    tkm_plan_memory_ex(dst_g, 0);
+}
+
+static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
+                                  int B_run, int act_clen, int seq_cap,
+                                  const __half *Q_p, const __half *K_p, const __half *V_p,
+                                  __half *out_ptr) {
+    TkmPagedKv *pk = &rt->paged;
+    int hd = n->head_dim;
+    int fused = (n->in1 < 0);
+    int q_stride  = fused ? ((n->q_heads + 2 * n->kv_heads) * hd) : (n->q_heads * hd);
+    int kv_stride = fused ? q_stride : (n->kv_heads * hd);
+    float sc = 1.0f / sqrtf((float)hd);
+    dim3 grid_attn(B_run * n->q_heads, act_clen);
+
+    if (pk->kv_quant == TKM_KV_INT8 && (hd == 64 || hd == 128)) {
+        int wr_blks = (B_run * act_clen * n->kv_heads + 7) / 8;
+        if (hd == 64) {
+            k_paged_kv_write_q8<64><<<wr_blks, 256, 0, rt->stream>>>(
+                K_p, V_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
+                pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot],
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, kv_stride);
+            k_gqa_paged_attn_fwd_q8<64, 8><<<grid_attn, 256, 0, rt->stream>>>(
+                Q_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
+                pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot], out_ptr,
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
+                n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+        } else {
+            k_paged_kv_write_q8<128><<<wr_blks, 256, 0, rt->stream>>>(
+                K_p, V_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
+                pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot],
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, kv_stride);
+            k_gqa_paged_attn_fwd_q8<128, 8><<<grid_attn, 256, 0, rt->stream>>>(
+                Q_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
+                pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot], out_ptr,
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
+                n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+        }
+    } else {
+        int tot_h2 = B_run * act_clen * n->kv_heads * (hd / 2);
+        k_paged_kv_write_h<<<(tot_h2 + 255) / 256, 256, 0, rt->stream>>>(
+            K_p, V_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot],
+            pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+            B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, hd, kv_stride);
+        if (hd == 64) {
+            k_gqa_paged_attn_fwd_h<64, 8><<<grid_attn, 256, 0, rt->stream>>>(
+                Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
+                n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+        } else if (hd == 128) {
+            k_gqa_paged_attn_fwd_h<128, 8><<<grid_attn, 256, 0, rt->stream>>>(
+                Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
+                n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+        } else {
+            k_gqa_paged_attn_generic_h<<<grid_attn, 32, 0, rt->stream>>>(
+                Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
+                pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
+                B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
+                n->q_heads, n->kv_heads, hd, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+        }
+    }
+}
+
+static void exec_paged_sub_graph(TkmRuntime *rt, const TkmGraph *sg, uint8_t *arena,
+                                 const CUfunction *fwd_funcs,
+                                 int B_run, int act_clen, int seq_cap,
+                                 int is_prefill, int need_logits) {
+    TkmPagedKv *pk = &rt->paged;
+    pk->paged_pos_active = 1;
+
+    int executed_grp[TKM_MAX_GROUPS] = {0};
+    for (int i = 1; i <= pk->logits_nid; i++) {
+        const TkmNode *n = &sg->nodes[i];
+        if (n->dead) continue;
+
+        if (n->plasma_grp >= 0) {
+            int gid = n->plasma_grp;
+            if (sg->groups[gid].out_node_id == i && !executed_grp[gid]) {
+                executed_grp[gid] = 1;
+                launch_sub_plasma_sig(rt, sg, arena, fwd_funcs[gid], &sg->groups[gid].fwd_sig);
+            }
+            continue;
+        }
+
+        void *in_ptr  = arena + sg->nodes[n->in0].out_offset;
+        void *out_ptr = arena + n->out_offset;
+        int rows = is_prefill ? act_clen : B_run;
+
+        switch (n->op) {
+            case OP_EMBEDDING: {
+                const NodeGpuState *st = &rt->nstate[i];
+                int emb_rows = is_prefill ? seq_cap : B_run;
+                int C2 = n->C / 2;
+                int total = emb_rows * C2;
+                if (st->quant_type == TKM_QUANT_W4A16) {
+                    k_embedding_w4_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        pk->d_tok_in_i32, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
+                        (__half2*)out_ptr, emb_rows, C2, n->vocab_size, st->quant_group_size);
+                } else if (st->quant_type == TKM_QUANT_W8A16) {
+                    k_embedding_w8_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        pk->d_tok_in_i32, st->d_W_q8, st->d_W_qscales,
+                        (__half2*)out_ptr, emb_rows, C2, n->vocab_size, st->quant_group_size);
+                } else {
+                    k_embedding_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                        pk->d_tok_in_i32, (const __half2*)st->d_W_h,
+                        (__half2*)out_ptr, emb_rows, C2, n->vocab_size);
+                }
+                break;
+            }
+            case OP_POS_EMBED_2D: {
+                const NodeGpuState *st = &rt->nstate[i];
+                int p_rows = is_prefill ? seq_cap : B_run;
+                int C2 = n->C / 2, total = p_rows * C2, G = (n->k > 0) ? n->k : 1;
+                k_pos_embed_1d_fwd_h2<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+                    (const __half2*)in_ptr, st->d_W_h, (__half2*)out_ptr,
+                    pk->d_rope_pos, is_prefill ? 1 : B_run, seq_cap, G, C2);
+                break;
+            }
+            case OP_MOE_FFN: {
+                exec_moe_fwd_ex(rt, i, n, rows, NULL, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_FC:
+            case OP_FC_TWIN_FUSED:
+            case OP_FC_QKV_FUSED: {
+                if (is_prefill && i == pk->logits_nid && n->op == OP_FC) {
+                    if (need_logits) {
+                        int K_in = rt->nstate[i].in_dim;
+                        const __half *row_in = ((const __half*)in_ptr) + (size_t)(act_clen - 1) * (size_t)K_in;
+                        exec_fc_or_quant_lora_fwd(rt, i, n, 1, row_in, out_ptr);
+                    }
+                    break;
+                }
+                exec_fc_or_quant_lora_fwd(rt, i, n, rows, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CONV1D: {
+                exec_conv1d_fwd(rt, i, n, B_run, act_clen, seq_cap, NULL, pk->d_seq_ids,
+                                n->causal ? 1 : 0, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_CROSS_ATTN: {
+                exec_cross_attn_fwd(rt, i, n, B_run, seq_cap, NULL, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_GATED_DELTANET: {
+                exec_gdn_fwd(rt, i, n, B_run, act_clen, seq_cap, NULL, pk->d_seq_ids,
+                             1, 0, 0, in_ptr, out_ptr);
+                break;
+            }
+            case OP_GQA_ATTN: {
+                int hd = n->head_dim;
+                int fused = (n->in1 < 0);
+                const __half *Q_p = (const __half*)in_ptr;
+                const __half *K_p = fused ? (Q_p + n->q_heads * hd) : (const __half*)(arena + sg->nodes[n->in1].out_offset);
+                const __half *V_p = fused ? (Q_p + (n->q_heads + n->kv_heads) * hd) : (const __half*)(arena + sg->nodes[n->in2].out_offset);
+                int slot = pk->node_to_kv_slot[i];
+                launch_gqa_paged_step(rt, n, slot, B_run, act_clen, seq_cap, Q_p, K_p, V_p, (__half*)out_ptr);
+                break;
+            }
+            case OP_FLATTEN:
+                if (out_ptr != in_ptr)
+                    CUDA_CHECK(cudaMemcpyAsync(out_ptr, in_ptr, (size_t)rows * (size_t)n->C * sizeof(__half), cudaMemcpyDeviceToDevice, rt->stream));
+                break;
+            case OP_SOFTMAX: {
+                k_softmax_fwd_h<<<(rows + 255) / 256, 256, 0, rt->stream>>>(
+                    (const __half*)in_ptr, (__half*)out_ptr, rows, n->C);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    pk->paged_pos_active = 0;
+}
+
+int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
+    if (!rt) return 0;
+    TkmPagedKvCfg c = cfg ? *cfg : tkm_paged_kv_cfg_default();
+    if (c.block_size <= 0) c.block_size = TKM_PAGED_BLOCK_SIZE;
+    if (c.block_size != TKM_PAGED_BLOCK_SIZE) return 0;
+    if (c.num_blocks < 4 || c.max_sequences < 1 || c.max_sequences > TKM_MAX_PAGED_SEQS || c.max_seq_len < 16) return 0;
+    if (c.kv_quant != TKM_KV_FP16 && c.kv_quant != TKM_KV_INT8) return 0;
+
+    const TkmGraph *g = &rt->graph;
+    if (graph_first_embedding_vocab(g) <= 0) return 0;
+
+    int last_id = g->num_nodes - 1;
+    while (last_id > 0 && g->nodes[last_id].dead) last_id--;
+    int logits_nid = last_id;
+    if (g->nodes[last_id].op == OP_SOFTMAX_CE ||
+        g->nodes[last_id].op == OP_SOFTMAX_FOCAL ||
+        g->nodes[last_id].op == OP_SOFTMAX_MSE) {
+        logits_nid = g->nodes[last_id].in0;
+    }
+    if (logits_nid <= 0 || g->nodes[logits_nid].out_buf_id < 0) return 0;
+
+    free_paged_kv(rt);
+    TkmPagedKv *pk = &rt->paged;
+    for (int i = 0; i < TKM_MAX_NODES; i++) pk->node_to_kv_slot[i] = -1;
+
+    int num_kv = 0, has_rec = 0;
+    for (int i = 1; i <= logits_nid; i++) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
+        if (n->op == OP_GQA_ATTN) {
+            if (num_kv >= TKM_MAX_KV_LAYERS) return 0;
+            pk->node_to_kv_slot[i]      = num_kv;
+            pk->kv_layer_heads[num_kv]  = n->kv_heads;
+            pk->kv_layer_hd[num_kv]     = n->head_dim;
+            num_kv++;
+        } else if (n->op == OP_GATED_DELTANET || (n->op == OP_CONV1D && n->causal)) {
+            has_rec = 1;
+        }
+    }
+    if (num_kv == 0 && !has_rec) return 0;
+
+    pk->num_blocks            = c.num_blocks;
+    pk->block_size            = TKM_PAGED_BLOCK_SIZE;
+    pk->max_sequences         = c.max_sequences;
+    pk->max_seq_len           = c.max_seq_len;
+    pk->max_blocks_per_seq    = (c.max_seq_len + TKM_PAGED_BLOCK_SIZE - 1) / TKM_PAGED_BLOCK_SIZE;
+    pk->enable_prefix_caching = c.enable_prefix_caching ? 1 : 0;
+    pk->has_recurrent_nodes   = has_rec;
+    pk->kv_quant              = c.kv_quant;
+    pk->logits_nid            = logits_nid;
+    pk->num_kv_layers         = num_kv;
+
+    int g_seq = g->nodes[0].H * g->nodes[0].W;
+    pk->prefill_chunk_cap = (g_seq > 16) ? (g_seq < 64 ? g_seq : 64) : 32;
+
+    /* Ensure shared W4/W8 dequant & LoRA scratch cover max(max_sequences, prefill_chunk_cap) */
+    int max_p_rows = (pk->max_sequences > pk->prefill_chunk_cap) ? pk->max_sequences : pk->prefill_chunk_cap;
+    size_t req_w4_ws = 0, req_lora_ws = 0;
+    for (int i = 1; i <= logits_nid; i++) {
+        const TkmNode *cn = &g->nodes[i];
+        if (cn->dead || cn->in0 < 0) continue;
+        int in_c = g->nodes[cn->in0].C;
+        if ((cn->op == OP_FC || cn->op == OP_FC_TWIN_FUSED || cn->op == OP_FC_QKV_FUSED) &&
+            (rt->nstate[i].quant_type == TKM_QUANT_W8A16 || (rt->nstate[i].quant_type == TKM_QUANT_W4A16 && max_p_rows > 256))) {
+            size_t tn = ((size_t)rt->nstate[i].out_dim > TKM_DEQUANT_N_TILE) ? TKM_DEQUANT_N_TILE : (size_t)rt->nstate[i].out_dim;
+            if ((size_t)in_c * tn > req_w4_ws) req_w4_ws = (size_t)in_c * tn;
+        }
+        if (rt->nstate[i].lora_r > 0) {
+            size_t lsz = (size_t)max_p_rows * (size_t)rt->nstate[i].lora_r;
+            if (lsz > req_lora_ws) req_lora_ws = lsz;
+        }
+    }
+    if (req_w4_ws > rt->w4_dequant_ws_elems) {
+        if (rt->d_w4_dequant_ws) cudaFree(rt->d_w4_dequant_ws);
+        rt->w4_dequant_ws_elems = req_w4_ws;
+        CUDA_CHECK(cudaMalloc(&rt->d_w4_dequant_ws, req_w4_ws * sizeof(__half)));
+        CUDA_CHECK(cudaMemset(rt->d_w4_dequant_ws, 0, req_w4_ws * sizeof(__half)));
+    }
+    if (req_lora_ws > rt->lora_tmp_ws_elems) {
+        if (rt->d_lora_tmp_ws) cudaFree(rt->d_lora_tmp_ws);
+        rt->lora_tmp_ws_elems = req_lora_ws;
+        CUDA_CHECK(cudaMalloc(&rt->d_lora_tmp_ws, req_lora_ws * sizeof(__half)));
+        CUDA_CHECK(cudaMemset(rt->d_lora_tmp_ws, 0, req_lora_ws * sizeof(__half)));
+    }
+
+    for (int l = 0; l < num_kv; l++) {
+        size_t tot_heads = (size_t)pk->num_blocks * (size_t)TKM_PAGED_BLOCK_SIZE * (size_t)pk->kv_layer_heads[l];
+        size_t tot_elems = tot_heads * (size_t)pk->kv_layer_hd[l];
+        if (pk->kv_quant == TKM_KV_INT8) {
+            CUDA_CHECK(cudaMalloc(&pk->d_k_pool_q8[l], tot_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&pk->d_v_pool_q8[l], tot_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMalloc(&pk->d_k_pool_sc[l], tot_heads * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&pk->d_v_pool_sc[l], tot_heads * sizeof(__half)));
+            CUDA_CHECK(cudaMemset(pk->d_k_pool_q8[l], 0, tot_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMemset(pk->d_v_pool_q8[l], 0, tot_elems * sizeof(int8_t)));
+            CUDA_CHECK(cudaMemset(pk->d_k_pool_sc[l], 0, tot_heads * sizeof(__half)));
+            CUDA_CHECK(cudaMemset(pk->d_v_pool_sc[l], 0, tot_heads * sizeof(__half)));
+        } else {
+            CUDA_CHECK(cudaMalloc(&pk->d_k_pool_h[l], tot_elems * sizeof(__half)));
+            CUDA_CHECK(cudaMalloc(&pk->d_v_pool_h[l], tot_elems * sizeof(__half)));
+            CUDA_CHECK(cudaMemset(pk->d_k_pool_h[l], 0, tot_elems * sizeof(__half)));
+            CUDA_CHECK(cudaMemset(pk->d_v_pool_h[l], 0, tot_elems * sizeof(__half)));
+        }
+    }
+
+    size_t nb = (size_t)pk->num_blocks;
+    size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;
+    pk->h_block_ref_cnt = (int32_t*)calloc(nb, sizeof(int32_t));
+    pk->h_block_cached  = (uint8_t*)calloc(nb, sizeof(uint8_t));
+    pk->h_block_parent  = (int32_t*)malloc(nb * sizeof(int32_t));
+    pk->h_block_hash    = (uint64_t*)calloc(nb, sizeof(uint64_t));
+    pk->h_block_lru     = (uint64_t*)calloc(nb, sizeof(uint64_t));
+    pk->h_block_tokens  = (int32_t*)calloc(nb * TKM_PAGED_BLOCK_SIZE, sizeof(int32_t));
+    pk->h_block_table   = (int32_t*)malloc(bt_elems * sizeof(int32_t));
+    if (!pk->h_block_ref_cnt || !pk->h_block_cached || !pk->h_block_parent ||
+        !pk->h_block_hash || !pk->h_block_lru || !pk->h_block_tokens || !pk->h_block_table) {
+        free_paged_kv(rt);
+        return 0;
+    }
+    for (size_t p = 0; p < nb; p++) pk->h_block_parent[p] = -2;
+    for (size_t i = 0; i < bt_elems; i++) pk->h_block_table[i] = -1;
+    for (int s = 0; s < TKM_MAX_PAGED_SEQS; s++) pk->seq_last_seed[s] = UINT64_MAX;
+
+    CUDA_CHECK(cudaMalloc(&pk->d_block_table, bt_elems * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(pk->d_block_table, pk->h_block_table, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    init_sub_graph_for_batch_seq(g, &pk->prefill_graph, logits_nid, 1, pk->prefill_chunk_cap);
+    char *pf_src = tkm_codegen_cuda_string(&pk->prefill_graph);
+    compile_nvrtc_module_src(rt, pf_src, "tkm_paged_prefill.cu", &pk->prefill_mod);
+    free(pf_src);
+    for (int gid = 0; gid < pk->prefill_graph.num_groups; gid++) {
+        CU_CHECK(cuModuleGetFunction(&pk->prefill_fwd_funcs[gid], pk->prefill_mod,
+                                     pk->prefill_graph.groups[gid].fwd_sig.func_name));
+    }
+    size_t pf_sz = pk->prefill_graph.total_arena_bytes > 0 ? pk->prefill_graph.total_arena_bytes : 256;
+    CUDA_CHECK(cudaMalloc(&pk->d_prefill_arena, pf_sz));
+    CUDA_CHECK(cudaMemset(pk->d_prefill_arena, 0, pf_sz));
+
+    init_sub_graph_for_batch_seq(g, &pk->batch_graph, logits_nid, pk->max_sequences, 1);
+    char *bt_src = tkm_codegen_cuda_string(&pk->batch_graph);
+    compile_nvrtc_module_src(rt, bt_src, "tkm_paged_batch.cu", &pk->batch_mod);
+    free(bt_src);
+    for (int gid = 0; gid < pk->batch_graph.num_groups; gid++) {
+        CU_CHECK(cuModuleGetFunction(&pk->batch_fwd_funcs[gid], pk->batch_mod,
+                                     pk->batch_graph.groups[gid].fwd_sig.func_name));
+    }
+    size_t ba_sz = pk->batch_graph.total_arena_bytes > 0 ? pk->batch_graph.total_arena_bytes : 256;
+    CUDA_CHECK(cudaMalloc(&pk->d_batch_arena, ba_sz));
+    CUDA_CHECK(cudaMemset(pk->d_batch_arena, 0, ba_sz));
+
+    int out_c = g->nodes[logits_nid].C;
+    pk->mask_words = (out_c + 31) / 32;
+    CUDA_CHECK(cudaMalloc(&pk->d_rope_pos,      (size_t)(1 + pk->max_sequences) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_seq_ids,       (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_base_pos,      (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_hist_lens,     (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_tok_in_i32,    (size_t)max_p_rows * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_logits_f32,    (size_t)pk->max_sequences * (size_t)out_c * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&pk->d_sample_ws_f32, (size_t)pk->max_sequences * (size_t)out_c * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&pk->d_sample_cfgs,   (size_t)pk->max_sequences * sizeof(TkmSampleCfg)));
+    CUDA_CHECK(cudaMalloc(&pk->d_rng_states,    (size_t)pk->max_sequences * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_history,       (size_t)pk->max_sequences * (size_t)pk->max_seq_len * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_sampled_tok,   (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_bitmasks,      (size_t)pk->max_sequences * (size_t)pk->mask_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&pk->d_mask_active,   (size_t)pk->max_sequences * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemset(pk->d_rope_pos,      0, (size_t)(1 + pk->max_sequences) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_seq_ids,       0, (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_base_pos,      0, (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_hist_lens,     0, (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_tok_in_i32,    0, (size_t)max_p_rows * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_logits_f32,    0, (size_t)pk->max_sequences * (size_t)out_c * sizeof(float)));
+    CUDA_CHECK(cudaMemset(pk->d_sample_ws_f32, 0, (size_t)pk->max_sequences * (size_t)out_c * sizeof(float)));
+    CUDA_CHECK(cudaMemset(pk->d_sample_cfgs,   0, (size_t)pk->max_sequences * sizeof(TkmSampleCfg)));
+    CUDA_CHECK(cudaMemset(pk->d_history,       0, (size_t)pk->max_sequences * (size_t)pk->max_seq_len * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_sampled_tok,   0, (size_t)pk->max_sequences * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_bitmasks,      0, (size_t)pk->max_sequences * (size_t)pk->mask_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(pk->d_mask_active,   0, (size_t)pk->max_sequences * sizeof(int32_t)));
+    {
+        uint64_t h_rng[TKM_MAX_PAGED_SEQS];
+        for (int s = 0; s < pk->max_sequences; s++) {
+            h_rng[s] = 42ULL + (uint64_t)s * 0x9E3779B97F4A7C15ULL;
+        }
+        CUDA_CHECK(cudaMemcpy(pk->d_rng_states, h_rng, (size_t)pk->max_sequences * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    pk->enabled = 1;
+    return 1;
+}
+
+static void paged_clear_seq_recurrent_state(TkmRuntime *rt, int seq_id) {
+    for (int i = 1; i <= rt->paged.logits_nid; i++) {
+        const TkmNode *n = &rt->graph.nodes[i];
+        if (n->dead) continue;
+        NodeGpuState *st = &rt->nstate[i];
+        if (n->op == OP_GATED_DELTANET && st->d_gdn_state && seq_id < st->gdn_state_slots) {
+            size_t se = (size_t)n->q_heads * (size_t)n->head_dim * (size_t)n->head_dim;
+            CUDA_CHECK(cudaMemsetAsync(st->d_gdn_state + (size_t)seq_id * se, 0, se * sizeof(float), rt->stream));
+        } else if (n->op == OP_CONV1D && n->causal && st->d_conv1d_state && n->k > 1) {
+            int in_c = rt->graph.nodes[n->in0].C;
+            size_t ce = (size_t)(n->k - 1) * (size_t)in_c;
+            CUDA_CHECK(cudaMemsetAsync(st->d_conv1d_state + (size_t)seq_id * ce, 0, ce * sizeof(__half), rt->stream));
+        }
+    }
+}
+
+int tkm_runtime_paged_alloc_seq(TkmRuntime *rt) {
+    if (!rt || !rt->paged.enabled) return -1;
+    TkmPagedKv *pk = &rt->paged;
+    for (int s = 0; s < pk->max_sequences; s++) {
+        if (!pk->seq_active[s]) {
+            pk->seq_active[s]    = 1;
+            pk->seq_len[s]       = 0;
+            pk->seq_last_seed[s] = UINT64_MAX;
+            int32_t *bt = pk->h_block_table + (size_t)s * (size_t)pk->max_blocks_per_seq;
+            for (int b = 0; b < pk->max_blocks_per_seq; b++) bt[b] = -1;
+            CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)s * (size_t)pk->max_blocks_per_seq,
+                                       bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, rt->stream));
+            if (pk->has_recurrent_nodes) paged_clear_seq_recurrent_state(rt, s);
+            return s;
+        }
+    }
+    return -1;
+}
+
+int tkm_runtime_paged_fork_seq(TkmRuntime *rt, int src_seq_id) {
+    if (!rt || !rt->paged.enabled) return -1;
+    TkmPagedKv *pk = &rt->paged;
+    if (src_seq_id < 0 || src_seq_id >= pk->max_sequences || !pk->seq_active[src_seq_id]) return -1;
+    int dst = -1;
+    for (int s = 0; s < pk->max_sequences; s++) {
+        if (!pk->seq_active[s]) { dst = s; break; }
+    }
+    if (dst < 0) return -1;
+
+    pk->seq_active[dst]    = 1;
+    pk->seq_len[dst]       = pk->seq_len[src_seq_id];
+    pk->seq_last_seed[dst] = UINT64_MAX;
+    const int32_t *src_bt  = pk->h_block_table + (size_t)src_seq_id * (size_t)pk->max_blocks_per_seq;
+    int32_t *dst_bt        = pk->h_block_table + (size_t)dst        * (size_t)pk->max_blocks_per_seq;
+    int n_blks = (pk->seq_len[src_seq_id] + TKM_PAGED_BLOCK_SIZE - 1) / TKM_PAGED_BLOCK_SIZE;
+    for (int b = 0; b < pk->max_blocks_per_seq; b++) {
+        if (b < n_blks && src_bt[b] >= 0) {
+            dst_bt[b] = src_bt[b];
+            pk->h_block_ref_cnt[src_bt[b]]++;
+        } else {
+            dst_bt[b] = -1;
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)dst * (size_t)pk->max_blocks_per_seq,
+                               dst_bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+    if (pk->seq_len[src_seq_id] > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_history + (size_t)dst * (size_t)pk->max_seq_len,
+                                   pk->d_history + (size_t)src_seq_id * (size_t)pk->max_seq_len,
+                                   (size_t)pk->seq_len[src_seq_id] * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice, rt->stream));
+    }
+    if (pk->has_recurrent_nodes) {
+        for (int i = 1; i <= pk->logits_nid; i++) {
+            const TkmNode *n = &rt->graph.nodes[i];
+            if (n->dead) continue;
+            NodeGpuState *st = &rt->nstate[i];
+            if (n->op == OP_GATED_DELTANET && st->d_gdn_state && dst < st->gdn_state_slots) {
+                size_t se = (size_t)n->q_heads * (size_t)n->head_dim * (size_t)n->head_dim;
+                CUDA_CHECK(cudaMemcpyAsync(st->d_gdn_state + (size_t)dst * se,
+                                           st->d_gdn_state + (size_t)src_seq_id * se,
+                                           se * sizeof(float), cudaMemcpyDeviceToDevice, rt->stream));
+            } else if (n->op == OP_CONV1D && n->causal && st->d_conv1d_state && n->k > 1) {
+                int in_c = rt->graph.nodes[n->in0].C;
+                size_t ce = (size_t)(n->k - 1) * (size_t)in_c;
+                CUDA_CHECK(cudaMemcpyAsync(st->d_conv1d_state + (size_t)dst * ce,
+                                           st->d_conv1d_state + (size_t)src_seq_id * ce,
+                                           ce * sizeof(__half), cudaMemcpyDeviceToDevice, rt->stream));
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return dst;
+}
+
+void tkm_runtime_paged_free_seq(TkmRuntime *rt, int seq_id) {
+    if (!rt || !rt->paged.enabled) return;
+    TkmPagedKv *pk = &rt->paged;
+    if (seq_id < 0 || seq_id >= pk->max_sequences || !pk->seq_active[seq_id]) return;
+    int32_t *bt = pk->h_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq;
+    int n_blks = (pk->seq_len[seq_id] + TKM_PAGED_BLOCK_SIZE - 1) / TKM_PAGED_BLOCK_SIZE;
+    for (int b = 0; b < n_blks; b++) {
+        int pb = bt[b];
+        if (pb >= 0 && pb < pk->num_blocks && pk->h_block_ref_cnt[pb] > 0) {
+            pk->h_block_ref_cnt[pb]--;
+        }
+        bt[b] = -1;
+    }
+    pk->seq_active[seq_id] = 0;
+    pk->seq_len[seq_id]    = 0;
+}
+
+void tkm_runtime_paged_reset_all(TkmRuntime *rt) {
+    if (!rt || !rt->paged.enabled) return;
+    TkmPagedKv *pk = &rt->paged;
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    for (int s = 0; s < pk->max_sequences; s++) {
+        pk->seq_active[s]    = 0;
+        pk->seq_len[s]       = 0;
+        pk->seq_last_seed[s] = UINT64_MAX;
+    }
+    for (int p = 0; p < pk->num_blocks; p++) {
+        pk->h_block_ref_cnt[p] = 0;
+        pk->h_block_cached[p]  = 0;
+        pk->h_block_parent[p]  = -2;
+        pk->h_block_hash[p]    = 0;
+        pk->h_block_lru[p]     = 0;
+    }
+    size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;
+    for (size_t i = 0; i < bt_elems; i++) pk->h_block_table[i] = -1;
+    CUDA_CHECK(cudaMemcpy(pk->d_block_table, pk->h_block_table, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice));
+    pk->prefix_cache_hits = 0;
+    pk->cow_copies        = 0;
+    pk->lru_clock         = 0;
+}
+
+int tkm_runtime_paged_seq_len(const TkmRuntime *rt, int seq_id) {
+    if (!rt || !rt->paged.enabled) return 0;
+    if (seq_id < 0 || seq_id >= rt->paged.max_sequences || !rt->paged.seq_active[seq_id]) return 0;
+    return rt->paged.seq_len[seq_id];
+}
+
+int tkm_runtime_paged_get_stats(const TkmRuntime *rt, TkmPagedKvStats *out_stats) {
+    if (!rt || !rt->paged.enabled || !out_stats) return 0;
+    const TkmPagedKv *pk = &rt->paged;
+    int used = 0, act = 0;
+    for (int p = 0; p < pk->num_blocks; p++) {
+        if (pk->h_block_ref_cnt[p] > 0) used++;
+    }
+    for (int s = 0; s < pk->max_sequences; s++) {
+        if (pk->seq_active[s]) act++;
+    }
+    out_stats->num_blocks_total  = pk->num_blocks;
+    out_stats->num_blocks_used   = used;
+    out_stats->num_blocks_free   = pk->num_blocks - used;
+    out_stats->active_sequences  = act;
+    out_stats->prefix_cache_hits = pk->prefix_cache_hits;
+    out_stats->cow_copies        = pk->cow_copies;
+    return 1;
+}
+
+static void paged_try_register_cached_block(TkmPagedKv *pk, int blk, int parent_blk, const int32_t *toks16) {
+    if (!pk->enable_prefix_caching || pk->has_recurrent_nodes || blk < 0) return;
+    uint64_t ph = (parent_blk >= 0) ? pk->h_block_hash[parent_blk] : 0ULL;
+    uint64_t h  = paged_hash_block16(ph, toks16);
+    for (int p = 0; p < pk->num_blocks; p++) {
+        if (pk->h_block_cached[p] && pk->h_block_parent[p] == parent_blk && pk->h_block_hash[p] == h &&
+            memcmp(pk->h_block_tokens + (size_t)p * TKM_PAGED_BLOCK_SIZE, toks16, TKM_PAGED_BLOCK_SIZE * sizeof(int32_t)) == 0) {
+            return; /* Identical cached page already exists */
+        }
+    }
+    pk->h_block_cached[blk] = 1;
+    pk->h_block_parent[blk] = parent_blk;
+    pk->h_block_hash[blk]   = h;
+    pk->h_block_lru[blk]    = ++pk->lru_clock;
+    memcpy(pk->h_block_tokens + (size_t)blk * TKM_PAGED_BLOCK_SIZE, toks16, TKM_PAGED_BLOCK_SIZE * sizeof(int32_t));
+}
+
+int tkm_runtime_paged_prefill_seq(
+    TkmRuntime    *rt,
+    int            seq_id,
+    const int32_t *h_tokens,
+    int            prompt_len,
+    int           *out_cached_tokens,
+    float         *h_last_logits,
+    size_t         logits_capacity) {
+    if (out_cached_tokens) *out_cached_tokens = 0;
+    if (!rt || !rt->paged.enabled || !h_tokens || prompt_len <= 0) return 0;
+    TkmPagedKv *pk = &rt->paged;
+    if (seq_id < 0 || seq_id >= pk->max_sequences || !pk->seq_active[seq_id]) return 0;
+    int start_len = pk->seq_len[seq_id];
+    if (start_len + prompt_len > pk->max_seq_len) return 0;
+
+    int out_c = rt->graph.nodes[pk->logits_nid].C;
+    if (h_last_logits && logits_capacity < (size_t)out_c) return 0;
+
+    int32_t *bt = pk->h_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq;
+    int matched = 0;
+
+    /* Zero-Copy CoW Prefix Cache Lookup on fresh sequences */
+    if (start_len == 0 && pk->enable_prefix_caching && !pk->has_recurrent_nodes && !rt->cross_ctx_active) {
+        int parent_blk = -1;
+        uint64_t prev_hash = 0ULL;
+        int max_match_toks = h_last_logits ? (prompt_len - 1) : prompt_len;
+        for (int b_idx = 0; (b_idx + 1) * TKM_PAGED_BLOCK_SIZE <= max_match_toks; b_idx++) {
+            const int32_t *t16 = h_tokens + (size_t)b_idx * TKM_PAGED_BLOCK_SIZE;
+            uint64_t h = paged_hash_block16(prev_hash, t16);
+            int hit_p = -1;
+            for (int p = 0; p < pk->num_blocks; p++) {
+                if (pk->h_block_cached[p] && pk->h_block_parent[p] == parent_blk && pk->h_block_hash[p] == h &&
+                    memcmp(pk->h_block_tokens + (size_t)p * TKM_PAGED_BLOCK_SIZE, t16, TKM_PAGED_BLOCK_SIZE * sizeof(int32_t)) == 0) {
+                    hit_p = p;
+                    break;
+                }
+            }
+            if (hit_p < 0) break;
+            bt[b_idx] = hit_p;
+            pk->h_block_ref_cnt[hit_p]++;
+            pk->h_block_lru[hit_p] = ++pk->lru_clock;
+            parent_blk = hit_p;
+            prev_hash  = h;
+            matched   += TKM_PAGED_BLOCK_SIZE;
+        }
+        if (matched > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(pk->d_history + (size_t)seq_id * (size_t)pk->max_seq_len,
+                                       h_tokens, (size_t)matched * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, rt->stream));
+            pk->seq_len[seq_id]    = matched;
+            pk->prefix_cache_hits += (size_t)matched;
+            if (out_cached_tokens) *out_cached_tokens = matched;
+        }
+    }
+
+    int rem_len = prompt_len - matched;
+    if (rem_len <= 0) {
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq,
+                                   bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+        return 1;
+    }
+    if (!paged_prepare_write_range(rt, seq_id, pk->seq_len[seq_id], rem_len)) return 0;
+
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq,
+                               bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_history + (size_t)seq_id * (size_t)pk->max_seq_len + (size_t)pk->seq_len[seq_id],
+                               h_tokens + matched, (size_t)rem_len * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+
+    int32_t sid32 = (int32_t)seq_id;
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_seq_ids, &sid32, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+
+    int S_cap = pk->prefill_chunk_cap;
+    int last_clen = 1;
+    for (int off = 0; off < rem_len; off += S_cap) {
+        int clen = (rem_len - off < S_cap) ? (rem_len - off) : S_cap;
+        last_clen = clen;
+        int is_last = (off + clen >= rem_len) ? 1 : 0;
+        int32_t bpos = (int32_t)pk->seq_len[seq_id];
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_rope_pos, &bpos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_base_pos, &bpos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        if (clen < S_cap) {
+            CUDA_CHECK(cudaMemsetAsync(pk->d_tok_in_i32, 0, (size_t)S_cap * sizeof(int32_t), rt->stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_tok_in_i32, h_tokens + matched + off,
+                                   (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        exec_paged_sub_graph(rt, &pk->prefill_graph, pk->d_prefill_arena, pk->prefill_fwd_funcs,
+                             1, clen, S_cap, 1, (is_last && h_last_logits != NULL) ? 1 : 0);
+        pk->seq_len[seq_id] += clen;
+    }
+
+    /* Register newly completed 16-token blocks in CoW prefix cache when start_len == 0 */
+    if (start_len == 0 && pk->enable_prefix_caching && !pk->has_recurrent_nodes && !rt->cross_ctx_active) {
+        int full_blks = pk->seq_len[seq_id] / TKM_PAGED_BLOCK_SIZE;
+        for (int b_idx = matched / TKM_PAGED_BLOCK_SIZE; b_idx < full_blks; b_idx++) {
+            int parent_blk = (b_idx > 0) ? bt[b_idx - 1] : -1;
+            paged_try_register_cached_block(pk, bt[b_idx], parent_blk, h_tokens + (size_t)b_idx * TKM_PAGED_BLOCK_SIZE);
+        }
+    }
+
+    if (h_last_logits) {
+        const TkmNode *ln = &pk->prefill_graph.nodes[pk->logits_nid];
+        const __half *out_h = (const __half*)(pk->d_prefill_arena + ln->out_offset);
+        if (ln->op == OP_FC) {
+            k_f16_to_f32<<<(out_c + 255) / 256, 256, 0, rt->stream>>>(out_h, pk->d_logits_f32, out_c);
+        } else {
+            k_extract_last_token_f32<<<(out_c + 255) / 256, 256, 0, rt->stream>>>(
+                out_h, pk->d_logits_f32, 1, S_cap, last_clen - 1, out_c);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_last_logits, pk->d_logits_f32,
+                                   (size_t)out_c * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+static int paged_exec_decode_batch_internal(
+    TkmRuntime    *rt,
+    const int     *h_seq_ids,
+    const int32_t *h_step_tokens,
+    int            batch_count) {
+    if (!rt || !rt->paged.enabled || !h_seq_ids || !h_step_tokens || batch_count <= 0) return 0;
+    TkmPagedKv *pk = &rt->paged;
+    if (batch_count > pk->max_sequences) return 0;
+
+    uint8_t seen_seq[TKM_MAX_PAGED_SEQS] = {0};
+    int32_t h_sids[TKM_MAX_PAGED_SEQS] = {0};
+    int32_t h_bpos[TKM_MAX_PAGED_SEQS] = {0};
+    int32_t h_hlen[TKM_MAX_PAGED_SEQS] = {0};
+    int32_t h_rope[1 + TKM_MAX_PAGED_SEQS] = {0};
+    h_rope[0] = -1;
+
+    for (int b = 0; b < batch_count; b++) {
+        int sid = h_seq_ids[b];
+        if (sid < 0 || sid >= pk->max_sequences || !pk->seq_active[sid] || seen_seq[sid]) return 0;
+        if (pk->seq_len[sid] >= pk->max_seq_len) return 0;
+        seen_seq[sid] = 1;
+        h_sids[b]     = (int32_t)sid;
+        h_bpos[b]     = pk->seq_len[sid];
+        h_hlen[b]     = pk->seq_len[sid] + 1;
+        h_rope[1 + b] = pk->seq_len[sid];
+        if (!paged_prepare_write_range(rt, sid, pk->seq_len[sid], 1)) return 0;
+    }
+
+    size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table, pk->h_block_table, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_seq_ids,     h_sids, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_base_pos,    h_bpos, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_hist_lens,   h_hlen, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_rope_pos,    h_rope, (size_t)(1 + pk->max_sequences) * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    if (batch_count < pk->max_sequences) {
+        CUDA_CHECK(cudaMemsetAsync(pk->d_tok_in_i32, 0, (size_t)pk->max_sequences * sizeof(int32_t), rt->stream));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_tok_in_i32,  h_step_tokens, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+
+    k_paged_record_history<<<(batch_count + 255) / 256, 256, 0, rt->stream>>>(
+        pk->d_seq_ids, pk->d_base_pos, pk->d_tok_in_i32, pk->d_history, batch_count, 1, 1, pk->max_seq_len);
+
+    exec_paged_sub_graph(rt, &pk->batch_graph, pk->d_batch_arena, pk->batch_fwd_funcs,
+                         batch_count, 1, 1, 0, 1);
+
+    int out_c = pk->batch_graph.nodes[pk->logits_nid].C;
+    int out_elems = batch_count * out_c;
+    k_f16_to_f32<<<(out_elems + 255) / 256, 256, 0, rt->stream>>>(
+        (const __half*)(pk->d_batch_arena + pk->batch_graph.nodes[pk->logits_nid].out_offset),
+        pk->d_logits_f32, out_elems);
+
+    for (int b = 0; b < batch_count; b++) {
+        pk->seq_len[h_seq_ids[b]]++;
+    }
+    return 1;
+}
+
+int tkm_runtime_paged_decode_batch(
+    TkmRuntime    *rt,
+    const int     *h_seq_ids,
+    const int32_t *h_step_tokens,
+    int            batch_count,
+    float         *h_out_logits,
+    size_t         logits_capacity) {
+    if (!rt || !rt->paged.enabled || !h_out_logits || batch_count <= 0) return 0;
+    int out_c = rt->paged.batch_graph.nodes[rt->paged.logits_nid].C;
+    size_t out_elems = (size_t)batch_count * (size_t)out_c;
+    if (logits_capacity < out_elems) return 0;
+    if (!paged_exec_decode_batch_internal(rt, h_seq_ids, h_step_tokens, batch_count)) return 0;
+    CUDA_CHECK(cudaMemcpyAsync(h_out_logits, rt->paged.d_logits_f32,
+                               out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_runtime_paged_sample_batch(
+    TkmRuntime            *rt,
+    const int             *h_seq_ids,
+    const int32_t         *h_step_tokens,
+    const TkmSampleCfg    *h_sample_cfgs,
+    const uint32_t *const *h_vocab_bitmasks,
+    int                    batch_count,
+    int32_t               *h_out_next_tokens) {
+    if (!rt || !rt->paged.enabled || !h_seq_ids || !h_step_tokens || !h_out_next_tokens || batch_count <= 0) return 0;
+    TkmPagedKv *pk = &rt->paged;
+    if (!paged_exec_decode_batch_internal(rt, h_seq_ids, h_step_tokens, batch_count)) return 0;
+
+    TkmSampleCfg h_cfgs[TKM_MAX_PAGED_SEQS];
+    int32_t      h_mact[TKM_MAX_PAGED_SEQS] = {0};
+    for (int b = 0; b < batch_count; b++) {
+        int sid = h_seq_ids[b];
+        TkmSampleCfg sc = h_sample_cfgs ? h_sample_cfgs[b] : tkm_sample_cfg_default();
+        if (sc.repeat_last_n < 0)   sc.repeat_last_n = 0;
+        if (sc.repeat_last_n > 256) sc.repeat_last_n = 256;
+        h_cfgs[b] = sc;
+        if (pk->seq_last_seed[sid] != sc.seed) {
+            pk->seq_last_seed[sid] = sc.seed;
+            uint64_t init_s = sc.seed ? sc.seed : 0x5DEECE66DULL;
+            CUDA_CHECK(cudaMemcpyAsync(pk->d_rng_states + sid, &init_s, sizeof(uint64_t), cudaMemcpyHostToDevice, rt->stream));
+        }
+        if (h_vocab_bitmasks && h_vocab_bitmasks[b]) {
+            h_mact[b] = 1;
+            CUDA_CHECK(cudaMemcpyAsync(pk->d_bitmasks + (size_t)b * (size_t)pk->mask_words,
+                                       h_vocab_bitmasks[b],
+                                       (size_t)pk->mask_words * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, rt->stream));
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_sample_cfgs, h_cfgs, (size_t)batch_count * sizeof(TkmSampleCfg), cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_mask_active, h_mact, (size_t)batch_count * sizeof(int32_t),      cudaMemcpyHostToDevice, rt->stream));
+
+    int out_c = pk->batch_graph.nodes[pk->logits_nid].C;
+    k_paged_sample_batch_f32<<<batch_count, 256, 0, rt->stream>>>(
+        pk->d_logits_f32, pk->d_sample_ws_f32, pk->d_sample_cfgs, pk->d_rng_states,
+        pk->d_seq_ids, pk->d_history, pk->d_hist_lens,
+        pk->d_bitmasks, pk->d_mask_active, pk->d_sampled_tok,
+        batch_count, out_c, pk->max_seq_len, pk->mask_words);
+
+    CUDA_CHECK(cudaMemcpyAsync(h_out_next_tokens, pk->d_sampled_tok,
+                               (size_t)batch_count * sizeof(int32_t), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
 }
 
 } /* extern "C" */

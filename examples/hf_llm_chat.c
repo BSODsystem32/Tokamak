@@ -283,6 +283,7 @@ static void print_usage(const char *prog) {
            "  --lora <path>           Attach LoRA adapter directory or adapter_model.safetensors\n"
            "  --lora-r <N>            Override LoRA rank (default: read adapter_config.json or 16)\n"
            "  --lora-alpha <float>    Override LoRA alpha (default: read adapter_config.json or 32)\n"
+           "  --moe-offload           Offload routed MoE experts to Pinned Host RAM (2-stream overlap)\n"
            "  --draft-model <dir>     Enable dual-model speculative decoding with smaller draft model\n"
            "  --draft-quant <mode>    Draft model quantization: auto|w4a16|w8a16|fp16 (default auto)\n"
            "  --spec-k <N>            Draft lookahead tokens per step (default 5, max %d)\n"
@@ -320,6 +321,7 @@ int main(int argc, char **argv) {
     int         no_think        = 0;
     int         spec_k          = 5;
     int         spec_ngram      = 0;
+    int         moe_offload     = 0;
     TkmSampleCfg scfg = tkm_sample_cfg_default();
     scfg.repetition_penalty = 1.05f;
 
@@ -354,6 +356,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc)        lora_path = argv[++i];
         else if (!strcmp(argv[i], "--lora-r") && i + 1 < argc)      lora_r_override = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lora-alpha") && i + 1 < argc)  lora_a_override = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--moe-offload"))                 moe_offload = 1;
         else if (!strcmp(argv[i], "--emit-tkm") && i + 1 < argc)    emit_tkm = argv[++i];
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]);
@@ -390,8 +393,9 @@ int main(int argc, char **argv) {
     if (lora_path) hf_resolve_lora_paths(lora_path, &mcfg, lora_weights_file, sizeof(lora_weights_file));
     if (lora_r_override > 0)   mcfg.lora_r = lora_r_override;
     if (lora_a_override > 0.f) mcfg.lora_alpha = lora_a_override;
+    if (moe_offload)           mcfg.moe_host_offload = 1;
 
-    printf("=== [Tokamak v10.0.0 HuggingFace / GGUF Pure-C Runner] ===\n");
+    printf("=== [Tokamak v11.0.0 HuggingFace / GGUF Pure-C Runner] ===\n");
     printf("  Model Type : %s (%d layers, hidden=%d, ffn=%d, heads=%d/%d, hd=%d, vocab=%d)\n",
            mcfg.model_type, mcfg.num_hidden_layers, mcfg.hidden_size, mcfg.intermediate_size,
            mcfg.num_attention_heads, mcfg.num_key_value_heads, mcfg.head_dim, mcfg.vocab_size);

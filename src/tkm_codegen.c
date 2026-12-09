@@ -58,7 +58,8 @@ static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int seq_len, int
     int rseq = (seq_len > 0) ? seq_len : 1;
     sb_printf(sb, "%sint s_local = row %% %d;\n", indent, rseq);
     sb_printf(sb, "%sint b_idx = row / %d;\n", indent, rseq);
-    sb_printf(sb, "%sint pos = (*pos_off_%d) + s_local; (void)b_idx;\n", indent, n->id);
+    sb_printf(sb, "%sint base_pos = pos_off_%d[0];\n", indent, n->id);
+    sb_printf(sb, "%sint pos = (base_pos < 0) ? pos_off_%d[1 + row] : (base_pos + s_local); (void)b_idx;\n", indent, n->id, n->id);
     if (n->mrope_sections[0] > 0) {
         int t0 = n->mrope_sections[0];
         int t1 = t0 + n->mrope_sections[1];

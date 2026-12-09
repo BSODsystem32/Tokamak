@@ -1,0 +1,36 @@
+# Tokamak v11.0.0 Reference Hybrid GatedDeltaNet + GQA + Sparse MoE Model (models/tiny_hybrid_ssm.tkm)
+input: tokens 32
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.01, grad_clip=1.0, loss_scale=dynamic)
+
+flow:
+  embed: Embedding(vocab=256, dim=128)
+
+  ssm_blk x 1: {
+    mixer: {
+      branch: RMSNorm(1e-5) -> Conv1D(c=128, k=4, groups=128, causal=true, bias=false) -> SiLU -> GatedDeltaNet(heads=4, d=32)
+      skip: Identity
+    } -> Add
+    ffn: {
+      branch: RMSNorm(1e-5) -> MoE(experts=4, top_k=2, interm=256, shared_interm=128, shared_gate=true, norm_topk=true)
+      skip: Identity
+    } -> Add
+  }
+
+  attn_blk x 1: {
+    attn: {
+      branch: RMSNorm(1e-5) -> {
+        q: FC(128, bias=false) -> RoPE(theta=10000)
+        k: FC(64, bias=false) -> RoPE(theta=10000)
+        v: FC(64, bias=false)
+      } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false)
+      skip: Identity
+    } -> Add
+    ffn: {
+      branch: RMSNorm(1e-5) -> MoE(experts=4, top_k=2, interm=256, shared_interm=128, shared_gate=true, norm_topk=true)
+      skip: Identity
+    } -> Add
+  }
+
+  norm: RMSNorm(1e-5)
+  head: FC(256, tie=embed, bias=false) -> SoftmaxCE

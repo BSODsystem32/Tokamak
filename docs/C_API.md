@@ -590,6 +590,61 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   ```
   * `tkm_runtime_set_multimodal_features` / `tkm_runtime_clear_multimodal_features`: Stages `[num_vision_tokens, emb_dim]` features into fixed device VRAM (`d_mm_train_*`) so captured `step_exec` CUDA Graphs remain pointer-invariant across text-only and multimodal batches while skipping `Embedding` `dW` updates on `image_token_id`.
   * `tkm_runtime_get_multimodal_grads`: Copies unscaled FP32 gradients (`num_vision_tokens * emb_dim` floats; `grad_capacity` is in `float` elements) out of VRAM, returning `num_vision_tokens` on success (`0` on error). Pair with `tkm_runtime_step_with_dout(vision_rt, h_pixels, h_vision_grads, lr)` to backpropagate end-to-end into a separate ViT/connector `TkmRuntime`.
+- **Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching (`v11.0.0`)**:
+  ```c
+  typedef struct {
+      int            num_blocks;            /* Physical KV pages in VRAM pool (default 256) */
+      int            block_size;            /* Tokens per KV page (default 16; must be 16) */
+      int            max_sequences;         /* Max concurrent active sequences (default 16, max 64) */
+      int            max_seq_len;           /* Max logical context length per sequence (default 4096) */
+      TkmKvQuantType kv_quant;              /* TKM_KV_FP16 or TKM_KV_INT8 */
+      int            enable_prefix_caching; /* 1 = automatic block-hash CoW prefix sharing */
+  } TkmPagedKvCfg;
+
+  typedef struct {
+      int    num_blocks_total;
+      int    num_blocks_used;
+      int    num_blocks_free;
+      int    active_sequences;
+      size_t prefix_cache_hits;             /* Cumulative cached tokens matched via CoW prefix blocks */
+      size_t cow_copies;                    /* Cumulative Copy-on-Write tail block splits */
+  } TkmPagedKvStats;
+
+  TkmPagedKvCfg tkm_paged_kv_cfg_default(void);
+  int           tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg);
+  int           tkm_runtime_paged_alloc_seq(TkmRuntime *rt);
+  int           tkm_runtime_paged_fork_seq(TkmRuntime *rt, int src_seq_id);
+  void          tkm_runtime_paged_free_seq(TkmRuntime *rt, int seq_id);
+  void          tkm_runtime_paged_reset_all(TkmRuntime *rt);
+  int           tkm_runtime_paged_seq_len(const TkmRuntime *rt, int seq_id);
+  int           tkm_runtime_paged_get_stats(const TkmRuntime *rt, TkmPagedKvStats *out_stats);
+  int           tkm_runtime_paged_prefill_seq(
+      TkmRuntime *rt, int seq_id, const int32_t *h_tokens, int prompt_len,
+      int *out_cached_tokens, float *h_last_logits, size_t logits_capacity);
+  int           tkm_runtime_paged_decode_batch(
+      TkmRuntime *rt, const int *h_seq_ids, const int32_t *h_step_tokens,
+      int batch_count, float *h_out_logits, size_t logits_capacity);
+  int           tkm_runtime_paged_sample_batch(
+      TkmRuntime *rt, const int *h_seq_ids, const int32_t *h_step_tokens,
+      const TkmSampleCfg *h_sample_cfgs, const uint32_t *const *h_vocab_bitmasks,
+      int batch_count, int32_t *h_out_next_tokens);
+  ```
+  * `tkm_runtime_enable_paged_kv`: Allocates a 16-token block pool across all `GQA` layers (and per-sequence recurrent slots for `GatedDeltaNet` and causal `Conv1D`). When `enable_prefix_caching != 0`, `tkm_runtime_paged_prefill_seq` automatically matches full 16-token prefix pages via 64-bit FNV-1a hashing + exact token verification and increments block `ref_count` (`*out_cached_tokens` reports matched prefix tokens).
+  * `tkm_runtime_paged_fork_seq`: Clones an active sequence in $O(\text{blocks})$ via CoW reference counting (splitting any partially filled tail block on write, and copying recurrent `GatedDeltaNet`/`Conv1D` states when present).
+  * `tkm_runtime_paged_decode_batch` / `tkm_runtime_paged_sample_batch`: Advance `batch_count` (`1..max_sequences`) ragged sequences by 1 decode token in a single batched pass, supporting distinct per-sequence `TkmSampleCfg`s and optional per-sequence grammar bitmasks (`h_vocab_bitmasks[b]` may be `NULL`).
+- **MoE Pinned Host Offloading & Encoder-Decoder Cross-Attention Context (`v11.0.0`)**:
+  ```c
+  int  tkm_runtime_enable_moe_host_offload(TkmRuntime *rt, int enable);
+  int  tkm_runtime_is_moe_host_offloaded(const TkmRuntime *rt);
+
+  int  tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
+                                     int enc_seq_len, int enc_dim);
+  void tkm_runtime_clear_cross_context(TkmRuntime *rt);
+  int  tkm_runtime_get_cross_context_grads(TkmRuntime *rt, float *h_out_enc_grads,
+                                           size_t grad_capacity);
+  ```
+  * `tkm_runtime_enable_moe_host_offload`: Moves routed `OP_MOE_FFN` expert weights (`FP16`, `W8A16`, or `W4A16`) on inference runtimes out of GPU VRAM into Pinned Host RAM (`cudaHostAlloc`) and streams only active experts through a 2-slot GPU staging buffer (`enable=0` restores full VRAM residency and recaptures `decode_exec`).
+  * `tkm_runtime_set_cross_context` / `tkm_runtime_get_cross_context_grads`: Uploads `[B, enc_seq_len, enc_dim]` encoder hidden states (such as Whisper audio encoder outputs) for `CrossGQA` (`OP_CROSS_ATTN`) layers—caching projected encoder `K, V` across autoregressive decode steps—and retrieves unscaled `B * enc_seq_len * enc_dim` input gradients after backward steps. Companion pure-C audio utilities (WAV PCM/float decoding, Blackman windowed-sinc resampling, $N=400$ Stockham RFFT, and Slaney log-Mel spectrograms) live in standalone `include/tkm_audio.h` + `src/tkm_audio.c` outside `libtkm`.
 
 ### 6.3 Runtime size queries
 
@@ -755,7 +810,8 @@ typedef enum {
     TKM_ST_ADD_ONE                 = (1 << 2),
     TKM_ST_TILE_HEADS              = (1 << 3),
     TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4),
-    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5)
+    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5),
+    TKM_ST_PERMUTE_CONV1D_OIK      = (1 << 6)
 } TkmSafetensorFlags;
 
 typedef struct {

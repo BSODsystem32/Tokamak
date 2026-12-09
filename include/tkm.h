@@ -2,14 +2,14 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v10.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v11.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE/2D-RoPE
- *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding, Weight Tying & Sparse MoE
- *   5. Stateful Quantized KV-Cache (FP16/INT8/INT4), Split-KV Flash-Decode & Zero-Host-Update Graph
- *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE, Multi-Shard .safetensors & Single-File .gguf I/O
- *   7. Multi-Row W4A16/W8A16 GEMV, Static SpecVerify Graph, KV Snapshots, Pooled Embeddings & Multimodal Training
+ *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding, Weight Tying & Hybrid GatedDeltaNet SSM
+ *   5. Stateful Quantized KV-Cache, Block-Table Paged KV-Cache (CoW Prefix Sharing) & Continuous Batching
+ *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE, Multi-Shard .safetensors & Single-File .gguf / mmproj I/O
+ *   7. Grouped Sparse MoE (Shared Expert + LoRA + Host Offload), Conv1D, CrossGQA & Multimodal / Audio Engine
  */
 #ifndef TKM_H
 #define TKM_H
@@ -104,7 +104,8 @@ typedef enum {
     OP_NONE = 0,
     OP_INPUT,
     /* Anchors */
-    OP_CONV, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED, OP_GQA_ATTN, OP_MOE_FFN,
+    OP_CONV, OP_CONV1D, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED,
+    OP_GQA_ATTN, OP_CROSS_ATTN, OP_MOE_FFN, OP_GATED_DELTANET,
     /* Spatial */
     OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN, OP_PIXEL_SHUFFLE,
     /* Fusable 2D Coordinate & Pixel Augmentation Bricks */
@@ -208,6 +209,11 @@ typedef struct {
     int        moe_top_k;
     int        moe_interm;
     int        moe_norm_topk;
+    int        moe_shared_interm;
+    int        moe_shared_gate;
+    int        moe_host_offload;
+    int        conv_groups;
+    int        ctx_dim;
     int        rope_2d;
     int        window_2d;
 
@@ -546,7 +552,8 @@ typedef enum {
     TKM_ST_ADD_ONE                 = (1 << 2),
     TKM_ST_TILE_HEADS              = (1 << 3),
     TKM_ST_PERMUTE_CONV_OIHW       = (1 << 4),
-    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5)
+    TKM_ST_SUM_TEMPORAL_PAIR       = (1 << 5),
+    TKM_ST_PERMUTE_CONV1D_OIK      = (1 << 6)
 } TkmSafetensorFlags;
 
 typedef struct {
@@ -586,6 +593,71 @@ TKM_API int         tkm_save_lora_safetensors(TkmRuntime *rt, const char *path,
 TKM_API int         tkm_load_lora_safetensors(TkmRuntime *rt, const char *path,
                                               const TkmSafetensorMapEntry *custom_map,
                                               size_t num_map_entries);
+
+/* v11.0.0 Block-Table Paged KV-Cache (CoW Prefix Sharing) & Continuous Batching APIs */
+typedef struct {
+    int            num_blocks;            /* Physical KV pages in VRAM pool (default 256) */
+    int            block_size;            /* Tokens per KV page (default 16; must be 16) */
+    int            max_sequences;         /* Max concurrent active sequences (default 16, max 64) */
+    int            max_seq_len;           /* Max logical context length per sequence (default 4096) */
+    TkmKvQuantType kv_quant;              /* TKM_KV_FP16 or TKM_KV_INT8 */
+    int            enable_prefix_caching; /* 1 = automatic block-hash CoW prefix sharing */
+} TkmPagedKvCfg;
+
+typedef struct {
+    int    num_blocks_total;
+    int    num_blocks_used;
+    int    num_blocks_free;
+    int    active_sequences;
+    size_t prefix_cache_hits;             /* Cumulative cached tokens matched via CoW prefix blocks */
+    size_t cow_copies;                    /* Cumulative Copy-on-Write tail block splits */
+} TkmPagedKvStats;
+
+TKM_API TkmPagedKvCfg tkm_paged_kv_cfg_default(void);
+TKM_API int           tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg);
+TKM_API int           tkm_runtime_paged_alloc_seq(TkmRuntime *rt);
+TKM_API int           tkm_runtime_paged_fork_seq(TkmRuntime *rt, int src_seq_id);
+TKM_API void          tkm_runtime_paged_free_seq(TkmRuntime *rt, int seq_id);
+TKM_API void          tkm_runtime_paged_reset_all(TkmRuntime *rt);
+TKM_API int           tkm_runtime_paged_seq_len(const TkmRuntime *rt, int seq_id);
+TKM_API int           tkm_runtime_paged_get_stats(const TkmRuntime *rt, TkmPagedKvStats *out_stats);
+TKM_API int           tkm_runtime_paged_prefill_seq(
+    TkmRuntime    *rt,
+    int            seq_id,
+    const int32_t *h_tokens,
+    int            prompt_len,
+    int           *out_cached_tokens,
+    float         *h_last_logits,
+    size_t         logits_capacity);
+TKM_API int           tkm_runtime_paged_decode_batch(
+    TkmRuntime    *rt,
+    const int     *h_seq_ids,
+    const int32_t *h_step_tokens,
+    int            batch_count,
+    float         *h_out_logits,
+    size_t         logits_capacity);
+TKM_API int           tkm_runtime_paged_sample_batch(
+    TkmRuntime            *rt,
+    const int             *h_seq_ids,
+    const int32_t         *h_step_tokens,
+    const TkmSampleCfg    *h_sample_cfgs,
+    const uint32_t *const *h_vocab_bitmasks,
+    int                    batch_count,
+    int32_t               *h_out_next_tokens);
+
+/* v11.0.0 MoE Host Pinned-Memory Offloading & Encoder-Decoder Cross-Attention Context APIs */
+TKM_API int           tkm_runtime_enable_moe_host_offload(TkmRuntime *rt, int enable);
+TKM_API int           tkm_runtime_is_moe_host_offloaded(const TkmRuntime *rt);
+TKM_API int           tkm_runtime_set_cross_context(
+    TkmRuntime  *rt,
+    const float *h_encoder_hidden,
+    int          enc_seq_len,
+    int          enc_dim);
+TKM_API void          tkm_runtime_clear_cross_context(TkmRuntime *rt);
+TKM_API int           tkm_runtime_get_cross_context_grads(
+    TkmRuntime  *rt,
+    float       *h_out_enc_grads,
+    size_t       grad_capacity);
 
 TKM_API void        tkm_runtime_free(TkmRuntime *rt);
 
