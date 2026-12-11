@@ -154,6 +154,14 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
 * **Hybrid Linear-Attention / State-Space Recurrence (`OP_GATED_DELTANET`, `src/tkm_v11_kernels.cuh`)**:
   * Executes fused L2-normalized key/query projection + log-space decay $\gamma_t = \exp(-\exp(a_t)\,\text{softplus}(\cdot))$ + delta-rule update $S_t = \gamma_t S_{t-1} + \beta_t (v_t - \gamma_t S_{t-1} k_t) k_t^\top$ in $O(1)$ per-sequence state memory (`d_gdn_state`, plus `d_gdn_spec_states` for exact speculative verification rollback). Training checkpoints $S_t$ every `TKM_GDN_CKPT_STRIDE = 16` steps (`d_gdn_ckpt`) and runs exact reverse-time analytical adjoint backpropagation (`k_gdn_recurrent_bwd`).
 
+### 5.11 Generative Diffusion & Rectified Flow-Matching Engine (`DiT`, `UNet2DCondition`, `AutoencoderKL` VAE, `v12.0.0`)
+* **79-Operator DSL, `@<scope>` Skip-DAG & Spatial Broadcasts (`src/tkm_registry.c`, `src/tkm_core.c`)**:
+  * Adds `TimeEmbed` / `CondInput`, true 2D spatial `GroupNorm`, `AdaLN` / `AdaRMSNorm`, `Unpatchify` (`OP_PIXEL_UNSHUFFLE`), `Upsample2D` (`nearest` / half-pixel `bilinear`), `Concat`, and `MSELoss` (`OP_MSE_LOSS`), plus `@<scope>` long-range skip references with backward liveness extension, spatial broadcast `[B, H, W, C] op [B, 1, 1, C]` on `Add`/`Mul`, odd-channel `C=3` RGB `OP_BIAS`, and arbitrary-even-head-dim (`8..512`) non-causal spatial `GQA` / `CrossGQA`.
+* **Zero-Sync In-VRAM Multi-Solver Denoising & Single-Graph Training (`src/tkm_v12_kernels.cuh`, `src/tkm_gpu.cu`)**:
+  * `tkm_runtime_sample_diffusion` captures the denoiser forward pass into `diff_fwd_exec` and runs all $N$ steps (`Rectified-Flow`, `DDIM`, `Euler`, or 2nd-order `DPM-Solver++ 2M`, with optional 2-row Classifier-Free Guidance) completely in VRAM without intermediate host-GPU syncs. `tkm_runtime_step_diffusion` / `tkm_runtime_step_regression` train `MSELoss` pipelines (including `W4A16`/`W8A16` QLoRA) inside a single `step_exec` `cudaGraphExec_t`.
+* **Pure-C Diffusers Pipeline & OpenAI `/v1/images/generations` (`examples/hf_diffusion_common.h`, `examples/hf_diffusion.c`, `examples/tkm_serve.c`)**:
+  * Synthesizes `.tkm` graphs on the fly for CLIP Text Encoder + `UNet2DConditionModel` (`SD 1.5` / `Tiny-SD` / `SD 2.1`) or `DiT` + `AutoencoderKL` VAE Decoder directly from `.safetensors` (with 1D `.bias[r0:r1]` slicing, `4D [O,I,1,1] <-> 2D [O,I]` bridging, and `--low-vram` sequential staging), and serves in-memory Base64 PNGs (`tkm_image_save_png_memory`) via `POST /v1/images/generations`.
+
 ---
 
 ## 6. Decoupled Two-Tier Verification Suite (`tkm_audit`)

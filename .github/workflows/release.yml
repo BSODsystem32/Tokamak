@@ -54,7 +54,7 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
+          make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
           test -f tkm
           test -f libtkm.a
           test -f tkm_audit
@@ -64,7 +64,7 @@ jobs:
           ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
           mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src
-          cp tkm libtkm.so hf_llm_chat hf_vlm_chat hf_whisper_asr tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
+          cp tkm libtkm.so hf_llm_chat hf_vlm_chat hf_whisper_asr hf_diffusion tiny_diffusion_train tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
           cp README* dist/
@@ -122,6 +122,8 @@ jobs:
           copy hf_llm_chat.exe dist\
           copy hf_vlm_chat.exe dist\
           copy hf_whisper_asr.exe dist\
+          copy hf_diffusion.exe dist\
+          copy tiny_diffusion_train.exe dist\
           copy tkm_serve.exe dist\
           copy tiny_llm_train.exe dist\
           copy qlora_finetune.exe dist\

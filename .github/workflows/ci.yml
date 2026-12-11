@@ -50,7 +50,7 @@ jobs:
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j
-          make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
+          make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
 
           mkdir -p dist-sdk/include dist-sdk/lib
           cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
@@ -84,8 +84,16 @@ jobs:
           gcc -O2 -I dist-sdk/include examples/align_finetune.c src/tkm_tokenizer.c src/tkm_image.c dist-sdk/lib/libtkm.a \
             -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
             -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/align_finetune_static_sdk
+          gcc -O2 -I dist-sdk/include examples/tiny_diffusion_train.c src/tkm_image.c dist-sdk/lib/libtkm.a \
+            -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
+            -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/tiny_diffusion_train_static_sdk
+          gcc -O2 -I dist-sdk/include examples/hf_diffusion.c src/tkm_tokenizer.c src/tkm_image.c dist-sdk/lib/libtkm.a \
+            -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt \
+            -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$ORIGIN/lib' -o dist-sdk/hf_diffusion_static_sdk
           ./hf_vlm_chat --help > /dev/null
           ./hf_whisper_asr --help > /dev/null
+          ./hf_diffusion --help > /dev/null
+          ./tiny_diffusion_train --help > /dev/null
           ./tkm_serve --help > /dev/null
           ./align_finetune --help > /dev/null
 
@@ -104,6 +112,8 @@ jobs:
           ./tkm inspect models/tiny_vlm_encoder.tkm --batch 1 --emit generated_tiny_vlm.cu
           ./tkm inspect models/tiny_moe_lm.tkm --batch 2 --emit generated_tiny_moe.cu
           ./tkm inspect models/tiny_hybrid_ssm.tkm --batch 2 --emit generated_tiny_hybrid_ssm.cu
+          ./tkm inspect models/tiny_dit_flow.tkm --batch 2 --emit generated_tiny_dit.cu
+          ./tkm inspect models/tiny_unet_diffusion.tkm --batch 2 --emit generated_tiny_unet.cu
           test -s generated_resnet_mnist.cu
           test -s generated_resnet_cifar10.cu
           test -s generated_exotic_llama.cu
@@ -113,6 +123,8 @@ jobs:
           test -s generated_tiny_vlm.cu
           test -s generated_tiny_moe.cu
           test -s generated_tiny_hybrid_ssm.cu
+          test -s generated_tiny_dit.cu
+          test -s generated_tiny_unet.cu
 
           printf "input: 1x1x15\nflow:\n  x: SiLU\n" > bad_odd.tkm
           printf "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" > bad_conv.tkm
@@ -125,13 +137,15 @@ jobs:
           printf "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" > bad_conv1d.tkm
           printf "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" > bad_gdn.tkm
           printf "input: 1x8x64\nflow:\n  x: CrossGQA(q=3, kv=2, d=32)\n" > bad_crossgqa.tkm
-          for f in bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm bad_moe.tkm bad_rope2d.tkm bad_conv1d.tkm bad_gdn.tkm bad_crossgqa.tkm; do
+          printf "input: 8x8x30\nflow:\n  g: GroupNorm(groups=8)\n" > bad_gn.tkm
+          printf "input: 4x4x6\nflow:\n  u: PixelUnshuffle(2)\n" > bad_pus.tkm
+          for f in bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm bad_moe.tkm bad_rope2d.tkm bad_conv1d.tkm bad_gdn.tkm bad_crossgqa.tkm bad_gn.tkm bad_pus.tkm; do
             if ./tkm inspect "$f"; then
               echo "Expected non-zero exit code for invalid DSL $f" >&2
               exit 1
             fi
           done
-          rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm bad_moe.tkm bad_rope2d.tkm bad_conv1d.tkm bad_gdn.tkm bad_crossgqa.tkm
+          rm -f bad_odd.tkm bad_conv.tkm bad_aug.tkm bad_tie.tkm bad_ps.tkm bad_mrope.tkm bad_moe.tkm bad_rope2d.tkm bad_conv1d.tkm bad_gdn.tkm bad_crossgqa.tkm bad_gn.tkm bad_pus.tkm
 
       # ================= Windows Workflow =================
       - name: Install CUDA 12.6 on Windows
@@ -184,9 +198,17 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe inspect models\tiny_hybrid_ssm.tkm --batch 2 --emit generated_tiny_hybrid_ssm.cu
           if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\tiny_dit_flow.tkm --batch 2 --emit generated_tiny_dit.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tkm.exe inspect models\tiny_unet_diffusion.tkm --batch 2 --emit generated_tiny_unet.cu
+          if %ERRORLEVEL% neq 0 exit /b 1
           hf_vlm_chat.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
           hf_whisper_asr.exe --help >nul
+          if %ERRORLEVEL% neq 0 exit /b 1
+          hf_diffusion.exe --help >nul
+          if %ERRORLEVEL% neq 0 exit /b 1
+          tiny_diffusion_train.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm_serve.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -201,6 +223,8 @@ jobs:
           if not exist generated_tiny_vlm.cu exit /b 1
           if not exist generated_tiny_moe.cu exit /b 1
           if not exist generated_tiny_hybrid_ssm.cu exit /b 1
+          if not exist generated_tiny_dit.cu exit /b 1
+          if not exist generated_tiny_unet.cu exit /b 1
 
       - name: Verify Shape-Error Fail-Fast Guards on Windows
         if: runner.os == 'Windows'
@@ -218,14 +242,16 @@ jobs:
           "input: 1x8x16`nflow:`n  c: Conv1D(c=16, k=3, groups=5)" | Set-Content -Encoding ascii bad_conv1d.tkm
           "input: 1x8x64`nflow:`n  g: GatedDeltaNet(heads=2, d=256)" | Set-Content -Encoding ascii bad_gdn.tkm
           "input: 1x8x64`nflow:`n  x: CrossGQA(q=3, kv=2, d=32)" | Set-Content -Encoding ascii bad_crossgqa.tkm
-          foreach ($f in @("bad_odd.tkm", "bad_conv.tkm", "bad_aug.tkm", "bad_tie.tkm", "bad_ps.tkm", "bad_mrope.tkm", "bad_moe.tkm", "bad_rope2d.tkm", "bad_conv1d.tkm", "bad_gdn.tkm", "bad_crossgqa.tkm")) {
+          "input: 8x8x30`nflow:`n  g: GroupNorm(groups=8)" | Set-Content -Encoding ascii bad_gn.tkm
+          "input: 4x4x6`nflow:`n  u: PixelUnshuffle(2)" | Set-Content -Encoding ascii bad_pus.tkm
+          foreach ($f in @("bad_odd.tkm", "bad_conv.tkm", "bad_aug.tkm", "bad_tie.tkm", "bad_ps.tkm", "bad_mrope.tkm", "bad_moe.tkm", "bad_rope2d.tkm", "bad_conv1d.tkm", "bad_gdn.tkm", "bad_crossgqa.tkm", "bad_gn.tkm", "bad_pus.tkm")) {
             .\tkm.exe inspect $f
             if ($LASTEXITCODE -eq 0) {
               Write-Error "Expected non-zero exit code for invalid DSL $f"
               exit 1
             }
           }
-          Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm, bad_tie.tkm, bad_ps.tkm, bad_mrope.tkm, bad_moe.tkm, bad_rope2d.tkm, bad_conv1d.tkm, bad_gdn.tkm, bad_crossgqa.tkm
+          Remove-Item -Force bad_odd.tkm, bad_conv.tkm, bad_aug.tkm, bad_tie.tkm, bad_ps.tkm, bad_mrope.tkm, bad_moe.tkm, bad_rope2d.tkm, bad_conv1d.tkm, bad_gdn.tkm, bad_crossgqa.tkm, bad_gn.tkm, bad_pus.tkm
           $global:LASTEXITCODE = 0
           exit 0
 

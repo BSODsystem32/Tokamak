@@ -885,20 +885,42 @@ static int decode_tensor_to_f32_slice(const StTensorEntry *ent, const uint8_t *d
         return 1;
     }
 
+    if (!is_2d && (flags & TKM_ST_PERMUTE_CONV_OIHW) && ent->ndims == 2) {
+        int C_out = (int)ent->shape[0];
+        int C_in  = (int)ent->shape[1];
+        if (has_slice || C_out != expected_cols || C_in != expected_rows) return 0;
+        float *raw = (float*)malloc(expected_numel * sizeof(float));
+        if (expected_numel > 0 && !raw) return 0;
+        decode_raw_slice_f32(ent, data_base, 0, expected_numel, raw);
+        for (int co = 0; co < C_out; co++) {
+            for (int ci = 0; ci < C_in; ci++) {
+                dst[(size_t)ci * (size_t)C_out + (size_t)co] = raw[(size_t)co * (size_t)C_in + (size_t)ci];
+            }
+        }
+        free(raw);
+        return 1;
+    }
+
     size_t elem_offset = 0;
     if (has_slice) {
-        if (!is_2d || ent->ndims != 2 || slice_r0 < 0 || slice_r1 <= slice_r0 || slice_r1 > ent->shape[0])
-            return 0;
-        int slice_rows = slice_r1 - slice_r0;
-        if (flags & TKM_ST_TRANSPOSE_2D) {
-            if (slice_rows != expected_cols || ent->shape[1] != expected_rows) return 0;
+        if (!is_2d && ent->ndims == 1) {
+            if (slice_r0 < 0 || slice_r1 <= slice_r0 || slice_r1 > ent->shape[0]) return 0;
+            if ((size_t)(slice_r1 - slice_r0) != expected_numel) return 0;
+            elem_offset = (size_t)slice_r0;
         } else {
-            if (slice_rows != expected_rows || ent->shape[1] != expected_cols) return 0;
+            if (!is_2d || ent->ndims != 2 || slice_r0 < 0 || slice_r1 <= slice_r0 || slice_r1 > ent->shape[0])
+                return 0;
+            int slice_rows = slice_r1 - slice_r0;
+            if (flags & TKM_ST_TRANSPOSE_2D) {
+                if (slice_rows != expected_cols || ent->shape[1] != expected_rows) return 0;
+            } else {
+                if (slice_rows != expected_rows || ent->shape[1] != expected_cols) return 0;
+            }
+            elem_offset = (size_t)slice_r0 * (size_t)ent->shape[1];
         }
-        elem_offset = (size_t)slice_r0 * (size_t)ent->shape[1];
     } else {
         if (ent->numel != expected_numel) return 0;
-        if (is_2d && ent->ndims == 2) {
+        if (is_2d && (ent->ndims == 2 || (ent->ndims == 4 && ent->shape[2] == 1 && ent->shape[3] == 1))) {
             if (flags & TKM_ST_TRANSPOSE_2D) {
                 if (ent->shape[0] != expected_cols || ent->shape[1] != expected_rows) return 0;
             } else {
@@ -1929,11 +1951,27 @@ static int resolve_safetensors_shards(const char *path, StShardSet *ss) {
     memset(ss, 0, sizeof(*ss));
     if (!path || !path[0]) return 0;
     if (st_path_is_dir(path)) {
+        static const char * const cands[] = {
+            "diffusion_pytorch_model.safetensors",
+            "diffusion_pytorch_model.fp16.safetensors",
+            "model.safetensors",
+            "model.fp16.safetensors"
+        };
+        static const char * const idx_cands[] = {
+            "diffusion_pytorch_model.safetensors.index.json",
+            "diffusion_pytorch_model.fp16.safetensors.index.json",
+            "model.safetensors.index.json",
+            "model.fp16.safetensors.index.json"
+        };
         char cand[1024];
-        snprintf(cand, sizeof(cand), "%s/model.safetensors", path);
-        if (st_file_exists(cand)) return st_shard_add_unique(ss, cand);
-        snprintf(cand, sizeof(cand), "%s/model.safetensors.index.json", path);
-        if (st_file_exists(cand)) return parse_index_json_shards(cand, ss);
+        for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", path, cands[i]);
+            if (st_file_exists(cand)) return st_shard_add_unique(ss, cand);
+        }
+        for (size_t i = 0; i < sizeof(idx_cands) / sizeof(idx_cands[0]); i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", path, idx_cands[i]);
+            if (st_file_exists(cand)) return parse_index_json_shards(cand, ss);
+        }
         return 0;
     }
     size_t plen = strlen(path);
@@ -2363,17 +2401,21 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
 
             if (ok && st->got_bias_mask != st->exp_bias_mask) {
                 uint32_t flags = TKM_ST_NONE;
+                int b_sl = 0, b_r0 = 0, b_r1 = 0;
                 snprintf(key, sizeof(key), "%s.bias", node_effective_scope(g, nid));
-                const StTensorEntry *direct = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &flags);
+                const StTensorEntry *direct = resolve_tkm_tensor_slice(entries, num_entries, custom_map, num_map_entries,
+                                                                       key, &flags, &b_sl, &b_r0, &b_r1);
                 if (!direct && n->op == OP_BIAS && n->in0 >= 0) {
                     snprintf(alt_key, sizeof(alt_key), "%s.bias", node_effective_scope(g, n->in0));
-                    direct = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, alt_key, &flags);
+                    direct = resolve_tkm_tensor_slice(entries, num_entries, custom_map, num_map_entries,
+                                                      alt_key, &flags, &b_sl, &b_r0, &b_r1);
                 }
                 int bn = st->bias_elems > 0 ? st->bias_elems : C;
-                if (direct && direct->numel == (size_t)bn) {
+                if (direct && (b_sl ? ((b_r1 - b_r0) == bn) : (direct->numel == (size_t)bn))) {
                     if (!st->h_bias) st->h_bias = (float*)calloc((size_t)bn, sizeof(float));
                     int r_hd = infer_rope_head_dim(g, nid, bn);
-                    if (!st->h_bias || !decode_tensor_to_f32(direct, data_base, 1, bn, 0, flags, r_hd, st->h_bias)) {
+                    if (!st->h_bias || !decode_tensor_to_f32_slice(direct, data_base, 1, bn, 0, flags, r_hd,
+                                                                   b_sl, b_r0, b_r1, st->h_bias)) {
                         ok = 0;
                     } else {
                         st->got_bias_mask = st->exp_bias_mask;
@@ -2413,19 +2455,23 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                         if (st->got_bias_mask & (1u << sl)) continue;
                         int fc_id = n->orig_fc_ids[sl];
                         uint32_t sflags = TKM_ST_NONE;
+                        int b_sl = 0, b_r0 = 0, b_r1 = 0;
                         const StTensorEntry *se = NULL;
                         if (n->orig_bias_ids[sl] >= 0) {
                             snprintf(key, sizeof(key), "%s.bias", node_effective_scope(g, n->orig_bias_ids[sl]));
-                            se = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &sflags);
+                            se = resolve_tkm_tensor_slice(entries, num_entries, custom_map, num_map_entries,
+                                                          key, &sflags, &b_sl, &b_r0, &b_r1);
                         }
                         if (!se && fc_id >= 0) {
                             snprintf(alt_key, sizeof(alt_key), "%s.bias", node_effective_scope(g, fc_id));
-                            se = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, alt_key, &sflags);
+                            se = resolve_tkm_tensor_slice(entries, num_entries, custom_map, num_map_entries,
+                                                          alt_key, &sflags, &b_sl, &b_r0, &b_r1);
                         }
                         if (!se) continue;
                         if (!st->h_bias) st->h_bias = (float*)calloc((size_t)C, sizeof(float));
                         int r_hd = infer_rope_head_dim(g, nid, widths[sl]);
-                        if (!st->h_bias || !decode_tensor_to_f32(se, data_base, 1, widths[sl], 0, sflags, r_hd, st->h_bias + offs[sl])) {
+                        if (!st->h_bias || !decode_tensor_to_f32_slice(se, data_base, 1, widths[sl], 0, sflags, r_hd,
+                                                                       b_sl, b_r0, b_r1, st->h_bias + offs[sl])) {
                             ok = 0;
                         } else {
                             st->got_bias_mask |= (uint8_t)(1u << sl);

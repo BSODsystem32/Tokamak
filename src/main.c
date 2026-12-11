@@ -35,7 +35,8 @@ static int graph_has_loss_sink(const TkmGraph *g) {
         if (!g->nodes[i].dead &&
             (g->nodes[i].op == OP_SOFTMAX_CE ||
              g->nodes[i].op == OP_SOFTMAX_FOCAL ||
-             g->nodes[i].op == OP_SOFTMAX_MSE)) {
+             g->nodes[i].op == OP_SOFTMAX_MSE ||
+             g->nodes[i].op == OP_MSE_LOSS)) {
             return 1;
         }
     }

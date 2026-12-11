@@ -845,6 +845,32 @@ int tkm_run_image_audit(int verbose) {
         }
     }
 
+    /* 9. v12.0.0 In-Memory PNG Encoder & Float NHWC <-> RGB Round-Trip */
+    {
+        float nhwc[12 * 10 * 3];
+        for (int i = 0; i < 12 * 10 * 3; i++) {
+            nhwc[i] = -1.0f + 2.0f * ((float)(i % 64) / 63.0f);
+        }
+        TkmImage img = {0}, dec = {0};
+        uint8_t *png_mem = NULL;
+        size_t png_len = 0;
+        int ok1 = tkm_image_from_float_nhwc(nhwc, 12, 10, NULL, NULL, &img);
+        int ok2 = ok1 && tkm_image_save_png_memory(&img, &png_mem, &png_len);
+        int ok3 = ok2 && tkm_image_load_memory(png_mem, png_len, &dec);
+        int bit_exact = ok3 && (dec.width == 12) && (dec.height == 10) &&
+                        (memcmp(img.pixels, dec.pixels, 12u * 10u * 3u) == 0);
+        if (!bit_exact) {
+            printf("  [Image In-Memory PNG RoundTrip FAIL] ok1=%d ok2=%d ok3=%d len=%zu\n",
+                   ok1, ok2, ok3, png_len);
+            fails++;
+        } else if (verbose) {
+            printf("  [Image In-Memory PNG RoundTrip PASS] NHWC[-1,1]->RGB->PNG(%zu B)->RGB 0-ULP exact\n", png_len);
+        }
+        free(png_mem);
+        tkm_image_free(&img);
+        tkm_image_free(&dec);
+    }
+
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Image Codec Audit Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

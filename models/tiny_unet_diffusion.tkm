@@ -1,0 +1,71 @@
+# Tokamak v12.0.0 Reference Multi-Scale Conditional UNet (models/tiny_unet_diffusion.tkm)
+# Architecture: TimeEmbed FiLM + GroupNorm + Spatial Attention + @skip Concat + Nearest Upsample2D + MSELoss
+
+input: 32x32x4
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01, grad_clip=1.0, init_scale=1.0)
+
+flow:
+  temb: @input -> TimeEmbed(dim=64, max_period=10000) -> FC(128, bias=true) -> SiLU -> FC(128, bias=true)
+  conv_in: @input -> Conv(c=64, k=3, s=1, p=1, bias=true)
+
+  # Encoder Level 0 (32x32x64)
+  down0: {
+    res: {
+      h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1)
+      t: @temb -> SiLU -> FC(64, bias=true)
+    } -> Add -> GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1)
+    skip: Identity
+  } -> Add
+  ds0: Conv(c=128, k=3, s=2, p=1)
+
+  # Encoder Level 1 (16x16x128)
+  down1: {
+    res: {
+      h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1)
+      t: @temb -> SiLU -> FC(128, bias=true)
+    } -> Add -> GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1)
+    skip: Identity
+  } -> Add
+  ds1: Conv(c=128, k=3, s=2, p=1)
+
+  # Bottleneck (8x8x128) with Bidirectional Spatial Self-Attention
+  mid_res1: {
+    res: {
+      h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1)
+      t: @temb -> SiLU -> FC(128, bias=true)
+    } -> Add -> GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1)
+    skip: Identity
+  } -> Add
+  mid_attn: {
+    attn: GroupNorm(8, 1e-5) -> {
+      q: FC(128, bias=true)
+      k: FC(128, bias=true)
+      v: FC(128, bias=true)
+    } -> GQA(q=2, kv=2, d=64, causal=false) -> FC(128, bias=true)
+    skip: Identity
+  } -> Add
+
+  # Decoder Level 1 (8x8 -> 16x16, @down1 skip Concat)
+  up1: Upsample2D(2, mode=nearest) -> Conv(c=128, k=3, s=1, p=1)
+  dec1: { cur: Identity, skip: @down1 } -> Concat -> Conv(c=128, k=3, s=1, p=1)
+  dec1_res: {
+    res: {
+      h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1)
+      t: @temb -> SiLU -> FC(128, bias=true)
+    } -> Add -> GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1)
+    skip: Conv(c=64, k=1, s=1, p=0)
+  } -> Add
+
+  # Decoder Level 0 (16x16 -> 32x32, @down0 skip Concat)
+  up0: Upsample2D(2, mode=nearest) -> Conv(c=64, k=3, s=1, p=1)
+  dec0: { cur: Identity, skip: @down0 } -> Concat -> Conv(c=64, k=3, s=1, p=1)
+  dec0_res: {
+    res: {
+      h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1)
+      t: @temb -> SiLU -> FC(64, bias=true)
+    } -> Add -> GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1)
+    skip: Identity
+  } -> Add
+
+  conv_out: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=4, k=3, s=1, p=1, bias=true) -> MSELoss

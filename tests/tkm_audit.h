@@ -123,6 +123,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose);
 int tkm_run_headless_math_audit(int strict_ieee, int verbose);
 
 /* Standalone Pure-C ByteLevel BPE Tokenizer & Grammar Audits (Run in both Headless & GPU modes) */
+struct TkmGrammar;
 int tkm_run_tokenizer_audit(int verbose);
 int tkm_run_grammar_audit(int verbose);
 int tkm_audit_grammar_bruteforce_bitmask(struct TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);

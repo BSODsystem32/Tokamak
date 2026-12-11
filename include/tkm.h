@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v11.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v12.0.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE/2D-RoPE
@@ -10,6 +10,7 @@
  *   5. Stateful Quantized KV-Cache, Block-Table Paged KV-Cache (CoW Prefix Sharing) & Continuous Batching
  *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE, Multi-Shard .safetensors & Single-File .gguf / mmproj I/O
  *   7. Grouped Sparse MoE (Shared Expert + LoRA + Host Offload), Conv1D, CrossGQA & Multimodal / Audio Engine
+ *   8. Generative Diffusion & Rectified Flow-Matching Engine (DiT, UNet, AutoencoderKL VAE, Multi-Solver CFG)
  */
 #ifndef TKM_H
 #define TKM_H
@@ -30,13 +31,13 @@
 extern "C" {
 #endif
 
-#define TKM_MAX_NODES     2048
-#define TKM_MAX_GROUPS    512
-#define TKM_MAX_BUFFERS   1024
+#define TKM_MAX_NODES     4096
+#define TKM_MAX_GROUPS    1024
+#define TKM_MAX_BUFFERS   2048
 #define TKM_MAX_CHAIN     8
 #define TKM_MAX_GROUP_OPS 32
 #define TKM_MAX_KARGS     48
-#define TKM_MAX_TENSORS   2048
+#define TKM_MAX_TENSORS   4096
 #define TKM_MAX_SPEC_DRAFT 16
 
 typedef enum {
@@ -104,10 +105,12 @@ typedef enum {
     OP_NONE = 0,
     OP_INPUT,
     /* Anchors */
-    OP_CONV, OP_CONV1D, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED,
+    OP_CONV, OP_CONV1D, OP_FC, OP_EMBEDDING, OP_POS_EMBED_2D, OP_TIME_EMBED,
+    OP_FC_TWIN_FUSED, OP_FC_QKV_FUSED,
     OP_GQA_ATTN, OP_CROSS_ATTN, OP_MOE_FFN, OP_GATED_DELTANET,
     /* Spatial */
-    OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN, OP_PIXEL_SHUFFLE,
+    OP_MIXPOOL, OP_AVGPOOL, OP_FLATTEN, OP_PIXEL_SHUFFLE, OP_PIXEL_UNSHUFFLE,
+    OP_UPSAMPLE2D, OP_CONCAT,
     /* Fusable 2D Coordinate & Pixel Augmentation Bricks */
     OP_BORDER_REFLECT,
     OP_RAND_SHIFT, OP_RAND_ROTATE, OP_RAND_SCALE, OP_RAND_FLIPX, OP_RAND_FLIPY,
@@ -115,14 +118,14 @@ typedef enum {
     OP_RAND_SATURATION, OP_RAND_HUE, OP_RAND_GRAYSCALE, OP_RAND_CHANNEL_SCALE,
     OP_RAND_SOLARIZE, OP_RAND_ERASING,
     /* Norms */
-    OP_BN, OP_LN, OP_RMSNORM, OP_L2NORM, OP_QKNORM,
+    OP_BN, OP_LN, OP_RMSNORM, OP_L2NORM, OP_QKNORM, OP_GROUPNORM, OP_ADALN,
     /* Fluid Activations & Modulations */
     OP_BIAS, OP_SILU, OP_RELU, OP_RELU2, OP_LEAKY_RELU, OP_ELU,
     OP_GELU, OP_MISH, OP_HARDSWISH, OP_HARDSIGMOID, OP_TANH, OP_SIGMOID,
     OP_SWISH_BETA, OP_SIN, OP_COSGATE, OP_SOFTCAP, OP_CLAMP,
     OP_SCALE, OP_LAYERSCALE, OP_DYT, OP_PRELU, OP_XATLU,
     OP_ROPE, OP_DROP, OP_ADD, OP_MUL,
-    OP_SOFTMAX, OP_SOFTMAX_CE, OP_SOFTMAX_FOCAL, OP_SOFTMAX_MSE,
+    OP_SOFTMAX, OP_SOFTMAX_CE, OP_SOFTMAX_FOCAL, OP_SOFTMAX_MSE, OP_MSE_LOSS,
     OP_USER_FLUID,
     OP_COUNT
 } TkmOpType;
@@ -166,8 +169,8 @@ typedef struct {
     int        id;
     int        spec_id;
     char       tag[32];
-    char       scope_name[64];
-    char       tie_target[32];
+    char       scope_name[128];
+    char       tie_target[128];
     TkmOpType  op;
     TkmOpCat   cat;
     int        dead;
@@ -216,6 +219,12 @@ typedef struct {
     int        ctx_dim;
     int        rope_2d;
     int        window_2d;
+    int        norm_groups;
+    int        upsample_mode;
+    int        time_flip_sin_to_cos;
+    int        is_ext_cond;
+    int        adaln_rms;
+    int        fval_explicit;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -658,6 +667,58 @@ TKM_API int           tkm_runtime_get_cross_context_grads(
     TkmRuntime  *rt,
     float       *h_out_enc_grads,
     size_t       grad_capacity);
+
+/* v12.0.0 Generative Diffusion, Flow-Matching Conditioning, Regression & Multi-Solver APIs */
+typedef enum {
+    TKM_SCHED_RECTIFIED_FLOW = 0, /* Euler ODE on x_t = (1 - t) * x_0 + t * noise, t in [1 -> 0] */
+    TKM_SCHED_DDIM           = 1, /* Deterministic / eta DDIM on alpha_cumprod schedule */
+    TKM_SCHED_EULER_DISCRETE = 2, /* Ancestral-free Euler in continuous sigma-space */
+    TKM_SCHED_DPMSOLVER_2M   = 3  /* 2nd-order multistep DPM-Solver++ (2M) */
+} TkmDiffusionSchedType;
+
+typedef enum {
+    TKM_PRED_EPSILON    = 0,      /* Predict Gaussian noise eps (SD 1.5 / Tiny-SD) */
+    TKM_PRED_V_PRED     = 1,      /* Predict velocity v = alpha_t * eps - sigma_t * x_0 (SD 2.1) */
+    TKM_PRED_FLOW_MATCH = 2       /* Predict flow velocity v = noise - x_0 (Rectified Flow / DiT / SD3 / Flux) */
+} TkmDiffusionPredType;
+
+typedef struct {
+    TkmDiffusionSchedType sched_type;
+    TkmDiffusionPredType  pred_type;
+    int                   num_train_timesteps; /* e.g. 1000 */
+    int                   num_infer_steps;     /* e.g. 20..50 */
+    float                 beta_start;          /* default 0.00085f (scaled_linear) */
+    float                 beta_end;            /* default 0.0120f */
+    int                   scaled_linear_betas; /* 1 = SD scaled_linear, 0 = linear */
+    float                 guidance_scale;      /* CFG scale (1.0f = unguided; >1.0f = CFG on even B) */
+    float                 eta;                 /* DDIM stochasticity (0.0f deterministic) */
+    float                 flow_shift;          /* Timestep shift s for Rectified Flow (default 1.0f) */
+    uint64_t              seed;                /* Philox / PCG latent noise seed */
+} TkmDiffusionCfg;
+
+TKM_API TkmDiffusionCfg tkm_diffusion_cfg_default(void);
+TKM_API int             tkm_runtime_set_timesteps(TkmRuntime *rt, const float *h_timesteps, int count);
+TKM_API int             tkm_runtime_set_cond_vector(TkmRuntime *rt, const float *h_cond, int cond_dim);
+TKM_API int             tkm_runtime_get_cond_grads(TkmRuntime *rt, float *h_out_grads, size_t grad_capacity);
+
+TKM_API float           tkm_runtime_step_regression(
+    TkmRuntime  *rt,
+    const float *h_input,
+    const float *h_target,
+    float        lr);
+
+TKM_API float           tkm_runtime_step_diffusion(
+    TkmRuntime            *rt,
+    const float           *h_clean_latents,
+    const TkmDiffusionCfg *cfg,
+    float                  lr);
+
+TKM_API int             tkm_runtime_sample_diffusion(
+    TkmRuntime            *rt,
+    const TkmDiffusionCfg *cfg,
+    const float           *h_init_latents,
+    float                 *h_out_latents,
+    size_t                 latent_capacity);
 
 TKM_API void        tkm_runtime_free(TkmRuntime *rt);
 

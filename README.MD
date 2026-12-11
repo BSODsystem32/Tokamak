@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v11.0.2</b></p>
+  <p><b>Current release: v12.0.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v11.0.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.0.0`).
 
 ---
 
@@ -107,20 +107,23 @@ tkm/
 │   ├── hf_common.h         # Shared HF/GGUF LLM config, safetensors inspector & DSL synthesizer
 │   ├── hf_vlm_common.h     # Shared HF & mmproj.gguf ViT config & multimodal encoder helpers
 │   ├── hf_whisper_common.h # Shared OpenAI Whisper Conv1D Encoder + CrossGQA Decoder helpers
+│   ├── hf_diffusion_common.h # Shared Pure-C Diffusers CLIP + UNet/DiT + AutoencoderKL VAE helpers
 │   ├── mnist_idx.c         # External C ABI caller using raw MNIST IDX files
 │   ├── cifar10_bin.c       # External C ABI caller for CIFAR-10 binary batches
 │   ├── hf_llm_chat.c       # Generic zero-Python HF/GGUF runner (+ Speculative, Grammar, MoE)
 │   ├── hf_vlm_chat.c       # Zero-Python Multimodal VLM runner (HF & mmproj.gguf + PNG/JPEG)
 │   ├── hf_whisper_asr.c    # Zero-Python OpenAI Whisper Speech-to-Text runner (WAV -> Text)
-│   ├── tkm_serve.c         # Pure-C OpenAI Server (Continuous Batching, Paged KV, Vision, Whisper)
+│   ├── hf_diffusion.c      # Zero-Python Text-to-Image Diffusion / Flow runner (PNG output)
+│   ├── tkm_serve.c         # Pure-C OpenAI Server (Paged KV, Vision, Whisper, /v1/images/generations)
 │   ├── tiny_llm_train.c    # Pure-C Tiny-Llama AdamW pre-training, resume & generation
+│   ├── tiny_diffusion_train.c # Pure-C DiT / UNet Rectified-Flow trainer & PNG grid sampler
 │   ├── qlora_finetune.c    # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
 │   └── align_finetune.c    # Zero-extra-VRAM Single-Base SFT / DPO / SimPO / Online GRPO aligner
 ├── docs/
 │   ├── ARCHITECTURE.md     # Compiler passes, Paged KV, MoE, Whisper, SSM & Two-Tier Audit
 │   ├── C_API.md            # Host-side C ABI, Paged KV, Alignment, Multimodal & Checkpoints
 │   ├── CONTRIBUTING_OP.md  # Formula-only & learnable w operator authoring guide
-│   ├── SPEC_DSL.md         # Complete .tkm language & 72-operator specification
+│   ├── SPEC_DSL.md         # Complete .tkm language & 79-operator specification
 │   └── TRADEMARK.md        # Branding and redistribution policy
 ├── src/
 │   ├── tkm_registry.c      # [Contributor Hub] Operator Specs & Fusion Rules
@@ -133,7 +136,8 @@ tkm/
 │   ├── tkm_image.c         # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
 │   ├── tkm_audio.c         # Standalone Pure-C WAV Decoder, Sinc Resampler & Slaney Mel Frontend
 │   ├── tkm_v11_kernels.cuh # Paged KV-Cache, Grouped/Offloaded MoE, Conv1D, CrossGQA & GDN Kernels
-│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, Paged KV, MoE, VLM, SSM & Graph Engine
+│   ├── tkm_v12_kernels.cuh # TimeEmbed, GroupNorm, AdaLN, Spatial Attn, MSELoss & Diffusion Solvers
+│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, Paged KV, MoE, VLM, SSM & Diffusion Engine
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
@@ -153,10 +157,12 @@ tkm/
 │   ├── tiny_moe_lm.tkm     # Reference Sparse Mixture-of-Experts Token-LM
 │   ├── tiny_hybrid_ssm.tkm # Reference Hybrid Causal Conv1D + GatedDeltaNet + Shared-MoE + GQA LM
 │   ├── tiny_vlm_encoder.tkm # Reference SigLIP/SmolVLM ViT + PosEmbed2D + PixelShuffle encoder
+│   ├── tiny_dit_flow.tkm   # Reference AdaLN-Zero + 2D-RoPE + Unpatchify Rectified-Flow DiT
+│   ├── tiny_unet_diffusion.tkm # Reference GroupNorm + @skip Concat + Upsample2D Diffusion U-Net
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v11.0.0)
+├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v12.0.0)
 └── README.MD
 ```
 
@@ -169,13 +175,13 @@ Open `x64 Native Tools Command Prompt for VS` and run:
 ```cmd
 build.bat
 ```
-This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `hf_vlm_chat`, `hf_whisper_asr`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, `align_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
+This builds **`tkm.exe`** (CLI executable with an optional embedded icon), **`tkm.dll` / `tkm.lib`** (shared library and import library), **`tkm_static.lib`** (static SDK library), C ABI examples (`mnist_idx`, `cifar10_bin`, `hf_llm_chat`, `hf_vlm_chat`, `hf_whisper_asr`, `hf_diffusion`, `tiny_diffusion_train`, `tkm_serve`, `tiny_llm_train`, `qlora_finetune`, `align_finetune`, dynamic and static), and **`tkm_audit.exe`** (the decoupled two-tier verification suite).
 
 ### Linux (GCC + CUDA 11.6 ~ 13.x)
 ```bash
 make -j
 ```
-This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static`.
+This builds `tkm`, `libtkm.so`, `libtkm.a`, and `tkm_audit`. Build the dynamic and static C ABI callers with `make mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static`.
 
 ---
 
@@ -363,6 +369,20 @@ curl http://127.0.0.1:18092/v1/audio/transcriptions -F "file=@jfk.wav" -F "model
 tkm.exe run models/tiny_hybrid_ssm.tkm --batch 16 --steps 50
 ```
 
+### 12. Generative Diffusion & Rectified Flow-Matching Engine (`DiT`, `UNet`, `VAE`, `/v1/images/generations`) (v12.0.0)
+
+Train `DiT` (`AdaLN-Zero` + `2D-RoPE` + `Unpatchify`) or multi-scale `UNet` (`@scope` skip `Concat` + `GroupNorm` + `Upsample2D`) flow-matching models inside a single `cudaGraphExec_t`, run zero-Python Diffusers Text-to-Image pipelines (`CLIP` + `UNet`/`DiT` + `AutoencoderKL` VAE with `Rectified-Flow`, `DDIM`, `Euler`, or `DPM-Solver++ 2M` + `CFG`), or serve OpenAI `POST /v1/images/generations`:
+```bash
+# 1. Zero-Dependency Class-Conditioned Rectified-Flow DiT / UNet Training + PNG Grid Sampling
+tiny_diffusion_train.exe --arch dit --steps 600 --sample-steps 25 --cfg 2.5 --out dit_samples.png
+tiny_diffusion_train.exe --arch unet --steps 600 --sample-steps 25 --cfg 2.5 --out unet_samples.png
+
+# 2. Pure-C HuggingFace Diffusers Text-to-Image CLI & OpenAI /v1/images/generations Server
+hf_diffusion.exe --model ./tiny-sd --prompt "a glowing tokamak plasma torus" --steps 20 --cfg 7.5 --scheduler dpm++ --low-vram --out out.png
+tkm_serve.exe --diffusion ./tiny-sd --diffusion-low-vram --port 18093
+curl http://127.0.0.1:18093/v1/images/generations -H "Content-Type: application/json" -d "{\"prompt\":\"a glowing tokamak torus\",\"size\":\"512x512\",\"steps\":20}"
+```
+
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:
 
 | Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
@@ -398,6 +418,10 @@ Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)
 | **4L Sparse MoE (`108.6M`)** (`v11.0.0`) | `E=16, k=2, D=1024, Shared=512` (`W4A16` vs Host Offload) | **`84.0 -> 40.0 MiB`** (`-52.4%`) | **`14772.8 tok/s`** | **`2192.6`** / **`454.0 tok/s`** | `6.0x` smaller than `FP16`; grouped WMMA prefill + double-buffered offload |
 | **openai/whisper-tiny** (`v11.0.0`) | Pure-C WAV+Slaney-Mel + `Conv1D`/`CrossGQA` (`FP16` / `W8A16`) | `14.74 + 3.24 MB` Arena | `56.8 ms` Mel + `17.2 ms` Enc | **`195.4 tok/s`** (`117.7 ms`) | `11.0s` `jfk.wav` exact transcript in **`191.8 ms`** (**`RTF=0.0174x`**, `57.4x` real-time) + `/v1/audio/transcriptions` |
 | **tiny_hybrid_ssm.tkm** (`v11.0.0`) | Hybrid `Conv1D + GatedDeltaNet + SharedMoE + GQA` (`B=16`) | `3.00 MB` Arena | — | **`17.435 ms/step`** | **`917.7 samples/s`** (`Fwd+Bwd+AdamW` with 16-step checkpointed SSM adjoint) |
+| **tiny_dit_flow.tkm** (`v12.0.0`) | `AdaLN-Zero + 2D-RoPE + PixelShuffle` Flow DiT (`B=16`) | `2.06 MB` Arena | — | **`16.990 ms/step`** | **`941.7 samples/s`** (`Fwd+MSELoss+Bwd+AdamW` in single `cudaGraphExec_t`) |
+| **tiny_unet_diffusion.tkm** (`v12.0.0`) | `GroupNorm + @skip Concat + Upsample2D` U-Net (`B=16`) | `2.58 MB` Arena | — | **`20.079 ms/step`** | **`796.9 samples/s`** (`Fwd+MSELoss+Bwd+AdamW` in single `cudaGraphExec_t`) |
+| **tiny_diffusion_train** (`v12.0.0`) | Class-Conditioned Flow `DiT` / `UNet` + `CFG=2.5` (`25` steps) | `FP16` (`16x16x3` RGB) | `2.31` / `2.60 ms/step` | **`14.26`** / **`12.86 ms`** | Flow-MSE `5.13 -> 0.34` (`DiT`) & `1.98 -> 0.27` (`UNet`); zero-sync `diff_fwd_exec` PNG grid |
+| **stable-diffusion-v1-5** (`v12.0.0`) | Pure-C `CLIP + UNet + VAE` (`1.03B` `FP16`, `DPM++ 2M`, `20` steps) | `1.54 + 190.5 + 390.5 MB` Arena | `1054` `.safetensors` | **`25.08 s`** (`512x512`) | Resident in `6 GB` VRAM (`low_vram=OFF`); `hf_diffusion` & `tkm_serve` `/v1/images/generations` |
 
 ---
 

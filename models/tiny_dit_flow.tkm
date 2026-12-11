@@ -1,0 +1,44 @@
+# Tokamak v12.0.0 Reference Rectified-Flow Diffusion Transformer (models/tiny_dit_flow.tkm)
+# Architecture: Patchify Conv -> PosEmbed2D -> DiT Blocks (AdaLN-Zero + 2D-RoPE GQA + SwiGLU) -> AdaLN -> Unpatchify -> MSELoss
+
+input: 32x32x4
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01, grad_clip=1.0, init_scale=1.0)
+
+flow:
+  temb: @input -> TimeEmbed(dim=64, max_period=10000) -> FC(128, bias=true) -> SiLU -> FC(128, bias=true)
+  patch: @input -> Conv(c=128, k=2, s=2, p=0, bias=true) -> PosEmbed2D(grid=16, mode=bilinear)
+
+  dit_blk x 4: {
+    cur_x: Identity
+    msa_g: {
+      sub: {
+        x: Identity
+        mod: @temb -> SiLU -> FC(256, bias=true)
+      } -> AdaLN(1e-6) -> {
+        q: FC(128, bias=true) -> RoPE(d=64, mode=2d)
+        k: FC(128, bias=true) -> RoPE(d=64, mode=2d)
+        v: FC(128, bias=true)
+      } -> GQA(q=2, kv=2, d=64, causal=false) -> FC(128, bias=true)
+      gate: @temb -> SiLU -> FC(128, bias=true)
+    } -> Mul
+    post_attn: { a: @cur_x, b: Identity } -> Add
+
+    mlp_g: {
+      sub: {
+        x: Identity
+        mod: @temb -> SiLU -> FC(256, bias=true)
+      } -> AdaLN(1e-6) -> {
+        gate: FC(256, bias=false) -> SiLU
+        up:   FC(256, bias=false)
+      } -> Mul -> FC(128, bias=true)
+      gate: @temb -> SiLU -> FC(128, bias=true)
+    } -> Mul
+    post_mlp: { a: @post_attn, b: Identity } -> Add
+  }
+
+  final_norm: {
+    x: Identity
+    mod: @temb -> SiLU -> FC(256, bias=true)
+  } -> AdaLN(1e-6)
+  head: FC(16, bias=true) -> Unpatchify(2) -> MSELoss

@@ -611,21 +611,23 @@ static void wr_u32_be(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)((v >>  8) & 0xFFu);
     p[3] = (uint8_t)(v & 0xFFu);
 }
-static int png_write_chunk(FILE *f, const char tag[4], const uint8_t *payload, uint32_t plen) {
-    uint8_t hdr[8], crc_b[4];
-    wr_u32_be(hdr, plen);
-    memcpy(hdr + 4, tag, 4);
+
+static void png_mem_write_chunk(uint8_t **wp_io, const char tag[4], const uint8_t *payload, uint32_t plen) {
+    uint8_t *dst = *wp_io;
+    wr_u32_be(dst, plen);
+    memcpy(dst + 4, tag, 4);
+    if (plen > 0 && payload) memcpy(dst + 8, payload, plen);
     uint32_t crc = png_crc32_update(0u, (const uint8_t*)tag, 4);
-    if (plen > 0) crc = png_crc32_update(crc, payload, plen);
-    wr_u32_be(crc_b, crc);
-    if (fwrite(hdr, 1, 8, f) != 8) return 0;
-    if (plen > 0 && fwrite(payload, 1, plen, f) != plen) return 0;
-    if (fwrite(crc_b, 1, 4, f) != 4) return 0;
-    return 1;
+    if (plen > 0 && payload) crc = png_crc32_update(crc, payload, plen);
+    wr_u32_be(dst + 8 + plen, crc);
+    *wp_io = dst + 12 + plen;
 }
 
-int tkm_image_save_png(const char *path, const TkmImage *img) {
-    if (!path || !img || !img->pixels || img->width <= 0 || img->height <= 0) return 0;
+int tkm_image_save_png_memory(const TkmImage *img, uint8_t **out_bytes, size_t *out_len) {
+    if (!img || !img->pixels || img->width <= 0 || img->height <= 0 || !out_bytes || !out_len) return 0;
+    *out_bytes = NULL;
+    *out_len   = 0;
+
     size_t row_bytes = (size_t)img->width * 3u + 1u;
     size_t raw_len   = row_bytes * (size_t)img->height;
     size_t num_blks  = (raw_len + 65534u) / 65535u;
@@ -670,20 +672,39 @@ int tkm_image_save_png(const char *path, const TkmImage *img) {
     wp += 4;
     free(raw);
 
-    FILE *f = fopen(path, "wb");
-    if (!f) { free(idat); return 0; }
+    size_t total_png_len = 8u + 25u + (12u + wp) + 12u;
+    uint8_t *png_buf = (uint8_t*)malloc(total_png_len);
+    if (!png_buf) { free(idat); return 0; }
+
     static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
     uint8_t ihdr[13];
     wr_u32_be(ihdr, (uint32_t)img->width);
     wr_u32_be(ihdr + 4, (uint32_t)img->height);
     ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
 
-    int ok = (fwrite(sig, 1, 8, f) == 8) &&
-             png_write_chunk(f, "IHDR", ihdr, 13) &&
-             png_write_chunk(f, "IDAT", idat, (uint32_t)wp) &&
-             png_write_chunk(f, "IEND", NULL, 0);
-    fclose(f);
+    uint8_t *p = png_buf;
+    memcpy(p, sig, 8);
+    p += 8;
+    png_mem_write_chunk(&p, "IHDR", ihdr, 13);
+    png_mem_write_chunk(&p, "IDAT", idat, (uint32_t)wp);
+    png_mem_write_chunk(&p, "IEND", NULL, 0);
     free(idat);
+
+    *out_bytes = png_buf;
+    *out_len   = (size_t)(p - png_buf);
+    return 1;
+}
+
+int tkm_image_save_png(const char *path, const TkmImage *img) {
+    if (!path) return 0;
+    uint8_t *png_bytes = NULL;
+    size_t   png_len   = 0;
+    if (!tkm_image_save_png_memory(img, &png_bytes, &png_len)) return 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(png_bytes); return 0; }
+    int ok = (fwrite(png_bytes, 1, png_len, f) == png_len);
+    fclose(f);
+    free(png_bytes);
     return ok;
 }
 
@@ -1198,6 +1219,32 @@ void tkm_image_to_float_nhwc(const TkmImage *img, const float mean[3], const flo
         out_nhwc[i * 3 + 1] = (img->pixels[i * 3 + 1] / 255.0f - m[1]) / s[1];
         out_nhwc[i * 3 + 2] = (img->pixels[i * 3 + 2] / 255.0f - m[2]) / s[2];
     }
+}
+
+int tkm_image_from_float_nhwc(const float *nhwc, int width, int height,
+                              const float mean[3], const float stdv[3], TkmImage *out_img) {
+    if (!nhwc || width <= 0 || height <= 0 || !out_img) return 0;
+    float m[3] = { mean ? mean[0] : 0.5f, mean ? mean[1] : 0.5f, mean ? mean[2] : 0.5f };
+    float s[3] = { (stdv && stdv[0] > 0.f) ? stdv[0] : 0.5f,
+                   (stdv && stdv[1] > 0.f) ? stdv[1] : 0.5f,
+                   (stdv && stdv[2] > 0.f) ? stdv[2] : 0.5f };
+    size_t npix = (size_t)width * (size_t)height;
+    uint8_t *px = (uint8_t*)malloc(npix * 3u);
+    if (!px) return 0;
+    for (size_t i = 0; i < npix; i++) {
+        for (int c = 0; c < 3; c++) {
+            float v = (nhwc[i * 3u + (size_t)c] * s[c] + m[c]) * 255.0f;
+            if (!(v == v)) v = 0.0f; /* NaN guard */
+            if (v < 0.0f)   v = 0.0f;
+            if (v > 255.0f) v = 255.0f;
+            px[i * 3u + (size_t)c] = (uint8_t)(v + 0.5f);
+        }
+    }
+    out_img->width    = width;
+    out_img->height   = height;
+    out_img->channels = 3;
+    out_img->pixels   = px;
+    return 1;
 }
 
 int tkm_image_preprocess_smolvlm(
