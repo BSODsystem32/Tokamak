@@ -62,7 +62,7 @@ conv1: Conv(c=32, k=3, s=1, p=1) -> BN -> SiLU -> MixPool(2, ratio=0.85)
 ### 2.2 Parallel Branching & Merge (`{ ... } -> MergeOp`)
 Encloses parallel sub-chains that share the identical input tensor before the opening `{`.
 * If a branch specifies `Identity`, the input tensor passes through without memory copies.
-* The closing `} -> MergeOp` combines the branch outputs using either `Add` (elementwise summation), `Mul` (elementwise gating), or `GQA` (attention mechanism).
+* The closing `} -> MergeOp` combines the branch outputs using `Add` (elementwise summation or spatial broadcast), `Mul` (elementwise gating or spatial broadcast), `Concat` (2-branch channel concatenation), `GQA` (3-branch attention), or `CrossGQA` (2-branch cross-attention).
 
 ```yaml
 # Residual Block
@@ -106,7 +106,7 @@ dec1: { up: Identity, skip: @enc1 } -> Concat -> Conv(64, 3, 1, 1)
 
 ## 3. Built-In Operator Reference
 
-Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require an even channel count. Coordinate and pixel augmentation operators (`Rand*`, `BorderReflect`) must appear at the input stem directly following `Input`. Convolution kernels require `k > 0`, `s > 0`, and positive output spatial dimensions. Graphs that violate any of these constraints fail fast during `tkm_optimize_and_bind` with a `[TKM Shape Error]` diagnostic.
+Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require an even channel count (standalone `Bias` outside Plasma fusion also supports odd channels such as `C=3` RGB outputs). Coordinate and pixel augmentation operators (`Rand*`, `BorderReflect`) must appear at the input stem directly following `Input`. Convolution kernels require `k > 0`, `s > 0`, and positive output spatial dimensions. Graphs that violate any of these constraints fail fast during `tkm_optimize_and_bind` with a `[TKM Shape Error]` diagnostic.
 
 | Category | Operator | Arguments & Defaults | Description |
 | :--- | :--- | :--- | :--- |
@@ -117,8 +117,8 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `Conv1D` | `c`, `k=3`, `s=1`, `p=0`, `groups=1\|depthwise`, `causal=false`, `bias=true/false` | 1D Temporal Convolution (`OP_CONV1D`) over `[B, 1, Seq, C_in] -> [B, 1, Seq_out, C]`: supports dense `im2col` Tensor Core GEMM (`groups=1`), grouped, and depthwise causal (`causal=true`, left-padded `(k-1)` with stateful `decode_exec`/`spec_exec`/Paged-KV ring state) |
 | | `FC` | `c`, `bias=true/false`, `tie=<scope>`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Fully Connected Linear Layer (`FP16` Tensor Core GEMM, group-wise `W4A16`/`W8A16` with optional parallel LoRA adapter). `W4A16` requires `group % 8 == 0`, `c_in % group == 0`, `c_in % 8 == 0`; `tie=emb` aliases `Embedding` `[vocab, dim]` in zero extra VRAM (and tiles dequantization when quantized) |
 | | `MoE` | `experts=8`, `top_k=2`, `interm=256`, `shared_interm=0`, `shared_gate=false`, `norm_topk=true/false`, `offload=none\|host`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Sparse Mixture-of-Experts SwiGLU FFN (`OP_MOE_FFN`): top-$k$ softmax router, Token-Grouped Tensor Core GEMM (`rows >= 8`), optional always-active Shared Expert (`shared_interm` with un-gated DeepSeek-MoE or sigmoid-gated `shared_gate=true` Qwen2-MoE mode), per-expert LoRA/QLoRA, and 2-stream double-buffered Pinned Host RAM expert offloading (`offload=host`) |
-| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0`, `window_2d=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64, 80, 96, 128`, optional `Gemma-2` logit soft-capping, 1D `sliding_window`, & Qwen2.5-VL 2D spatial `window_2d` block mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, `FP16`/`INT8`/`INT4` KV-Cache, and Block-Table Paged KV-Cache) |
-| | `CrossGQA` | `q=8`, `kv=2`, `d=64`, `ctx_dim=C`, `bias=true/false` | Encoder-Decoder Cross-Attention (`OP_CROSS_ATTN`, alias `CrossAttn`): projects queries from decoder `[B, T_q, C]` and keys/values from either a second DAG branch or external encoder context `tkm_runtime_set_cross_context` (`[B, T_kv, ctx_dim]`, cached across autoregressive decode steps), with full analytical `dQ`/`dK`/`dV`/`dCtx` backward |
+| | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0`, `window_2d=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64, 80, 96, 128`, optional `Gemma-2` logit soft-capping, 1D `sliding_window`, & Qwen2.5-VL 2D spatial `window_2d` block mask; non-causal spatial `GQA` with `window=0, window_2d=0` also supports arbitrary even `d` in `[8, 512]`; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, `FP16`/`INT8`/`INT4` KV-Cache, and Block-Table Paged KV-Cache) |
+| | `CrossGQA` | `q=8`, `kv=2`, `d=64`, `ctx_dim=C`, `bias=true/false` | Encoder-Decoder & Spatial Cross-Attention (`OP_CROSS_ATTN`, alias `CrossAttn`, even `d` in `[8, 512]`): projects queries from `[B, H, W, C]` and keys/values from either a second DAG branch or external encoder context `tkm_runtime_set_cross_context` (`[B, T_kv, ctx_dim]`, cached across decode/denoise steps), with full analytical `dQ`/`dK`/`dV`/`dCtx` backward |
 | | `GatedDeltaNet` | `heads=8`, `d=64`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Hybrid Linear-Attention / State-Space recurrence (`OP_GATED_DELTANET`, aliases `DeltaNet`, `SSM`, $d \in [16, 128]$ even): L2-normalized key/query gated delta-rule update $S_t = \gamma_t S_{t-1} + \beta_t (v_t - \gamma_t S_{t-1} k_t) k_t^\top$ with SiLU output gate, $O(1)$ recurrent state in `decode_exec`/`spec_exec`/Paged-KV, and 16-step checkpointed analytical adjoint backward |
 | | `TimeEmbed` | `c`, `max_period=10000`, `flip_sin_to_cos=true`, `mode=ext` | Sinusoidal timestep embedding (`OP_TIME_EMBED`, aliases `SinusoidalEmbed`, `TimestepEmbed`, `CondInput`): maps per-batch scalar $t_b$ in `d_timesteps_f32` to $[B, 1, 1, C]$ (`max_period` defaults to `10000.0`), or injects external conditioning vector $[B, 1, 1, C]$ (`CondInput(C)` / `mode=ext`) with analytical backward into `d_cond_grad_f32` |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
@@ -127,7 +127,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `PixelShuffle` | `r` (or `scale=`, `scale_factor=`) | Spatial-to-channel packing $[B, H, W, C] \to [B, H/r, W/r, C \cdot r^2]$ (`H, W` divisible by `r`) |
 | | `Unpatchify` | `r` (or `scale=`, `scale_factor=`) | Channel-to-spatial unpacking (`OP_PIXEL_UNSHUFFLE`, aliases `PixelUnshuffle`, `DepthToSpace`, `ChannelToSpace`): $[B, H, W, C \cdot r^2] \to [B, H \cdot r, W \cdot r, C]$ (supports odd RGB `C=3`) |
 | | `Upsample2D` | `r=2`, `mode=nearest\|bilinear` | Spatial $r\times$ upsampling (`OP_UPSAMPLE2D`, alias `Upsample`): $[B, H, W, C] \to [B, H \cdot r, W \cdot r, C]$ with deterministic gather adjoint (`align_corners=False` half-pixel centers in `bilinear` mode) |
-| | `Concat` | None | Multi-branch channel concatenation (`OP_CONCAT`): `{ a, b, ... } -> Concat` producing $[B, H, W, \sum_i C_i]$ |
+| | `Concat` | None | 2-branch channel concatenation (`OP_CONCAT`): `{ a, b } -> Concat` producing $[B, H, W, C_a + C_b]$ |
 | **2D Augmentation** | `RandShift` | `fval=2` (max shift pixels) | Random spatial translation $(dx, dy)$ |
 | *(Fused, 0 SMEM)* | `RandRotate` | `fval=10.0` (max angle deg) | Random rotation around image center $(cx, cy)$ |
 | | `BorderReflect` | None | Reflective bilinear sampling for natural-image borders |
@@ -192,3 +192,4 @@ softmax over arbitrary class counts (including $> 256$ LLM vocabularies); do not
 batch rows. `SoftmaxFocal(gamma)` defaults to `gamma=2.0`.
 `Softmax` is now the standalone activation; models that used the former
 `Softmax` alias for cross-entropy should use `SoftmaxCE`.
+`MSELoss` (aliases `L2Loss`, `FlowLoss`) is the terminal continuous regression sink used by `tkm_runtime_step_regression` and `tkm_runtime_step_diffusion`.
