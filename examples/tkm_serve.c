@@ -2209,14 +2209,27 @@ static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
     const char *fsz = find_top_key(job->body, "size");
     if (fsz && *fsz == '"') {
         char *szs = NULL; size_t szl = 0;
+        int bad_size = 1;
         if (parse_json_str_alloc(fsz, &szs, &szl) && szs) {
             const char *xpos = strchr(szs, 'x');
             if (!xpos) xpos = strchr(szs, 'X');
             if (xpos) {
                 req_w = atoi(szs);
                 req_h = atoi(xpos + 1);
+                if (req_w >= HF_DIFF_MIN_IMAGE_DIM && req_w <= HF_DIFF_MAX_IMAGE_DIM &&
+                    req_h >= HF_DIFF_MIN_IMAGE_DIM && req_h <= HF_DIFF_MAX_IMAGE_DIM) {
+                    bad_size = 0;
+                }
             }
             free(szs);
+        }
+        if (bad_size) {
+            free(prompt);
+            free(neg_prompt);
+            send_http_json(job->sock, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Invalid 'size': width and height must be in [64, 2048] (e.g. '512x512')\"}}");
+            tkm_close_sock(job->sock);
+            return;
         }
     }
 

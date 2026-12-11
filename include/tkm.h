@@ -224,6 +224,7 @@ typedef struct {
     int        time_flip_sin_to_cos;
     int        is_ext_cond;
     int        adaln_rms;
+    int        fval_explicit;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;

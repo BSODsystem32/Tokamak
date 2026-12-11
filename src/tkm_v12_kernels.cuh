@@ -687,7 +687,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
                               float * __restrict__ lse_out,
                               const int32_t * __restrict__ d_active_q_rows,
                               const int32_t * __restrict__ d_kv_len,
-                              int B, int q_len_cap, int kv_len_fallback,
+                              int B, int q_len_cap, int kv_len_cap,
                               int q_heads, int kv_heads, int hd,
                               int q_stride, int kv_stride, int out_stride, float scale) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
@@ -702,8 +702,8 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
     int total_warps = B * q_len * q_heads;
     if (warp_global >= total_warps) return;
 
-    int kv_len = d_kv_len ? *d_kv_len : kv_len_fallback;
-    if (kv_len <= 0) kv_len = kv_len_fallback;
+    int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
+    if (kv_len <= 0 || kv_len > kv_len_cap) kv_len = kv_len_cap;
 
     int qh  = warp_global % q_heads;
     int tq  = warp_global / q_heads;
@@ -711,9 +711,9 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
     int b   = tq / q_len;
     int kvh = qh / (q_heads / kv_heads);
 
-    const __half *q_vec = Q    + ((size_t)b * (size_t)q_len_cap + (size_t)qi) * (size_t)q_stride + (size_t)(qh * hd);
-    const __half *kb    = K_in + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
-    const __half *vb    = V_in + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *q_vec = Q    + ((size_t)b * (size_t)q_len_cap  + (size_t)qi) * (size_t)q_stride + (size_t)(qh * hd);
+    const __half *kb    = K_in +  (size_t)b * (size_t)kv_len_cap * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *vb    = V_in +  (size_t)b * (size_t)kv_len_cap * (size_t)kv_stride + (size_t)(kvh * hd);
 
     float q_reg[MAX_CPR];
     float o_acc[MAX_CPR];
@@ -772,7 +772,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
                                  const float * __restrict__ lse_in,
                                  __half * __restrict__ dQ,
                                  const int32_t * __restrict__ d_kv_len,
-                                 int B, int q_len, int kv_len_fallback,
+                                 int B, int q_len, int kv_len_cap,
                                  int q_heads, int kv_heads, int hd,
                                  int q_stride, int kv_stride, int out_stride,
                                  float scale, int accum_dq) {
@@ -781,8 +781,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
     int total_warps = B * q_len * q_heads;
     if (warp_global >= total_warps) return;
 
-    int kv_len = d_kv_len ? *d_kv_len : kv_len_fallback;
-    if (kv_len <= 0) kv_len = kv_len_fallback;
+    int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
+    if (kv_len <= 0 || kv_len > kv_len_cap) kv_len = kv_len_cap;
 
     int qh  = warp_global % q_heads;
     int tq  = warp_global / q_heads;
@@ -795,8 +795,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
     const __half *q_vec  = Q    + q_off;
     const __half *o_vec  = Out  + out_off;
     const __half *do_vec = dOut + out_off;
-    const __half *kb     = K_in + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
-    const __half *vb     = V_in + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *kb     = K_in + (size_t)b * (size_t)kv_len_cap * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *vb     = V_in + (size_t)b * (size_t)kv_len_cap * (size_t)kv_stride + (size_t)(kvh * hd);
 
     float q_reg[MAX_CPR], do_reg[MAX_CPR], dq_acc[MAX_CPR];
     float D_val = 0.0f;
@@ -857,14 +857,14 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   __half * __restrict__ dK,
                                   __half * __restrict__ dV,
                                   const int32_t * __restrict__ d_kv_len,
-                                  int B, int q_len, int kv_len_fallback,
+                                  int B, int q_len, int kv_len_cap,
                                   int q_heads, int kv_heads, int hd,
                                   int q_stride, int kv_stride, int out_stride,
                                   float scale, int accum_dkv) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
-    int kv_len = d_kv_len ? *d_kv_len : kv_len_fallback;
-    if (kv_len <= 0) kv_len = kv_len_fallback;
+    int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
+    if (kv_len <= 0 || kv_len > kv_len_cap) kv_len = kv_len_cap;
 
     int total_warps = B * kv_len * kv_heads;
     if (warp_global >= total_warps) return;
@@ -875,7 +875,7 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
     int b   = tk / kv_len;
     int gqa_rep = q_heads / kv_heads;
 
-    size_t kv_off = ((size_t)b * (size_t)kv_len + (size_t)kj) * (size_t)kv_stride + (size_t)(kvh * hd);
+    size_t kv_off = ((size_t)b * (size_t)kv_len_cap + (size_t)kj) * (size_t)kv_stride + (size_t)(kvh * hd);
     const __half *k_vec = K_in + kv_off;
     const __half *v_vec = V_in + kv_off;
 

@@ -7837,6 +7837,12 @@ static void execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_pa
                 int G = (n->norm_groups > 0) ? n->norm_groups : 32;
                 int S = n->H * n->W;
                 if (st->d_dw_vec || st->d_dbeta) {
+                    if (!accum_param) {
+                        if (st->d_dw_vec)
+                            CUDA_CHECK(cudaMemsetAsync(st->d_dw_vec, 0, (size_t)n->C * sizeof(float), rt->stream));
+                        if (st->d_dbeta)
+                            CUDA_CHECK(cudaMemsetAsync(st->d_dbeta, 0, (size_t)n->C * sizeof(float), rt->stream));
+                    }
                     k_v12_groupnorm_bwd_params_h<<<n->C, 256, 0, rt->stream>>>(
                         (const __half*)in_act, (const __half*)dout, st->d_save_istd,
                         st->d_dw_vec, st->d_dbeta, B, S, n->C, G);
@@ -7930,7 +7936,7 @@ static void execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_pa
                 }
                 if (rt->nstate[i].d_dbias) {
                     k_reduce_bias_bwd_h<<<(n->C + 255) / 256, 256, 0, rt->stream>>>(
-                        (const __half*)dout, rt->nstate[i].d_dbias, rows, n->C, 1);
+                        (const __half*)dout, rt->nstate[i].d_dbias, rows, n->C, accum_param);
                 }
                 break;
             }
@@ -12285,6 +12291,10 @@ int tkm_runtime_step_with_dout(
             CUDA_CHECK(cudaMemsetAsync((void*)rt->h_sgd.grad[i], 0, (size_t)rt->h_sgd.size[i] * sizeof(float), rt->stream));
         }
     }
+    if (rt->d_diff_cond_grad_f32 && rt->diff_cond_dim > 0) {
+        CUDA_CHECK(cudaMemsetAsync(rt->d_diff_cond_grad_f32, 0,
+                                   (size_t)B * (size_t)rt->diff_cond_dim * sizeof(float), rt->stream));
+    }
     k_opt_begin_step<<<1, 1, 0, rt->stream>>>(rt->d_opt_state);
 
     CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
@@ -13233,6 +13243,7 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
         CUDA_CHECK(cudaMalloc(&rt->d_cross_ctx_len, sizeof(int32_t)));
     }
     int prev_active = rt->cross_ctx_active;
+    int prev_len    = rt->cross_ctx_len;
     int reallocated = 0;
     if (enc_seq_len > rt->cross_ctx_cap_len || enc_dim != rt->cross_ctx_dim || !rt->d_cross_ctx_h) {
         reallocated = 1;
@@ -13263,7 +13274,7 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
     rt->cross_ctx_active = 1;
     rt->cross_ctx_len    = enc_seq_len;
     rt->cross_ctx_dim    = enc_dim;
-    if (reallocated || !prev_active) {
+    if (reallocated || !prev_active || prev_len != enc_seq_len) {
         if (rt->graph_captured) {
             cudaGraphExecDestroy(rt->step_exec); rt->step_exec = NULL;
             cudaGraphDestroy(rt->step_graph);    rt->step_graph = NULL;

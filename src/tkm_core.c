@@ -256,7 +256,7 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "window") || !strcmp(key, "sliding_window")) n->sliding_window = (int)v;
                 else if (!strcmp(key, "chunk") || !strcmp(key, "chunk_rows")) n->chunk_explicit = (int)v;
                 else if (!strcmp(key, "theta")) n->rope_theta = v;
-                else if (!strcmp(key, "max_period") || !strcmp(key, "period") || !strcmp(key, "eps")) n->fval = v;
+                else if (!strcmp(key, "max_period") || !strcmp(key, "period") || !strcmp(key, "eps")) { n->fval = v; n->fval_explicit = 1; }
                 else if (!strcmp(key, "scale")) {
                     if (n->op == OP_PIXEL_SHUFFLE || n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D) n->k = (int)v;
                     else n->rope_scale = v;
@@ -269,7 +269,7 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "original_context_length")) n->rope_original_context_length = v;
                 else if (!strcmp(key, "r") && (n->op == OP_PIXEL_SHUFFLE || n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D)) n->k = (int)v;
                 else if (!strcmp(key, "r") || !strcmp(key, "sigma") || !strcmp(key, "radius")) n->fval2 = v;
-                else n->fval = v;
+                else { n->fval = v; n->fval_explicit = 1; }
             }
         } else {
             *p = save;
@@ -281,17 +281,17 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->q_heads = (int)v;
                 else if (n->op == OP_GROUPNORM) {
                     if (v >= 1.0f) n->norm_groups = (int)v;
-                    else n->fval = v;
+                    else { n->fval = v; n->fval_explicit = 1; }
                 }
                 else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL ||
                          n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE ||
                          n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D) n->k = (int)v;
-                else n->fval = v;
+                else { n->fval = v; n->fval_explicit = 1; }
             } else if (pos == 1) {
                 if (n->op == OP_EMBEDDING) n->c_out = (int)v;
                 else if (n->op == OP_MOE_FFN) n->moe_top_k = (int)v;
                 else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->head_dim = (int)v;
-                else if (n->op == OP_GROUPNORM || n->op == OP_TIME_EMBED) n->fval = v;
+                else if (n->op == OP_GROUPNORM || n->op == OP_TIME_EMBED) { n->fval = v; n->fval_explicit = 1; }
                 else n->fval2 = v;
             } else if (pos == 2) {
                 if (n->op == OP_MOE_FFN) n->moe_interm = (int)v;
@@ -1237,6 +1237,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead && n->op == OP_TIME_EMBED) {
+            /* Default max_period=10000.0f when constructed programmatically without explicit fval */
+            if (!n->is_ext_cond && !n->fval_explicit && n->fval == 0.0f) n->fval = 10000.0f;
             if (n->c_out < 2 || (n->c_out % 2) != 0 || (!n->is_ext_cond && !(n->fval > 0.0f))) {
                 fprintf(stderr,
                         "[TKM Shape Error] TimeEmbed node #%d (%s) requires even dim>=2 and max_period>0 (got dim=%d, period=%g).\n",
@@ -1245,6 +1247,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead && n->op == OP_GROUPNORM) {
+            if (!n->fval_explicit && n->fval == 0.0f) n->fval = 1e-5f;
             if (n->C < 2 || (n->C % 2) != 0 || n->norm_groups < 1 || (n->C % n->norm_groups) != 0 || !(n->fval > 0.0f)) {
                 fprintf(stderr,
                         "[TKM Shape Error] GroupNorm node #%d (%s) requires even C>=2 divisible by groups>0 and eps>0 (got C=%d, groups=%d, eps=%g).\n",
@@ -1253,6 +1256,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead && n->op == OP_ADALN) {
+            if (!n->fval_explicit && n->fval == 0.0f) n->fval = 1e-6f;
             const TkmNode *in0 = &g->nodes[n->in0];
             const TkmNode *in1 = (n->in1 >= 0) ? &g->nodes[n->in1] : NULL;
             if (!in1 || in0->C < 2 || (in0->C % 2) != 0 ||

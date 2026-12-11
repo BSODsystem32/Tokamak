@@ -88,6 +88,12 @@ int main(int argc, char **argv) {
         print_diff_usage(argv[0]);
         return 1;
     }
+    if ((img_w != 0 && (img_w < HF_DIFF_MIN_IMAGE_DIM || img_w > HF_DIFF_MAX_IMAGE_DIM)) ||
+        (img_h != 0 && (img_h < HF_DIFF_MIN_IMAGE_DIM || img_h > HF_DIFF_MAX_IMAGE_DIM))) {
+        fprintf(stderr, "[hf_diffusion] --size must be within [%d, %d] (got %dx%d)\n",
+                HF_DIFF_MIN_IMAGE_DIM, HF_DIFF_MAX_IMAGE_DIM, img_w, img_h);
+        return 1;
+    }
 
     HfDiffusionPipeline pipe;
     double t0 = hf_now_ms();

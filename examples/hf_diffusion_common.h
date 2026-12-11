@@ -86,12 +86,19 @@ typedef struct {
     int       lowercase;
 } HfClipBpe;
 
+#define HF_DIFF_MIN_IMAGE_DIM 64
+#define HF_DIFF_MAX_IMAGE_DIM 2048
+
 typedef struct {
     char               pipeline_dir[512];
     char               lora_path[512];
     int                low_vram;
     int                img_h;
     int                img_w;
+    int                denoise_h;
+    int                denoise_w;
+    int                vae_h;
+    int                vae_w;
     HfDiffusionConfig  cfg;
     TkmTokenizer      *tok;
     HfClipBpe         *clip_bpe;
@@ -1221,26 +1228,37 @@ static void hf_diff_encode_prompt_tokens(const HfDiffusionPipeline *p, const cha
     for (int i = 0; i < L; i++) out_ids[i] = p->cfg.pad_token_id;
     out_ids[0] = p->cfg.bos_token_id;
     int pos = 1;
-    if (text && text[0]) {
-        int32_t tmp[256];
-        size_t n = 0;
-        if (p->clip_bpe) {
-            n = hf_clip_bpe_encode(p->clip_bpe, text, p->cfg.eos_token_id, tmp, 256);
-        } else if (p->tok) {
-            n = tkm_tokenizer_encode(p->tok, text, 0, 0, tmp, 256);
-        }
-        for (size_t i = 0; i < n && pos < L - 1; i++) {
-            out_ids[pos++] = tmp[i];
+    if (text && text[0] && L > 2) {
+        size_t tmp_cap = (size_t)L > 256u ? (size_t)L : 256u;
+        int32_t *tmp = (int32_t*)malloc(tmp_cap * sizeof(int32_t));
+        if (tmp) {
+            size_t n = 0;
+            if (p->clip_bpe) {
+                n = hf_clip_bpe_encode(p->clip_bpe, text, p->cfg.eos_token_id, tmp, tmp_cap);
+            } else if (p->tok) {
+                n = tkm_tokenizer_encode(p->tok, text, 0, 0, tmp, tmp_cap);
+            }
+            for (size_t i = 0; i < n && pos < L - 1; i++) {
+                out_ids[pos++] = tmp[i];
+            }
+            free(tmp);
         }
     }
     if (pos < L) out_ids[pos] = p->cfg.eos_token_id;
 }
+
+static void hf_diffusion_pipeline_free(HfDiffusionPipeline *p);
 
 static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_dir,
                                       int img_w, int img_h, const char *quant_str,
                                       int group_size, const char *lora_path, int low_vram) {
     if (!p || !pipe_dir) return 0;
     memset(p, 0, sizeof(*p));
+    if (img_w > HF_DIFF_MAX_IMAGE_DIM || img_h > HF_DIFF_MAX_IMAGE_DIM) {
+        fprintf(stderr, "[hf_diffusion] Requested image size (%dx%d) exceeds max supported %d\n",
+                img_w, img_h, HF_DIFF_MAX_IMAGE_DIM);
+        return 0;
+    }
     snprintf(p->pipeline_dir, sizeof(p->pipeline_dir), "%s", pipe_dir);
     if (lora_path) snprintf(p->lora_path, sizeof(p->lora_path), "%s", lora_path);
     p->low_vram = low_vram;
@@ -1253,11 +1271,12 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
     if (group_size > 0) p->cfg.quant_group_size = group_size;
 
     int def_px = p->cfg.sample_size * 8;
-    if (def_px < 64) def_px = 512;
+    if (def_px < HF_DIFF_MIN_IMAGE_DIM) def_px = 512;
+    if (def_px > HF_DIFF_MAX_IMAGE_DIM) def_px = HF_DIFF_MAX_IMAGE_DIM;
     p->img_w = (img_w > 0) ? ((img_w / 64) * 64) : def_px;
     p->img_h = (img_h > 0) ? ((img_h / 64) * 64) : def_px;
-    if (p->img_w < 64) p->img_w = 64;
-    if (p->img_h < 64) p->img_h = 64;
+    if (p->img_w < HF_DIFF_MIN_IMAGE_DIM) p->img_w = HF_DIFF_MIN_IMAGE_DIM;
+    if (p->img_h < HF_DIFF_MIN_IMAGE_DIM) p->img_h = HF_DIFF_MIN_IMAGE_DIM;
 
     if (p->cfg.has_text_encoder) {
         char tok_dir[768];
@@ -1270,14 +1289,18 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
         int lat_h = p->img_h / 8, lat_w = p->img_w / 8;
         if (p->cfg.has_text_encoder) {
             p->txt_rt = hf_diff_load_clip_text(pipe_dir, &p->cfg);
-            if (!p->txt_rt) return 0;
+            if (!p->txt_rt) { hf_diffusion_pipeline_free(p); return 0; }
         }
         p->denoise_batch = 2;
         p->denoise_rt = hf_diff_load_denoiser(pipe_dir, &p->cfg, lat_h, lat_w, 2, p->lora_path);
-        if (!p->denoise_rt) return 0;
+        if (!p->denoise_rt) { hf_diffusion_pipeline_free(p); return 0; }
+        p->denoise_w = p->img_w;
+        p->denoise_h = p->img_h;
         if (p->cfg.has_vae) {
             p->vae_rt = hf_diff_load_vae_decoder(pipe_dir, &p->cfg, lat_h, lat_w);
-            if (!p->vae_rt) return 0;
+            if (!p->vae_rt) { hf_diffusion_pipeline_free(p); return 0; }
+            p->vae_w = p->img_w;
+            p->vae_h = p->img_h;
         }
     }
     return 1;
@@ -1305,10 +1328,12 @@ static int hf_diffusion_generate_image(
     uint64_t               seed,
     TkmImage              *out_img) {
     if (!p || !out_img) return 0;
+    if (req_w > HF_DIFF_MAX_IMAGE_DIM || req_h > HF_DIFF_MAX_IMAGE_DIM) return 0;
     int img_w = (req_w > 0) ? ((req_w / 64) * 64) : p->img_w;
     int img_h = (req_h > 0) ? ((req_h / 64) * 64) : p->img_h;
-    if (img_w < 64) img_w = 64;
-    if (img_h < 64) img_h = 64;
+    if (img_w < HF_DIFF_MIN_IMAGE_DIM) img_w = HF_DIFF_MIN_IMAGE_DIM;
+    if (img_h < HF_DIFF_MIN_IMAGE_DIM) img_h = HF_DIFF_MIN_IMAGE_DIM;
+    if (img_w > HF_DIFF_MAX_IMAGE_DIM || img_h > HF_DIFF_MAX_IMAGE_DIM) return 0;
     int lat_h = img_h / 8, lat_w = img_w / 8;
 
     int use_cfg = (guidance_scale > 1.0001f) ? 1 : 0;
@@ -1322,7 +1347,13 @@ static int hf_diffusion_generate_image(
         TkmRuntime *trt = p->txt_rt ? p->txt_rt : hf_diff_load_clip_text(p->pipeline_dir, &p->cfg);
         if (!trt) return 0;
         ctx_embeds = (float*)calloc((size_t)need_b * (size_t)seq_l * (size_t)ctx_d, sizeof(float));
-        int32_t ids[256];
+        int32_t *ids = (int32_t*)calloc((size_t)seq_l, sizeof(int32_t));
+        if (!ctx_embeds || !ids) {
+            free(ctx_embeds);
+            free(ids);
+            if (!p->txt_rt) tkm_runtime_free(trt);
+            return 0;
+        }
         if (use_cfg) {
             hf_diff_encode_prompt_tokens(p, neg_prompt ? neg_prompt : "", ids);
             tkm_runtime_forward_tokens(trt, ids, ctx_embeds, (size_t)seq_l * (size_t)ctx_d);
@@ -1333,23 +1364,28 @@ static int hf_diffusion_generate_image(
             hf_diff_encode_prompt_tokens(p, prompt ? prompt : "", ids);
             tkm_runtime_forward_tokens(trt, ids, ctx_embeds, (size_t)seq_l * (size_t)ctx_d);
         }
+        free(ids);
         if (!p->txt_rt) tkm_runtime_free(trt);
     }
 
     /* Stage 2: Iterative Latent Denoising */
     int rebuild_denoise = (p->low_vram || !p->denoise_rt || p->denoise_batch != need_b ||
-                           img_w != p->img_w || img_h != p->img_h);
+                           img_w != p->denoise_w || img_h != p->denoise_h);
     TkmRuntime *drt = p->denoise_rt;
     if (rebuild_denoise) {
-        if (p->denoise_rt && (img_w != p->img_w || img_h != p->img_h || p->denoise_batch != need_b)) {
+        if (p->denoise_rt) {
             tkm_runtime_free(p->denoise_rt);
             p->denoise_rt = NULL;
+            p->denoise_w  = 0;
+            p->denoise_h  = 0;
         }
         drt = hf_diff_load_denoiser(p->pipeline_dir, &p->cfg, lat_h, lat_w, need_b, p->lora_path);
         if (!drt) { free(ctx_embeds); return 0; }
         if (!p->low_vram) {
             p->denoise_rt    = drt;
             p->denoise_batch = need_b;
+            p->denoise_w     = img_w;
+            p->denoise_h     = img_h;
             p->img_w         = img_w;
             p->img_h         = img_h;
         }
@@ -1385,13 +1421,29 @@ static int hf_diffusion_generate_image(
             latents[i] = latents[i] * inv_sc + p->cfg.vae_shift_factor;
         }
         TkmRuntime *vrt = p->vae_rt;
-        if (p->low_vram || !vrt) {
+        int rebuild_vae = (p->low_vram || !vrt || img_w != p->vae_w || img_h != p->vae_h);
+        if (rebuild_vae) {
+            if (p->vae_rt) {
+                tkm_runtime_free(p->vae_rt);
+                p->vae_rt = NULL;
+                p->vae_w  = 0;
+                p->vae_h  = 0;
+            }
             vrt = hf_diff_load_vae_decoder(p->pipeline_dir, &p->cfg, lat_h, lat_w);
             if (!vrt) { free(latents); return 0; }
-            if (!p->low_vram) p->vae_rt = vrt;
+            if (!p->low_vram) {
+                p->vae_rt = vrt;
+                p->vae_w  = img_w;
+                p->vae_h  = img_h;
+            }
         }
         size_t rgb_elems = (size_t)img_h * (size_t)img_w * 3u;
         float *rgb_nhwc = (float*)malloc(rgb_elems * sizeof(float));
+        if (!rgb_nhwc) {
+            if (p->low_vram) tkm_runtime_free(vrt);
+            free(latents);
+            return 0;
+        }
         size_t got = tkm_runtime_forward(vrt, latents, rgb_nhwc, rgb_elems);
         if (p->low_vram) tkm_runtime_free(vrt);
         free(latents);

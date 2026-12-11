@@ -2910,6 +2910,7 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
 }
 
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
+    srand(1u);
     printf("=========================================================================================\n");
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
     printf("=========================================================================================\n");

@@ -4232,6 +4232,61 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
         }
     }
 
+    /* 5. GroupNorm / Odd-Bias accum_param=0 Zero-Grad & Programmatic TimeEmbed Default Period */
+    {
+        TkmGraph *gp = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        gp->batch_size = 1;
+        gp->num_nodes  = 2;
+        gp->nodes[0].id = 0; gp->nodes[0].op = OP_INPUT; gp->nodes[0].cat = CAT_META;
+        gp->nodes[0].H  = 1; gp->nodes[0].W  = 1;        gp->nodes[0].C   = 2;
+        gp->nodes[0].plasma_grp = -1; gp->nodes[0].out_buf_id = -1; gp->nodes[0].tie_nid = -1;
+        gp->nodes[1].id = 1; gp->nodes[1].op = OP_TIME_EMBED; gp->nodes[1].cat = CAT_ANCHOR;
+        gp->nodes[1].spec_id = tkm_get_spec_index(tkm_find_spec_by_op(OP_TIME_EMBED));
+        gp->nodes[1].in0 = 0; gp->nodes[1].in1 = -1; gp->nodes[1].in2 = -1;
+        gp->nodes[1].c_out = 8;
+        gp->nodes[1].plasma_grp = -1; gp->nodes[1].out_buf_id = -1; gp->nodes[1].tie_nid = -1;
+        tkm_optimize_and_bind(gp);
+        if (fabsf(gp->nodes[1].fval - 10000.0f) > 1e-3f) {
+            printf("  [L1.14 Programmatic TimeEmbed Default FAIL] fval=%g (expected 10000)\n", gp->nodes[1].fval);
+            fails++;
+        }
+        free(gp);
+
+        const char *dsl_z =
+            "input: 4x4x4\n"
+            "lora: r=2, alpha=4\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.0, init_scale=1.0)\n"
+            "flow:\n"
+            "  cond: @input -> CondInput(4)\n"
+            "  h: { a: GroupNorm(2, 1e-5) -> SiLU, b: @cond } -> Add -> FC(4) -> Conv(c=3, k=3, s=1, p=1)\n";
+        TkmRuntime *rtz = tkm_audit_compile_dsl(dsl_z, 1, 1, 1, 1, strict_ieee);
+        if (!rtz) {
+            fails++;
+        } else {
+            float xin[16 * 4], dout[16 * 3], cond[4] = { 0.3f, -0.2f, 0.5f, 0.1f };
+            float cg1[4] = {0}, cg2[4] = {0};
+            for (int i = 0; i < 64; i++) xin[i]  = 0.2f * cosf((float)(i + 1) * 0.19f);
+            for (int i = 0; i < 48; i++) dout[i] = 0.15f * sinf((float)(i + 1) * 0.23f);
+            tkm_runtime_set_cond_vector(rtz, cond, 4);
+            tkm_runtime_step_with_dout(rtz, xin, dout, 0.0f);
+            tkm_runtime_get_cond_grads(rtz, cg1, 4);
+            tkm_runtime_step_with_dout(rtz, xin, dout, 0.0f);
+            tkm_runtime_get_cond_grads(rtz, cg2, 4);
+            double max_cgd = 0.0;
+            for (int i = 0; i < 4; i++) {
+                double d = fabs((double)cg1[i] - (double)cg2[i]);
+                if (d > max_cgd) max_cgd = d;
+            }
+            if (max_cgd > 1e-6) {
+                printf("  [L1.14 step_with_dout Zero-Grad FAIL] cond_grad drift=%.3e\n", max_cgd);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.14 step_with_dout Zero-Grad PASS] max_cgd=%.2e\n", max_cgd);
+            }
+            tkm_runtime_free(rtz);
+        }
+    }
+
     return fails;
 }
 
