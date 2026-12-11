@@ -80,6 +80,20 @@ static void make_class_cond(int cls, float *out_cond) {
     }
 }
 
+static void print_train_usage(const char *prog) {
+    printf("Usage: %s [options]\n", prog);
+    printf("Options:\n");
+    printf("  --arch <dit|unet>     Denoiser backbone architecture (default: dit)\n");
+    printf("  --steps <N>           Training steps in captured cudaGraphExec_t (default: 300)\n");
+    printf("  --sample-steps <N>    Rectified-Flow ODE sampling steps (default: 25)\n");
+    printf("  --batch <B>           Even training batch size >= 2 (default: 8)\n");
+    printf("  --cfg <scale>         Classifier-Free Guidance scale (default: 2.5)\n");
+    printf("  --lr <float>          AdamW learning rate (default: 2e-3)\n");
+    printf("  --lora <rank>         Optional LoRA rank r > 0 (default: 0 = full fine-tune)\n");
+    printf("  --out <file.png>      Output PNG sample grid path (default: diffusion_grid.png)\n");
+    printf("  --save-st <file>      Optional .safetensors checkpoint export path\n");
+}
+
 int main(int argc, char **argv) {
     const char *arch    = "dit";
     const char *out_png = "diffusion_grid.png";
@@ -92,7 +106,10 @@ int main(int argc, char **argv) {
     float lr            = 2e-3f;
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--arch") && i + 1 < argc) arch = argv[++i];
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            print_train_usage(argv[0]);
+            return 0;
+        } else if (!strcmp(argv[i], "--arch") && i + 1 < argc) arch = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sample-steps") && i + 1 < argc) sample_steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_sz = atoi(argv[++i]);

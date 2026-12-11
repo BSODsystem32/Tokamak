@@ -6,6 +6,7 @@
 #ifndef TKM_HF_DIFFUSION_COMMON_H
 #define TKM_HF_DIFFUSION_COMMON_H
 
+#include <stdarg.h>
 #include "hf_common.h"
 #include "tkm_image.h"
 
@@ -151,7 +152,7 @@ static int hf_diff_file_exists(const char *path) {
 }
 
 static int hf_diff_st_has_tensor(const char *dir_or_file, const char *tensor_name) {
-    char cand[768];
+    char cand[1024];
     const char *st_path = dir_or_file;
     if (!strstr(dir_or_file, ".safetensors")) {
         static const char * const st_names[] = {
@@ -710,7 +711,7 @@ static TkmRuntime *hf_diff_load_denoiser(const char *pipe_dir, const HfDiffusion
         hf_add_map_pair(&wm, &aoff, acap, "time_embedding.linear_2.weight", "temb.fc.weight", TKM_ST_TRANSPOSE_2D);
         hf_add_map_pair(&wm, &aoff, acap, "time_embedding.linear_2.bias",   "temb.fc.bias",   TKM_ST_NONE);
 
-        char skip_names[64][64];
+        char skip_names[64][96];
         int  skip_chs[64];
         int  sp = 0;
 
@@ -1049,7 +1050,7 @@ static size_t hf_clip_unescape_json_str(const char **pp, char *dst, size_t cap) 
 }
 
 static HfClipBpe *hf_clip_bpe_load(const char *tok_dir) {
-    char vpath[768], mpath[768];
+    char vpath[1024], mpath[1024];
     snprintf(vpath, sizeof(vpath), "%s/vocab.json", tok_dir);
     snprintf(mpath, sizeof(mpath), "%s/merges.txt", tok_dir);
     size_t vsz = 0, msz = 0;
@@ -1198,9 +1199,10 @@ static size_t hf_clip_bpe_encode(const HfClipBpe *b, const char *text, int32_t u
                 if (r < best_r) { best_r = r; best_i = i; }
             }
             if (best_i < 0) break;
-            char merged[128];
+            char merged[256];
             snprintf(merged, sizeof(merged), "%s%s", syms[best_i], syms[best_i + 1]);
-            snprintf(syms[best_i], sizeof(syms[best_i]), "%s", merged);
+            memcpy(syms[best_i], merged, sizeof(syms[0]) - 1);
+            syms[best_i][sizeof(syms[0]) - 1] = '\0';
             for (int j = best_i + 1; j < n_syms - 1; j++) {
                 memcpy(syms[j], syms[j + 1], sizeof(syms[0]));
             }
