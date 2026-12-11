@@ -3777,7 +3777,24 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "input: tokens 1x16\nquant: w4a16(group=64)\nlora: r=8, alpha=16\nflow:\n"
           "  emb: Embedding(256, 128)\n"
           "  ffn: { b: RMSNorm(1e-6) -> MoE(experts=8, top_k=2, interm=128, shared_interm=64, shared_gate=true, offload=host), s: Identity } -> Add\n"
-          "  hd:  FC(256, tie=emb, bias=false)", 1, 1, 1 }
+          "  hd:  FC(256, tie=emb, bias=false)", 1, 1, 1 },
+        { "DiT AdaLN-Zero + 2D-RoPE + Unpatchify",
+          "input: 16x16x4\nflow:\n"
+          "  temb: @input -> TimeEmbed(64) -> FC(128) -> SiLU -> FC(128)\n"
+          "  patch: @input -> Conv(c=128, k=2, s=2, p=0) -> PosEmbed2D(grid=8)\n"
+          "  sa: { b: { x: Identity, mod: @temb -> SiLU -> FC(256) } -> AdaLN(1e-6) -> { q: FC(128)->RoPE(d=64, mode=2d), k: FC(128)->RoPE(d=64, mode=2d), v: FC(128) } -> GQA(q=2, kv=2, d=64, causal=false) -> FC(128), g: @temb -> SiLU -> FC(128) } -> Mul\n"
+          "  res1: { a: @patch, b: Identity } -> Add\n"
+          "  xa: { b: LN(1e-6) -> CrossGQA(q=2, kv=2, d=64, ctx_dim=128), s: Identity } -> Add\n"
+          "  hd: { x: Identity, mod: @temb -> SiLU -> FC(256) } -> AdaLN(1e-6) -> FC(16) -> Unpatchify(2) -> MSELoss", 2, 1, 1 },
+        { "Multi-Scale UNet @skip Concat + VAE RGB",
+          "input: 16x16x4\nflow:\n"
+          "  temb: @input -> TimeEmbed(32) -> FC(64) -> SiLU -> FC(64)\n"
+          "  cin: @input -> Conv(c=40, k=3, s=1, p=1)\n"
+          "  d0: { h: GroupNorm(8) -> SiLU -> Conv(c=40, k=3, s=1, p=1), t: @temb -> SiLU -> FC(40) } -> Add\n"
+          "  ds: Conv(c=80, k=3, s=2, p=1)\n"
+          "  mid: { b: GroupNorm(8) -> { q: FC(80), k: FC(80), v: FC(80) } -> GQA(q=2, kv=2, d=40, causal=false) -> FC(80), s: Identity } -> Add\n"
+          "  up: Upsample2D(2, mode=nearest) -> Conv(c=40, k=3, s=1, p=1)\n"
+          "  u0: { cur: Identity, skip: @d0 } -> Concat -> GroupNorm(8) -> SiLU -> Conv(c=3, k=3, s=1, p=1) -> MSELoss", 2, 1, 1 }
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -4079,6 +4096,145 @@ static int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee
     return fails;
 }
 
+static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Multi-Solver Determinism & CFG Batching inside Captured diff_fwd_exec */
+    {
+        const char *dsl =
+            "input: 8x8x4\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01)\n"
+            "flow:\n"
+            "  temb: @input -> TimeEmbed(32) -> FC(64) -> SiLU -> FC(64)\n"
+            "  cin:  @input -> Conv(c=32, k=3, s=1, p=1)\n"
+            "  enc:  { h: GroupNorm(8) -> SiLU -> Conv(c=32, k=3, s=1, p=1), t: @temb -> SiLU -> FC(32) } -> Add\n"
+            "  bot:  Conv(c=64, k=3, s=2, p=1) -> GroupNorm(8) -> SiLU -> Upsample2D(2, mode=nearest) -> Conv(c=32, k=3, s=1, p=1)\n"
+            "  dec:  { u: Identity, s: @enc } -> Concat -> GroupNorm(8) -> SiLU -> Conv(c=4, k=3, s=1, p=1) -> MSELoss\n";
+
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict_ieee);
+        if (!rt) {
+            printf("  [L1.14 Diffusion Solvers FAIL] Failed to compile UNet denoiser\n");
+            fails++;
+        } else {
+            const int L = 8 * 8 * 4;
+            float out_a[L], out_b[L], out_c[L];
+            const TkmDiffusionSchedType scheds[4] = {
+                TKM_SCHED_RECTIFIED_FLOW,
+                TKM_SCHED_DDIM,
+                TKM_SCHED_EULER_DISCRETE,
+                TKM_SCHED_DPMSOLVER_2M
+            };
+            int solver_ok = 1;
+            for (int si = 0; si < 4; si++) {
+                TkmDiffusionCfg cfg = tkm_diffusion_cfg_default();
+                cfg.sched_type      = scheds[si];
+                cfg.pred_type       = (si == 0) ? TKM_PRED_FLOW_MATCH : TKM_PRED_EPSILON;
+                cfg.num_infer_steps = 6;
+                cfg.guidance_scale  = 3.5f; /* B=2 -> B_lat=1 CFG active! */
+                cfg.seed            = 12345ULL + (uint64_t)si;
+
+                int ok1 = tkm_runtime_sample_diffusion(rt, &cfg, NULL, out_a, L);
+                int ok2 = tkm_runtime_sample_diffusion(rt, &cfg, NULL, out_b, L);
+                cfg.seed += 999ULL;
+                int ok3 = tkm_runtime_sample_diffusion(rt, &cfg, NULL, out_c, L);
+
+                double max_same = 0.0, diff_seed_norm = 0.0;
+                int fin = 1;
+                for (int k = 0; k < L; k++) {
+                    if (!isfinite(out_a[k]) || !isfinite(out_b[k]) || !isfinite(out_c[k])) fin = 0;
+                    double d0 = fabs((double)out_a[k] - (double)out_b[k]);
+                    if (d0 > max_same) max_same = d0;
+                    diff_seed_norm += fabs((double)out_a[k] - (double)out_c[k]);
+                }
+                if (!ok1 || !ok2 || !ok3 || !fin || max_same > 0.0 || !(diff_seed_norm > 1e-3)) {
+                    printf("  [L1.14 Solver #%d FAIL] ok=%d/%d/%d fin=%d max_same=%.3e diff_seed=%.3e\n",
+                           si, ok1, ok2, ok3, fin, max_same, diff_seed_norm);
+                    solver_ok = 0;
+                }
+            }
+
+            /* Single-cudaGraphExec_t Flow-Matching Training Convergence Check */
+            float clean[2 * L];
+            for (int i = 0; i < 2 * L; i++) clean[i] = 0.4f * sinf((float)(i + 1) * 0.17f);
+            TkmDiffusionCfg tcfg = tkm_diffusion_cfg_default();
+            tcfg.sched_type = TKM_SCHED_RECTIFIED_FLOW;
+            tcfg.pred_type  = TKM_PRED_FLOW_MATCH;
+            tcfg.seed       = 777ULL;
+
+            /* Fixed-noise regression convergence check */
+            float noisy_in[2 * L], flow_tgt[2 * L];
+            float ts[2] = { 500.0f, 500.0f };
+            tkm_runtime_set_timesteps(rt, ts, 2);
+            for (int i = 0; i < 2 * L; i++) {
+                float eps = 0.3f * cosf((float)(i + 3) * 0.23f);
+                noisy_in[i] = 0.5f * clean[i] + 0.5f * eps;
+                flow_tgt[i] = eps - clean[i];
+            }
+            float l_first = tkm_runtime_step_regression(rt, noisy_in, flow_tgt, 3e-3f);
+            float l_last  = l_first;
+            for (int step = 0; step < 25; step++) {
+                l_last = tkm_runtime_step_regression(rt, noisy_in, flow_tgt, 3e-3f);
+            }
+            /* Also exercise stochastic in-VRAM q_sample diffusion step */
+            float l_diff = tkm_runtime_step_diffusion(rt, clean, &tcfg, 1e-4f);
+
+            if (!solver_ok || !isfinite(l_first) || !isfinite(l_last) || !isfinite(l_diff) || !(l_last < l_first * 0.5f)) {
+                printf("  [L1.14 Diffusion Step/Solver FAIL] solver_ok=%d l_first=%.5f l_last=%.5f l_diff=%.5f\n",
+                       solver_ok, l_first, l_last, l_diff);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.14 Diffusion Solvers & Graph Train PASS] 4 Solvers 0-ULP seed-det + MSE %.4f -> %.4f\n",
+                       l_first, l_last);
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Safetensors v12 Round-Trip (GroupNorm + AdaLN + Unpatchify RGB C=3) */
+    {
+        const char *dsl =
+            "input: 4x4x8\n"
+            "flow:\n"
+            "  temb: @input -> TimeEmbed(8) -> FC(16) -> SiLU\n"
+            "  gn:   @input -> GroupNorm(2, 1e-5) -> SiLU\n"
+            "  ada:  { x: Identity, mod: @temb } -> AdaLN(1e-6) -> FC(12) -> Unpatchify(2) -> Conv(c=3, k=3, s=1, p=1)\n";
+        TkmRuntime *rt1 = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt2 = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt1 || !rt2) {
+            if (rt1) tkm_runtime_free(rt1);
+            if (rt2) tkm_runtime_free(rt2);
+            fails++;
+        } else {
+            const char *st_path = "tkm_audit_v12_diff_tmp.safetensors";
+            float ts = 325.0f;
+            tkm_runtime_set_timesteps(rt1, &ts, 1);
+            tkm_runtime_set_timesteps(rt2, &ts, 1);
+            float xin[4 * 4 * 8], y1[8 * 8 * 3] = {0}, y2[8 * 8 * 3] = {0};
+            for (int i = 0; i < 4 * 4 * 8; i++) xin[i] = 0.25f * sinf((float)(i + 1) * 0.31f);
+            tkm_runtime_forward(rt1, xin, y1, 8 * 8 * 3);
+            int ok_s = tkm_save_safetensors(rt1, st_path);
+            int ok_l = ok_s && tkm_load_safetensors(rt2, st_path, NULL, 0);
+            remove(st_path);
+            if (ok_l) tkm_runtime_forward(rt2, xin, y2, 8 * 8 * 3);
+            double max_d = 0.0;
+            for (int i = 0; i < 8 * 8 * 3; i++) {
+                double d = fabs((double)y1[i] - (double)y2[i]);
+                if (d > max_d) max_d = d;
+            }
+            if (!ok_s || !ok_l || max_d > 1e-6) {
+                printf("  [L1.14 Safetensors v12 RoundTrip FAIL] save=%d load=%d max_diff=%.3e\n", ok_s, ok_l, max_d);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.14 Safetensors v12 RoundTrip PASS] GroupNorm+AdaLN+Unpatchify+RGB(C=3) max_diff=%.2e\n", max_d);
+            }
+            tkm_runtime_free(rt1);
+            tkm_runtime_free(rt2);
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 1: NVRTC / .CU KERNEL, MEMORY, FUSION & CUDA GRAPH AUDIT (ZERO-CALCULUS)        \n");
@@ -4099,6 +4255,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(strict_ieee, verbose);
     fails += test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(strict_ieee, verbose);
     fails += test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(strict_ieee, verbose);
+    fails += test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

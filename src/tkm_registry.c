@@ -46,21 +46,27 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_INPUT,         "Input",      CAT_META,    RES_NONE, 0.0f,  NULL, NULL },
 
     /* --- Anchors & Spatial --- */
-    { OP_CONV,           "Conv",          CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_CONV1D,         "Conv1D",        CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC,             "FC",            CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_EMBEDDING,      "Embedding",     CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_POS_EMBED_2D,   "PosEmbed2D",    CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC_TWIN_FUSED,  "FC_Twin2x",     CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FC_QKV_FUSED,   "FC_QKV3x",      CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_GQA_ATTN,       "GQA",           CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_CROSS_ATTN,     "CrossGQA",      CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_MOE_FFN,        "MoE",           CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_GATED_DELTANET, "GatedDeltaNet", CAT_ANCHOR,  RES_NONE, 0.0f,  NULL, NULL },
-    { OP_MIXPOOL,       "MixPool",    CAT_SPATIAL, RES_NONE, 0.85f, NULL, NULL },
-    { OP_AVGPOOL,       "AvgPool",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
-    { OP_FLATTEN,       "Flatten",    CAT_SPATIAL, RES_NONE, 0.0f,  NULL, NULL },
-    { OP_PIXEL_SHUFFLE, "PixelShuffle", CAT_SPATIAL, RES_NONE, 0.0f, NULL, NULL },
+    { OP_CONV,            "Conv",          CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_CONV1D,          "Conv1D",        CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_FC,              "FC",            CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_EMBEDDING,       "Embedding",     CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_POS_EMBED_2D,    "PosEmbed2D",    CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_TIME_EMBED,      "TimeEmbed",     CAT_ANCHOR,  RES_NONE, 10000.0f, NULL, NULL },
+    { OP_FC_TWIN_FUSED,   "FC_Twin2x",     CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_FC_QKV_FUSED,    "FC_QKV3x",      CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_GQA_ATTN,        "GQA",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_CROSS_ATTN,      "CrossGQA",      CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_MOE_FFN,         "MoE",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_GATED_DELTANET,  "GatedDeltaNet", CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
+    { OP_GROUPNORM,       "GroupNorm",     CAT_ANCHOR,  RES_PARAM_WEIGHT | RES_PARAM_BETA, 1e-5f, NULL, NULL },
+    { OP_ADALN,           "AdaLN",         CAT_ANCHOR,  RES_NONE, 1e-6f,    NULL, NULL },
+    { OP_MIXPOOL,         "MixPool",       CAT_SPATIAL, RES_NONE, 0.85f,    NULL, NULL },
+    { OP_AVGPOOL,         "AvgPool",       CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
+    { OP_FLATTEN,         "Flatten",       CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
+    { OP_PIXEL_SHUFFLE,   "PixelShuffle",  CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
+    { OP_PIXEL_UNSHUFFLE, "Unpatchify",    CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
+    { OP_UPSAMPLE2D,      "Upsample2D",    CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
+    { OP_CONCAT,          "Concat",        CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
 
     /* --- Resolution-Independent 2D Coordinate & Pixel Bricks (CAT_COORD, 0 Shared Memory!) --- */
     { OP_BORDER_REFLECT, "BorderReflect", CAT_COORD, RES_NONE, 0.0f, NULL, NULL },
@@ -449,6 +455,7 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_SOFTMAX_CE,      "SoftmaxCE",   CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     { OP_SOFTMAX_FOCAL,   "SoftmaxFocal",CAT_ANCHOR, RES_NONE, 2.0f, NULL, NULL },
     { OP_SOFTMAX_MSE,     "SoftmaxMSE",  CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
+    { OP_MSE_LOSS,        "MSELoss",     CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     {
         OP_USER_FLUID, "Softplus", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
         "max(x, 0.0) + log(1.0 + exp(-abs(x)))",
@@ -656,6 +663,18 @@ const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
         return tkm_find_spec_by_op(OP_CROSS_ATTN);
     if (!strcmp(dsl_name, "DeltaNet") || !strcmp(dsl_name, "SSM"))
         return tkm_find_spec_by_op(OP_GATED_DELTANET);
+    if (!strcmp(dsl_name, "SinusoidalEmbed") || !strcmp(dsl_name, "TimestepEmbed") || !strcmp(dsl_name, "CondInput"))
+        return tkm_find_spec_by_op(OP_TIME_EMBED);
+    if (!strcmp(dsl_name, "ChannelToSpace") || !strcmp(dsl_name, "DepthToSpace") || !strcmp(dsl_name, "PixelUnshuffle"))
+        return tkm_find_spec_by_op(OP_PIXEL_UNSHUFFLE);
+    if (!strcmp(dsl_name, "Upsample"))
+        return tkm_find_spec_by_op(OP_UPSAMPLE2D);
+    if (!strcmp(dsl_name, "GN"))
+        return tkm_find_spec_by_op(OP_GROUPNORM);
+    if (!strcmp(dsl_name, "AdaRMSNorm"))
+        return tkm_find_spec_by_op(OP_ADALN);
+    if (!strcmp(dsl_name, "L2Loss") || !strcmp(dsl_name, "FlowLoss"))
+        return tkm_find_spec_by_op(OP_MSE_LOSS);
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
         if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) return &TKM_OP_REGISTRY[i];
     }
@@ -704,7 +723,8 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
             g->nodes[l_fc].lora_r != g->nodes[r_fc].lora_r ||
             g->nodes[l_fc].lora_alpha != g->nodes[r_fc].lora_alpha) return 0;
         return (g->nodes[l_fc].in0 == g->nodes[r_fc].in0 &&
-                g->nodes[l_fc].c_out == g->nodes[r_fc].c_out);
+                g->nodes[l_fc].c_out == g->nodes[r_fc].c_out &&
+                (g->nodes[l_fc].c_out % 2) == 0);
     }
     return 0;
 }
@@ -749,6 +769,8 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
             g->nodes[qf].quant_group_size != g->nodes[kf].quant_group_size || g->nodes[kf].quant_group_size != g->nodes[vf].quant_group_size ||
             g->nodes[qf].lora_r != g->nodes[kf].lora_r || g->nodes[kf].lora_r != g->nodes[vf].lora_r ||
             g->nodes[qf].lora_alpha != g->nodes[kf].lora_alpha || g->nodes[kf].lora_alpha != g->nodes[vf].lora_alpha) return 0;
+        if ((g->nodes[qf].c_out % 2) != 0 || (g->nodes[kf].c_out % 2) != 0 || (g->nodes[vf].c_out % 2) != 0)
+            return 0;
         return (g->nodes[qf].in0 == g->nodes[kf].in0 && g->nodes[kf].in0 == g->nodes[vf].in0);
     }
     return 0;
@@ -872,7 +894,7 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         prep->mrope_sections[2] = rope_cfg->mrope_sections[2];
         prep->rope_2d = rope_cfg->rope_2d;
     }
-    snprintf(prep->scope_name, sizeof(prep->scope_name), "%.54s.qkv_prep",
+    snprintf(prep->scope_name, sizeof(prep->scope_name), "%.110s.qkv_prep",
              fq->scope_name[0] ? fq->scope_name : "qkv");
     snprintf(prep->tag, sizeof(prep->tag), "qkv_prep_%d", prep->id);
     snprintf(fq->tag, sizeof(fq->tag), "qkv3x_gemm_%d", fq->id);

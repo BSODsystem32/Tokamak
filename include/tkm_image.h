@@ -33,9 +33,12 @@ void tkm_image_free(TkmImage *img);
 
 int  tkm_image_save_ppm(const char *path, const TkmImage *img);
 int  tkm_image_save_png(const char *path, const TkmImage *img);
+int  tkm_image_save_png_memory(const TkmImage *img, uint8_t **out_bytes, size_t *out_len);
 
 int  tkm_image_resize_rgb(const TkmImage *src, int dst_w, int dst_h, TkmImage *out_dst);
 void tkm_image_to_float_nhwc(const TkmImage *img, const float mean[3], const float stdv[3], float *out_nhwc);
+int  tkm_image_from_float_nhwc(const float *nhwc, int width, int height,
+                               const float mean[3], const float stdv[3], TkmImage *out_img);
 
 int  tkm_image_preprocess_smolvlm(
     const TkmImage *src,

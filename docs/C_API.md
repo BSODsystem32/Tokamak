@@ -644,7 +644,47 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
                                            size_t grad_capacity);
   ```
   * `tkm_runtime_enable_moe_host_offload`: Moves routed `OP_MOE_FFN` expert weights (`FP16`, `W8A16`, or `W4A16`) on inference runtimes out of GPU VRAM into Pinned Host RAM (`cudaHostAlloc`) and streams only active experts through a 2-slot GPU staging buffer (`enable=0` restores full VRAM residency and recaptures `decode_exec`).
-  * `tkm_runtime_set_cross_context` / `tkm_runtime_get_cross_context_grads`: Uploads `[B, enc_seq_len, enc_dim]` encoder hidden states (such as Whisper audio encoder outputs) for `CrossGQA` (`OP_CROSS_ATTN`) layers—caching projected encoder `K, V` across autoregressive decode steps—and retrieves unscaled `B * enc_seq_len * enc_dim` input gradients after backward steps. Companion pure-C audio utilities (WAV PCM/float decoding, Blackman windowed-sinc resampling, $N=400$ Stockham RFFT, and Slaney log-Mel spectrograms) live in standalone `include/tkm_audio.h` + `src/tkm_audio.c` outside `libtkm`.
+  * `tkm_runtime_set_cross_context` / `tkm_runtime_get_cross_context_grads`: Uploads `[B, enc_seq_len, enc_dim]` encoder hidden states (such as Whisper audio encoder outputs or CLIP text conditioning) for `CrossGQA` (`OP_CROSS_ATTN`) layers—caching projected encoder `K, V` across decode/denoise steps—and retrieves unscaled `B * enc_seq_len * enc_dim` input gradients after backward steps. Companion pure-C audio utilities live in standalone `include/tkm_audio.h` + `src/tkm_audio.c` outside `libtkm`.
+- **Generative Diffusion, Rectified Flow-Matching & Continuous Regression (`v12.0.0`)**:
+  ```c
+  typedef enum {
+      TKM_SCHED_RECTIFIED_FLOW = 0, /* Flux / SD3 / DiT velocity v = x_1 - x_0 */
+      TKM_SCHED_DDIM           = 1, /* Deterministic DDIM (eta = 0) */
+      TKM_SCHED_EULER_DISCRETE = 2, /* Karras / SD Euler ODE step */
+      TKM_SCHED_DPMSOLVER_2M   = 3  /* 2nd-order multistep DPM-Solver++ (2M) */
+  } TkmDiffusionSchedType;
+
+  typedef enum {
+      TKM_PRED_EPSILON    = 0,      /* Predict Gaussian noise eps (SD 1.5 / Tiny-SD) */
+      TKM_PRED_V_PRED     = 1,      /* Predict velocity v = alpha_t * eps - sigma_t * x_0 (SD 2.1) */
+      TKM_PRED_FLOW_MATCH = 2       /* Predict flow velocity v = noise - x_0 (Rectified Flow / DiT / SD3 / Flux) */
+  } TkmDiffusionPredType;
+
+  typedef struct {
+      TkmDiffusionSchedType sched_type;
+      TkmDiffusionPredType  pred_type;
+      int                   num_train_timesteps;
+      int                   num_infer_steps;
+      float                 beta_start;
+      float                 beta_end;
+      int                   scaled_linear_betas; /* 1 = SD scaled_linear, 0 = linear */
+      float                 guidance_scale;      /* <= 1.0 = unguided; > 1.0 = CFG on even B */
+      float                 eta;                 /* DDIM stochasticity (0.0 deterministic) */
+      float                 flow_shift;          /* Timestep shift s for Rectified Flow (default 1.0) */
+      uint64_t              seed;
+  } TkmDiffusionCfg;
+
+  TkmDiffusionCfg tkm_diffusion_cfg_default(void);
+  int   tkm_runtime_set_timesteps(TkmRuntime *rt, const float *h_timesteps, int count);
+  int   tkm_runtime_set_cond_vector(TkmRuntime *rt, const float *h_cond, int cond_dim);
+  int   tkm_runtime_get_cond_grads(TkmRuntime *rt, float *h_out_grads, size_t grad_capacity);
+  float tkm_runtime_step_regression(TkmRuntime *rt, const float *h_input, const float *h_target, float lr);
+  float tkm_runtime_step_diffusion(TkmRuntime *rt, const float *h_clean_latents, const TkmDiffusionCfg *cfg, float lr);
+  int   tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
+                                     const float *h_init_latents, float *h_out_latents, size_t latent_capacity);
+  ```
+  * `tkm_runtime_step_regression` / `tkm_runtime_step_diffusion`: Train graphs ending in `MSELoss` (`OP_MSE_LOSS`) inside the captured `step_exec` `cudaGraphExec_t` (including `W4A16`/`W8A16` LoRA/QLoRA); `step_diffusion` samples $\epsilon \sim \mathcal{N}(0, I)$ and $t_b$ via stateless Philox4x32 on GPU with zero extra H2D copies.
+  * `tkm_runtime_sample_diffusion`: Captures the denoiser forward pass into `diff_fwd_exec` and steps all $N$ solver iterations (`Rectified-Flow`, `DDIM`, `Euler`, or `DPM-Solver++ 2M`, with optional 2-row Classifier-Free Guidance when `guidance_scale > 1.0` and `B >= 2`) completely in VRAM with a single final `cudaStreamSynchronize`. Companion `include/tkm_image.h` adds `tkm_image_save_png_memory` and `tkm_image_from_float_nhwc`.
 
 ### 6.3 Runtime size queries
 

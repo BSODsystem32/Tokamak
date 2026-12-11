@@ -2727,6 +2727,188 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
     return fails;
 }
 
+static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. DiT AdaLN-Zero + CondInput + 2D Spatial CrossGQA(hd=40) + Unpatchify(C=3) + MSELoss vs FP64 */
+    {
+        const char *dsl =
+            "input: 2x2x40\n"
+            "optimizer: AdamW(init_scale=1.0)\n"
+            "flow:\n"
+            "  temb: @input -> TimeEmbed(16) -> FC(40) -> SiLU\n"
+            "  cemb: @input -> CondInput(16) -> FC(40)\n"
+            "  cond: { a: @temb, b: @cemb } -> Add\n"
+            "  ada:  { x: @input, mod: @cond -> SiLU -> FC(80) } -> AdaLN(1e-5)\n"
+            "  xa:   CrossGQA(q=1, kv=1, d=40, ctx_dim=32)\n"
+            "  gate: { x: Identity, g: @cond -> FC(40) } -> Mul\n"
+            "  res:  { a: @input, b: Identity } -> Add\n"
+            "  hd:   FC(12) -> Unpatchify(2) -> Conv(c=3, k=3, s=1, p=1) -> MSELoss\n";
+
+        const int B = 2;
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+        if (!rt) {
+            printf("  [L2.12 DiT Calculus FAIL] Compile failed\n");
+            fails++;
+        } else {
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, g);
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+
+            const int in_el  = B * 2 * 2 * 40;
+            const int out_el = B * 4 * 4 * 3;
+            const int ctx_el = B * 5 * 32;
+            const int cnd_el = B * 16;
+
+            float  ts_f[2]  = { 215.0f, 740.0f };
+            double ts_d[2]  = { 215.0,  740.0  };
+            float  *xin_f = (float*)malloc((size_t)in_el  * sizeof(float));
+            double *xin_d = (double*)malloc((size_t)in_el * sizeof(double));
+            float  *tgt_f = (float*)malloc((size_t)out_el * sizeof(float));
+            double *tgt_d = (double*)malloc((size_t)out_el * sizeof(double));
+            float  *ctx_f = (float*)malloc((size_t)ctx_el * sizeof(float));
+            double *ctx_d = (double*)malloc((size_t)ctx_el * sizeof(double));
+            float  *cnd_f = (float*)malloc((size_t)cnd_el * sizeof(float));
+            double *cnd_d = (double*)malloc((size_t)cnd_el * sizeof(double));
+
+            for (int i = 0; i < in_el;  i++) { xin_f[i] = 0.35f * sinf((float)(i + 1) * 0.29f); xin_d[i] = (double)xin_f[i]; }
+            for (int i = 0; i < out_el; i++) { tgt_f[i] = 0.25f * cosf((float)(i + 2) * 0.37f); tgt_d[i] = (double)tgt_f[i]; }
+            for (int i = 0; i < ctx_el; i++) { ctx_f[i] = 0.30f * sinf((float)(i + 4) * 0.19f); ctx_d[i] = (double)ctx_f[i]; }
+            for (int i = 0; i < cnd_el; i++) { cnd_f[i] = 0.40f * cosf((float)(i + 3) * 0.43f); cnd_d[i] = (double)cnd_f[i]; }
+
+            tkm_runtime_set_timesteps(rt, ts_f, B);
+            tkm_runtime_set_cond_vector(rt, cnd_f, 16);
+            tkm_runtime_set_cross_context(rt, ctx_f, 5, 32);
+
+            tkm_cpu_ref_set_timesteps(&cref, ts_d, B);
+            tkm_cpu_ref_set_cond_vector(&cref, cnd_d, 16);
+            tkm_cpu_ref_set_cross_context(&cref, ctx_d, 5, 32);
+            tkm_cpu_ref_set_mse_target(&cref, tgt_d, (size_t)out_el);
+
+            float  gpu_loss = tkm_runtime_step_regression(rt, xin_f, tgt_f, 0.0f);
+            double cpu_loss = tkm_cpu_ref_forward(&cref, xin_d, NULL, 0);
+            tkm_cpu_ref_backward(&cref, NULL, NULL);
+
+            double *gpu_dx = (double*)malloc((size_t)in_el * sizeof(double));
+            tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el);
+            TkmDiffStats st_dx;
+            tkm_compute_diff_stats(gpu_dx, cref.grads[0], (size_t)in_el, &st_dx);
+
+            float *gpu_dc_f = (float*)malloc((size_t)cnd_el * sizeof(float));
+            double *gpu_dc_d = (double*)malloc((size_t)cnd_el * sizeof(double));
+            int ok_dc = tkm_runtime_get_cond_grads(rt, gpu_dc_f, (size_t)cnd_el);
+            for (int i = 0; i < cnd_el; i++) gpu_dc_d[i] = ok_dc ? (double)gpu_dc_f[i] : 0.0;
+            TkmDiffStats st_dc;
+            tkm_compute_diff_stats(gpu_dc_d, cref.cond_dvec, (size_t)cnd_el, &st_dc);
+
+            float *gpu_dctx_f = (float*)malloc((size_t)ctx_el * sizeof(float));
+            double *gpu_dctx_d = (double*)malloc((size_t)ctx_el * sizeof(double));
+            int ok_dctx = tkm_runtime_get_cross_context_grads(rt, gpu_dctx_f, (size_t)ctx_el);
+            for (int i = 0; i < ctx_el; i++) gpu_dctx_d[i] = ok_dctx ? (double)gpu_dctx_f[i] : 0.0;
+            TkmDiffStats st_dctx;
+            tkm_compute_diff_stats(gpu_dctx_d, cref.cross_dctx, (size_t)ctx_el, &st_dctx);
+
+            double loss_err = fabs((double)gpu_loss - cpu_loss);
+            int pass = (loss_err < 3e-3) &&
+                       tkm_stats_pass(&st_dx,   6e-3, 5e-2, 0.998) &&
+                       tkm_stats_pass(&st_dc,   6e-3, 5e-2, 0.998) &&
+                       tkm_stats_pass(&st_dctx, 6e-3, 5e-2, 0.998);
+            if (!pass) {
+                printf("  [L2.12 DiT Calculus FAIL] loss_err=%.3e dx_abs=%.3e(cos=%.5f) dc_abs=%.3e dctx_abs=%.3e\n",
+                       loss_err, st_dx.max_abs_err, st_dx.cosine_sim, st_dc.max_abs_err, st_dctx.max_abs_err);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.12 DiT+2DCrossGQA(hd=40)+Unpatchify+MSE PASS] loss_err=%.2e dx_cos=%.6f dCond_cos=%.6f dCtx_cos=%.6f\n",
+                       loss_err, st_dx.cosine_sim, st_dc.cosine_sim, st_dctx.cosine_sim);
+            }
+
+            free(xin_f); free(xin_d); free(tgt_f); free(tgt_d);
+            free(ctx_f); free(ctx_d); free(cnd_f); free(cnd_d);
+            free(gpu_dx); free(gpu_dc_f); free(gpu_dc_d); free(gpu_dctx_f); free(gpu_dctx_d);
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. UNet/VAE Primitives: GroupNorm + @skip Concat + Upsample2D(bilinear) + Spatial GQA(hd=160 & hd=512) vs FP64 */
+    {
+        const int hds[2] = { 160, 512 };
+        for (int hi = 0; hi < 2; hi++) {
+            int hd = hds[hi];
+            char dsl[1024];
+            snprintf(dsl, sizeof(dsl),
+                "input: 2x2x%d\n"
+                "optimizer: AdamW(init_scale=1.0)\n"
+                "flow:\n"
+                "  enc: GroupNorm(8, 1e-5) -> SiLU\n"
+                "  bot: { b: { q: FC(%d), k: FC(%d), v: FC(%d) } -> GQA(q=1, kv=1, d=%d, causal=false) -> FC(%d), s: Identity } -> Add\n"
+                "  cat: { u: Identity, s: @enc } -> Concat -> Conv(c=%d, k=1, s=1, p=0)\n"
+                "  up:  Upsample2D(2, mode=bilinear) -> GroupNorm(8, 1e-5) -> MSELoss\n",
+                hd, hd, hd, hd, hd, hd, hd);
+
+            TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict_ieee);
+            if (!rt) {
+                printf("  [L2.12 UNet/VAE hd=%d FAIL] Compile failed\n", hd);
+                fails++;
+                continue;
+            }
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, g);
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+
+            int in_el  = 2 * 2 * 2 * hd;
+            int out_el = 2 * 4 * 4 * hd;
+            float  *xin_f = (float*)malloc((size_t)in_el  * sizeof(float));
+            double *xin_d = (double*)malloc((size_t)in_el * sizeof(double));
+            float  *tgt_f = (float*)malloc((size_t)out_el * sizeof(float));
+            double *tgt_d = (double*)malloc((size_t)out_el * sizeof(double));
+            for (int i = 0; i < in_el;  i++) { xin_f[i] = 0.30f * sinf((float)(i + 1) * 0.23f); xin_d[i] = (double)xin_f[i]; }
+            for (int i = 0; i < out_el; i++) { tgt_f[i] = 0.20f * cosf((float)(i + 3) * 0.31f); tgt_d[i] = (double)tgt_f[i]; }
+            tkm_cpu_ref_set_mse_target(&cref, tgt_d, (size_t)out_el);
+
+            float  gpu_loss = tkm_runtime_step_regression(rt, xin_f, tgt_f, 0.0f);
+            double cpu_loss = tkm_cpu_ref_forward(&cref, xin_d, NULL, 0);
+            tkm_cpu_ref_backward(&cref, NULL, NULL);
+
+            double *gpu_dx = (double*)malloc((size_t)in_el * sizeof(double));
+            tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el);
+            TkmDiffStats st_dx;
+            tkm_compute_diff_stats(gpu_dx, cref.grads[0], (size_t)in_el, &st_dx);
+
+            /* Also verify GroupNorm dgamma & dbeta on node #1 */
+            double *g_dw = (double*)malloc((size_t)hd * sizeof(double));
+            double *g_db = (double*)malloc((size_t)hd * sizeof(double));
+            tkm_audit_pull_node_grads(rt, 1, NULL, NULL, g_dw, g_db);
+            TkmDiffStats st_gn_w, st_gn_b;
+            tkm_compute_diff_stats(g_dw, cref.params[1].dw_vec, (size_t)hd, &st_gn_w);
+            tkm_compute_diff_stats(g_db, cref.params[1].dbeta,  (size_t)hd, &st_gn_b);
+
+            double loss_err = fabs((double)gpu_loss - cpu_loss);
+            int pass = (loss_err < 3e-3) &&
+                       tkm_stats_pass(&st_dx,   6e-3, 5e-2, 0.998) &&
+                       tkm_stats_pass(&st_gn_w, 8e-3, 5e-2, 0.998) &&
+                       tkm_stats_pass(&st_gn_b, 8e-3, 5e-2, 0.998);
+            if (!pass) {
+                printf("  [L2.12 UNet/VAE hd=%d FAIL] loss_err=%.3e dx_cos=%.5f dgamma_cos=%.5f dbeta_cos=%.5f\n",
+                       hd, loss_err, st_dx.cosine_sim, st_gn_w.cosine_sim, st_gn_b.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.12 UNet/VAE GroupNorm+Concat+Bilinear+GQA(hd=%d) PASS] loss_err=%.2e dx_cos=%.6f gn_cos=%.6f\n",
+                       hd, loss_err, st_dx.cosine_sim, st_gn_w.cosine_sim);
+            }
+
+            free(xin_f); free(xin_d); free(tgt_f); free(tgt_d);
+            free(gpu_dx); free(g_dw); free(g_db);
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
+        }
+    }
+
+    return fails;
+}
+
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
@@ -2743,6 +2925,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
     fails += test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(strict_ieee, verbose);
     fails += test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(strict_ieee, verbose);
+    fails += test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

@@ -93,6 +93,15 @@ layer x 12: {
 }
 ```
 
+### 2.4 Long-Range Named DAG References (`@<scope>`) (`v12.0.0`)
+Any previously emitted scoped node can be referenced anywhere downstream as `@<scope>` (exact hierarchical scope or suffix tag), enabling U-Net encoder-to-decoder skip connections and shared timestep conditioning streams with automatic liveness extension and multi-consumer `+=` gradient accumulation:
+```yaml
+temb: TimeEmbed(128) -> FC(128) -> SiLU -> FC(128)
+enc1: Conv(64, 3, 1, 1) -> GroupNorm(groups=16) -> SiLU
+mid : AvgPool(2) -> Conv(128, 3, 1, 1) -> Upsample2D(2, mode=bilinear) -> Conv(64, 3, 1, 1)
+dec1: { up: Identity, skip: @enc1 } -> Concat -> Conv(64, 3, 1, 1)
+```
+
 ---
 
 ## 3. Built-In Operator Reference
@@ -111,10 +120,14 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `GQA` | `q=8`, `kv=2`, `d=64`, `causal=false`, `softcap=0.0`, `window=0`, `window_2d=0` | 2-Pass WMMA Tensor Core Grouped-Query FlashAttention-2 (`d=64, 80, 96, 128`, optional `Gemma-2` logit soft-capping, 1D `sliding_window`, & Qwen2.5-VL 2D spatial `window_2d` block mask; supports horizontally fused QKV, unfused 3-branch `{ q, k, v } -> GQA`, `FP16`/`INT8`/`INT4` KV-Cache, and Block-Table Paged KV-Cache) |
 | | `CrossGQA` | `q=8`, `kv=2`, `d=64`, `ctx_dim=C`, `bias=true/false` | Encoder-Decoder Cross-Attention (`OP_CROSS_ATTN`, alias `CrossAttn`): projects queries from decoder `[B, T_q, C]` and keys/values from either a second DAG branch or external encoder context `tkm_runtime_set_cross_context` (`[B, T_kv, ctx_dim]`, cached across autoregressive decode steps), with full analytical `dQ`/`dK`/`dV`/`dCtx` backward |
 | | `GatedDeltaNet` | `heads=8`, `d=64`, `quant=w4a16\|w8a16\|fp16`, `group=128`, `lora_r=0`, `lora_alpha=0` | Hybrid Linear-Attention / State-Space recurrence (`OP_GATED_DELTANET`, aliases `DeltaNet`, `SSM`, $d \in [16, 128]$ even): L2-normalized key/query gated delta-rule update $S_t = \gamma_t S_{t-1} + \beta_t (v_t - \gamma_t S_{t-1} k_t) k_t^\top$ with SiLU output gate, $O(1)$ recurrent state in `decode_exec`/`spec_exec`/Paged-KV, and 16-step checkpointed analytical adjoint backward |
+| | `TimeEmbed` | `c`, `max_period=10000`, `flip_sin_to_cos=false`, `mode=ext` | Sinusoidal timestep embedding (`OP_TIME_EMBED`, aliases `SinusoidalEmbed`, `TimestepEmbed`, `CondInput`): maps per-batch scalar $t_b$ in `d_timesteps_f32` to $[B, 1, 1, C]$, or injects external conditioning vector $[B, 1, 1, C]$ (`CondInput(C)` / `mode=ext`) with analytical backward into `d_cond_grad_f32` |
 | **Spatial Transform** | `MixPool` | `k=2`, `ratio=0.85` | Mixed Anti-Aliased 2x2 Pooling: `ratio*Max + (1-ratio)*Avg` |
 | | `AvgPool` | `k=2` | Standard 2x2 Average Pooling |
 | | `Flatten` | None | Flattens $[H, W, C]$ to $[1, 1, H \cdot W \cdot C]$ |
 | | `PixelShuffle` | `r` (or `scale=`, `scale_factor=`) | Spatial-to-channel packing $[B, H, W, C] \to [B, H/r, W/r, C \cdot r^2]$ (`H, W` divisible by `r`) |
+| | `Unpatchify` | `r` (or `scale=`, `scale_factor=`) | Channel-to-spatial unpacking (`OP_PIXEL_UNSHUFFLE`, aliases `PixelUnshuffle`, `DepthToSpace`, `ChannelToSpace`): $[B, H, W, C \cdot r^2] \to [B, H \cdot r, W \cdot r, C]$ (supports odd RGB `C=3`) |
+| | `Upsample2D` | `r=2`, `mode=nearest\|bilinear` | Spatial $r\times$ upsampling (`OP_UPSAMPLE2D`, alias `Upsample`): $[B, H, W, C] \to [B, H \cdot r, W \cdot r, C]$ with deterministic gather adjoint (`align_corners=False` half-pixel centers in `bilinear` mode) |
+| | `Concat` | None | Multi-branch channel concatenation (`OP_CONCAT`): `{ a, b, ... } -> Concat` producing $[B, H, W, \sum_i C_i]$ |
 | **2D Augmentation** | `RandShift` | `fval=2` (max shift pixels) | Random spatial translation $(dx, dy)$ |
 | *(Fused, 0 SMEM)* | `RandRotate` | `fval=10.0` (max angle deg) | Random rotation around image center $(cx, cy)$ |
 | | `BorderReflect` | None | Reflective bilinear sampling for natural-image borders |
@@ -137,10 +150,13 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `BN` | `eps=1e-2` | Fast Two-Pass Centered Channel-wise Group Normalization |
 | | `L2Norm` | `eps=1e-5` | Parameter-free unit hypersphere projection: $x / \sqrt{\frac{1}{C}\|x\|_2^2 + \epsilon}$ |
 | | `QKNorm` | `eps=1e-5`, `d=64\|80\|96\|128` | Sub-Warp / 2-Warp per-head RMSNorm with isolated per-head `save_istd` and preserved `eps` (fused or standalone, $d_{\text{head}} \in \{64, 80, 96, 128\}$) |
+| | `GroupNorm` | `groups=32`, `eps=1e-5` | True 2D spatial Group Normalization (`OP_GROUPNORM`, alias `GN`): normalizes each $(b, g)$ slice across $H \cdot W \cdot (C/G)$ elements in FP32 with affine `<scope>.weight` and `<scope>.beta` |
+| | `AdaLN` | `eps=1e-6`, `mode=ln\|rms` | Adaptive LayerNorm / RMSNorm (`OP_ADALN`, alias `AdaRMSNorm`): `{ x, mod } -> AdaLN` where `mod` ($[B, 1, 1, 2C]$) modulates parameter-free LN/RMSNorm as $\hat{x} \odot (1 + \gamma) + \beta$ |
 | **Probability & Loss** | `Softmax` | None | Stable row-wise softmax activation; differentiable and usable as an intermediate operator |
 | | `SoftmaxCE` | `chunk=0` (auto/rows) | Softmax cross-entropy loss sink for integer class labels (transparently chunks `FC -> SoftmaxCE` into `chunk`-row slices to cap logits VRAM) |
 | | `SoftmaxFocal` | `gamma=2.0`, `chunk=0` | Softmax focal loss for class-imbalanced classification (supports `chunk`-row fusion) |
 | | `SoftmaxMSE` | `chunk=0` | Brier score: mean squared error between softmax probabilities and one-hot class labels (supports `chunk`-row fusion) |
+| | `MSELoss` | None | Continuous elementwise Mean Squared Error sink (`OP_MSE_LOSS`, aliases `L2Loss`, `FlowLoss`): $\frac{1}{B H W C}\|x - y\|_2^2$ against FP32 target tensor (`tkm_runtime_step_regression` / `tkm_runtime_step_diffusion`) |
 | | `Softplus` | None | Smooth pointwise activation, registered as a math expression without CUDA snippets |
 | **Pointwise Fluid** | `SiLU` | None | Sigmoid Linear Unit: $x \cdot \sigma(x)$ |
 | | `ReLU` | None | Rectified Linear Unit: $\max(0, x)$ |
@@ -167,7 +183,7 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `xATLU` | `init=0.5` | Learnable gated interpolation between Linear and SiLU initialized to `fval` |
 | | `Drop` | `p=0.1` | In-Register Dropout with bitmask storage |
 | | `RoPE` | `theta=10000`, `scale=1`, `mode=1d\|2d`, `mrope_t/h/w` | Rotary Position Embedding ($\omega_i = \theta^{-2i/d}$); `scale>1` enables LLaMA 3 wavelength interpolation; `mode=2d` (or `2d=true`) rotates $(y, x)$ spatial patch coordinates across half-head sub-bands for ViT encoders; optional 3D `M-RoPE` (`mrope_t + mrope_h + mrope_w == d/2`) reads runtime `[t, h, w]` coordinates |
-| | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); works both inside fused Twin-GLU / Plasma groups and standalone |
+| | `Add` / `Mul` | None | Branch merge operators (`{ a, b } -> Add` or `Mul`); supports exact shape match inside fused Twin-GLU / Plasma groups and spatial broadcast $[B, H, W, C] \circ [B, 1, 1, C]$ (e.g. `AdaLN-Zero` gates & UNet `temb` bias) |
 
 `SoftmaxCE`, `SoftmaxFocal`, and `SoftmaxMSE` are terminal training-loss operators
 that consume logits and integer class labels (`uint8_t` via `tkm_runtime_step`, or arbitrary-vocabulary `int32_t` with `ignore_index < 0` padding masks via `tkm_runtime_step_i32` / `tkm_runtime_step_tokens`). Each computes its own warp-cooperative stable

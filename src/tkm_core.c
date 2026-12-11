@@ -62,7 +62,7 @@ static void join_scope(char *dst, size_t cap, const char *parent, const char *ch
 
 static int node_is_learnable(const TkmNode *n) {
     if (n->op == OP_CONV || n->op == OP_FC || n->op == OP_EMBEDDING ||
-        n->op == OP_POS_EMBED_2D ||
+        n->op == OP_POS_EMBED_2D || n->op == OP_GROUPNORM ||
         n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) return 1;
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
     if (!spec) return 0;
@@ -95,7 +95,7 @@ static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope)
             op_low[k++] = (char)tolower((unsigned char)spec->dsl_name[i]);
         op_low[k] = '\0';
     }
-    char cand[64];
+    char cand[128];
     snprintf(cand, sizeof(cand), "%s.%s", base, op_low);
     if (!scope_taken_by_non_paired_node(g, n->id, cand)) {
         snprintf(n->scope_name, sizeof(n->scope_name), "%s", cand);
@@ -136,6 +136,9 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->rope_original_context_length = 8192.0f;
     n->moe_norm_topk = 1;
     n->conv_groups = 1;
+    n->norm_groups = 32;
+    n->upsample_mode = 0;
+    n->time_flip_sin_to_cos = 1;
     n->rng_type = RNG_DEFAULT;
     snprintf(n->tag, sizeof(n->tag), "%s_%d", tag ? tag : (spec ? spec->dsl_name : "input"), id);
     assign_unique_scope(g, n, scope_path);
@@ -190,11 +193,21 @@ static void parse_args(const char **p, TkmNode *n) {
                 read_label_ident(p, mv, sizeof(mv));
                 if (n->op == OP_ROPE && (!strcmp(mv, "2d") || !strcmp(mv, "spatial2d") || !strcmp(mv, "vision2d"))) {
                     n->rope_2d = 1;
+                } else if (n->op == OP_UPSAMPLE2D) {
+                    n->upsample_mode = (!strcmp(mv, "bilinear") || !strcmp(mv, "linear")) ? 1 : 0;
+                } else if (n->op == OP_ADALN) {
+                    n->adaln_rms = (!strcmp(mv, "rms") || !strcmp(mv, "rmsnorm")) ? 1 : 0;
+                } else if (n->op == OP_TIME_EMBED) {
+                    n->is_ext_cond = (!strcmp(mv, "ext") || !strcmp(mv, "external") || !strcmp(mv, "cond")) ? 1 : 0;
                 } else if (!strcmp(mv, "1d") || !strcmp(mv, "seq") || !strcmp(mv, "sequence")) {
                     n->pos2d_mode = 2;
                 } else {
                     n->pos2d_mode = (!strcmp(mv, "bucket") || !strcmp(mv, "navit")) ? 1 : 0;
                 }
+            } else if (!strcmp(key, "flip_sin_to_cos") || !strcmp(key, "cos_first")) {
+                char bv[32];
+                read_label_ident(p, bv, sizeof(bv));
+                n->time_flip_sin_to_cos = (!strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
             } else if (!strcmp(key, "norm_topk")) {
                 char bv[32];
                 read_label_ident(p, bv, sizeof(bv));
@@ -221,7 +234,10 @@ static void parse_args(const char **p, TkmNode *n) {
                          !strcmp(key, "scale_factor") || !strcmp(key, "len") || !strcmp(key, "max_len")) n->k = (int)v;
                 else if (!strcmp(key, "s")) n->s = (int)v;
                 else if (!strcmp(key, "p")) n->p = (int)v;
-                else if (!strcmp(key, "groups")) n->conv_groups = (int)v;
+                else if (!strcmp(key, "groups") || !strcmp(key, "num_groups")) {
+                    if (n->op == OP_GROUPNORM) n->norm_groups = (int)v;
+                    else n->conv_groups = (int)v;
+                }
                 else if (!strcmp(key, "q") || !strcmp(key, "heads") || !strcmp(key, "num_heads")) n->q_heads = (int)v;
                 else if (!strcmp(key, "kv")) n->kv_heads = (int)v;
                 else if (!strcmp(key, "ctx_dim") || !strcmp(key, "enc_dim") || !strcmp(key, "kv_dim")) n->ctx_dim = (int)v;
@@ -240,8 +256,9 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "window") || !strcmp(key, "sliding_window")) n->sliding_window = (int)v;
                 else if (!strcmp(key, "chunk") || !strcmp(key, "chunk_rows")) n->chunk_explicit = (int)v;
                 else if (!strcmp(key, "theta")) n->rope_theta = v;
+                else if (!strcmp(key, "max_period") || !strcmp(key, "period") || !strcmp(key, "eps")) n->fval = v;
                 else if (!strcmp(key, "scale")) {
-                    if (n->op == OP_PIXEL_SHUFFLE) n->k = (int)v;
+                    if (n->op == OP_PIXEL_SHUFFLE || n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D) n->k = (int)v;
                     else n->rope_scale = v;
                 }
                 else if (!strcmp(key, "mrope_t")) n->mrope_sections[0] = (int)v;
@@ -250,6 +267,7 @@ static void parse_args(const char **p, TkmNode *n) {
                 else if (!strcmp(key, "low_freq_factor")) n->rope_low_freq_factor = v;
                 else if (!strcmp(key, "high_freq_factor")) n->rope_high_freq_factor = v;
                 else if (!strcmp(key, "original_context_length")) n->rope_original_context_length = v;
+                else if (!strcmp(key, "r") && (n->op == OP_PIXEL_SHUFFLE || n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D)) n->k = (int)v;
                 else if (!strcmp(key, "r") || !strcmp(key, "sigma") || !strcmp(key, "radius")) n->fval2 = v;
                 else n->fval = v;
             }
@@ -257,17 +275,23 @@ static void parse_args(const char **p, TkmNode *n) {
             *p = save;
             float v = read_num(p);
             if (pos == 0) {
-                if (n->op == OP_FC || n->op == OP_CONV || n->op == OP_CONV1D) n->c_out = (int)v;
+                if (n->op == OP_FC || n->op == OP_CONV || n->op == OP_CONV1D || n->op == OP_TIME_EMBED) n->c_out = (int)v;
                 else if (n->op == OP_EMBEDDING) n->vocab_size = (int)v;
                 else if (n->op == OP_MOE_FFN) n->moe_experts = (int)v;
                 else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->q_heads = (int)v;
+                else if (n->op == OP_GROUPNORM) {
+                    if (v >= 1.0f) n->norm_groups = (int)v;
+                    else n->fval = v;
+                }
                 else if (n->op == OP_MIXPOOL || n->op == OP_AVGPOOL ||
-                         n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE) n->k = (int)v;
+                         n->op == OP_POS_EMBED_2D || n->op == OP_PIXEL_SHUFFLE ||
+                         n->op == OP_PIXEL_UNSHUFFLE || n->op == OP_UPSAMPLE2D) n->k = (int)v;
                 else n->fval = v;
             } else if (pos == 1) {
                 if (n->op == OP_EMBEDDING) n->c_out = (int)v;
                 else if (n->op == OP_MOE_FFN) n->moe_top_k = (int)v;
                 else if (n->op == OP_GATED_DELTANET || n->op == OP_CROSS_ATTN) n->head_dim = (int)v;
+                else if (n->op == OP_GROUPNORM || n->op == OP_TIME_EMBED) n->fval = v;
                 else n->fval2 = v;
             } else if (pos == 2) {
                 if (n->op == OP_MOE_FFN) n->moe_interm = (int)v;
@@ -333,10 +357,60 @@ static void parse_optimizer_spec(TkmOptimizerCfg *opt, const char **p) {
     if (**p == ')') (*p)++;
 }
 
-static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path);
+typedef struct {
+    char name[128];
+    int  tail_nid;
+} TkmScopeSym;
 
-static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path) {
+typedef struct {
+    TkmScopeSym entries[TKM_MAX_NODES];
+    int         count;
+} TkmScopeTable;
+
+static void record_scope_sym(TkmScopeTable *tab, const char *name, int tail_nid) {
+    if (!tab || !name || !name[0] || tail_nid < 0) return;
+    for (int i = tab->count - 1; i >= 0; i--) {
+        if (!strcmp(tab->entries[i].name, name)) {
+            tab->entries[i].tail_nid = tail_nid;
+            return;
+        }
+    }
+    if (tab->count < TKM_MAX_NODES) {
+        snprintf(tab->entries[tab->count].name, sizeof(tab->entries[tab->count].name), "%s", name);
+        tab->entries[tab->count].tail_nid = tail_nid;
+        tab->count++;
+    }
+}
+
+static int lookup_scope_sym(const TkmScopeTable *tab, const TkmGraph *g, const char *name) {
+    if (!name || !name[0]) return -1;
+    if (tab) {
+        for (int i = tab->count - 1; i >= 0; i--) {
+            if (!strcmp(tab->entries[i].name, name)) return tab->entries[i].tail_nid;
+        }
+    }
+    for (int i = g->num_nodes - 1; i >= 0; i--) {
+        if (g->nodes[i].dead) continue;
+        if (!strcmp(g->nodes[i].scope_name, name)) return i;
+    }
+    return -1;
+}
+
+static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path, TkmScopeTable *symtab);
+
+static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path, TkmScopeTable *symtab) {
     skip_ws(p);
+    if (**p == '@') {
+        (*p)++;
+        char ref_name[128];
+        read_ident(p, ref_name, sizeof(ref_name));
+        int ref_id = lookup_scope_sym(symtab, g, ref_name);
+        if (ref_id < 0) {
+            fprintf(stderr, "[TKM Parse Error] Unresolved DAG reference '@%s'\n", ref_name);
+            exit(1);
+        }
+        return ref_id;
+    }
     if (**p == '{') {
         (*p)++;
         int ends[8], nb = 0;
@@ -346,7 +420,7 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
             const char *save = *p;
             read_label_ident(p, btag, sizeof(btag));
             skip_ws(p);
-            char bscope[64];
+            char bscope[128];
             if (**p == ':') {
                 (*p)++;
                 join_scope(bscope, sizeof(bscope), scope_path, btag);
@@ -355,7 +429,8 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
                 snprintf(btag, sizeof(btag), "br%d", nb);
                 join_scope(bscope, sizeof(bscope), scope_path, btag);
             }
-            ends[nb++] = parse_chain(g, p, cur_in, btag, bscope);
+            ends[nb++] = parse_chain(g, p, cur_in, btag, bscope, symtab);
+            if (nb > 0) record_scope_sym(symtab, bscope, ends[nb - 1]);
             skip_ws(p);
             if (**p == ',' || **p == ';') (*p)++;
         }
@@ -367,6 +442,7 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
         const TkmOpSpec *mspec = tkm_find_spec_by_name(mop_s);
         if (!mspec) { fprintf(stderr, "Unknown merge op '%s'\n", mop_s); exit(1); }
         int nid = new_node(g, mspec, nb > 0 ? ends[0] : -1, nb > 1 ? ends[1] : -1, nb > 2 ? ends[2] : -1, tag, scope_path);
+        if (!strcmp(mop_s, "AdaRMSNorm")) g->nodes[nid].adaln_rms = 1;
         parse_args(p, &g->nodes[nid]);
         return nid;
     }
@@ -385,6 +461,10 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
     if (!strcmp(op_s, "PosEmbed1D") || !strcmp(op_s, "PosEmbed")) {
         g->nodes[nid].pos2d_mode = 2;
+    } else if (!strcmp(op_s, "CondInput")) {
+        g->nodes[nid].is_ext_cond = 1;
+    } else if (!strcmp(op_s, "AdaRMSNorm")) {
+        g->nodes[nid].adaln_rms = 1;
     }
     parse_args(p, &g->nodes[nid]);
     if ((spec->op == OP_CONV || spec->op == OP_CONV1D || spec->op == OP_FC) && !g->nodes[nid].no_bias) {
@@ -396,19 +476,19 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     return nid;
 }
 
-static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path) {
-    int cur = parse_step(g, p, cur_in, tag, scope_path);
+static int parse_chain(TkmGraph *g, const char **p, int cur_in, const char *tag, const char *scope_path, TkmScopeTable *symtab) {
+    int cur = parse_step(g, p, cur_in, tag, scope_path, symtab);
     while (1) {
         skip_ws(p);
         if ((*p)[0] == '-' && (*p)[1] == '>') {
             *p += 2;
-            cur = parse_step(g, p, cur, tag, scope_path);
+            cur = parse_step(g, p, cur, tag, scope_path, symtab);
         } else break;
     }
     return cur;
 }
 
-static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int stop_at_brace, const char *parent_scope) {
+static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int stop_at_brace, const char *parent_scope, TkmScopeTable *symtab) {
     while (**p) {
         skip_ws(p);
         if (!**p) break;
@@ -439,6 +519,7 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             g->nodes[cur_tail].W = d1;
             g->nodes[cur_tail].C = d2;
             g->nodes[cur_tail].is_token_input = is_tok;
+            record_scope_sym(symtab, "input", cur_tail);
             continue;
         }
         if (match_kw(p, "prng") || match_kw(p, "rng")) {
@@ -579,17 +660,23 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             (*p)++;
             const char *body_start = *p;
             for (int r = 0; r < repeat_cnt; r++) {
-                char iter_scope[64], idx_part[48];
+                char iter_scope[128], idx_part[48];
                 snprintf(idx_part, sizeof(idx_part), "%s.%d", label, r);
                 join_scope(iter_scope, sizeof(iter_scope), parent_scope, idx_part);
                 const char *iter_p = body_start;
-                cur_tail = parse_statement_block(g, &iter_p, cur_tail, 1, iter_scope);
+                cur_tail = parse_statement_block(g, &iter_p, cur_tail, 1, iter_scope, symtab);
+                record_scope_sym(symtab, iter_scope, cur_tail);
                 if (r == repeat_cnt - 1) *p = iter_p;
             }
+            record_scope_sym(symtab, label, cur_tail);
         } else {
-            char child_scope[64];
+            char child_scope[128];
             join_scope(child_scope, sizeof(child_scope), parent_scope, label);
-            cur_tail = parse_chain(g, p, cur_tail, label, child_scope);
+            cur_tail = parse_chain(g, p, cur_tail, label, child_scope, symtab);
+            if (strcmp(label, "flow") != 0) {
+                record_scope_sym(symtab, child_scope, cur_tail);
+                record_scope_sym(symtab, label, cur_tail);
+            }
         }
     }
     return cur_tail;
@@ -614,15 +701,16 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     g->opt.init_loss_scale     = 1.0f;
     g->opt.dynamic_loss_scale  = 0;
 
+    TkmScopeTable *symtab = (TkmScopeTable*)calloc(1, sizeof(TkmScopeTable));
     const char *p = dsl_text;
-    parse_statement_block(g, &p, -1, 0, "");
+    parse_statement_block(g, &p, -1, 0, "", symtab);
+    free(symtab);
 
-    /* Identify terminal head FCs (no downstream compute trunk ops; only logits/loss ops) */
-    uint8_t is_term_head[TKM_MAX_NODES];
-    memset(is_term_head, 0, sizeof(is_term_head));
+    /* Identify terminal head FCs (no downstream compute trunk ops; only logits/unpatchify/loss ops) */
+    uint8_t *is_term_head = (uint8_t*)calloc((size_t)TKM_MAX_NODES, sizeof(uint8_t));
+    uint8_t *reach        = (uint8_t*)malloc((size_t)TKM_MAX_NODES * sizeof(uint8_t));
     for (int i = 0; i < g->num_nodes; i++) {
         if (g->nodes[i].dead || g->nodes[i].op != OP_FC) continue;
-        uint8_t reach[TKM_MAX_NODES];
         memset(reach, 0, (size_t)g->num_nodes);
         reach[i] = 1;
         int trunk_consumer = 0;
@@ -636,6 +724,8 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
                 if (cj->op == OP_FC || cj->op == OP_CONV || cj->op == OP_CONV1D ||
                     cj->op == OP_GQA_ATTN || cj->op == OP_CROSS_ATTN ||
                     cj->op == OP_MOE_FFN || cj->op == OP_GATED_DELTANET ||
+                    cj->op == OP_GROUPNORM || cj->op == OP_ADALN ||
+                    cj->op == OP_CONCAT || cj->op == OP_UPSAMPLE2D ||
                     cj->op == OP_ADD || cj->op == OP_MUL || cj->cat == CAT_NORM) {
                     trunk_consumer = 1;
                     break;
@@ -644,6 +734,7 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
         }
         if (!trunk_consumer) is_term_head[i] = 1;
     }
+    free(reach);
 
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *nd = &g->nodes[i];
@@ -678,6 +769,7 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
             if (nd->lora_r > 0) g->freeze_base = 1;
         }
     }
+    free(is_term_head);
 }
 
 static int resolve_tie_target(const TkmGraph *g, int upto_id, const char *target) {
@@ -733,12 +825,51 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->W = in0->W;
                 n->C = in0->C;
                 break;
+            case OP_TIME_EMBED:
+                n->H = 1;
+                n->W = 1;
+                n->C = n->c_out;
+                break;
+            case OP_GROUPNORM:
+                if (n->norm_groups <= 0) n->norm_groups = 32;
+                n->H = in0->H;
+                n->W = in0->W;
+                n->C = in0->C;
+                break;
+            case OP_ADALN:
+                n->H = in0->H;
+                n->W = in0->W;
+                n->C = in0->C;
+                break;
             case OP_PIXEL_SHUFFLE: {
                 int r = (n->k > 0) ? n->k : 2;
                 n->k = r;
                 n->H = (r > 0) ? (in0->H / r) : 0;
                 n->W = (r > 0) ? (in0->W / r) : 0;
                 n->C = in0->C * r * r;
+                break;
+            }
+            case OP_PIXEL_UNSHUFFLE: {
+                int r = (n->k > 0) ? n->k : 2;
+                n->k = r;
+                n->H = in0->H * r;
+                n->W = in0->W * r;
+                n->C = (r > 0) ? (in0->C / (r * r)) : 0;
+                break;
+            }
+            case OP_UPSAMPLE2D: {
+                int r = (n->k > 0) ? n->k : 2;
+                n->k = r;
+                n->H = in0->H * r;
+                n->W = in0->W * r;
+                n->C = in0->C;
+                break;
+            }
+            case OP_CONCAT: {
+                TkmNode *in1 = (n->in1 >= 0) ? &g->nodes[n->in1] : NULL;
+                n->H = in0->H;
+                n->W = in0->W;
+                n->C = in0->C + (in1 ? in1->C : 0);
                 break;
             }
             case OP_FLATTEN:
@@ -779,7 +910,11 @@ void tkm_infer_shapes(TkmGraph *g) {
                     if (n->quant_group_size <= 0) {
                         n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
                     }
-                    if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
+                    if (!n->quant_explicit &&
+                        (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0)) {
+                        /* Keep small conditioning / projection FCs in FP16 when top-level quant group exceeds in_dim */
+                        n->quant_type = TKM_QUANT_NONE;
+                    } else if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
                         fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
                                 i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
                         exit(1);
@@ -793,7 +928,11 @@ void tkm_infer_shapes(TkmGraph *g) {
                     if (n->quant_group_size <= 0) {
                         n->quant_group_size = (g->default_quant_group > 0) ? g->default_quant_group : 128;
                     }
-                    if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
+                    if (!n->quant_explicit &&
+                        (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0)) {
+                        /* Keep small conditioning / projection FCs in FP16 when top-level quant group exceeds in_dim */
+                        n->quant_type = TKM_QUANT_NONE;
+                    } else if (n->quant_group_size % 8 != 0 || (in0->C % n->quant_group_size) != 0 || (in0->C % 8) != 0) {
                         fprintf(stderr, "[TKM Shape Error] Node #%d (%s): W4A16/W8A16 requires group(%d) %% 8 == 0 and in_dim(%d) %% group == 0.\n",
                                 i, n->scope_name[0] ? n->scope_name : n->tag, n->quant_group_size, in0->C);
                         exit(1);
@@ -869,7 +1008,9 @@ void tkm_infer_shapes(TkmGraph *g) {
                 break;
             case OP_ADD: {
                 TkmNode *in1 = &g->nodes[n->in1];
-                if (in0->H != in1->H || in0->W != in1->W || in0->C != in1->C) {
+                int exact_match = (in0->H == in1->H && in0->W == in1->W && in0->C == in1->C);
+                int bcast_match = (in1->H == 1 && in1->W == 1 && in0->C == in1->C && (in0->C % 2) == 0);
+                if (!exact_match && !bcast_match) {
                     fprintf(stderr, "[TKM Shape Error] Node #%d (%s) branch mismatch: [%dx%dx%d] vs [%dx%dx%d]\n",
                             i, n->tag, in0->H, in0->W, in0->C, in1->H, in1->W, in1->C);
                     exit(1);
@@ -1039,14 +1180,17 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead && n->op == OP_GQA_ATTN) {
-            if ((n->head_dim != 64 && n->head_dim != 80 && n->head_dim != 96 && n->head_dim != 128) ||
+            int wmma_hd = (n->head_dim == 64 || n->head_dim == 80 || n->head_dim == 96 || n->head_dim == 128);
+            int spatial_hd = (!n->causal && n->window_2d == 0 && n->sliding_window == 0 &&
+                              n->head_dim >= 8 && n->head_dim <= 512 && (n->head_dim % 2) == 0);
+            if ((!wmma_hd && !spatial_hd) ||
                 n->q_heads <= 0 || n->kv_heads <= 0 ||
                 n->q_heads % n->kv_heads != 0 ||
                 n->q_heads * n->head_dim != g->nodes[n->in0].C ||
                 n->kv_heads * n->head_dim != g->nodes[n->in1].C ||
                 n->kv_heads * n->head_dim != g->nodes[n->in2].C) {
                 fprintf(stderr,
-                        "[TKM Shape Error] GQA node #%d (%s) requires head_dim in {64,80,96,128}, divisible query/KV heads, and Q/K/V widths matching the configured heads.\n",
+                        "[TKM Shape Error] GQA node #%d (%s) requires head_dim in {64,80,96,128} (or even 8..512 for non-causal spatial GQA), divisible query/KV heads, and Q/K/V widths matching the configured heads.\n",
                         i, n->tag);
                 exit(1);
             }
@@ -1082,12 +1226,69 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead && n->op == OP_CROSS_ATTN) {
-            if ((n->head_dim != 64 && n->head_dim != 80 && n->head_dim != 96 && n->head_dim != 128) ||
+            if (n->head_dim < 8 || n->head_dim > 512 || (n->head_dim % 2) != 0 ||
                 n->q_heads <= 0 || n->kv_heads <= 0 || (n->q_heads % n->kv_heads) != 0 ||
                 n->ctx_dim < 2 || (n->ctx_dim % 2) != 0 ||
-                n->C < 2 || (n->C % 2) != 0 || n->H != 1) {
+                n->C < 2 || (n->C % 2) != 0 || n->H < 1 || n->W < 1) {
                 fprintf(stderr,
-                        "[TKM Shape Error] CrossGQA node #%d (%s) requires H=1, head_dim in {64,80,96,128}, divisible q/kv heads, and even C/ctx_dim>=2.\n",
+                        "[TKM Shape Error] CrossGQA node #%d (%s) requires H>=1, W>=1, even 8<=head_dim<=512, divisible q/kv heads, and even C/ctx_dim>=2.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_TIME_EMBED) {
+            if (n->c_out < 2 || (n->c_out % 2) != 0 || (!n->is_ext_cond && !(n->fval > 0.0f))) {
+                fprintf(stderr,
+                        "[TKM Shape Error] TimeEmbed node #%d (%s) requires even dim>=2 and max_period>0 (got dim=%d, period=%g).\n",
+                        i, n->tag, n->c_out, n->fval);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_GROUPNORM) {
+            if (n->C < 2 || (n->C % 2) != 0 || n->norm_groups < 1 || (n->C % n->norm_groups) != 0 || !(n->fval > 0.0f)) {
+                fprintf(stderr,
+                        "[TKM Shape Error] GroupNorm node #%d (%s) requires even C>=2 divisible by groups>0 and eps>0 (got C=%d, groups=%d, eps=%g).\n",
+                        i, n->tag, n->C, n->norm_groups, n->fval);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_ADALN) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            const TkmNode *in1 = (n->in1 >= 0) ? &g->nodes[n->in1] : NULL;
+            if (!in1 || in0->C < 2 || (in0->C % 2) != 0 ||
+                in1->H != 1 || in1->W != 1 || in1->C != 2 * in0->C || !(n->fval > 0.0f)) {
+                fprintf(stderr,
+                        "[TKM Shape Error] AdaLN node #%d (%s) requires [H,W,C] main input (even C>=2), [1,1,2*C] modulation branch, and eps>0.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_UPSAMPLE2D) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            if (n->k < 1 || in0->H < 1 || in0->W < 1 || in0->C < 2 || (in0->C % 2) != 0) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Upsample2D node #%d (%s) requires scale>=1, positive H/W, and even C>=2.\n",
+                        i, n->tag);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_PIXEL_UNSHUFFLE) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            if (n->k < 1 || in0->H < 1 || in0->W < 1 || in0->C < n->k * n->k ||
+                (in0->C % (n->k * n->k)) != 0 || (in0->C % 2) != 0 || n->C < 1) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Unpatchify node #%d (%s) requires scale>=1, even in_C (%d) divisible by scale^2 (%d).\n",
+                        i, n->tag, in0->C, n->k * n->k);
+                exit(1);
+            }
+        }
+        if (!n->dead && n->op == OP_CONCAT) {
+            const TkmNode *in0 = &g->nodes[n->in0];
+            const TkmNode *in1 = (n->in1 >= 0) ? &g->nodes[n->in1] : NULL;
+            if (!in1 || in0->H != in1->H || in0->W != in1->W ||
+                in0->C < 2 || (in0->C % 2) != 0 || in1->C < 2 || (in1->C % 2) != 0) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Concat node #%d (%s) requires matching spatial HxW and even C>=2 on both branches.\n",
                         i, n->tag);
                 exit(1);
             }
@@ -1181,7 +1382,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         }
         if (!n->dead && n->op == OP_MUL && n->in1 >= 0) {
             const TkmNode *in0 = &g->nodes[n->in0], *in1 = &g->nodes[n->in1];
-            if (in0->H != in1->H || in0->W != in1->W || in0->C != in1->C) {
+            int exact_match = (in0->H == in1->H && in0->W == in1->W && in0->C == in1->C);
+            int bcast_match = (in1->H == 1 && in1->W == 1 && in0->C == in1->C && (in0->C % 2) == 0);
+            if (!exact_match && !bcast_match) {
                 fprintf(stderr, "[TKM Shape Error] Mul node #%d (%s) branch mismatch: [%dx%dx%d] vs [%dx%dx%d]\n",
                         i, n->tag, in0->H, in0->W, in0->C, in1->H, in1->W, in1->C);
                 exit(1);
@@ -1273,6 +1476,11 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         }
 
         if (n->cat == CAT_NORM || n->cat == CAT_FLUID) {
+            int is_bcast_merge = ((n->op == OP_ADD || n->op == OP_MUL) && n->in1 >= 0 &&
+                                  (g->nodes[n->in0].H != g->nodes[n->in1].H || g->nodes[n->in0].W != g->nodes[n->in1].W));
+            int is_odd_bias = (n->op == OP_BIAS && (n->C % 2) != 0);
+            if (is_odd_bias || is_bcast_merge) continue;
+
             int gid = g->num_groups++;
             PlasmaGroup *pg = &g->groups[gid];
             memset(pg, 0, sizeof(*pg));
@@ -1285,6 +1493,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0) break;
                 if (cn->cat != CAT_NORM && cn->cat != CAT_FLUID) break;
+                if ((cn->C % 2) != 0) break;
+                if ((cn->op == OP_ADD || cn->op == OP_MUL) && cn->in1 >= 0 &&
+                    (g->nodes[cn->in0].H != g->nodes[cn->in1].H || g->nodes[cn->in0].W != g->nodes[cn->in1].W)) break;
                 if (cn->cat == CAT_NORM && pg->has_norm) break;
 
                 pg->node_ids[pg->count++] = cur;
@@ -1447,8 +1658,17 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
                     case OP_CONV1D:
                     case OP_POS_EMBED_2D:
                     case OP_PIXEL_SHUFFLE:
+                    case OP_PIXEL_UNSHUFFLE:
+                    case OP_UPSAMPLE2D:
+                    case OP_GROUPNORM:
+                    case OP_MSE_LOSS:
                     case OP_EMBEDDING:
                         extend_death(g, n->in0, bwd_t);
+                        break;
+                    case OP_ADALN:
+                    case OP_MUL:
+                        extend_death(g, n->in0, bwd_t);
+                        extend_death(g, n->in1, bwd_t);
                         break;
                     case OP_GQA_ATTN:
                         extend_death(g, i,      bwd_t);
@@ -1467,7 +1687,8 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     }
 
     /* Best-fit interval coloring for d_arena (256-byte aligned, provably zero live overlap) */
-    int placed_ids[TKM_MAX_NODES];
+    int    *placed_ids = (int*)malloc((size_t)TKM_MAX_NODES * sizeof(int));
+    size_t *cands      = (size_t*)malloc((size_t)(TKM_MAX_NODES + 1) * sizeof(size_t));
     int num_placed = 0;
     size_t peak_bytes = 0;
 
@@ -1481,7 +1702,6 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         size_t best_grow_off    = peak_bytes;
         size_t best_grow_peak   = peak_bytes + bytes;
 
-        size_t cands[TKM_MAX_NODES + 1];
         int nc = 0;
         cands[nc++] = 0;
         for (int p = 0; p < num_placed; p++) {
@@ -1518,6 +1738,8 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         placed_ids[num_placed++] = i;
     }
 
+    free(cands);
+    free(placed_ids);
     g->total_arena_bytes = peak_bytes;
     g->grad_arena_bytes  = grad_peak;
     g->naive_arena_bytes = naive_bytes;

@@ -51,6 +51,12 @@ typedef struct {
     double           *cross_dctx; /* [B * cross_ctx_len * cross_ctx_dim] encoder context gradient */
     int               cross_ctx_len;
     int               cross_ctx_dim;
+    double           *timesteps;  /* [B] optional diffusion timesteps */
+    double           *cond_vec;   /* [B * cond_dim] optional external conditioning vector */
+    double           *cond_dvec;  /* [B * cond_dim] external conditioning vector gradient */
+    int               cond_dim;
+    double           *mse_target; /* [mse_target_elems] optional continuous regression target */
+    size_t            mse_target_elems;
 } TkmCpuRef;
 
 /* Lifecycle */
@@ -59,6 +65,9 @@ void   tkm_cpu_ref_free(TkmCpuRef *ref);
 void   tkm_cpu_ref_zero_grads(TkmCpuRef *ref);
 void   tkm_cpu_ref_set_mrope_positions(TkmCpuRef *ref, const int32_t *t_h_w_coords, int seq_len);
 void   tkm_cpu_ref_set_cross_context(TkmCpuRef *ref, const double *ctx, int seq_len, int ctx_dim);
+void   tkm_cpu_ref_set_timesteps(TkmCpuRef *ref, const double *ts, int count);
+void   tkm_cpu_ref_set_cond_vector(TkmCpuRef *ref, const double *cond, int cond_dim);
+void   tkm_cpu_ref_set_mse_target(TkmCpuRef *ref, const double *target, size_t elems);
 
 /* Sync weights / masks / activations / gradients from a live GPU TkmRuntime */
 int    tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantize_w_fp16);

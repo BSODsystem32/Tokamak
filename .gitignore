@@ -32,6 +32,10 @@ tkm_serve
 tkm_serve_static
 align_finetune
 align_finetune_static
+tiny_diffusion_train
+tiny_diffusion_train_static
+hf_diffusion
+hf_diffusion_static
 qlora_adapter*
 qlora_out/
 align_out/

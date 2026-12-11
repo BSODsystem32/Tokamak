@@ -175,6 +175,24 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
+    examples\tiny_diffusion_train.c src\tkm_image.c tkm.lib ^
+    /Fe:tiny_diffusion_train.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] tiny_diffusion_train.exe build failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DTKM_USE_DLL /Iinclude ^
+    examples\hf_diffusion.c src\tkm_tokenizer.c src\tkm_image.c tkm.lib ^
+    /Fe:hf_diffusion.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] hf_diffusion.exe build failed!
+    exit /b 1
+)
+
 cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
     examples\mnist_idx.c tkm_static.lib ^
     "%CUDA_PATH%\lib\x64\cudart.lib" ^
@@ -299,6 +317,34 @@ cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
 
 if %ERRORLEVEL% neq 0 (
     echo [Error] Static align_finetune C ABI link check failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
+    examples\tiny_diffusion_train.c src\tkm_image.c tkm_static.lib ^
+    "%CUDA_PATH%\lib\x64\cudart.lib" ^
+    "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
+    "%CUDA_PATH%\lib\x64\cuda.lib" ^
+    "%CUDA_PATH%\lib\x64\cublas.lib" ^
+    "%CUDA_PATH%\lib\x64\cublasLt.lib" ^
+    /Fe:tiny_diffusion_train_static.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] Static tiny_diffusion_train C ABI link check failed!
+    exit /b 1
+)
+
+cl.exe /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /Iinclude ^
+    examples\hf_diffusion.c src\tkm_tokenizer.c src\tkm_image.c tkm_static.lib ^
+    "%CUDA_PATH%\lib\x64\cudart.lib" ^
+    "%CUDA_PATH%\lib\x64\nvrtc.lib" ^
+    "%CUDA_PATH%\lib\x64\cuda.lib" ^
+    "%CUDA_PATH%\lib\x64\cublas.lib" ^
+    "%CUDA_PATH%\lib\x64\cublasLt.lib" ^
+    /Fe:hf_diffusion_static.exe
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] Static hf_diffusion C ABI link check failed!
     exit /b 1
 )
 

@@ -31,6 +31,7 @@ typedef int tkm_sock_t;
 #include <math.h>
 #include "hf_vlm_common.h"
 #include "hf_whisper_common.h"
+#include "hf_diffusion_common.h"
 #include "tkm_grammar.h"
 
 /* =========================================================================
@@ -249,7 +250,8 @@ enum {
     SRV_JOB_CHAT               = 0,
     SRV_JOB_EMBEDDINGS         = 1,
     SRV_JOB_AUDIO_TRANSCRIBE   = 2,
-    SRV_JOB_AUDIO_TRANSLATE    = 3
+    SRV_JOB_AUDIO_TRANSLATE    = 3,
+    SRV_JOB_IMAGE_GEN          = 4
 };
 
 enum {
@@ -333,6 +335,11 @@ typedef struct {
     int              has_whisper;
     char             whisper_id[128];
     HfWhisperContext whisper;
+
+    /* v12.0.0 Generative Diffusion & Flow-Matching Pipeline (/v1/images/generations) */
+    int                 has_diffusion;
+    char                diffusion_id[128];
+    HfDiffusionPipeline diffusion;
 
     /* Multi-Slot LRU Prefix KV-Cache */
     SrvKvSlot        slots[SRV_MAX_KV_SLOTS];
@@ -2168,6 +2175,135 @@ static void process_audio_job(SrvEngine *eng, SrvJob *job, int translate_task) {
 }
 
 /* =========================================================================
+   v12.0.0 OpenAI Diffusion /v1/images/generations
+   ========================================================================= */
+static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
+    if (!eng->has_diffusion) {
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Diffusion pipeline not loaded (launch server with --diffusion <pipeline_dir>)\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+    if (!job->body || job->body_len == 0) {
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Empty JSON body for /v1/images/generations\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    char *prompt = NULL, *neg_prompt = NULL;
+    size_t plen = 0, nlen = 0;
+    const char *fp = find_top_key(job->body, "prompt");
+    if (fp && *fp == '"') parse_json_str_alloc(fp, &prompt, &plen);
+    if (!prompt || plen == 0) {
+        free(prompt);
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Missing required string field 'prompt'\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+    const char *fn = find_top_key(job->body, "negative_prompt");
+    if (fn && *fn == '"') parse_json_str_alloc(fn, &neg_prompt, &nlen);
+
+    int req_w = 0, req_h = 0;
+    const char *fsz = find_top_key(job->body, "size");
+    if (fsz && *fsz == '"') {
+        char *szs = NULL; size_t szl = 0;
+        if (parse_json_str_alloc(fsz, &szs, &szl) && szs) {
+            const char *xpos = strchr(szs, 'x');
+            if (!xpos) xpos = strchr(szs, 'X');
+            if (xpos) {
+                req_w = atoi(szs);
+                req_h = atoi(xpos + 1);
+            }
+            free(szs);
+        }
+    }
+
+    int n_imgs = 1;
+    const char *fnum = find_top_key(job->body, "n");
+    if (fnum && isdigit((unsigned char)*fnum)) {
+        n_imgs = atoi(fnum);
+        if (n_imgs < 1) n_imgs = 1;
+        if (n_imgs > 4) n_imgs = 4;
+    }
+
+    int steps = eng->diffusion.cfg.is_dit ? 20 : 25;
+    const char *fst = find_top_key(job->body, "steps");
+    if (!fst) fst = find_top_key(job->body, "num_inference_steps");
+    if (fst && isdigit((unsigned char)*fst)) steps = atoi(fst);
+    if (steps < 1) steps = 1;
+    if (steps > 200) steps = 200;
+
+    float guidance = eng->diffusion.cfg.is_dit ? 4.5f : 7.5f;
+    const char *fg = find_top_key(job->body, "guidance_scale");
+    if (fg && (*fg == '-' || isdigit((unsigned char)*fg))) guidance = strtof(fg, NULL);
+
+    uint64_t seed = ((uint64_t)time(NULL) * 6364136223846793005ULL) ^ 0x9E3779B97F4A7C15ULL;
+    const char *fsd = find_top_key(job->body, "seed");
+    if (fsd && isdigit((unsigned char)*fsd)) seed = (uint64_t)strtoull(fsd, NULL, 10);
+
+    TkmDiffusionSchedType sched = (eng->diffusion.cfg.pred_type == TKM_PRED_FLOW_MATCH || eng->diffusion.cfg.is_dit)
+        ? TKM_SCHED_RECTIFIED_FLOW : TKM_SCHED_DPMSOLVER_2M;
+    const char *fsc = find_top_key(job->body, "scheduler");
+    if (fsc && *fsc == '"') {
+        char *scs = NULL; size_t scl = 0;
+        if (parse_json_str_alloc(fsc, &scs, &scl) && scs) {
+            if (!strcmp(scs, "flow") || !strcmp(scs, "rectified_flow")) sched = TKM_SCHED_RECTIFIED_FLOW;
+            else if (!strcmp(scs, "ddim"))  sched = TKM_SCHED_DDIM;
+            else if (!strcmp(scs, "euler")) sched = TKM_SCHED_EULER_DISCRETE;
+            else if (!strcmp(scs, "dpm++") || !strcmp(scs, "dpmsolver")) sched = TKM_SCHED_DPMSOLVER_2M;
+            free(scs);
+        }
+    }
+
+    SrvBuf rb = {NULL, 0, 0};
+    char head[128];
+    snprintf(head, sizeof(head), "{\"created\":%ld,\"data\":[", (long)time(NULL));
+    sbuf_append(&rb, head);
+
+    int ok_all = 1;
+    for (int k = 0; k < n_imgs; k++) {
+        TkmImage img;
+        memset(&img, 0, sizeof(img));
+        if (!hf_diffusion_generate_image(&eng->diffusion, prompt, neg_prompt ? neg_prompt : "",
+                                         req_w, req_h, steps, guidance, sched, seed + (uint64_t)k, &img)) {
+            ok_all = 0;
+            break;
+        }
+        uint8_t *png_bytes = NULL;
+        size_t png_len = 0;
+        int ok_png = tkm_image_save_png_memory(&img, &png_bytes, &png_len);
+        tkm_image_free(&img);
+        if (!ok_png || !png_bytes) {
+            free(png_bytes);
+            ok_all = 0;
+            break;
+        }
+        if (k > 0) sbuf_append(&rb, ",");
+        sbuf_append(&rb, "{\"b64_json\":\"");
+        srv_base64_encode(png_bytes, png_len, &rb);
+        sbuf_append(&rb, "\"}");
+        free(png_bytes);
+    }
+    free(prompt);
+    free(neg_prompt);
+
+    if (!ok_all) {
+        free(rb.data);
+        send_http_json(job->sock, 500, "Internal Server Error",
+                       "{\"error\":{\"message\":\"Diffusion image generation failed\"}}");
+        tkm_close_sock(job->sock);
+        return;
+    }
+
+    sbuf_append(&rb, "]}");
+    send_http_json(job->sock, 200, "OK", rb.data ? rb.data : "{}");
+    free(rb.data);
+    tkm_close_sock(job->sock);
+}
+
+/* =========================================================================
    v11.0.0 Iteration-Level Continuous Batching Scheduler (Paged KV-Cache)
    ========================================================================= */
 typedef struct {
@@ -2435,6 +2571,7 @@ static void *worker_thread_main(void *arg)
 
             if (job.job_kind == SRV_JOB_AUDIO_TRANSCRIBE) process_audio_job(eng, &job, 0);
             else if (job.job_kind == SRV_JOB_AUDIO_TRANSLATE) process_audio_job(eng, &job, 1);
+            else if (job.job_kind == SRV_JOB_IMAGE_GEN) process_image_gen_job(eng, &job);
             else if (job.job_kind == SRV_JOB_EMBEDDINGS) {
                 if (eng->rt) process_embeddings_job(eng, &job);
                 else {
@@ -2474,9 +2611,10 @@ static void *worker_thread_main(void *arg)
                 SrvJob peek = eng->queue.items[eng->queue.head];
                 int is_vlm_job = (peek.job_kind == SRV_JOB_CHAT && eng->vision_rt &&
                                   srv_chat_body_has_image(peek.body));
-                int needs_exclusive = is_vlm_job || (peek.job_kind == SRV_JOB_EMBEDDINGS);
+                int needs_exclusive = is_vlm_job || (peek.job_kind == SRV_JOB_EMBEDDINGS) ||
+                                      (peek.job_kind == SRV_JOB_IMAGE_GEN);
                 if (needs_exclusive && active_cnt > 0) {
-                    break; /* Drain active text batch to 0 before running exclusive VLM/embeddings job */
+                    break; /* Drain active text batch to 0 before running exclusive VLM/embeddings/diffusion job */
                 }
                 if (peek.job_kind == SRV_JOB_CHAT && !is_vlm_job && (active_cnt >= eng->max_batch || pst.num_blocks_free < 4)) {
                     break;
@@ -2490,6 +2628,9 @@ static void *worker_thread_main(void *arg)
                     srv_mark_job_completed(eng);
                 } else if (peek.job_kind == SRV_JOB_AUDIO_TRANSLATE) {
                     process_audio_job(eng, &peek, 1);
+                    srv_mark_job_completed(eng);
+                } else if (peek.job_kind == SRV_JOB_IMAGE_GEN) {
+                    process_image_gen_job(eng, &peek);
                     srv_mark_job_completed(eng);
                 } else if (peek.job_kind == SRV_JOB_EMBEDDINGS) {
                     process_embeddings_job(eng, &peek);
@@ -2691,13 +2832,17 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v11.0.0 Pure-C OpenAI Server (Paged KV Batching, GGUF/mmproj, MoE Offload, Whisper ASR)\n"
+    printf("Tokamak v12.0.0 Pure-C OpenAI Server (Paged KV Batching, GGUF/mmproj, MoE Offload, Whisper ASR, Diffusion)\n"
            "Usage: %s --model-dir <dir_or_gguf> [options]\n"
            "Options:\n"
            "  --model-dir <path>        Base HuggingFace model/VLM folder or single-file .gguf (--model alias)\n"
            "  --mmproj <path>           Optional GGUF vision projector (mmproj-*.gguf)\n"
            "  --whisper <path>          Optional Whisper ASR directory/.gguf for /v1/audio/transcriptions\n"
            "  --whisper-quant <mode>    Whisper quant: fp16|w8a16|w4a16 (default fp16)\n"
+           "  --diffusion <path>        Optional Diffusers pipeline dir for /v1/images/generations\n"
+           "  --diffusion-quant <mode>  Diffusion quant: fp16|w8a16|w4a16 (default fp16)\n"
+           "  --diffusion-lora <path>   Optional LoRA adapter file for diffusion denoiser\n"
+           "  --diffusion-low-vram      Sequential stage loading for <=6 GB VRAM cards\n"
            "  --host <ip>               Bind host IP (default 127.0.0.1)\n"
            "  --port <port>             Listen TCP port (default 8080)\n"
            "  --model-id <name>         Model identifier exposed in /v1/models\n"
@@ -2732,6 +2877,10 @@ int main(int argc, char **argv) {
     const char *mmproj_path       = NULL;
     const char *whisper_dir       = NULL;
     const char *whisper_quant_cli = "fp16";
+    const char *diffusion_dir       = NULL;
+    const char *diffusion_quant_cli = "fp16";
+    const char *diffusion_lora_cli  = NULL;
+    int         diffusion_low_vram  = 0;
     const char *draft_dir         = NULL;
     const char *host              = "127.0.0.1";
     const char *model_id_arg      = NULL;
@@ -2762,6 +2911,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc)        mmproj_path = argv[++i];
         else if (!strcmp(argv[i], "--whisper") && i + 1 < argc)       whisper_dir = argv[++i];
         else if (!strcmp(argv[i], "--whisper-quant") && i + 1 < argc) whisper_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--diffusion") && i + 1 < argc)       diffusion_dir = argv[++i];
+        else if (!strcmp(argv[i], "--diffusion-quant") && i + 1 < argc) diffusion_quant_cli = argv[++i];
+        else if (!strcmp(argv[i], "--diffusion-lora") && i + 1 < argc)  diffusion_lora_cli = argv[++i];
+        else if (!strcmp(argv[i], "--diffusion-low-vram"))              diffusion_low_vram = 1;
         else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc)   draft_dir = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc)          host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc)          port = atoi(argv[++i]);
@@ -2796,7 +2949,7 @@ int main(int argc, char **argv) {
             return 0;
         }
     }
-    if (!model_dir && !whisper_dir) {
+    if (!model_dir && !whisper_dir && !diffusion_dir) {
         print_usage(argv[0]);
         return 1;
     }
@@ -2894,7 +3047,7 @@ int main(int argc, char **argv) {
         eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
         eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
 
-        printf("=== [Tokamak v11.0.0 Pure-C OpenAI Server (%s)] ===\n",
+        printf("=== [Tokamak v12.0.0 Pure-C OpenAI Server (%s)] ===\n",
                paged_kv ? "Paged-KV Continuous Batching" : "Multi-Slot KV");
         printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
                eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
@@ -2968,7 +3121,7 @@ int main(int argc, char **argv) {
             }
         }
     } else {
-        printf("=== [Tokamak v11.0.0 Pure-C OpenAI Whisper ASR Server] ===\n");
+        printf("=== [Tokamak v12.0.0 Pure-C OpenAI Multimodal Server] ===\n");
     }
 
     if (whisper_dir && whisper_dir[0]) {
@@ -2987,7 +3140,24 @@ int main(int argc, char **argv) {
                eng->whisper.cfg.decoder_layers, eng->whisper.cfg.num_mel_bins, eng->whisper.cfg.vocab_size);
     }
 
-    printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings,audio/transcriptions}\n",
+    if (diffusion_dir && diffusion_dir[0]) {
+        if (!hf_diffusion_pipeline_init(&eng->diffusion, diffusion_dir, 0, 0, diffusion_quant_cli,
+                                        group_override, diffusion_lora_cli, diffusion_low_vram)) {
+            fprintf(stderr, "[Error] Failed to initialize Diffusion pipeline from %s\n", diffusion_dir);
+            return 1;
+        }
+        eng->has_diffusion = 1;
+        const char *s1 = strrchr(diffusion_dir, '/');
+        const char *s2 = strrchr(diffusion_dir, '\\');
+        const char *db = (s1 && s2) ? (s1 > s2 ? s1 + 1 : s2 + 1) : (s1 ? s1 + 1 : (s2 ? s2 + 1 : diffusion_dir));
+        snprintf(eng->diffusion_id, sizeof(eng->diffusion_id), "%s", db[0] ? db : "tokamak-diffusion");
+        if (!eng->model_id[0]) snprintf(eng->model_id, sizeof(eng->model_id), "%s", eng->diffusion_id);
+        printf("  Diffusion  : %s (%s, %dx%d, low_vram=%s)\n",
+               eng->diffusion_id, eng->diffusion.cfg.is_dit ? "DiT/Flow" : "UNet2DCondition",
+               eng->diffusion.img_w, eng->diffusion.img_h, diffusion_low_vram ? "ON" : "OFF");
+    }
+
+    printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings,audio/transcriptions,images/generations}\n",
            hf_now_ms() - t0, host, port);
     fflush(stdout);
 
@@ -3066,10 +3236,11 @@ int main(int argc, char **argv) {
                 snprintf(hbuf, sizeof(hbuf),
                          "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":true,"
                          "\"kv_blocks_used\":%d,\"kv_blocks_free\":%d,\"kv_blocks_total\":%d,"
-                         "\"active_sequences\":%d,\"prefix_cache_hits\":%zu,\"cow_copies\":%zu,\"whisper\":%s}",
+                         "\"active_sequences\":%d,\"prefix_cache_hits\":%zu,\"cow_copies\":%zu,"
+                         "\"whisper\":%s,\"diffusion\":%s}",
                          eng->model_id, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
                          pst.active_sequences, pst.prefix_cache_hits, pst.cow_copies,
-                         eng->has_whisper ? "true" : "false");
+                         eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             } else {
                 int slots_used = 0;
                 for (int i = 0; i < eng->num_kv_slots; i++) {
@@ -3077,9 +3248,10 @@ int main(int argc, char **argv) {
                 }
                 snprintf(hbuf, sizeof(hbuf),
                          "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
-                         "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s}",
+                         "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s,\"diffusion\":%s}",
                          eng->model_id, eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0,
-                         slots_used, eng->num_kv_slots, eng->has_whisper ? "true" : "false");
+                         slots_used, eng->num_kv_slots,
+                         eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             }
             send_http_json(csock, 200, "OK", hbuf);
             free(body);
@@ -3108,6 +3280,14 @@ int main(int argc, char **argv) {
                 sbuf_append(&mb, "{\"id\":");
                 sbuf_append_json_str(&mb, eng->whisper_id, strlen(eng->whisper_id));
                 sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak-whisper\"}");
+                first = 0;
+            }
+            if (eng->has_diffusion) {
+                if (!first) sbuf_append(&mb, ",");
+                sbuf_append(&mb, "{\"id\":");
+                sbuf_append_json_str(&mb, eng->diffusion_id, strlen(eng->diffusion_id));
+                sbuf_append(&mb, ",\"object\":\"model\",\"owned_by\":\"tokamak-diffusion\"}");
+                first = 0;
             }
             sbuf_append(&mb, "]}");
             send_http_json(csock, 200, "OK", mb.data ? mb.data : "{}");
@@ -3118,11 +3298,13 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(method, "POST") &&
             (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/embeddings") ||
-             !strcmp(path, "/v1/audio/transcriptions") || !strcmp(path, "/v1/audio/translations"))) {
+             !strcmp(path, "/v1/audio/transcriptions") || !strcmp(path, "/v1/audio/translations") ||
+             !strcmp(path, "/v1/images/generations"))) {
             int jkind = SRV_JOB_CHAT;
             if (!strcmp(path, "/v1/embeddings")) jkind = SRV_JOB_EMBEDDINGS;
             else if (!strcmp(path, "/v1/audio/transcriptions")) jkind = SRV_JOB_AUDIO_TRANSCRIBE;
             else if (!strcmp(path, "/v1/audio/translations"))   jkind = SRV_JOB_AUDIO_TRANSLATE;
+            else if (!strcmp(path, "/v1/images/generations"))   jkind = SRV_JOB_IMAGE_GEN;
             srv_mutex_lock(&eng->queue.mu);
             if (eng->queue.count >= SRV_QUEUE_CAP) {
                 srv_mutex_unlock(&eng->queue.mu);
@@ -3169,6 +3351,7 @@ int main(int argc, char **argv) {
         if (eng->slots[i].draft_snap) tkm_kv_snapshot_free(eng->slots[i].draft_snap);
     }
     if (eng->has_whisper) hf_whisper_free(&eng->whisper);
+    if (eng->has_diffusion) hf_diffusion_pipeline_free(&eng->diffusion);
     if (eng->vocab_trie) tkm_vocab_trie_free(eng->vocab_trie);
     if (eng->vision_rt) tkm_runtime_free(eng->vision_rt);
     if (eng->draft_rt) tkm_runtime_free(eng->draft_rt);
