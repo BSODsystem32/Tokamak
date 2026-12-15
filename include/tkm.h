@@ -393,7 +393,12 @@ TKM_API int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32
 /* v7.2.0 KV-Cache Rollback, Speculative Verification, Vocab Bitmask & Hot LoRA APIs */
 TKM_API int          tkm_runtime_set_kv_cache_pos(TkmRuntime *rt, int new_pos);
 TKM_API int          tkm_runtime_set_vocab_bitmask(TkmRuntime *rt, const uint32_t *h_bitmask, int vocab_size);
+/* v12.3.0 Per-step grammar bitmasks for speculative verification (num_steps <= TKM_MAX_SPEC_DRAFT + 1; NULL disables). */
+TKM_API int          tkm_runtime_set_spec_vocab_bitmasks(TkmRuntime *rt, const uint32_t *h_bitmasks,
+                                                         int num_steps, int vocab_size);
 TKM_API int          tkm_runtime_set_lora_scale(TkmRuntime *rt, float scale_multiplier);
+/* v12.3.0 In-place LoRA merge: folds scale*(A@B) into base weights (FP16, W4A16, or W8A16) and zeros LoRA A/B. */
+TKM_API int          tkm_runtime_merge_lora(TkmRuntime *rt);
 TKM_API int          tkm_runtime_verify_speculative_tokens(
     TkmRuntime    *target_rt,
     const int32_t *h_verify_tokens,
@@ -602,12 +607,28 @@ typedef struct {
 } TkmSafetensorMapEntry;
 
 TKM_API int         tkm_save_safetensors(TkmRuntime *rt, const char *path);
+/* v12.3.0 Extended .safetensors exporter: optional non-destructive LoRA merge and on-the-fly W4A16/W8A16 pre-quantization. */
+TKM_API int         tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
+                                            TkmQuantType export_quant, int group_size, int merge_lora);
 TKM_API int         tkm_load_safetensors(TkmRuntime *rt, const char *path,
                                          const TkmSafetensorMapEntry *custom_map,
                                          size_t num_map_entries);
 
-/* v10.0.0 Pure-C Single-File .gguf Metadata Inspector & Weight Loader APIs */
+/* v10.0.0 Pure-C Single-File .gguf Metadata Inspector & Weight Loader/Exporter APIs */
 typedef struct TkmGgufFile TkmGgufFile;
+typedef struct {
+    const char *arch;               /* e.g. "llama", "qwen2", "qwen3" (default "llama") */
+    const char *name;               /* Optional model name */
+    int         vocab_size;
+    int         context_length;
+    int         embedding_length;
+    int         block_count;
+    int         head_count;
+    int         head_count_kv;
+    int         feed_forward_length;
+    float       rms_norm_eps;
+    float       rope_freq_base;
+} TkmGgufExportMeta;
 
 TKM_API TkmGgufFile *tkm_gguf_open(const char *gguf_path);
 TKM_API void         tkm_gguf_close(TkmGgufFile *gf);
@@ -623,6 +644,10 @@ TKM_API int          tkm_gguf_tensor_info(const TkmGgufFile *gf, const char *ten
                                           int64_t out_ne[4], int *out_ndims, int *out_ggml_type);
 TKM_API int          tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
                                    const TkmSafetensorMapEntry *custom_map, size_t num_map_entries);
+/* v12.3.0 Pure-C GGUF v3 Exporter (F16 / Q8_0 / Q4_0) with optional LoRA merge for standard LLMs */
+TKM_API int          tkm_save_gguf(TkmRuntime *rt, const char *path,
+                                   TkmQuantType export_quant, int merge_lora,
+                                   const TkmGgufExportMeta *meta);
 
 /* v7.0.0 Quantization & PEFT LoRA / QLoRA APIs */
 TKM_API size_t      tkm_runtime_trainable_bytes(const TkmRuntime *rt);
@@ -668,6 +693,16 @@ TKM_API int           tkm_runtime_paged_prefill_seq(
     int           *out_cached_tokens,
     float         *h_last_logits,
     size_t         logits_capacity);
+/* v12.3.0 Chunked Prefill: advances seq_id by at most max_chunk_tokens from h_full_prompt[0..total_prefill_len-1],
+ * preserving full-prompt CoW prefix cache lookup on the first chunk so decode steps can interleave between chunks. */
+TKM_API int           tkm_runtime_paged_prefill_chunk(
+    TkmRuntime    *rt,
+    int            seq_id,
+    const int32_t *h_full_prompt,
+    int            total_prefill_len,
+    int            max_chunk_tokens,
+    int           *out_cached_tokens,
+    int           *out_done);
 TKM_API int           tkm_runtime_paged_decode_batch(
     TkmRuntime    *rt,
     const int     *h_seq_ids,

@@ -1727,5 +1727,167 @@ int tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full) {
     return 0;
 }
 
+static uint16_t merge_f32_to_fp16_bits(float v) {
+    __half h = __float2half(v);
+    uint16_t bits = 0;
+    memcpy(&bits, &h, 2);
+    return bits;
+}
+
+int tkm_runtime_merge_lora(TkmRuntime *rt) {
+    if (!rt) return 0;
+    const TkmGraph *g = &rt->graph;
+
+    for (int nid = 1; nid < g->num_nodes; nid++) {
+        NodeGpuState *st = &rt->nstate[nid];
+        if (st->lora_r <= 0 || st->lora_slices <= 0 || st->aliased_weights) continue;
+        int K = st->in_dim;
+        int N = st->out_dim;
+        if (K <= 0 || N <= 0) continue;
+
+        float eff_scale = st->lora_alpha / (float)st->lora_r;
+        if (st->d_lora_scale) {
+            CUDA_CHECK(cudaMemcpy(&eff_scale, st->d_lora_scale, sizeof(float), cudaMemcpyDeviceToHost));
+        }
+
+        float *h_W = (float*)malloc((size_t)K * (size_t)N * sizeof(float));
+        if (!h_W) return 0;
+
+        int read_ok = 0;
+        if (st->quant_type == TKM_QUANT_W4A16) {
+            read_ok = tkm_audit_dequant_w4a16_to_f32(rt, nid, h_W);
+        } else if (st->quant_type == TKM_QUANT_W8A16) {
+            read_ok = tkm_audit_dequant_w8a16_to_f32(rt, nid, h_W);
+        } else {
+            read_ok = tkm_audit_read_node_weights(rt, nid, h_W, NULL, NULL, NULL, 0);
+        }
+        if (!read_ok) { free(h_W); return 0; }
+
+        int r = st->lora_r;
+        int col_off = 0;
+        for (int s = 0; s < st->lora_slices; s++) {
+            int Ns = st->lora_slice_n[s];
+            if (Ns <= 0 || col_off + Ns > N) { col_off += Ns; continue; }
+            float *h_A = (float*)malloc((size_t)K * (size_t)r * sizeof(float));
+            float *h_B = (float*)malloc((size_t)r * (size_t)Ns * sizeof(float));
+            if (!h_A || !h_B) { free(h_A); free(h_B); free(h_W); return 0; }
+            if (tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+                for (int k = 0; k < K; k++) {
+                    float *w_row = h_W + (size_t)k * (size_t)N + (size_t)col_off;
+                    const float *a_row = h_A + (size_t)k * (size_t)r;
+                    for (int j = 0; j < r; j++) {
+                        float a = a_row[j] * eff_scale;
+                        if (a == 0.0f) continue;
+                        const float *b_row = h_B + (size_t)j * (size_t)Ns;
+                        for (int c = 0; c < Ns; c++) {
+                            w_row[c] += a * b_row[c];
+                        }
+                    }
+                }
+            }
+            free(h_A);
+            free(h_B);
+            col_off += Ns;
+        }
+
+        int write_ok = 0;
+        if (st->quant_type == TKM_QUANT_W4A16) {
+            int gs = st->quant_group_size > 0 ? st->quant_group_size : 128;
+            int K8 = K / 8;
+            int ng = K / gs;
+            uint32_t *h_q4 = (uint32_t*)calloc((size_t)N * (size_t)K8, sizeof(uint32_t));
+            uint16_t *h_sc = (uint16_t*)calloc((size_t)N * (size_t)ng, sizeof(uint16_t));
+            uint8_t  *h_zp = (uint8_t*)calloc((size_t)N * (size_t)ng, sizeof(uint8_t));
+            if (h_q4 && h_sc && h_zp) {
+                for (int n = 0; n < N; n++) {
+                    uint32_t *qrow = h_q4 + (size_t)n * (size_t)K8;
+                    uint16_t *srow = h_sc + (size_t)n * (size_t)ng;
+                    uint8_t  *zrow = h_zp + (size_t)n * (size_t)ng;
+                    for (int gi = 0; gi < ng; gi++) {
+                        int k0 = gi * gs;
+                        float vmin = h_W[(size_t)k0 * (size_t)N + (size_t)n];
+                        float vmax = vmin;
+                        for (int i = 1; i < gs; i++) {
+                            float v = h_W[(size_t)(k0 + i) * (size_t)N + (size_t)n];
+                            if (v < vmin) vmin = v;
+                            if (v > vmax) vmax = v;
+                        }
+                        if (vmin > 0.0f) vmin = 0.0f;
+                        if (vmax < 0.0f) vmax = 0.0f;
+                        float scale = (vmax - vmin) / 15.0f;
+                        if (scale < 1e-7f) scale = 1e-7f;
+                        int zp = (int)lrintf(-vmin / scale);
+                        if (zp < 0) zp = 0;
+                        if (zp > 15) zp = 15;
+                        srow[gi] = merge_f32_to_fp16_bits(scale);
+                        zrow[gi] = (uint8_t)zp;
+                        float inv_s = 1.0f / st_half_bits_to_f32(srow[gi]);
+                        for (int i = 0; i < gs; i += 8) {
+                            uint32_t packed = 0;
+                            for (int b = 0; b < 8; b++) {
+                                float v = h_W[(size_t)(k0 + i + b) * (size_t)N + (size_t)n];
+                                int q = (int)lrintf(v * inv_s) + zp;
+                                if (q < 0) q = 0;
+                                if (q > 15) q = 15;
+                                packed |= ((uint32_t)q << (4 * b));
+                            }
+                            qrow[(k0 + i) >> 3] = packed;
+                        }
+                    }
+                }
+                write_ok = tkm_st_write_w4a16_node(rt, nid, h_q4, h_sc, h_zp);
+            }
+            free(h_q4); free(h_sc); free(h_zp);
+        } else if (st->quant_type == TKM_QUANT_W8A16) {
+            int gs = st->quant_group_size > 0 ? st->quant_group_size : 128;
+            int ng = K / gs;
+            int8_t   *h_q8 = (int8_t*)calloc((size_t)N * (size_t)K, sizeof(int8_t));
+            uint16_t *h_sc = (uint16_t*)calloc((size_t)N * (size_t)ng, sizeof(uint16_t));
+            if (h_q8 && h_sc) {
+                for (int n = 0; n < N; n++) {
+                    int8_t   *qrow = h_q8 + (size_t)n * (size_t)K;
+                    uint16_t *srow = h_sc + (size_t)n * (size_t)ng;
+                    for (int gi = 0; gi < ng; gi++) {
+                        int k0 = gi * gs;
+                        float amax = 0.0f;
+                        for (int i = 0; i < gs; i++) {
+                            float a = fabsf(h_W[(size_t)(k0 + i) * (size_t)N + (size_t)n]);
+                            if (a > amax) amax = a;
+                        }
+                        float scale = amax / 127.0f;
+                        if (scale < 1e-7f) scale = 1e-7f;
+                        srow[gi] = merge_f32_to_fp16_bits(scale);
+                        float inv_s = 1.0f / st_half_bits_to_f32(srow[gi]);
+                        for (int i = 0; i < gs; i++) {
+                            int q = (int)lrintf(h_W[(size_t)(k0 + i) * (size_t)N + (size_t)n] * inv_s);
+                            if (q < -127) q = -127;
+                            if (q > 127) q = 127;
+                            qrow[k0 + i] = (int8_t)q;
+                        }
+                    }
+                }
+                write_ok = tkm_st_write_w8a16_node(rt, nid, h_q8, h_sc);
+            }
+            free(h_q8); free(h_sc);
+        } else {
+            write_ok = tkm_audit_write_node_weights(rt, nid, h_W, NULL, NULL, NULL);
+        }
+        free(h_W);
+        if (!write_ok) return 0;
+
+        /* Zero LoRA A/B weights so merged delta is not double-applied */
+        for (int s = 0; s < st->lora_slices; s++) {
+            int Ns = st->lora_slice_n[s];
+            if (Ns <= 0) continue;
+            float *z_A = (float*)calloc((size_t)K * (size_t)r, sizeof(float));
+            float *z_B = (float*)calloc((size_t)r * (size_t)Ns, sizeof(float));
+            if (z_A && z_B) tkm_st_write_lora_slice(rt, nid, s, z_A, z_B);
+            free(z_A);
+            free(z_B);
+        }
+    }
+    return 1;
+}
+
 } /* extern "C" */
 

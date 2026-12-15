@@ -447,6 +447,57 @@ int tkm_run_grammar_audit(int verbose) {
         tkm_tokenizer_free(tok4k);
     }
 
+    /* 6. Audit v12.3.0 Grammar Snapshot / Restore & Speculative Draft Filtering */
+    {
+        const char *ebnf =
+            "root ::= \"OK:\" space digits\n"
+            "space ::= \" \"\n"
+            "digits ::= [0-9]+\n";
+        TkmGrammar *gs = tkm_grammar_from_ebnf(tok, ebnf);
+        if (!gs) {
+            printf("  [Grammar v12.3 Snapshot FAIL] Returned NULL.\n");
+            fails++;
+        } else {
+            TkmGrammarSnapshot *snap = tkm_grammar_snapshot_create(gs);
+            uint32_t *bm_before = (uint32_t*)calloc((size_t)words, sizeof(uint32_t));
+            uint32_t *bm_after  = (uint32_t*)calloc((size_t)words, sizeof(uint32_t));
+            uint32_t *step_bms  = (uint32_t*)calloc(5u * (size_t)words, sizeof(uint32_t));
+            tkm_grammar_compute_bitmask(gs, bm_before, V);
+
+            /* Draft: 'O', 'K', ':', 'X' (invalid at index 3) */
+            int32_t draft[4] = { (int32_t)'O', (int32_t)'K', (int32_t)':', (int32_t)'X' };
+            int k = tkm_grammar_filter_spec_draft(gs, draft, 4, step_bms, V);
+            tkm_grammar_compute_bitmask(gs, bm_after, V);
+
+            int unmutated = (memcmp(bm_before, bm_after, (size_t)words * sizeof(uint32_t)) == 0);
+            /* Step 0 allows 'O'; Step 1 allows 'K'; Step 2 allows ':'; Step 3 allows ' ' (not 'X') */
+            int masks_ok = bit_is_set(step_bms + 0 * words, 'O') &&
+                           bit_is_set(step_bms + 1 * words, 'K') && !bit_is_set(step_bms + 1 * words, 'O') &&
+                           bit_is_set(step_bms + 2 * words, ':') &&
+                           bit_is_set(step_bms + 3 * words, ' ') && !bit_is_set(step_bms + 3 * words, 'X');
+
+            /* Verify explicit snapshot capture & restore */
+            int acc_ok = tkm_grammar_accept_token(gs, 'O') && tkm_grammar_accept_token(gs, 'K');
+            tkm_grammar_snapshot_restore(gs, snap);
+            tkm_grammar_compute_bitmask(gs, bm_after, V);
+            int restored_ok = (memcmp(bm_before, bm_after, (size_t)words * sizeof(uint32_t)) == 0);
+
+            if (!snap || k != 3 || !unmutated || !masks_ok || !acc_ok || !restored_ok) {
+                printf("  [Grammar v12.3 Snapshot/Spec FAIL] k=%d unmut=%d masks=%d acc=%d rest=%d\n",
+                       k, unmutated, masks_ok, acc_ok, restored_ok);
+                fails++;
+            } else if (verbose) {
+                printf("  [Grammar v12.3 Snapshot/Spec PASS] k=3 filtered, per-step bitmasks & O(1) restore verified\n");
+            }
+
+            tkm_grammar_snapshot_free(snap);
+            free(bm_before);
+            free(bm_after);
+            free(step_bms);
+            tkm_grammar_free(gs);
+        }
+    }
+
     free(bm);
     tkm_tokenizer_free(tok);
     printf("-----------------------------------------------------------------------------------------\n");

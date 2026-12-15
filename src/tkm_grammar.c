@@ -1248,6 +1248,63 @@ int tkm_grammar_accept_token(TkmGrammar *g, int32_t token_id) {
 }
 
 /* =========================================================================
+   v12.3.0 Lightweight Grammar Snapshot / Restore & Speculative Draft Filter
+   ========================================================================= */
+struct TkmGrammarSnapshot {
+    GramState state;
+};
+
+TkmGrammarSnapshot *tkm_grammar_snapshot_create(const TkmGrammar *g) {
+    if (!g) return NULL;
+    TkmGrammarSnapshot *snap = (TkmGrammarSnapshot*)malloc(sizeof(TkmGrammarSnapshot));
+    if (!snap) return NULL;
+    gram_state_copy(&snap->state, &g->cur_state);
+    return snap;
+}
+
+void tkm_grammar_snapshot_capture(const TkmGrammar *g, TkmGrammarSnapshot *snap) {
+    if (!g || !snap) return;
+    gram_state_copy(&snap->state, &g->cur_state);
+}
+
+void tkm_grammar_snapshot_restore(TkmGrammar *g, const TkmGrammarSnapshot *snap) {
+    if (!g || !snap) return;
+    gram_state_copy(&g->cur_state, &snap->state);
+}
+
+void tkm_grammar_snapshot_free(TkmGrammarSnapshot *snap) {
+    free(snap);
+}
+
+int tkm_grammar_filter_spec_draft(TkmGrammar *g,
+                                  const int32_t *draft_tokens, int num_draft,
+                                  uint32_t *out_step_bitmasks, int vocab_size) {
+    if (!g || num_draft < 0) return 0;
+    int mask_words = (vocab_size > 0) ? ((vocab_size + 31) / 32) : g->mask_words;
+    if (out_step_bitmasks && vocab_size > 0) {
+        if (!tkm_grammar_compute_bitmask(g, out_step_bitmasks, vocab_size)) return 0;
+    }
+    if (!draft_tokens || num_draft == 0) return 0;
+
+    GramState saved;
+    gram_state_copy(&saved, &g->cur_state);
+
+    int accepted = 0;
+    for (int i = 0; i < num_draft; i++) {
+        int32_t tok = draft_tokens[i];
+        if (!tkm_grammar_accept_token(g, tok)) break;
+        accepted++;
+        if (out_step_bitmasks && vocab_size > 0) {
+            tkm_grammar_compute_bitmask(g, out_step_bitmasks + (size_t)accepted * (size_t)mask_words, vocab_size);
+        }
+        if (tok == g->eos_id) break;
+    }
+
+    gram_state_copy(&g->cur_state, &saved);
+    return accepted;
+}
+
+/* =========================================================================
    JSON Schema AST Parser & EBNF Compiler
    ========================================================================= */
 typedef enum {

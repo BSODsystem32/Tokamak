@@ -22,6 +22,7 @@ typedef SOCKET tkm_sock_t;
 #include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
+#include <poll.h>
 typedef int tkm_sock_t;
 #define TKM_INVALID_SOCK (-1)
 #define tkm_close_sock close
@@ -35,6 +36,72 @@ typedef int tkm_sock_t;
 #include "hf_whisper_common.h"
 #include "hf_diffusion_common.h"
 #include "tkm_grammar.h"
+
+/* =========================================================================
+   v12.3.0 Graceful Shutdown Signal Handler & Non-Blocking Disconnect Probe
+   ========================================================================= */
+static volatile int g_srv_stop_requested = 0;
+
+#ifdef _WIN32
+static BOOL WINAPI srv_win_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        g_srv_stop_requested = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+static void srv_posix_sig_handler(int sig) {
+    (void)sig;
+    g_srv_stop_requested = 1;
+}
+#endif
+
+static int srv_sock_is_disconnected(tkm_sock_t sock) {
+    if (sock == TKM_INVALID_SOCK) return 1;
+#ifdef _WIN32
+    WSAPOLLFD pfd;
+    pfd.fd      = sock;
+    pfd.events  = POLLRDNORM;
+    pfd.revents = 0;
+    int rc = WSAPoll(&pfd, 1, 0);
+    if (rc < 0) return 1;
+    if (rc == 0) return 0;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+    if (pfd.revents & POLLRDNORM) {
+        char tmp;
+        int n = recv(sock, &tmp, 1, MSG_PEEK);
+        if (n == 0) return 1;
+        if (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK) return 1;
+    }
+    return 0;
+#else
+    struct pollfd pfd;
+    pfd.fd      = sock;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) return (errno == EINTR) ? 0 : 1;
+    if (rc == 0) return 0;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+    if (pfd.revents & POLLIN) {
+        char tmp;
+        ssize_t n = recv(sock, &tmp, 1, MSG_PEEK);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+#endif
+}
+
+static int srv_consttime_eq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    size_t n = la < lb ? la : lb;
+    unsigned char diff = (unsigned char)(la ^ lb);
+    for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
 
 /* =========================================================================
    Portable Mutex / Condition Variable
@@ -303,7 +370,25 @@ typedef struct {
 } SrvQueue;
 
 typedef struct {
+    uint64_t requests_total;
+    uint64_t requests_completed;
+    uint64_t requests_cancelled;
+    uint64_t requests_auth_failed;
+    uint64_t requests_503;
+    uint64_t prompt_tokens_total;
+    uint64_t completion_tokens_total;
+    uint64_t prefill_chunks_total;
+    double   ttft_ms_sum;
+    uint64_t ttft_count;
+    double   tpot_ms_sum;
+    uint64_t tpot_count;
+    int      active_prefill_slots;
+    int      active_decode_slots;
+} SrvMetrics;
+
+typedef struct {
     char             model_id[128];
+    char             api_key[256];
     HfModelConfig    mcfg;
     TkmTokenizer    *tok;
     TkmVocabTrie    *vocab_trie;
@@ -314,6 +399,7 @@ typedef struct {
     int              no_think;
     int              max_seq;
     int              chunk_seq;
+    int              prefill_chunk;
     int              spec_k;
     int              spec_ngram;
     TkmSampleCfg     def_scfg;
@@ -350,6 +436,7 @@ typedef struct {
     int              active_slot;
     uint64_t         slot_clock;
 
+    SrvMetrics       metrics;
     SrvQueue         queue;
 } SrvEngine;
 
@@ -383,6 +470,35 @@ static void send_http_json(tkm_sock_t sock, int status_code, const char *status_
         status_code, status_text, blen);
     if (hlen > 0) send_all(sock, hdr, (size_t)hlen);
     if (blen > 0) send_all(sock, json_body, blen);
+}
+
+static void send_http_text(tkm_sock_t sock, int status_code, const char *status_text,
+                           const char *content_type, const char *body) {
+    size_t blen = body ? strlen(body) : 0;
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n",
+        status_code, status_text, content_type, blen);
+    if (hlen > 0) send_all(sock, hdr, (size_t)hlen);
+    if (blen > 0) send_all(sock, body, blen);
+}
+
+static int srv_check_api_key(const SrvEngine *eng, const char *auth_hdr) {
+    if (!eng->api_key[0]) return 1;
+    if (!auth_hdr || !auth_hdr[0]) return 0;
+    const char *p = auth_hdr;
+    if (tolower((unsigned char)p[0]) == 'b' && tolower((unsigned char)p[1]) == 'e' &&
+        tolower((unsigned char)p[2]) == 'a' && tolower((unsigned char)p[3]) == 'r' &&
+        tolower((unsigned char)p[4]) == 'e' && tolower((unsigned char)p[5]) == 'r' &&
+        (p[6] == ' ' || p[6] == '\t')) {
+        p += 7;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    return srv_consttime_eq(p, eng->api_key);
 }
 
 static void srv_base64_encode(const uint8_t *in, size_t len, SrvBuf *out) {
@@ -1568,8 +1684,19 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     memset(tcalls, 0, sizeof(tcalls));
     int n_tcalls = 0;
     int gen_cnt = 0;
+    int client_cancelled = 0;
+    double req_admit_ms = hf_now_ms();
+    double req_first_ms = 0.0;
+    double req_last_ms  = 0.0;
     const char *finish_reason = "length";
-    int use_spec = (!gram && !tool_gram && (eng->draft_rt != NULL || eng->spec_ngram > 0)) ? 1 : 0;
+    int use_spec = (eng->draft_rt != NULL || eng->spec_ngram > 0) ? 1 : 0;
+    uint32_t *spec_step_masks = NULL;
+    TkmGrammarSnapshot *gram_snap = NULL;
+    int spec_mask_words = (eng->mcfg.vocab_size + 31) / 32;
+    if (use_spec && (gram || tool_gram)) {
+        spec_step_masks = (uint32_t*)calloc((size_t)(TKM_MAX_SPEC_DRAFT + 1) * (size_t)spec_mask_words, sizeof(uint32_t));
+        gram_snap = tkm_grammar_snapshot_create(gram ? gram : tool_gram);
+    }
 
     SrvToolExecCtx tctx = {
         eng, &req, job->sock, req_id, created, gram, tool_gram, bitmask,
@@ -1578,9 +1705,20 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     };
 
     if (pre_ok && req.max_tokens > 0) {
+        req_first_ms = hf_now_ms();
+        req_last_ms  = req_first_ms;
+        srv_mutex_lock(&eng->queue.mu);
+        eng->metrics.ttft_ms_sum += (req_first_ms - req_admit_ms);
+        eng->metrics.ttft_count++;
+        srv_mutex_unlock(&eng->queue.mu);
+
         int stop_now = srv_process_sampled_token(&tctx, next_tok);
 
         while (!stop_now && gen_cnt < req.max_tokens) {
+            if (g_srv_stop_requested || srv_sock_is_disconnected(job->sock)) {
+                client_cancelled = 1;
+                break;
+            }
             if (tkm_runtime_get_kv_cache_pos(eng->rt) >= eng->max_seq - 2) break;
 
             if (use_spec) {
@@ -1592,19 +1730,49 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
 
                 int32_t draft[TKM_MAX_SPEC_DRAFT];
                 int k = 0;
+                TkmGrammar *active_gram = (in_tool_call && tool_gram) ? tool_gram : gram;
+                int spec_gram_masked = 0;
                 if (k_req > 0) {
                     if (eng->draft_rt) {
                         int32_t d_in = next_tok;
-                        for (int s = 0; s < k_req; s++) {
-                            int32_t d_out = 0;
-                            if (!tkm_runtime_decode_sample_token(eng->draft_rt, &d_in, &d_out)) break;
-                            draft[k++] = d_out;
-                            if (hf_is_stop_token(&eng->mcfg, d_out)) break;
-                            d_in = d_out;
+                        if (active_gram && spec_step_masks && gram_snap) {
+                            tkm_grammar_snapshot_capture(active_gram, gram_snap);
+                            for (int s = 0; s < k_req; s++) {
+                                uint32_t *sm = spec_step_masks + (size_t)s * (size_t)spec_mask_words;
+                                if (!tkm_grammar_compute_bitmask(active_gram, sm, eng->mcfg.vocab_size)) break;
+                                tkm_runtime_set_vocab_bitmask(eng->draft_rt, sm, eng->mcfg.vocab_size);
+                                int32_t d_out = 0;
+                                if (!tkm_runtime_decode_sample_token(eng->draft_rt, &d_in, &d_out)) break;
+                                if (!tkm_grammar_accept_token(active_gram, d_out)) break;
+                                draft[k++] = d_out;
+                                if (hf_is_stop_token(&eng->mcfg, d_out)) break;
+                                d_in = d_out;
+                            }
+                            if (k > 0) {
+                                tkm_grammar_compute_bitmask(active_gram,
+                                                            spec_step_masks + (size_t)k * (size_t)spec_mask_words,
+                                                            eng->mcfg.vocab_size);
+                                spec_gram_masked = 1;
+                            }
+                            tkm_grammar_snapshot_restore(active_gram, gram_snap);
+                            tkm_runtime_set_vocab_bitmask(eng->draft_rt, NULL, 0);
+                        } else {
+                            for (int s = 0; s < k_req; s++) {
+                                int32_t d_out = 0;
+                                if (!tkm_runtime_decode_sample_token(eng->draft_rt, &d_in, &d_out)) break;
+                                draft[k++] = d_out;
+                                if (hf_is_stop_token(&eng->mcfg, d_out)) break;
+                                d_in = d_out;
+                            }
                         }
                     } else if (eng->active_slot >= 0) {
                         SrvKvSlot *cur_s = &eng->slots[eng->active_slot];
                         k = tkm_speculative_ngram_propose(cur_s->tokens, cur_s->len, 2, 5, k_req, draft);
+                        if (k > 0 && active_gram && spec_step_masks) {
+                            k = tkm_grammar_filter_spec_draft(active_gram, draft, k,
+                                                              spec_step_masks, eng->mcfg.vocab_size);
+                            if (k > 0) spec_gram_masked = 1;
+                        }
                     }
                 }
 
@@ -1626,9 +1794,17 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
                     for (int s = 0; s < k; s++) verify_buf[1 + s] = draft[s];
                     int32_t emitted[TKM_MAX_SPEC_DRAFT + 1];
                     int n_emit = 0;
-                    if (!tkm_runtime_verify_speculative_tokens(eng->rt, verify_buf, k, emitted, &n_emit) || n_emit <= 0) break;
+                    if (spec_gram_masked) {
+                        tkm_runtime_set_spec_vocab_bitmasks(eng->rt, spec_step_masks, k + 1, eng->mcfg.vocab_size);
+                    }
+                    int ver_ok = tkm_runtime_verify_speculative_tokens(eng->rt, verify_buf, k, emitted, &n_emit);
+                    if (spec_gram_masked) {
+                        tkm_runtime_set_spec_vocab_bitmasks(eng->rt, NULL, 0, 0);
+                    }
+                    if (!ver_ok || n_emit <= 0) break;
 
                     int stopped = 0;
+                    int prev_in_tool = in_tool_call;
                     for (int e = 0; e < n_emit; e++) {
                         int32_t te = emitted[e];
                         if (hf_is_stop_token(&eng->mcfg, te)) {
@@ -1647,11 +1823,16 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
                             stopped = 1;
                             break;
                         }
-                        srv_process_sampled_token(&tctx, te);
+                        int tok_stop = srv_process_sampled_token(&tctx, te);
                         next_tok = te;
-                        if (gen_cnt >= req.max_tokens) {
+                        if (tok_stop || gen_cnt >= req.max_tokens) {
                             if (e + 1 < n_emit) tkm_runtime_set_kv_cache_pos(eng->rt, cur_kv + 1 + e);
                             stopped = 1;
+                            break;
+                        }
+                        if (in_tool_call != prev_in_tool) {
+                            /* Grammar mode transitioned mid-batch: roll back remaining unverified tokens */
+                            if (e + 1 < n_emit) tkm_runtime_set_kv_cache_pos(eng->rt, cur_kv + 1 + e);
                             break;
                         }
                     }
@@ -1669,17 +1850,33 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
             } else {
                 int32_t prev_tok = next_tok;
                 if (!tkm_runtime_decode_sample_token(eng->rt, &prev_tok, &next_tok)) break;
+                double now_t = hf_now_ms();
+                srv_mutex_lock(&eng->queue.mu);
+                eng->metrics.tpot_ms_sum += (now_t - req_last_ms);
+                eng->metrics.tpot_count++;
+                srv_mutex_unlock(&eng->queue.mu);
+                req_last_ms = now_t;
                 stop_now = srv_process_sampled_token(&tctx, next_tok);
             }
         }
     }
 
+    srv_mutex_lock(&eng->queue.mu);
+    eng->metrics.prompt_tokens_total     += (uint64_t)n_prompt;
+    eng->metrics.completion_tokens_total += (uint64_t)gen_cnt;
+    if (client_cancelled) eng->metrics.requests_cancelled++;
+    else                  eng->metrics.requests_completed++;
+    srv_mutex_unlock(&eng->queue.mu);
+
     if (gram || tool_gram) {
+        tkm_runtime_set_spec_vocab_bitmasks(eng->rt, NULL, 0, 0);
         tkm_runtime_set_vocab_bitmask(eng->rt, NULL, 0);
         if (gram) tkm_grammar_free(gram);
         if (tool_gram) tkm_grammar_free(tool_gram);
         free(bitmask);
     }
+    tkm_grammar_snapshot_free(gram_snap);
+    free(spec_step_masks);
 
     int valid_kv = tkm_runtime_get_kv_cache_pos(eng->rt);
     if (eng->draft_rt) {
@@ -1690,7 +1887,7 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
         eng->slots[eng->active_slot].len = valid_kv;
     }
 
-    if (in_tool_call == 0) {
+    if (!client_cancelled && in_tool_call == 0) {
         if (pending_text.len > 0) {
             srv_emit_text(&req, job->sock, req_id, created, &full_out, pending_text.data, pending_text.len);
         }
@@ -1701,7 +1898,9 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
     }
     if (n_tcalls > 0) finish_reason = "tool_calls";
 
-    if (req.stream) {
+    if (client_cancelled) {
+        /* Peer disconnected or shutdown requested; skip trailing SSE/JSON writes */
+    } else if (req.stream) {
         send_sse_chunk(job->sock, req_id, created, req.model, 0, NULL, finish_reason);
         send_all(job->sock, "data: [DONE]\n\n", 14);
     } else {
@@ -2614,16 +2813,28 @@ static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
 /* =========================================================================
    v11.0.0 Iteration-Level Continuous Batching Scheduler (Paged KV-Cache)
    ========================================================================= */
+enum {
+    SRV_SLOT_EMPTY      = 0,
+    SRV_SLOT_PREFILLING = 1,
+    SRV_SLOT_DECODING   = 2
+};
+
 typedef struct {
     int                active;
+    int                state;          /* SRV_SLOT_EMPTY / SRV_SLOT_PREFILLING / SRV_SLOT_DECODING */
     int                seq_id;
     tkm_sock_t         sock;
     ParsedChatReq      req;
     char               req_id[48];
     long               created;
     size_t             n_prompt;
+    int32_t           *prompt_ids;     /* Owned while state == SRV_SLOT_PREFILLING */
+    int                prefill_target; /* n_prompt - 1 */
     int                cached_tokens;
     int32_t            cur_tok;
+    double             admit_ms;
+    double             first_tok_ms;
+    double             last_tok_ms;
     TkmGrammar        *gram;
     TkmGrammar        *tool_gram;
     uint32_t          *bitmask;
@@ -2649,69 +2860,79 @@ static void srv_mark_job_completed(SrvEngine *eng) {
     srv_mutex_unlock(&eng->queue.mu);
 }
 
-static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl) {
+static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl, int cancelled) {
     if (!sl->active) return;
     tkm_runtime_paged_free_seq(eng->rt, sl->seq_id);
 
-    if (sl->in_tool_call == 0) {
-        if (sl->pending_text.len > 0) {
-            srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
-                          &sl->full_out, sl->pending_text.data, sl->pending_text.len);
-        }
-        char tail[512];
-        if (tkm_utf8_stream_flush(&sl->utf8, tail, sizeof(tail)) > 0 && tail[0]) {
-            srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
-                          &sl->full_out, tail, strlen(tail));
-        }
-    }
-    if (sl->n_tcalls > 0) sl->finish_reason = "tool_calls";
+    srv_mutex_lock(&eng->queue.mu);
+    eng->metrics.prompt_tokens_total     += (uint64_t)sl->n_prompt;
+    eng->metrics.completion_tokens_total += (uint64_t)sl->gen_cnt;
+    if (cancelled) eng->metrics.requests_cancelled++;
+    else           eng->metrics.requests_completed++;
+    srv_mutex_unlock(&eng->queue.mu);
 
-    if (sl->req.stream) {
-        send_sse_chunk(sl->sock, sl->req_id, sl->created, sl->req.model, 0, NULL, sl->finish_reason);
-        send_all(sl->sock, "data: [DONE]\n\n", 14);
-    } else {
-        SrvBuf resp = {NULL, 0, 0};
-        char head[256];
-        snprintf(head, sizeof(head),
-            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
-            sl->req_id, sl->created);
-        sbuf_append(&resp, head);
-        sbuf_append_json_str(&resp, sl->req.model, strlen(sl->req.model));
-        sbuf_append(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (sl->n_tcalls > 0 && sl->full_out.len == 0) sbuf_append(&resp, "null");
-        else sbuf_append_json_str(&resp, sl->full_out.data ? sl->full_out.data : "", sl->full_out.len);
-        if (sl->n_tcalls > 0) {
-            sbuf_append(&resp, ",\"tool_calls\":[");
-            for (int ti = 0; ti < sl->n_tcalls; ti++) {
-                if (ti > 0) sbuf_append(&resp, ",");
-                sbuf_append(&resp, "{\"id\":");
-                sbuf_append_json_str(&resp, sl->tcalls[ti].id, strlen(sl->tcalls[ti].id));
-                sbuf_append(&resp, ",\"type\":\"function\",\"function\":{\"name\":");
-                sbuf_append_json_str(&resp, sl->tcalls[ti].name ? sl->tcalls[ti].name : "",
-                                     sl->tcalls[ti].name ? strlen(sl->tcalls[ti].name) : 0);
-                sbuf_append(&resp, ",\"arguments\":");
-                const char *args = sl->tcalls[ti].arguments_json ? sl->tcalls[ti].arguments_json : "{}";
-                sbuf_append_json_str(&resp, args, strlen(args));
-                sbuf_append(&resp, "}}");
+    if (!cancelled) {
+        if (sl->in_tool_call == 0) {
+            if (sl->pending_text.len > 0) {
+                srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
+                              &sl->full_out, sl->pending_text.data, sl->pending_text.len);
             }
-            sbuf_append(&resp, "]");
+            char tail[512];
+            if (tkm_utf8_stream_flush(&sl->utf8, tail, sizeof(tail)) > 0 && tail[0]) {
+                srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
+                              &sl->full_out, tail, strlen(tail));
+            }
         }
-        sbuf_append(&resp, "},\"finish_reason\":");
-        sbuf_append_json_str(&resp, sl->finish_reason, strlen(sl->finish_reason));
-        char usage[256];
-        snprintf(usage, sizeof(usage),
-            "}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
-            "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
-            sl->n_prompt, sl->gen_cnt, sl->n_prompt + (size_t)sl->gen_cnt, sl->cached_tokens);
-        sbuf_append(&resp, usage);
-        send_http_json(sl->sock, 200, "OK", resp.data ? resp.data : "{}");
-        free(resp.data);
+        if (sl->n_tcalls > 0) sl->finish_reason = "tool_calls";
+
+        if (sl->req.stream) {
+            send_sse_chunk(sl->sock, sl->req_id, sl->created, sl->req.model, 0, NULL, sl->finish_reason);
+            send_all(sl->sock, "data: [DONE]\n\n", 14);
+        } else {
+            SrvBuf resp = {NULL, 0, 0};
+            char head[256];
+            snprintf(head, sizeof(head),
+                "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
+                sl->req_id, sl->created);
+            sbuf_append(&resp, head);
+            sbuf_append_json_str(&resp, sl->req.model, strlen(sl->req.model));
+            sbuf_append(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (sl->n_tcalls > 0 && sl->full_out.len == 0) sbuf_append(&resp, "null");
+            else sbuf_append_json_str(&resp, sl->full_out.data ? sl->full_out.data : "", sl->full_out.len);
+            if (sl->n_tcalls > 0) {
+                sbuf_append(&resp, ",\"tool_calls\":[");
+                for (int ti = 0; ti < sl->n_tcalls; ti++) {
+                    if (ti > 0) sbuf_append(&resp, ",");
+                    sbuf_append(&resp, "{\"id\":");
+                    sbuf_append_json_str(&resp, sl->tcalls[ti].id, strlen(sl->tcalls[ti].id));
+                    sbuf_append(&resp, ",\"type\":\"function\",\"function\":{\"name\":");
+                    sbuf_append_json_str(&resp, sl->tcalls[ti].name ? sl->tcalls[ti].name : "",
+                                         sl->tcalls[ti].name ? strlen(sl->tcalls[ti].name) : 0);
+                    sbuf_append(&resp, ",\"arguments\":");
+                    const char *args = sl->tcalls[ti].arguments_json ? sl->tcalls[ti].arguments_json : "{}";
+                    sbuf_append_json_str(&resp, args, strlen(args));
+                    sbuf_append(&resp, "}}");
+                }
+                sbuf_append(&resp, "]");
+            }
+            sbuf_append(&resp, "},\"finish_reason\":");
+            sbuf_append_json_str(&resp, sl->finish_reason, strlen(sl->finish_reason));
+            char usage[256];
+            snprintf(usage, sizeof(usage),
+                "}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%d}}}",
+                sl->n_prompt, sl->gen_cnt, sl->n_prompt + (size_t)sl->gen_cnt, sl->cached_tokens);
+            sbuf_append(&resp, usage);
+            send_http_json(sl->sock, 200, "OK", resp.data ? resp.data : "{}");
+            free(resp.data);
+        }
     }
 
     for (int ti = 0; ti < sl->n_tcalls; ti++) {
         free(sl->tcalls[ti].name);
         free(sl->tcalls[ti].arguments_json);
     }
+    free(sl->prompt_ids);
     if (sl->gram) tkm_grammar_free(sl->gram);
     if (sl->tool_gram) tkm_grammar_free(sl->tool_gram);
     free(sl->bitmask);
@@ -2796,7 +3017,8 @@ static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, i
     }
 
     int cached = 0;
-    if (n_prompt > 1) {
+    int use_chunked = (eng->prefill_chunk > 0 && n_prompt > 1) ? 1 : 0;
+    if (!use_chunked && n_prompt > 1) {
         if (!tkm_runtime_paged_prefill_seq(eng->rt, seq_id, prompt_ids, (int)(n_prompt - 1), &cached, NULL, 0)) {
             tkm_runtime_paged_free_seq(eng->rt, seq_id);
             if (sl->gram) tkm_grammar_free(sl->gram);
@@ -2804,6 +3026,9 @@ static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, i
             free(sl->bitmask);
             free(prompt_ids);
             free_parsed_chat_req(&sl->req);
+            srv_mutex_lock(&eng->queue.mu);
+            eng->metrics.requests_503++;
+            srv_mutex_unlock(&eng->queue.mu);
             send_http_json(job->sock, 503, "Service Unavailable", "{\"error\":{\"message\":\"Paged KV block pool exhausted during prefill\"}}");
             tkm_close_sock(job->sock);
             srv_mark_job_completed(eng);
@@ -2811,17 +3036,24 @@ static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, i
         }
     }
 
-    sl->active        = 1;
-    sl->seq_id        = seq_id;
-    sl->sock          = job->sock;
-    sl->created       = (long)time(NULL);
+    sl->active         = 1;
+    sl->state          = use_chunked ? SRV_SLOT_PREFILLING : SRV_SLOT_DECODING;
+    sl->seq_id         = seq_id;
+    sl->sock           = job->sock;
+    sl->created        = (long)time(NULL);
+    sl->admit_ms       = hf_now_ms();
     snprintf(sl->req_id, sizeof(sl->req_id), "chatcmpl-%ld%04d", sl->created, seq_counter);
-    sl->n_prompt      = n_prompt;
-    sl->cached_tokens = cached;
-    sl->cur_tok       = prompt_ids[n_prompt - 1];
-    sl->finish_reason = "length";
+    sl->n_prompt       = n_prompt;
+    sl->prefill_target = (int)(n_prompt - 1);
+    sl->cached_tokens  = cached;
+    sl->cur_tok        = prompt_ids[n_prompt - 1];
+    sl->finish_reason  = "length";
     tkm_utf8_stream_init(&sl->utf8);
-    free(prompt_ids);
+    if (use_chunked) {
+        sl->prompt_ids = prompt_ids;
+    } else {
+        free(prompt_ids);
+    }
 
     if (sl->req.stream) {
         const char *sse_hdr =
@@ -2897,18 +3129,40 @@ static void *worker_thread_main(void *arg)
             srv_mark_job_completed(eng);
         }
     } else {
-        /* Iteration-level Continuous Batching over Paged KV-Cache */
+        /* Iteration-level Continuous Batching over Paged KV-Cache (with Chunked Prefill Interleaving) */
         SrvPagedSlot *batch_slots = (SrvPagedSlot*)calloc((size_t)eng->max_batch, sizeof(SrvPagedSlot));
         int active_cnt  = 0;
         int seq_counter = 1;
+        int prefill_rr  = 0;
 
         for (;;) {
             srv_mutex_lock(&eng->queue.mu);
-            while (active_cnt == 0 && eng->queue.count == 0 && !eng->queue.shutdown) {
+            while (active_cnt == 0 && eng->queue.count == 0 && !eng->queue.shutdown && !g_srv_stop_requested) {
                 srv_cond_wait(&eng->queue.not_empty, &eng->queue.mu);
             }
-            if (active_cnt == 0 && eng->queue.shutdown && eng->queue.count == 0) {
+            if ((eng->queue.shutdown || g_srv_stop_requested) && active_cnt == 0 && eng->queue.count == 0) {
                 srv_mutex_unlock(&eng->queue.mu);
+                break;
+            }
+            if (g_srv_stop_requested) {
+                /* Drain remaining queued jobs cleanly on graceful shutdown */
+                while (eng->queue.count > 0) {
+                    SrvJob drop = eng->queue.items[eng->queue.head];
+                    eng->queue.head = (eng->queue.head + 1) % SRV_QUEUE_CAP;
+                    eng->queue.count--;
+                    eng->metrics.requests_cancelled++;
+                    srv_mutex_unlock(&eng->queue.mu);
+                    free(drop.body);
+                    tkm_close_sock(drop.sock);
+                    srv_mutex_lock(&eng->queue.mu);
+                }
+                srv_mutex_unlock(&eng->queue.mu);
+                for (int s = 0; s < eng->max_batch; s++) {
+                    if (batch_slots[s].active) {
+                        srv_paged_finalize_slot(eng, &batch_slots[s], 1);
+                        active_cnt--;
+                    }
+                }
                 break;
             }
 
@@ -2968,8 +3222,66 @@ static void *worker_thread_main(void *arg)
             }
             srv_mutex_unlock(&eng->queue.mu);
 
-            if (active_cnt <= 0) continue;
+            if (active_cnt <= 0) {
+                srv_mutex_lock(&eng->queue.mu);
+                eng->metrics.active_prefill_slots = 0;
+                eng->metrics.active_decode_slots  = 0;
+                srv_mutex_unlock(&eng->queue.mu);
+                continue;
+            }
 
+            /* 1. Poll active sockets for client disconnect & immediately reclaim KV slots */
+            for (int s = 0; s < eng->max_batch; s++) {
+                if (!batch_slots[s].active) continue;
+                if (g_srv_stop_requested || srv_sock_is_disconnected(batch_slots[s].sock)) {
+                    srv_paged_finalize_slot(eng, &batch_slots[s], 1);
+                    active_cnt--;
+                }
+            }
+            if (active_cnt <= 0) {
+                srv_mutex_lock(&eng->queue.mu);
+                eng->metrics.active_prefill_slots = 0;
+                eng->metrics.active_decode_slots  = 0;
+                srv_mutex_unlock(&eng->queue.mu);
+                continue;
+            }
+
+            /* 2. Advance one SRV_SLOT_PREFILLING slot by at most prefill_chunk tokens (round-robin) */
+            for (int probe = 0; probe < eng->max_batch; probe++) {
+                int s = (prefill_rr + probe) % eng->max_batch;
+                SrvPagedSlot *sl = &batch_slots[s];
+                if (!sl->active || sl->state != SRV_SLOT_PREFILLING) continue;
+                prefill_rr = (s + 1) % eng->max_batch;
+
+                int cached_step = 0, pf_done = 0;
+                int ok = tkm_runtime_paged_prefill_chunk(
+                    eng->rt, sl->seq_id, sl->prompt_ids, sl->prefill_target,
+                    eng->prefill_chunk, &cached_step, &pf_done);
+                srv_mutex_lock(&eng->queue.mu);
+                eng->metrics.prefill_chunks_total++;
+                srv_mutex_unlock(&eng->queue.mu);
+                if (!ok) {
+                    if (!sl->req.stream) {
+                        send_http_json(sl->sock, 503, "Service Unavailable",
+                                       "{\"error\":{\"message\":\"Paged KV block pool exhausted during chunked prefill\"}}");
+                    }
+                    srv_mutex_lock(&eng->queue.mu);
+                    eng->metrics.requests_503++;
+                    srv_mutex_unlock(&eng->queue.mu);
+                    srv_paged_finalize_slot(eng, sl, 1);
+                    active_cnt--;
+                } else {
+                    sl->cached_tokens += cached_step;
+                    if (pf_done) {
+                        free(sl->prompt_ids);
+                        sl->prompt_ids = NULL;
+                        sl->state = SRV_SLOT_DECODING;
+                    }
+                }
+                break;
+            }
+
+            /* 3. Interleave one parallel decode step across all SRV_SLOT_DECODING slots */
             int             b_slots[64];
             int             b_sids[64];
             int32_t         b_toks[64];
@@ -2977,9 +3289,14 @@ static void *worker_thread_main(void *arg)
             const uint32_t *b_masks[64];
             int32_t         b_next[64];
             int             nb = 0;
+            int             n_prefill = 0;
 
             for (int s = 0; s < eng->max_batch; s++) {
                 if (!batch_slots[s].active) continue;
+                if (batch_slots[s].state == SRV_SLOT_PREFILLING) {
+                    n_prefill++;
+                    continue;
+                }
                 b_slots[nb] = s;
                 b_sids[nb]  = batch_slots[s].seq_id;
                 b_toks[nb]  = batch_slots[s].cur_tok;
@@ -2988,18 +3305,40 @@ static void *worker_thread_main(void *arg)
                 nb++;
             }
 
+            srv_mutex_lock(&eng->queue.mu);
+            eng->metrics.active_prefill_slots = n_prefill;
+            eng->metrics.active_decode_slots  = nb;
+            srv_mutex_unlock(&eng->queue.mu);
+
+            if (nb <= 0) continue;
+
             if (!tkm_runtime_paged_sample_batch(eng->rt, b_sids, b_toks, b_cfgs, b_masks, nb, b_next)) {
                 for (int k = 0; k < nb; k++) {
                     SrvPagedSlot *sl = &batch_slots[b_slots[k]];
                     sl->finish_reason = "length";
-                    srv_paged_finalize_slot(eng, sl);
+                    srv_paged_finalize_slot(eng, sl, 0);
                     active_cnt--;
                 }
                 continue;
             }
 
+            double step_now_ms = hf_now_ms();
             for (int k = 0; k < nb; k++) {
                 SrvPagedSlot *sl = &batch_slots[b_slots[k]];
+                if (sl->gen_cnt == 0) {
+                    sl->first_tok_ms = step_now_ms;
+                    sl->last_tok_ms  = step_now_ms;
+                    srv_mutex_lock(&eng->queue.mu);
+                    eng->metrics.ttft_ms_sum += (step_now_ms - sl->admit_ms);
+                    eng->metrics.ttft_count++;
+                    srv_mutex_unlock(&eng->queue.mu);
+                } else {
+                    srv_mutex_lock(&eng->queue.mu);
+                    eng->metrics.tpot_ms_sum += (step_now_ms - sl->last_tok_ms);
+                    eng->metrics.tpot_count++;
+                    srv_mutex_unlock(&eng->queue.mu);
+                    sl->last_tok_ms = step_now_ms;
+                }
                 int32_t sampled = b_next[k];
                 sl->cur_tok = sampled;
                 SrvToolExecCtx tctx = {
@@ -3012,7 +3351,7 @@ static void *worker_thread_main(void *arg)
                 int stop = srv_process_sampled_token(&tctx, sampled);
                 if (stop || sl->gen_cnt >= sl->req.max_tokens ||
                     tkm_runtime_paged_seq_len(eng->rt, sl->seq_id) >= eng->max_seq - 1) {
-                    srv_paged_finalize_slot(eng, sl);
+                    srv_paged_finalize_slot(eng, sl, 0);
                     active_cnt--;
                 }
             }
@@ -3076,6 +3415,7 @@ static int find_ci_header_str(const char *hdr, const char *name, char *out_val, 
 
 static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *path, size_t pcap,
                              char *content_type, size_t ct_cap,
+                             char *auth_hdr, size_t auth_cap,
                              char **out_body, size_t *out_blen) {
     size_t cap = 16384, len = 0;
     char *buf = (char*)malloc(cap);
@@ -3112,6 +3452,7 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
     size_t clen = 0;
     find_ci_header_int(buf, "content-length:", &clen);
     find_ci_header_str(buf, "content-type:", content_type, ct_cap);
+    if (auth_hdr && auth_cap > 0) find_ci_header_str(buf, "authorization:", auth_hdr, auth_cap);
     if (clen > 32ULL * 1024ULL * 1024ULL) { free(buf); return 0; }
 
     size_t have_body = (len > hdr_bytes) ? (len - hdr_bytes) : 0;
@@ -3162,6 +3503,8 @@ static void print_usage(const char *prog) {
            "  --paged-kv                Enable Block-Table Paged KV-Cache & Continuous Batching\n"
            "  --max-batch <B>           Max concurrent sequences in Continuous Batching (default 8, max 64)\n"
            "  --kv-blocks <N>           Physical 16-token KV pages in VRAM pool (default 256)\n"
+           "  --prefill-chunk <N>       Chunked Prefill tokens per interleaved tick in Paged-KV mode (default 64, 0=off)\n"
+           "  --api-key <secret>        Require Authorization: Bearer <secret> on /v1/* and /metrics\n"
            "  --split                   Enable dynamic VLM high-res tile splitting\n"
            "  --no-split                Force fast 1-crop global VLM encoding (default)\n"
            "  --max-seq <N>             KV-Cache context capacity (default 2048)\n"
@@ -3214,6 +3557,8 @@ int main(int argc, char **argv) {
     int         paged_kv          = 0;
     int         max_batch         = 8;
     int         kv_blocks         = 256;
+    int         prefill_chunk     = 64;
+    const char *api_key_arg       = NULL;
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
@@ -3241,6 +3586,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--paged-kv"))                      paged_kv = 1;
         else if (!strcmp(argv[i], "--max-batch") && i + 1 < argc)   { max_batch = atoi(argv[++i]); paged_kv = 1; }
         else if (!strcmp(argv[i], "--kv-blocks") && i + 1 < argc)   { kv_blocks = atoi(argv[++i]); paged_kv = 1; }
+        else if (!strcmp(argv[i], "--prefill-chunk") && i + 1 < argc) prefill_chunk = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--api-key") && i + 1 < argc)       api_key_arg = argv[++i];
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc)          lora_def_arg = argv[++i];
         else if (!strcmp(argv[i], "--lora-named") && i + 1 < argc) {
             if (n_named_loras < SRV_MAX_LORAS) named_lora_args[n_named_loras++] = argv[++i];
@@ -3270,18 +3617,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[Error] WSAStartup failed.\n");
         return 1;
     }
+    SetConsoleCtrlHandler(srv_win_ctrl_handler, TRUE);
 #else
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT,  srv_posix_sig_handler);
+    signal(SIGTERM, srv_posix_sig_handler);
 #endif
 
     if (kv_slots < 1) kv_slots = 1;
     if (kv_slots > SRV_MAX_KV_SLOTS) kv_slots = SRV_MAX_KV_SLOTS;
 
     SrvEngine *eng = (SrvEngine*)calloc(1, sizeof(SrvEngine));
-    eng->max_seq      = max_seq;
-    eng->num_kv_slots = kv_slots;
-    eng->active_slot  = -1;
-    eng->chunk_seq  = chunk_seq;
+    if (api_key_arg && api_key_arg[0]) {
+        snprintf(eng->api_key, sizeof(eng->api_key), "%s", api_key_arg);
+    }
+    eng->max_seq       = max_seq;
+    eng->num_kv_slots  = kv_slots;
+    eng->active_slot   = -1;
+    eng->chunk_seq     = chunk_seq;
+    eng->prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 0;
     eng->spec_k     = spec_k;
     eng->spec_ngram = spec_ngram;
     eng->no_think   = no_think;
@@ -3501,7 +3855,7 @@ int main(int argc, char **argv) {
 
     for (;;) {
         srv_mutex_lock(&eng->queue.mu);
-        int exit_now = eng->queue.active_exit;
+        int exit_now = eng->queue.active_exit || g_srv_stop_requested;
         srv_mutex_unlock(&eng->queue.mu);
         if (exit_now) break;
 
@@ -3518,11 +3872,12 @@ int main(int argc, char **argv) {
         if (csock == TKM_INVALID_SOCK) continue;
         setsockopt(csock, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt_yes, sizeof(opt_yes));
 
-        char method[16] = "", path[256] = "", content_type[256] = "";
+        char method[16] = "", path[256] = "", content_type[256] = "", auth_hdr[320] = "";
         char *body = NULL;
         size_t blen = 0;
         if (!read_http_request(csock, method, sizeof(method), path, sizeof(path),
-                               content_type, sizeof(content_type), &body, &blen)) {
+                               content_type, sizeof(content_type),
+                               auth_hdr, sizeof(auth_hdr), &body, &blen)) {
             tkm_close_sock(csock);
             continue;
         }
@@ -3565,6 +3920,69 @@ int main(int argc, char **argv) {
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             }
             send_http_json(csock, 200, "OK", hbuf);
+            free(body);
+            tkm_close_sock(csock);
+            continue;
+        }
+        if (!srv_check_api_key(eng, auth_hdr)) {
+            srv_mutex_lock(&eng->queue.mu);
+            eng->metrics.requests_auth_failed++;
+            srv_mutex_unlock(&eng->queue.mu);
+            send_http_json(csock, 401, "Unauthorized",
+                           "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"authentication_error\"}}");
+            free(body);
+            tkm_close_sock(csock);
+            continue;
+        }
+        if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) {
+            SrvMetrics m;
+            int qdepth = 0;
+            srv_mutex_lock(&eng->queue.mu);
+            m = eng->metrics;
+            qdepth = eng->queue.count;
+            srv_mutex_unlock(&eng->queue.mu);
+            double ttft_avg = m.ttft_count ? (m.ttft_ms_sum / (double)m.ttft_count) : 0.0;
+            double tpot_avg = m.tpot_count ? (m.tpot_ms_sum / (double)m.tpot_count) : 0.0;
+            char mbuf[2048];
+            int n = snprintf(mbuf, sizeof(mbuf),
+                "# HELP tokamak_requests_total Total inference requests enqueued\n"
+                "# TYPE tokamak_requests_total counter\n"
+                "tokamak_requests_total %llu\n"
+                "tokamak_requests_completed_total %llu\n"
+                "tokamak_requests_cancelled_total %llu\n"
+                "tokamak_requests_auth_failed_total %llu\n"
+                "tokamak_requests_503_total %llu\n"
+                "tokamak_prompt_tokens_total %llu\n"
+                "tokamak_completion_tokens_total %llu\n"
+                "tokamak_prefill_chunks_total %llu\n"
+                "tokamak_ttft_ms_avg %.3f\n"
+                "tokamak_tpot_ms_avg %.3f\n"
+                "tokamak_queue_depth %d\n"
+                "tokamak_active_prefill_slots %d\n"
+                "tokamak_active_decode_slots %d\n",
+                (unsigned long long)m.requests_total,
+                (unsigned long long)m.requests_completed,
+                (unsigned long long)m.requests_cancelled,
+                (unsigned long long)m.requests_auth_failed,
+                (unsigned long long)m.requests_503,
+                (unsigned long long)m.prompt_tokens_total,
+                (unsigned long long)m.completion_tokens_total,
+                (unsigned long long)m.prefill_chunks_total,
+                ttft_avg, tpot_avg, qdepth,
+                m.active_prefill_slots, m.active_decode_slots);
+            if (eng->paged_kv_enabled && eng->rt && n > 0 && (size_t)n < sizeof(mbuf) - 256) {
+                TkmPagedKvStats pst;
+                tkm_runtime_paged_get_stats(eng->rt, &pst);
+                snprintf(mbuf + n, sizeof(mbuf) - (size_t)n,
+                    "tokamak_kv_blocks_used %d\n"
+                    "tokamak_kv_blocks_free %d\n"
+                    "tokamak_kv_blocks_total %d\n"
+                    "tokamak_kv_prefix_cache_hits_total %zu\n"
+                    "tokamak_kv_cow_copies_total %zu\n",
+                    pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
+                    pst.prefix_cache_hits, pst.cow_copies);
+            }
+            send_http_text(csock, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", mbuf);
             free(body);
             tkm_close_sock(csock);
             continue;
@@ -3619,12 +4037,14 @@ int main(int argc, char **argv) {
             else if (!strcmp(path, "/v1/images/edits"))         jkind = SRV_JOB_IMAGE_EDIT;
             srv_mutex_lock(&eng->queue.mu);
             if (eng->queue.count >= SRV_QUEUE_CAP) {
+                eng->metrics.requests_503++;
                 srv_mutex_unlock(&eng->queue.mu);
                 send_http_json(csock, 503, "Service Unavailable", "{\"error\":{\"message\":\"Server queue full\"}}");
                 free(body);
                 tkm_close_sock(csock);
                 continue;
             }
+            eng->metrics.requests_total++;
             eng->queue.items[eng->queue.tail].sock     = csock;
             eng->queue.items[eng->queue.tail].body     = body;
             eng->queue.items[eng->queue.tail].body_len = blen;

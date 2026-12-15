@@ -4950,11 +4950,290 @@ static int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_ieee,
     return fails;
 }
 
+static int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Chunked Prefill + Decode Interleaving + CoW Prefix Cache Audit (`#7`) */
+    {
+        const char *llm_dsl =
+            "input: tokens 1x16\n"
+            "flow:\n"
+            "  emb: Embedding(64, 128)\n"
+            "  layer x 1: {\n"
+            "    a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "    f: { b: RMSNorm(1e-5) -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  }\n"
+            "  out: RMSNorm(1e-5) -> FC(64, bias=false)\n";
+        TkmRuntime *rt = tkm_audit_compile_dsl(llm_dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt) {
+            printf("  [L1.17 Chunked Prefill Compile FAIL]\n");
+            fails++;
+        } else {
+            TkmPagedKvCfg pcfg = tkm_paged_kv_cfg_default();
+            pcfg.num_blocks            = 32;
+            pcfg.max_sequences         = 4;
+            pcfg.max_seq_len           = 64;
+            pcfg.enable_prefix_caching = 1;
+            int en_ok = tkm_runtime_enable_paged_kv(rt, &pcfg);
+            if (!en_ok) {
+                printf("  [L1.17 Chunked Prefill Enable FAIL]\n");
+                fails++;
+            } else {
+                int32_t prompt[40];
+                for (int i = 0; i < 40; i++) prompt[i] = (i * 7 + 3) % 64;
+
+                /* Reference: monolithic prefill + 1 decode step */
+                int s_ref = tkm_runtime_paged_alloc_seq(rt);
+                int c_ref = 0;
+                int ok_ref = tkm_runtime_paged_prefill_seq(rt, s_ref, prompt, 39, &c_ref, NULL, 0);
+                TkmSampleCfg scfg = tkm_sample_cfg_default();
+                scfg.temperature = 0.0f;
+                int32_t tok_ref = -1, tok_in = prompt[39];
+                ok_ref = ok_ref && tkm_runtime_paged_sample_batch(rt, &s_ref, &tok_in, &scfg, NULL, 1, &tok_ref);
+
+                /* Chunked prefill of prompt2 (fresh, no cache hit) interleaved with s_ref decode */
+                int32_t prompt2[40];
+                for (int i = 0; i < 40; i++) prompt2[i] = (i * 11 + 5) % 64;
+
+                int s_chk = tkm_runtime_paged_alloc_seq(rt);
+                int done = 0, chunks = 0, cached_chk = 0, ok_chk = 1;
+                int32_t cur_ref_tok = tok_ref;
+                while (!done && chunks < 10) {
+                    int cs = 0;
+                    if (!tkm_runtime_paged_prefill_chunk(rt, s_chk, prompt2, 39, 16, &cs, &done)) {
+                        ok_chk = 0;
+                        break;
+                    }
+                    cached_chk += cs;
+                    chunks++;
+                    /* Interleave a decode step on s_ref between chunks */
+                    int32_t next_ref = 0;
+                    if (!tkm_runtime_paged_sample_batch(rt, &s_ref, &cur_ref_tok, &scfg, NULL, 1, &next_ref)) {
+                        ok_chk = 0;
+                        break;
+                    }
+                    cur_ref_tok = next_ref;
+                }
+                float logits_chk[64] = {0}, logits_ref2[64] = {0};
+                int32_t tok_in2 = prompt2[39];
+                ok_chk = ok_chk && done &&
+                         tkm_runtime_paged_decode_batch(rt, &s_chk, &tok_in2, 1, logits_chk, 64);
+
+                /* Third sequence with same 32-token prefix as prompt2 -> must hit CoW prefix cache registered across chunks */
+                int32_t prompt3[40];
+                memcpy(prompt3, prompt2, 32 * sizeof(int32_t));
+                for (int i = 32; i < 40; i++) prompt3[i] = (i * 5 + 1) % 64;
+                int s_hit = tkm_runtime_paged_alloc_seq(rt);
+                int cached_hit = 0, done_hit = 0;
+                int ok_hit = tkm_runtime_paged_prefill_chunk(rt, s_hit, prompt3, 39, 16, &cached_hit, &done_hit);
+
+                tkm_runtime_paged_free_seq(rt, s_ref);
+                tkm_runtime_paged_free_seq(rt, s_chk);
+                tkm_runtime_paged_free_seq(rt, s_hit);
+
+                /* Monolithic reference for prompt2 after resetting cache */
+                tkm_runtime_paged_reset_all(rt);
+                int s_ref2 = tkm_runtime_paged_alloc_seq(rt);
+                int c_ref2 = 0;
+                int ok_r2 = tkm_runtime_paged_prefill_seq(rt, s_ref2, prompt2, 39, &c_ref2, NULL, 0) &&
+                            tkm_runtime_paged_decode_batch(rt, &s_ref2, &tok_in2, 1, logits_ref2, 64);
+                tkm_runtime_paged_free_seq(rt, s_ref2);
+
+                /* Ground truth: single-sequence contiguous KV cache */
+                float logits_gt_pf[64] = {0}, logits_gt[64] = {0};
+                tkm_runtime_enable_kv_cache(rt, 64);
+                tkm_runtime_reset_kv_cache(rt);
+                tkm_runtime_prefill_tokens(rt, prompt2, 39, logits_gt_pf, 64);
+                tkm_runtime_decode_step_token(rt, &tok_in2, logits_gt, 64);
+
+                double max_ldiff = 0.0, max_gtdiff = 0.0;
+                for (int i = 0; i < 64; i++) {
+                    double d = fabs((double)logits_chk[i] - (double)logits_ref2[i]);
+                    if (d > max_ldiff) max_ldiff = d;
+                    double dg = fabs((double)logits_chk[i] - (double)logits_gt[i]);
+                    if (dg > max_gtdiff) max_gtdiff = dg;
+                }
+
+                if (!ok_ref || !ok_r2 || !ok_chk || !ok_hit || chunks != 3 ||
+                    max_ldiff > 1e-2 || max_gtdiff > 1e-2 || cached_hit != 32 || !done_hit) {
+                    printf("  [L1.17 Chunked Prefill FAIL] ok=(%d,%d,%d,%d) chunks=%d max_ldiff=%.3e max_gtdiff=%.3e hit=%d done_hit=%d\n",
+                           ok_ref, ok_r2, ok_chk, ok_hit, chunks, max_ldiff, max_gtdiff, cached_hit, done_hit);
+                    fails++;
+                } else if (verbose) {
+                    printf("  [L1.17 Chunked Prefill PASS] 3 interleaved chunks matched monolithic (%.2e) & contiguous KV (%.2e) | CoW prefix hit=%d\n",
+                           max_ldiff, max_gtdiff, cached_hit);
+                }
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Per-Step Grammar Speculative Verification Bitmask Audit (`#9`) */
+    {
+        const char *spec_dsl =
+            "input: tokens 1x8\n"
+            "flow:\n"
+            "  emb: Embedding(64, 128)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(64, bias=false)\n";
+        TkmRuntime *rt = tkm_audit_compile_dsl(spec_dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt || !tkm_runtime_enable_kv_cache(rt, 32)) {
+            printf("  [L1.17 Spec Per-Step Mask Setup FAIL]\n");
+            fails++;
+            if (rt) tkm_runtime_free(rt);
+        } else {
+            TkmSampleCfg scfg = tkm_sample_cfg_default();
+            scfg.temperature = 0.0f;
+            tkm_runtime_set_sample_cfg(rt, &scfg);
+            int32_t p0[2] = {1, 2}, dummy = 0;
+            tkm_runtime_prefill_sample_tokens(rt, p0, 2, &dummy);
+
+            /* 3 distinct single-token masks: step 0 -> tok 7, step 1 -> tok 19, step 2 -> tok 42 */
+            uint32_t step_masks[3 * 2] = {0};
+            step_masks[0 * 2 + (7 / 32)]  = 1u << (7 % 32);
+            step_masks[1 * 2 + (19 / 32)] = 1u << (19 % 32);
+            step_masks[2 * 2 + (42 / 32)] = 1u << (42 % 32);
+            int set_ok = tkm_runtime_set_spec_vocab_bitmasks(rt, step_masks, 3, 64);
+
+            /* Draft tokens [7, 19] match step 0 & step 1 masks -> all 3 positions must emit [7, 19, 42]! */
+            int32_t vbuf[3] = { 3, 7, 19 };
+            int32_t emitted[3] = { -1, -1, -1 };
+            int n_emit = 0;
+            int ver_ok = tkm_runtime_verify_speculative_tokens(rt, vbuf, 2, emitted, &n_emit);
+            int clr_ok = tkm_runtime_set_spec_vocab_bitmasks(rt, NULL, 0, 0);
+
+            if (!set_ok || !ver_ok || !clr_ok || n_emit != 3 ||
+                emitted[0] != 7 || emitted[1] != 19 || emitted[2] != 42) {
+                printf("  [L1.17 Spec Per-Step Mask FAIL] ok=(%d,%d,%d) n=%d emit=[%d,%d,%d]\n",
+                       set_ok, ver_ok, clr_ok, n_emit, emitted[0], emitted[1], emitted[2]);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.17 Spec Per-Step Mask PASS] CUDA-Graph verified per-step masks -> [%d,%d,%d]\n",
+                       emitted[0], emitted[1], emitted[2]);
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 3. LoRA Merge + Pre-Quantized Safetensors & GGUF v3 Round-Trip Audit (`#6`) */
+    {
+        const char *lora_dsl =
+            "input: tokens 1x4\n"
+            "flow:\n"
+            "  emb: Embedding(32, 32)\n"
+            "  norm: RMSNorm(1e-5)\n"
+            "  fc1: FC(32, lora_r=4, lora_alpha=8.0, bias=false) -> SiLU\n"
+            "  out: FC(32, lora_r=4, lora_alpha=8.0, bias=false)\n";
+        const char *base_dsl =
+            "input: tokens 1x4\n"
+            "flow:\n"
+            "  emb: Embedding(32, 32)\n"
+            "  norm: RMSNorm(1e-5)\n"
+            "  fc1: FC(32, bias=false) -> SiLU\n"
+            "  out: FC(32, bias=false)\n";
+        const char *w8_dsl =
+            "input: tokens 1x4\n"
+            "flow:\n"
+            "  emb: Embedding(32, 32)\n"
+            "  norm: RMSNorm(1e-5)\n"
+            "  fc1: FC(32, quant=w8a16, group_size=32, bias=false) -> SiLU\n"
+            "  out: FC(32, quant=w8a16, group_size=32, bias=false)\n";
+
+        TkmRuntime *rt_lora = tkm_audit_compile_dsl(lora_dsl, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_w8   = tkm_audit_compile_dsl(w8_dsl,   1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rt_gguf = tkm_audit_compile_dsl(base_dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt_lora || !rt_w8 || !rt_gguf) {
+            printf("  [L1.17 LoRA Merge/Export Compile FAIL]\n");
+            fails++;
+        } else {
+            /* Set non-zero LoRA A & B so LoRA delta is visibly non-trivial */
+            const TkmGraph *gl = tkm_runtime_get_graph(rt_lora);
+            for (int nid = 1; nid < gl->num_nodes; nid++) {
+                int lr = 0, ns = 0, sn[3] = {0,0,0}, lin = 0;
+                float la = 0.0f;
+                if (tkm_st_node_lora_info(rt_lora, nid, &lr, &la, &ns, sn, &lin) && lr > 0 && ns > 0) {
+                    float *hA = (float*)malloc((size_t)lin * (size_t)lr * sizeof(float));
+                    float *hB = (float*)malloc((size_t)lr * (size_t)sn[0] * sizeof(float));
+                    for (int i = 0; i < lin * lr; i++)   hA[i] = 0.08f * sinf(0.19f * (float)(i + nid));
+                    for (int i = 0; i < lr * sn[0]; i++) hB[i] = 0.08f * cosf(0.23f * (float)(i + nid));
+                    tkm_st_write_lora_slice(rt_lora, nid, 0, hA, hB);
+                    free(hA); free(hB);
+                }
+            }
+
+            int32_t toks[4] = { 2, 7, 13, 21 };
+            float y_before[128] = {0}, y_merged[128] = {0}, y_w8[128] = {0}, y_gguf[128] = {0};
+            tkm_runtime_forward_tokens(rt_lora, toks, y_before, 128);
+
+            const char *st_path   = "tkm_audit_v12_3_w8.safetensors";
+            const char *gguf_path = "tkm_audit_v12_3_q8.gguf";
+            TkmGgufExportMeta gmeta;
+            memset(&gmeta, 0, sizeof(gmeta));
+            gmeta.arch = "llama";
+            gmeta.name = "tokamak-audit-v12-3";
+            gmeta.embedding_length = 32;
+            gmeta.block_count = 1;
+            gmeta.rms_norm_eps = 1e-5f;
+
+            int exp_st_ok   = tkm_save_safetensors_ex(rt_lora, st_path, TKM_QUANT_W8A16, 32, 1);
+            int exp_gguf_ok = tkm_save_gguf(rt_lora, gguf_path, TKM_QUANT_W8A16, 1, &gmeta);
+            int merge_ok    = tkm_runtime_merge_lora(rt_lora);
+
+            tkm_runtime_forward_tokens(rt_lora, toks, y_merged, 128);
+
+            int ld_w8_ok = exp_st_ok && tkm_load_safetensors(rt_w8, st_path, NULL, 0);
+            if (ld_w8_ok) tkm_runtime_forward_tokens(rt_w8, toks, y_w8, 128);
+
+            TkmGgufFile *gf = exp_gguf_ok ? tkm_gguf_open(gguf_path) : NULL;
+            char arch_buf[32] = "";
+            int64_t blk_cnt = 0;
+            int meta_ok = gf && tkm_gguf_get_str(gf, "general.architecture", arch_buf, sizeof(arch_buf)) &&
+                          !strcmp(arch_buf, "llama") &&
+                          tkm_gguf_get_i64(gf, "llama.block_count", &blk_cnt) && blk_cnt == 1;
+            if (gf) tkm_gguf_close(gf);
+
+            int ld_gguf_ok = exp_gguf_ok && tkm_load_gguf(rt_gguf, gguf_path, NULL, 0);
+            if (ld_gguf_ok) tkm_runtime_forward_tokens(rt_gguf, toks, y_gguf, 128);
+
+            remove(st_path);
+            remove(gguf_path);
+
+            double max_d_merge = 0.0, max_d_w8 = 0.0, max_d_gguf = 0.0;
+            for (int i = 0; i < 128; i++) {
+                double dm = fabs((double)y_merged[i] - (double)y_before[i]);
+                double dw = fabs((double)y_w8[i]     - (double)y_before[i]);
+                double dg = fabs((double)y_gguf[i]   - (double)y_before[i]);
+                if (dm > max_d_merge) max_d_merge = dm;
+                if (dw > max_d_w8)    max_d_w8    = dw;
+                if (dg > max_d_gguf)  max_d_gguf  = dg;
+            }
+
+            if (!exp_st_ok || !exp_gguf_ok || !merge_ok || !ld_w8_ok || !meta_ok || !ld_gguf_ok ||
+                max_d_merge > 2e-2 || max_d_w8 > 5e-2 || max_d_gguf > 5e-2) {
+                printf("  [L1.17 LoRA Merge/Export FAIL] ok=(%d,%d,%d,%d,%d,%d) d_merge=%.3e d_w8=%.3e d_gguf=%.3e\n",
+                       exp_st_ok, exp_gguf_ok, merge_ok, ld_w8_ok, meta_ok, ld_gguf_ok,
+                       max_d_merge, max_d_w8, max_d_gguf);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.17 LoRA Merge/Export PASS] merge_err=%.2e st_w8_err=%.2e gguf_q8_err=%.2e\n",
+                       max_d_merge, max_d_w8, max_d_gguf);
+            }
+        }
+        if (rt_lora) tkm_runtime_free(rt_lora);
+        if (rt_w8)   tkm_runtime_free(rt_w8);
+        if (rt_gguf) tkm_runtime_free(rt_gguf);
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v12.2 CHECKPOINTING, ASYMMETRIC CONV & DIFFUSION EX SANITIZER GATE   \n");
+    printf("  LAYER 1 (LATEST): v12.3 CHUNKED PREFILL, SPEC GRAMMAR MASK & LORA EXPORT GATE          \n");
     printf("=========================================================================================\n");
-    int fails = test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
+    int fails = test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -4984,6 +5263,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(strict_ieee, verbose);
     fails += test_1_15_v12_1_cache_dynir_and_grad_accum(strict_ieee, verbose);
     fails += test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
+    fails += test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

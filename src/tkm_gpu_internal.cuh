@@ -247,6 +247,8 @@ struct TkmKvCache {
     int32_t        *d_token_history;
     uint32_t       *d_vocab_bitmask;
     int32_t        *d_vocab_mask_active;
+    uint32_t       *d_spec_vocab_bitmasks;
+    int32_t        *d_spec_mask_steps;
     int             vocab_mask_words;
     int             spec_verify_active;
     int32_t        *d_spec_out_i32;

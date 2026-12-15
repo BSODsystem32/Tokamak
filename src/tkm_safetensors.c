@@ -51,6 +51,8 @@ int tkm_st_read_w8a16_node(TkmRuntime *rt, int nid, int8_t *h_q8, uint16_t *h_sc
 int tkm_st_write_w8a16_node(TkmRuntime *rt, int nid, const int8_t *h_q8, const uint16_t *h_scales);
 int tkm_st_write_w8a16_slice(TkmRuntime *rt, int nid, int col_offset, int col_count,
                              const int8_t *h_q8_slice, const uint16_t *h_scales_slice);
+int tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
+int tkm_audit_dequant_w8a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 int tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
                           int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
 int tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
@@ -1245,11 +1247,41 @@ static void insert_col_slice(float *dst, int rows, int total_cols,
     }
 }
 
-int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
+static void merge_lora_slices_into_f32(TkmRuntime *rt, int nid, float *h_W, int K, int N,
+                                       int lora_r, float lora_alpha, int num_slices, const int *slice_n) {
+    if (!h_W || lora_r <= 0 || num_slices <= 0) return;
+    float eff_scale = lora_alpha / (float)lora_r;
+    int col_off = 0;
+    for (int s = 0; s < num_slices; s++) {
+        int Ns = slice_n[s];
+        if (Ns <= 0 || col_off + Ns > N) { col_off += Ns; continue; }
+        float *h_A = (float*)malloc((size_t)K * (size_t)lora_r * sizeof(float));
+        float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+        if (h_A && h_B && tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+            for (int k = 0; k < K; k++) {
+                float *w_row = h_W + (size_t)k * (size_t)N + (size_t)col_off;
+                const float *a_row = h_A + (size_t)k * (size_t)lora_r;
+                for (int j = 0; j < lora_r; j++) {
+                    float a = a_row[j] * eff_scale;
+                    if (a == 0.0f) continue;
+                    const float *b_row = h_B + (size_t)j * (size_t)Ns;
+                    for (int c = 0; c < Ns; c++) w_row[c] += a * b_row[c];
+                }
+            }
+        }
+        free(h_A);
+        free(h_B);
+        col_off += Ns;
+    }
+}
+
+int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
+                            TkmQuantType export_quant, int group_size, int merge_lora) {
     if (!rt || !path) return 0;
     const TkmGraph *g = tkm_runtime_get_graph(rt);
     if (!g) return 0;
 
+    int req_gs = group_size > 0 ? group_size : 128;
     ExportTensor *exports = NULL;
     size_t cnt = 0, cap = 0;
     char key[224];
@@ -1258,8 +1290,8 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
         int has_W = 0, has_bias = 0, has_w_vec = 0, has_beta = 0, is_aliased_W = 0;
         if (!tkm_st_node_has_params(rt, nid, &has_W, &has_bias, &has_w_vec, &has_beta, &is_aliased_W))
             continue;
-        int quant_type = 0, group_size = 0, q_in = 0, q_out = 0;
-        tkm_st_node_quant_info(rt, nid, &quant_type, &group_size, &q_in, &q_out);
+        int quant_type = 0, rt_gs = 0, q_in = 0, q_out = 0;
+        tkm_st_node_quant_info(rt, nid, &quant_type, &rt_gs, &q_in, &q_out);
         int lora_r = 0, num_slices_lora = 0, lora_slice_n[3] = {0, 0, 0}, l_in = 0;
         float lora_alpha = 0.0f;
         tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices_lora, lora_slice_n, &l_in);
@@ -1271,12 +1303,32 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
         tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
         int C = n->C;
 
-        if (has_W && !is_aliased_W && n->op != OP_MOE_FFN && n->op != OP_GATED_DELTANET &&
+        int is_2d_proj = (n->op == OP_FC || n->op == OP_FC_TWIN_FUSED ||
+                          n->op == OP_FC_QKV_FUSED);
+        int is_emb = (n->op == OP_EMBEDDING);
+        int q_K = is_emb ? out_dim : in_dim;
+        int q_N = is_emb ? in_dim : out_dim;
+
+        /* Determine target quantization for this node */
+        int target_qt = quant_type;
+        int target_gs = rt_gs > 0 ? rt_gs : req_gs;
+        if (export_quant == TKM_QUANT_W4A16 && is_2d_proj && q_K > 0 && (q_K % 8 == 0) && (q_K % req_gs == 0)) {
+            target_qt = TKM_QUANT_W4A16;
+            target_gs = req_gs;
+        } else if (export_quant == TKM_QUANT_W8A16 && is_2d_proj && q_K > 0 && (q_K % req_gs == 0)) {
+            target_qt = TKM_QUANT_W8A16;
+            target_gs = req_gs;
+        }
+
+        int need_f32_path = (merge_lora && lora_r > 0) || (target_qt != quant_type) ||
+                            (target_qt != TKM_QUANT_NONE && target_gs != rt_gs);
+
+        /* Fast native copy when runtime is already in the desired quantized format and no LoRA merge needed */
+        int w_exported = 0;
+        if (has_W && !is_aliased_W && !need_f32_path &&
+            n->op != OP_MOE_FFN && n->op != OP_GATED_DELTANET &&
             (quant_type == TKM_QUANT_W4A16 || quant_type == TKM_QUANT_W8A16) &&
             in_dim > 0 && out_dim > 0) {
-            int is_emb = (n->op == OP_EMBEDDING);
-            int q_K = is_emb ? out_dim : in_dim;
-            int q_N = is_emb ? in_dim : out_dim;
             const char *scopes[3];
             int widths[3], col_offs[3];
             int ns = is_emb ? 1 : gather_fc_slices(g, nid, q_N, scopes, widths, col_offs);
@@ -1287,7 +1339,7 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
             }
             if (quant_type == TKM_QUANT_W4A16) {
                 int K8 = q_K / 8;
-                int ng = q_K / group_size;
+                int ng = q_K / rt_gs;
                 uint32_t *h_q4 = (uint32_t*)malloc((size_t)q_N * (size_t)K8 * sizeof(uint32_t));
                 uint16_t *h_sc = (uint16_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint16_t));
                 uint8_t  *h_zp = (uint8_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint8_t));
@@ -1307,12 +1359,11 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
                         append_export_typed(&exports, &cnt, &cap, key, "U8",  1, 2, sh_g,
                                             h_zp + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
                     }
+                    w_exported = 1;
                 }
-                free(h_q4);
-                free(h_sc);
-                free(h_zp);
+                free(h_q4); free(h_sc); free(h_zp);
             } else {
-                int ng = q_K / group_size;
+                int ng = q_K / rt_gs;
                 int8_t   *h_q8 = (int8_t*)malloc((size_t)q_N * (size_t)q_K * sizeof(int8_t));
                 uint16_t *h_sc = (uint16_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint16_t));
                 if (h_q8 && h_sc && tkm_st_read_w8a16_node(rt, nid, h_q8, h_sc)) {
@@ -1328,13 +1379,13 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
                         append_export_typed(&exports, &cnt, &cap, key, "F16", 2, 2, sh_g,
                                             h_sc + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
                     }
+                    w_exported = 1;
                 }
-                free(h_q8);
-                free(h_sc);
+                free(h_q8); free(h_sc);
             }
         }
 
-        if (lora_r > 0 && num_slices_lora > 0 && in_dim > 0) {
+        if (!merge_lora && lora_r > 0 && num_slices_lora > 0 && in_dim > 0) {
             const char *scopes[3];
             int widths[3], col_offs[3];
             int ns = gather_fc_slices(g, nid, out_dim, scopes, widths, col_offs);
@@ -1420,14 +1471,98 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
         }
 
         int bn = has_bias ? tkm_audit_get_node_bias_elems(rt, nid) : 0;
-        float *h_W     = (has_W && !is_aliased_W && quant_type == TKM_QUANT_NONE && in_dim * out_dim > 0) ? (float*)malloc((size_t)in_dim * out_dim * sizeof(float)) : NULL;
+        float *h_W     = (has_W && !is_aliased_W && !w_exported && in_dim * out_dim > 0) ? (float*)malloc((size_t)in_dim * out_dim * sizeof(float)) : NULL;
         float *h_bias  = (has_bias  && bn > 0) ? (float*)malloc((size_t)bn * sizeof(float)) : NULL;
         float *h_w_vec = (has_w_vec && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
         float *h_beta  = (has_beta  && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
 
-        tkm_audit_read_node_weights(rt, nid, h_W, h_bias, h_w_vec, h_beta, 0);
+        if (h_W && quant_type == TKM_QUANT_W4A16) {
+            tkm_audit_dequant_w4a16_to_f32(rt, nid, h_W);
+            tkm_audit_read_node_weights(rt, nid, NULL, h_bias, h_w_vec, h_beta, 0);
+        } else if (h_W && quant_type == TKM_QUANT_W8A16) {
+            tkm_audit_dequant_w8a16_to_f32(rt, nid, h_W);
+            tkm_audit_read_node_weights(rt, nid, NULL, h_bias, h_w_vec, h_beta, 0);
+        } else {
+            tkm_audit_read_node_weights(rt, nid, h_W, h_bias, h_w_vec, h_beta, 0);
+        }
 
-        if (h_W) {
+        if (h_W && merge_lora && lora_r > 0 && num_slices_lora > 0) {
+            merge_lora_slices_into_f32(rt, nid, h_W, in_dim, out_dim, lora_r, lora_alpha, num_slices_lora, lora_slice_n);
+        }
+
+        if (h_W && is_2d_proj && (target_qt == TKM_QUANT_W4A16 || target_qt == TKM_QUANT_W8A16)) {
+            const char *scopes[3];
+            int widths[3], col_offs[3];
+            int ns = is_emb ? 1 : gather_fc_slices(g, nid, q_N, scopes, widths, col_offs);
+            if (is_emb) {
+                scopes[0] = node_effective_scope(g, nid);
+                widths[0] = q_N;
+                col_offs[0] = 0;
+            }
+            if (target_qt == TKM_QUANT_W4A16) {
+                int K8 = q_K / 8;
+                int ng = q_K / target_gs;
+                uint32_t *h_q4 = (uint32_t*)malloc((size_t)q_N * (size_t)K8 * sizeof(uint32_t));
+                uint16_t *h_sc = (uint16_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint16_t));
+                uint8_t  *h_zp = (uint8_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint8_t));
+                if (h_q4 && h_sc && h_zp) {
+                    if (is_emb) {
+                        for (int n_idx = 0; n_idx < q_N; n_idx++) {
+                            quantize_f32_row_w4a16(h_W + (size_t)n_idx * (size_t)q_K, q_K, target_gs,
+                                                   h_q4 + (size_t)n_idx * (size_t)K8,
+                                                   h_sc + (size_t)n_idx * (size_t)ng,
+                                                   h_zp + (size_t)n_idx * (size_t)ng);
+                        }
+                    } else {
+                        quantize_f32_kn_to_w4a16(h_W, q_K, q_N, target_gs, h_q4, h_sc, h_zp);
+                    }
+                    for (int s = 0; s < ns; s++) {
+                        int Ns = widths[s], off = col_offs[s];
+                        int64_t sh_q[2] = { Ns, K8 }, sh_g[2] = { Ns, ng };
+                        snprintf(key, sizeof(key), "%s.qweight", scopes[s]);
+                        append_export_typed(&exports, &cnt, &cap, key, "I32", 4, 2, sh_q,
+                                            h_q4 + (size_t)off * (size_t)K8, (size_t)Ns * (size_t)K8);
+                        snprintf(key, sizeof(key), "%s.scales", scopes[s]);
+                        append_export_typed(&exports, &cnt, &cap, key, "F16", 2, 2, sh_g,
+                                            h_sc + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
+                        snprintf(key, sizeof(key), "%s.qzeros", scopes[s]);
+                        append_export_typed(&exports, &cnt, &cap, key, "U8",  1, 2, sh_g,
+                                            h_zp + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
+                    }
+                    w_exported = 1;
+                }
+                free(h_q4); free(h_sc); free(h_zp);
+            } else {
+                int ng = q_K / target_gs;
+                int8_t   *h_q8 = (int8_t*)malloc((size_t)q_N * (size_t)q_K * sizeof(int8_t));
+                uint16_t *h_sc = (uint16_t*)malloc((size_t)q_N * (size_t)ng * sizeof(uint16_t));
+                if (h_q8 && h_sc) {
+                    if (is_emb) {
+                        for (int n_idx = 0; n_idx < q_N; n_idx++) {
+                            quantize_f32_row_w8a16(h_W + (size_t)n_idx * (size_t)q_K, q_K, target_gs,
+                                                   h_q8 + (size_t)n_idx * (size_t)q_K,
+                                                   h_sc + (size_t)n_idx * (size_t)ng);
+                        }
+                    } else {
+                        quantize_f32_kn_to_w8a16(h_W, q_K, q_N, target_gs, h_q8, h_sc);
+                    }
+                    for (int s = 0; s < ns; s++) {
+                        int Ns = widths[s], off = col_offs[s];
+                        int64_t sh_q[2] = { Ns, q_K }, sh_g[2] = { Ns, ng };
+                        snprintf(key, sizeof(key), "%s.qweight", scopes[s]);
+                        append_export_typed(&exports, &cnt, &cap, key, "I8", 1, 2, sh_q,
+                                            h_q8 + (size_t)off * (size_t)q_K, (size_t)Ns * (size_t)q_K);
+                        snprintf(key, sizeof(key), "%s.scales", scopes[s]);
+                        append_export_typed(&exports, &cnt, &cap, key, "F16", 2, 2, sh_g,
+                                            h_sc + (size_t)off * (size_t)ng, (size_t)Ns * (size_t)ng);
+                    }
+                    w_exported = 1;
+                }
+                free(h_q8); free(h_sc);
+            }
+        }
+
+        if (h_W && !w_exported) {
             if (n->op == OP_FC_TWIN_FUSED && n->orig_fc_ids[0] >= 0 && n->orig_fc_ids[1] >= 0) {
                 int half_c = out_dim / 2;
                 float *slice = (float*)malloc((size_t)in_dim * half_c * sizeof(float));
@@ -1516,12 +1651,17 @@ int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
         free(h_beta);
     }
 
-    int ok = write_export_safetensors(path, exports, cnt, "tokamak_v7");
+    int ok = write_export_safetensors(path, exports, cnt, "tokamak_v12_3");
     free_exports(exports, cnt);
     if (ok) {
-        printf("  [TKM Safetensors] Exported %zu tensors to '%s'\n", cnt, path);
+        printf("  [TKM Safetensors] Exported %zu tensors to '%s'%s\n", cnt, path,
+               merge_lora ? " (LoRA merged)" : "");
     }
     return ok;
+}
+
+int tkm_save_safetensors(TkmRuntime *rt, const char *path) {
+    return tkm_save_safetensors_ex(rt, path, TKM_QUANT_NONE, 0, 0);
 }
 
 /* =========================================================================
