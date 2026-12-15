@@ -2,6 +2,19 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.1.0 highlights
+
+Tokamak 13.1.0 expands the **Formula-Defined Research Operator Registry (`src/tkm_registry.c`)** with 19 peer-reviewed activations and formal paper credits:
+
+* **Formula Engine Math Extensions (`src/tkm_registry.c`, `src/tkm_codegen.c`, `tests/tkm_cpu_ref.c`)**:
+  * Adds `erf`, `atan`, and `log1p` to both the FP64 scalar evaluator and the NVRTC CUDA C++ code generator (`erff`, `atanf`, `log1pf`).
+* **19 New Zero-CUDA Formula-Defined Research Operators (`OP_USER_FLUID`, `src/tkm_registry.c`)**:
+  * **Stateless / Parametric `fval` (14 ops)**: `CELU` (Barron 2017), `SELU` (Klambauer et al. 2017), `QuickGELU` (CLIP, Radford et al. 2021), `GELUExact` (Hendrycks & Gimpel 2016), `StarReLU` (MetaFormer, Yu et al. 2023), `TeLU` (Fernandez & Mali 2024), `Smish` (Wang et al. 2022), `Serf` (Nag et al. 2023), `Logish` (Zhu et al. 2021), `ISRU` / `ISRLU` (Carlile et al. 2017), `Softsign` (Bergstra et al. 2009), `ArcTan`, and `LogSigmoid`.
+  * **Learnable Per-Channel `w` (`RES_PARAM_WEIGHT` + `bwd_w_expr`, 5 ops)**: `SirenW` (Sitzmann et al. 2020), `SnakeW` (log-frequency division-safe Snake, Ziyin et al. 2020 / BigVGAN 2023), `MishW` (learnable-$\beta$ Mish, Misra 2020), `ErfAct`, and `PSerf` (Biswas et al. 2021).
+* **Structured Paper Credits & CLI Discovery (`include/tkm.h`, `src/main.c`, `README.MD`, `docs/SPEC_DSL.md`, `docs/CONTRIBUTING_OP.md`)**:
+  * Adds `citation` metadata to `TkmOpSpec` and a new `tkm list-ops [--cited]` CLI subcommand to display all 98 registered operator specs and their source papers.
+  * All 22 `OP_USER_FLUID` operators pass `tkm verify-registry`, Host & GPU `tkm numcheck`, full `tkm_audit` (Stage-A 4th-order Richardson FP64 $< 10^{-9}$ + Stage-B GPU vs CPU FP64), and `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck` — 0 errors).
+
 ## v13.0.1 highlights
 
 Tokamak 13.0.1 adds **One-Shot Inference-Only Loader C APIs** and publishes **v13.0 Hardware Benchmark Leaderboards**:

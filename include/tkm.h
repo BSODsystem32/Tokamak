@@ -160,6 +160,7 @@ typedef struct {
     const char      *fwd_expr;
     const char      *bwd_expr;
     const char      *bwd_w_expr;
+    const char      *citation;
 } TkmOpSpec;
 
 typedef enum {
