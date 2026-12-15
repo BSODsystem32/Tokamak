@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v13.0.0</b></p>
+  <p><b>Current release: v13.0.1</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.0.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.0.1`).
 
 ---
 

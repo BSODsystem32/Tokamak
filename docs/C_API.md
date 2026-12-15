@@ -871,7 +871,7 @@ For pure inference, create the runtime, load the checkpoint, then call
 loss/classification graph:
 
 ```c
-TkmRuntime *rt = tkm_load_file("models/llama3_style.tkm", 1);
+TkmRuntime *rt = tkm_load_file_inference("models/llama3_style.tkm", 1);
 if (!rt || !tkm_load_weights(rt, "llama3-trained.bin")) {
     tkm_runtime_free(rt);
     return 1;
@@ -1560,7 +1560,7 @@ size_t last = (128 - 1) * 128256;
 ```
 
 ```c
-TkmRuntime *rt = tkm_load_file("models/llama3_style.tkm", 1);
+TkmRuntime *rt = tkm_load_file_inference("models/llama3_style.tkm", 1);
 size_t input_n = tkm_runtime_input_elements(rt);   /* 1*128*4096 */
 size_t logits_n = tkm_runtime_output_elements(rt); /* 128*128256 */
 float *embeddings = calloc(input_n, sizeof(float));
