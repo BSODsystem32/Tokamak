@@ -20,8 +20,9 @@
 extern "C" {
 #endif
 
-typedef struct TkmGrammar   TkmGrammar;
-typedef struct TkmVocabTrie TkmVocabTrie;
+typedef struct TkmGrammar         TkmGrammar;
+typedef struct TkmVocabTrie       TkmVocabTrie;
+typedef struct TkmGrammarSnapshot TkmGrammarSnapshot;
 
 TkmVocabTrie *tkm_vocab_trie_build(const TkmTokenizer *tok);
 void          tkm_vocab_trie_free(TkmVocabTrie *trie);
@@ -46,6 +47,15 @@ void        tkm_grammar_reset(TkmGrammar *g);
 int         tkm_grammar_compute_bitmask(TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);
 int         tkm_grammar_accept_token(TkmGrammar *g, int32_t token_id);
 int         tkm_grammar_is_complete(const TkmGrammar *g);
+
+/* v12.3.0 Lightweight Snapshot / Restore & Speculative Draft Filtering */
+TkmGrammarSnapshot *tkm_grammar_snapshot_create(const TkmGrammar *g);
+void                tkm_grammar_snapshot_capture(const TkmGrammar *g, TkmGrammarSnapshot *snap);
+void                tkm_grammar_snapshot_restore(TkmGrammar *g, const TkmGrammarSnapshot *snap);
+void                tkm_grammar_snapshot_free(TkmGrammarSnapshot *snap);
+int                 tkm_grammar_filter_spec_draft(TkmGrammar *g,
+                                                  const int32_t *draft_tokens, int num_draft,
+                                                  uint32_t *out_step_bitmasks, int vocab_size);
 
 #ifdef __cplusplus
 }

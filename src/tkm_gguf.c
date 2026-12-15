@@ -33,8 +33,16 @@
 const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt);
 int tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
 int tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);
+int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bias,
+                                float *h_w_vec, float *h_beta, int from_fp16_w);
 int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, const float *h_bias,
                                  const float *h_w_vec, const float *h_beta);
+int tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
+int tkm_audit_dequant_w8a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
+int tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
+                          int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
+int tkm_st_read_lora_eff_scale(const TkmRuntime *rt, int nid, float *out_scale);
+int tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
 int tkm_st_node_has_params(const TkmRuntime *rt, int nid,
                            int *has_W, int *has_bias, int *has_w_vec, int *has_beta, int *is_aliased_W);
 int tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
@@ -1746,4 +1754,432 @@ int tkm_load_gguf(TkmRuntime *rt, const char *gguf_path,
     }
     printf("  [TKM GGUF] Loaded %zu tensors from %s\n", loaded_count, gguf_path);
     return 1;
+}
+
+/* =========================================================================
+   v12.3.0 Pure-C GGUF v3 Exporter (F16 / Q8_0 / Q4_0) with Optional LoRA Merge
+   ========================================================================= */
+typedef struct {
+    char     name[224];
+    int      n_dims;
+    uint64_t ne[4];
+    uint32_t ggml_type;
+    uint8_t *data;
+    size_t   nbytes;
+    uint64_t offset;
+} GgufExportTensor;
+
+typedef struct {
+    char     key[128];
+    uint32_t vtype;
+    char     sval[128];
+    uint32_t u32;
+    float    f32;
+} GgufExportKv;
+
+static int gguf_wr_u32(FILE *fp, uint32_t v) { return fwrite(&v, 4, 1, fp) == 1; }
+static int gguf_wr_u64(FILE *fp, uint64_t v) { return fwrite(&v, 8, 1, fp) == 1; }
+static int gguf_wr_f32(FILE *fp, float v)    { return fwrite(&v, 4, 1, fp) == 1; }
+static int gguf_wr_str(FILE *fp, const char *s) {
+    uint64_t len = s ? (uint64_t)strlen(s) : 0ULL;
+    if (!gguf_wr_u64(fp, len)) return 0;
+    if (len > 0 && fwrite(s, 1, (size_t)len, fp) != (size_t)len) return 0;
+    return 1;
+}
+
+static void gguf_encode_row_q4_0(const float *src, size_t ne0, uint8_t *dst) {
+    size_t nb = ne0 / 32;
+    for (size_t b = 0; b < nb; b++) {
+        const float *x = src + b * 32;
+        float amax = 0.0f, vmax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float a = fabsf(x[j]);
+            if (a > amax) { amax = a; vmax = x[j]; }
+        }
+        float d = vmax / -8.0f;
+        uint16_t dh = gguf_f32_to_fp16(d);
+        float d_q = gguf_fp16_to_f32(dh);
+        float id = (d_q != 0.0f) ? (1.0f / d_q) : 0.0f;
+        uint8_t *blk = dst + b * 18;
+        memcpy(blk, &dh, 2);
+        uint8_t *qs = blk + 2;
+        for (int j = 0; j < 16; j++) {
+            int q0 = (int)floorf(x[j] * id + 8.5f);
+            int q1 = (int)floorf(x[j + 16] * id + 8.5f);
+            if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+            if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+            qs[j] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+        }
+    }
+}
+
+static void gguf_encode_row_q8_0(const float *src, size_t ne0, uint8_t *dst) {
+    size_t nb = ne0 / 32;
+    for (size_t b = 0; b < nb; b++) {
+        const float *x = src + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float a = fabsf(x[j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        uint16_t dh = gguf_f32_to_fp16(d);
+        float d_q = gguf_fp16_to_f32(dh);
+        float id = (d_q != 0.0f) ? (1.0f / d_q) : 0.0f;
+        uint8_t *blk = dst + b * 34;
+        memcpy(blk, &dh, 2);
+        int8_t *qs = (int8_t*)(blk + 2);
+        for (int j = 0; j < 32; j++) {
+            int q = (int)lrintf(x[j] * id);
+            if (q < -127) q = -127; else if (q > 127) q = 127;
+            qs[j] = (int8_t)q;
+        }
+    }
+}
+
+static int gguf_append_tensor(GgufExportTensor **arr, size_t *cnt, size_t *cap,
+                              const char *name, int n_dims, const uint64_t ne[4],
+                              uint32_t ggml_type, uint8_t *data, size_t nbytes) {
+    if (*cnt >= *cap) {
+        size_t nc = *cap ? (*cap * 2) : 64;
+        GgufExportTensor *na = (GgufExportTensor*)realloc(*arr, nc * sizeof(GgufExportTensor));
+        if (!na) { free(data); return 0; }
+        *arr = na;
+        *cap = nc;
+    }
+    GgufExportTensor *t = &(*arr)[(*cnt)++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->n_dims    = n_dims;
+    for (int i = 0; i < n_dims; i++) t->ne[i] = ne[i];
+    t->ggml_type = ggml_type;
+    t->data      = data;
+    t->nbytes    = nbytes;
+    return 1;
+}
+
+static int gguf_append_2d_rows(GgufExportTensor **arr, size_t *cnt, size_t *cap,
+                               const char *name, const float *rows_nk,
+                               size_t n_rows, size_t ne0, TkmQuantType export_quant) {
+    uint32_t gtype = GGML_TYPE_F16;
+    if (export_quant == TKM_QUANT_W4A16 && (ne0 % 32 == 0))      gtype = GGML_TYPE_Q4_0;
+    else if (export_quant == TKM_QUANT_W8A16 && (ne0 % 32 == 0)) gtype = GGML_TYPE_Q8_0;
+
+    size_t row_bytes = ggml_row_bytes((int)gtype, ne0);
+    size_t nbytes = n_rows * row_bytes;
+    uint8_t *buf = (uint8_t*)malloc(nbytes > 0 ? nbytes : 1);
+    if (!buf) return 0;
+
+    for (size_t r = 0; r < n_rows; r++) {
+        const float *src = rows_nk + r * ne0;
+        uint8_t *dst = buf + r * row_bytes;
+        if (gtype == GGML_TYPE_Q4_0) {
+            gguf_encode_row_q4_0(src, ne0, dst);
+        } else if (gtype == GGML_TYPE_Q8_0) {
+            gguf_encode_row_q8_0(src, ne0, dst);
+        } else {
+            uint16_t *h = (uint16_t*)dst;
+            for (size_t i = 0; i < ne0; i++) h[i] = gguf_f32_to_fp16(src[i]);
+        }
+    }
+    uint64_t ne[4] = { (uint64_t)ne0, (uint64_t)n_rows, 1, 1 };
+    return gguf_append_tensor(arr, cnt, cap, name, 2, ne, gtype, buf, nbytes);
+}
+
+static int gguf_append_1d_f32(GgufExportTensor **arr, size_t *cnt, size_t *cap,
+                              const char *name, const float *vals, size_t len) {
+    size_t nbytes = len * sizeof(float);
+    uint8_t *buf = (uint8_t*)malloc(nbytes > 0 ? nbytes : 1);
+    if (!buf) return 0;
+    if (nbytes > 0) memcpy(buf, vals, nbytes);
+    uint64_t ne[4] = { (uint64_t)len, 1, 1, 1 };
+    return gguf_append_tensor(arr, cnt, cap, name, 1, ne, GGML_TYPE_F32, buf, nbytes);
+}
+
+static int gguf_merge_lora_f32(TkmRuntime *rt, int nid, float *h_W, int K, int N,
+                               int lora_r, float lora_alpha, int num_slices, const int *slice_n) {
+    if (!h_W || lora_r <= 0 || num_slices <= 0) return 1;
+    float eff_scale = lora_alpha / (float)lora_r;
+    tkm_st_read_lora_eff_scale(rt, nid, &eff_scale);
+    int col_off = 0;
+    for (int s = 0; s < num_slices; s++) {
+        int Ns = slice_n[s];
+        if (Ns <= 0 || col_off + Ns > N) { col_off += Ns; continue; }
+        float *h_A = (float*)malloc((size_t)K * (size_t)lora_r * sizeof(float));
+        float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
+        if (!h_A || !h_B || !tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+            free(h_A);
+            free(h_B);
+            return 0;
+        }
+        for (int k = 0; k < K; k++) {
+            float *w_row = h_W + (size_t)k * (size_t)N + (size_t)col_off;
+            const float *a_row = h_A + (size_t)k * (size_t)lora_r;
+            for (int j = 0; j < lora_r; j++) {
+                float a = a_row[j] * eff_scale;
+                if (a == 0.0f) continue;
+                const float *b_row = h_B + (size_t)j * (size_t)Ns;
+                for (int c = 0; c < Ns; c++) w_row[c] += a * b_row[c];
+            }
+        }
+        free(h_A);
+        free(h_B);
+        col_off += Ns;
+    }
+    return 1;
+}
+
+int tkm_save_gguf(TkmRuntime *rt, const char *path,
+                  TkmQuantType export_quant, int merge_lora,
+                  const TkmGgufExportMeta *meta) {
+    if (!rt || !path) return 0;
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    if (!g) return 0;
+
+    GgufExportTensor *tensors = NULL;
+    size_t tcnt = 0, tcap = 0;
+    char key[224];
+    int ok = 1;
+
+    for (int nid = 1; nid < g->num_nodes && ok; nid++) {
+        int has_W = 0, has_bias = 0, has_w_vec = 0, has_beta = 0, is_aliased_W = 0;
+        if (!tkm_st_node_has_params(rt, nid, &has_W, &has_bias, &has_w_vec, &has_beta, &is_aliased_W))
+            continue;
+        const TkmNode *n = &g->nodes[nid];
+        if (n->op == OP_MOE_FFN || n->op == OP_GATED_DELTANET || n->op == OP_CONV || n->op == OP_CONV1D) {
+            continue; /* GGUF exporter targets standard dense LLM topologies */
+        }
+
+        int quant_type = 0, rt_gs = 0, q_in = 0, q_out = 0;
+        tkm_st_node_quant_info(rt, nid, &quant_type, &rt_gs, &q_in, &q_out);
+        int lora_r = 0, num_slices_lora = 0, lora_slice_n[3] = {0, 0, 0}, l_in = 0;
+        float lora_alpha = 0.0f;
+        tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices_lora, lora_slice_n, &l_in);
+
+        int in_dim = 0, out_dim = 0;
+        tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
+        int bn = has_bias ? tkm_audit_get_node_bias_elems(rt, nid) : 0;
+        int C = n->C;
+
+        int want_W     = (has_W && !is_aliased_W && in_dim > 0 && out_dim > 0);
+        int want_bias  = (has_bias && bn > 0);
+        int want_w_vec = (has_w_vec && C > 0);
+        int want_beta  = (has_beta && C > 0);
+        float *h_W     = want_W     ? (float*)malloc((size_t)in_dim * (size_t)out_dim * sizeof(float)) : NULL;
+        float *h_bias  = want_bias  ? (float*)malloc((size_t)bn * sizeof(float)) : NULL;
+        float *h_w_vec = want_w_vec ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+        float *h_beta  = want_beta  ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+        if ((want_W && !h_W) || (want_bias && !h_bias) || (want_w_vec && !h_w_vec) || (want_beta && !h_beta)) {
+            free(h_W); free(h_bias); free(h_w_vec); free(h_beta);
+            ok = 0;
+            break;
+        }
+
+        if (h_W && quant_type == TKM_QUANT_W4A16) {
+            tkm_audit_dequant_w4a16_to_f32(rt, nid, h_W);
+            tkm_audit_read_node_weights(rt, nid, NULL, h_bias, h_w_vec, h_beta, 0);
+        } else if (h_W && quant_type == TKM_QUANT_W8A16) {
+            tkm_audit_dequant_w8a16_to_f32(rt, nid, h_W);
+            tkm_audit_read_node_weights(rt, nid, NULL, h_bias, h_w_vec, h_beta, 0);
+        } else {
+            tkm_audit_read_node_weights(rt, nid, h_W, h_bias, h_w_vec, h_beta, 0);
+        }
+
+        if (h_W && merge_lora && lora_r > 0 && num_slices_lora > 0) {
+            if (!gguf_merge_lora_f32(rt, nid, h_W, in_dim, out_dim, lora_r, lora_alpha, num_slices_lora, lora_slice_n)) {
+                free(h_W); free(h_bias); free(h_w_vec); free(h_beta);
+                ok = 0;
+                break;
+            }
+        }
+
+        if (h_W) {
+            if (n->op == OP_EMBEDDING) {
+                snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, nid));
+                if (!gguf_append_2d_rows(&tensors, &tcnt, &tcap, key, h_W, (size_t)in_dim, (size_t)out_dim, export_quant)) ok = 0;
+            } else if (n->op == OP_FC_TWIN_FUSED && n->orig_fc_ids[0] >= 0 && n->orig_fc_ids[1] >= 0) {
+                int half_c = out_dim / 2;
+                float *tr = (float*)malloc((size_t)half_c * (size_t)in_dim * sizeof(float));
+                if (!tr) ok = 0;
+                for (int s = 0; s < 2 && ok; s++) {
+                    int col0 = s * half_c;
+                    for (int r = 0; r < half_c; r++)
+                        for (int k = 0; k < in_dim; k++)
+                            tr[(size_t)r * (size_t)in_dim + (size_t)k] = h_W[(size_t)k * (size_t)out_dim + (size_t)(col0 + r)];
+                    snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, n->orig_fc_ids[s]));
+                    if (!gguf_append_2d_rows(&tensors, &tcnt, &tcap, key, tr, (size_t)half_c, (size_t)in_dim, export_quant)) ok = 0;
+                }
+                free(tr);
+            } else if (n->op == OP_FC_QKV_FUSED && n->orig_fc_ids[0] >= 0 && n->orig_fc_ids[1] >= 0 && n->orig_fc_ids[2] >= 0) {
+                int widths[3] = { n->q_c, n->k_c, n->v_c };
+                int col0 = 0;
+                for (int s = 0; s < 3 && ok; s++) {
+                    float *tr = (float*)malloc((size_t)widths[s] * (size_t)in_dim * sizeof(float));
+                    if (!tr) { ok = 0; break; }
+                    for (int r = 0; r < widths[s]; r++)
+                        for (int k = 0; k < in_dim; k++)
+                            tr[(size_t)r * (size_t)in_dim + (size_t)k] = h_W[(size_t)k * (size_t)out_dim + (size_t)(col0 + r)];
+                    snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, n->orig_fc_ids[s]));
+                    if (!gguf_append_2d_rows(&tensors, &tcnt, &tcap, key, tr, (size_t)widths[s], (size_t)in_dim, export_quant)) ok = 0;
+                    free(tr);
+                    col0 += widths[s];
+                }
+            } else {
+                float *tr = (float*)malloc((size_t)out_dim * (size_t)in_dim * sizeof(float));
+                if (!tr) ok = 0;
+                else {
+                    for (int r = 0; r < out_dim; r++)
+                        for (int k = 0; k < in_dim; k++)
+                            tr[(size_t)r * (size_t)in_dim + (size_t)k] = h_W[(size_t)k * (size_t)out_dim + (size_t)r];
+                    snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, nid));
+                    if (!gguf_append_2d_rows(&tensors, &tcnt, &tcap, key, tr, (size_t)out_dim, (size_t)in_dim, export_quant)) ok = 0;
+                    free(tr);
+                }
+            }
+        }
+        if (ok && h_bias) {
+            if (n->op == OP_QKNORM && n->q_c > 0 && n->orig_fc_ids[0] >= 0) {
+                int widths[3] = { n->q_c, n->k_c, n->v_c };
+                int off = 0;
+                for (int s = 0; s < 3 && ok; s++) {
+                    int b_nid = n->orig_bias_ids[s] >= 0 ? n->orig_bias_ids[s] : n->orig_fc_ids[s];
+                    snprintf(key, sizeof(key), "%s.bias", gguf_node_scope(g, b_nid));
+                    if (!gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_bias + off, (size_t)widths[s])) ok = 0;
+                    off += widths[s];
+                }
+            } else {
+                snprintf(key, sizeof(key), "%s.bias", gguf_node_scope(g, nid));
+                if (!gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_bias, (size_t)bn)) ok = 0;
+            }
+        }
+        if (ok && h_w_vec) {
+            if (n->op == OP_QKNORM && n->q_c > 0 && n->has_qknorm &&
+                n->left_nodes[0] >= 0 && n->right_nodes[0] >= 0) {
+                snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, n->left_nodes[0]));
+                if (!gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_w_vec, (size_t)n->q_c)) ok = 0;
+                snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, n->right_nodes[0]));
+                if (ok && !gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_w_vec + n->q_c, (size_t)n->k_c)) ok = 0;
+            } else {
+                snprintf(key, sizeof(key), "%s.weight", gguf_node_scope(g, nid));
+                if (!gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_w_vec, (size_t)C)) ok = 0;
+            }
+        }
+        if (ok && h_beta) {
+            snprintf(key, sizeof(key), "%s.bias", gguf_node_scope(g, nid));
+            if (!gguf_append_1d_f32(&tensors, &tcnt, &tcap, key, h_beta, (size_t)C)) ok = 0;
+        }
+        free(h_W); free(h_bias); free(h_w_vec); free(h_beta);
+    }
+
+    if (!ok) {
+        for (size_t i = 0; i < tcnt; i++) free(tensors[i].data);
+        free(tensors);
+        return 0;
+    }
+
+    /* Build GGUF v3 metadata KVs */
+    const char *arch = (meta && meta->arch && meta->arch[0]) ? meta->arch : "llama";
+    GgufExportKv kvs[16];
+    int nkvs = 0;
+    snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "general.architecture");
+    kvs[nkvs].vtype = GGUF_TYPE_STRING; snprintf(kvs[nkvs].sval, sizeof(kvs[nkvs].sval), "%s", arch); nkvs++;
+    if (meta && meta->name && meta->name[0]) {
+        snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "general.name");
+        kvs[nkvs].vtype = GGUF_TYPE_STRING; snprintf(kvs[nkvs].sval, sizeof(kvs[nkvs].sval), "%s", meta->name); nkvs++;
+    }
+    snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "general.alignment");
+    kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = 32u; nkvs++;
+    snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "general.file_type");
+    kvs[nkvs].vtype = GGUF_TYPE_UINT32;
+    kvs[nkvs].u32 = (export_quant == TKM_QUANT_W4A16) ? 2u : ((export_quant == TKM_QUANT_W8A16) ? 7u : 1u);
+    nkvs++;
+    if (meta) {
+        if (meta->context_length > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.context_length", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->context_length; nkvs++;
+        }
+        if (meta->embedding_length > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.embedding_length", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->embedding_length; nkvs++;
+        }
+        if (meta->block_count > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.block_count", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->block_count; nkvs++;
+        }
+        if (meta->head_count > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.attention.head_count", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->head_count; nkvs++;
+        }
+        if (meta->head_count_kv > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.attention.head_count_kv", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->head_count_kv; nkvs++;
+        }
+        if (meta->feed_forward_length > 0) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.feed_forward_length", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_UINT32; kvs[nkvs].u32 = (uint32_t)meta->feed_forward_length; nkvs++;
+        }
+        if (meta->rms_norm_eps > 0.0f) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.attention.layer_norm_rms_epsilon", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_FLOAT32; kvs[nkvs].f32 = meta->rms_norm_eps; nkvs++;
+        }
+        if (meta->rope_freq_base > 0.0f) {
+            snprintf(kvs[nkvs].key, sizeof(kvs[nkvs].key), "%s.rope.freq_base", arch);
+            kvs[nkvs].vtype = GGUF_TYPE_FLOAT32; kvs[nkvs].f32 = meta->rope_freq_base; nkvs++;
+        }
+    }
+
+    uint64_t cur_off = 0;
+    for (size_t i = 0; i < tcnt; i++) {
+        cur_off = (cur_off + 31ULL) & ~31ULL;
+        tensors[i].offset = cur_off;
+        cur_off += (uint64_t)tensors[i].nbytes;
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) ok = 0;
+    if (ok) {
+        const char magic[4] = {'G', 'G', 'U', 'F'};
+        if (fwrite(magic, 1, 4, fp) != 4 ||
+            !gguf_wr_u32(fp, 3u) ||
+            !gguf_wr_u64(fp, (uint64_t)tcnt) ||
+            !gguf_wr_u64(fp, (uint64_t)nkvs)) ok = 0;
+    }
+    for (int i = 0; i < nkvs && ok; i++) {
+        if (!gguf_wr_str(fp, kvs[i].key) || !gguf_wr_u32(fp, kvs[i].vtype)) { ok = 0; break; }
+        if (kvs[i].vtype == GGUF_TYPE_STRING)       ok = gguf_wr_str(fp, kvs[i].sval);
+        else if (kvs[i].vtype == GGUF_TYPE_UINT32)  ok = gguf_wr_u32(fp, kvs[i].u32);
+        else if (kvs[i].vtype == GGUF_TYPE_FLOAT32) ok = gguf_wr_f32(fp, kvs[i].f32);
+    }
+    for (size_t i = 0; i < tcnt && ok; i++) {
+        if (!gguf_wr_str(fp, tensors[i].name) || !gguf_wr_u32(fp, (uint32_t)tensors[i].n_dims)) { ok = 0; break; }
+        for (int d = 0; d < tensors[i].n_dims && ok; d++) ok = gguf_wr_u64(fp, tensors[i].ne[d]);
+        if (ok && (!gguf_wr_u32(fp, tensors[i].ggml_type) || !gguf_wr_u64(fp, tensors[i].offset))) ok = 0;
+    }
+    if (ok) {
+        uint8_t zeros[32] = {0};
+        long pos = ftell(fp);
+        size_t pad = (pos >= 0) ? ((32u - ((size_t)pos & 31u)) & 31u) : 0u;
+        if (pad > 0 && fwrite(zeros, 1, pad, fp) != pad) ok = 0;
+        uint64_t written_rel = 0;
+        for (size_t i = 0; i < tcnt && ok; i++) {
+            if (tensors[i].offset > written_rel) {
+                size_t gap = (size_t)(tensors[i].offset - written_rel);
+                if (fwrite(zeros, 1, gap, fp) != gap) { ok = 0; break; }
+                written_rel += gap;
+            }
+            if (tensors[i].nbytes > 0 && fwrite(tensors[i].data, 1, tensors[i].nbytes, fp) != tensors[i].nbytes) {
+                ok = 0;
+                break;
+            }
+            written_rel += tensors[i].nbytes;
+        }
+    }
+    if (fp) fclose(fp);
+    for (size_t i = 0; i < tcnt; i++) free(tensors[i].data);
+    free(tensors);
+    if (ok) {
+        printf("  [TKM GGUF] Exported %zu tensors to '%s' (quant=%d, merge_lora=%d)\n",
+               tcnt, path, (int)export_quant, merge_lora);
+    }
+    return ok;
 }

@@ -1048,7 +1048,7 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
     pk->num_kv_layers         = num_kv;
 
     int g_seq = g->nodes[0].H * g->nodes[0].W;
-    pk->prefill_chunk_cap = (g_seq > 16) ? (g_seq < 64 ? g_seq : 64) : 32;
+    pk->prefill_chunk_cap = (g_seq > 0) ? (g_seq < 64 ? g_seq : 64) : 32;
 
     /* Ensure shared W4/W8 dequant & LoRA scratch cover max(max_sequences, prefill_chunk_cap) */
     int max_p_rows = (pk->max_sequences > pk->prefill_chunk_cap) ? pk->max_sequences : pk->prefill_chunk_cap;
@@ -1478,6 +1478,118 @@ int tkm_runtime_paged_prefill_seq(
                                    (size_t)out_c * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
+int tkm_runtime_paged_prefill_chunk(
+    TkmRuntime    *rt,
+    int            seq_id,
+    const int32_t *h_full_prompt,
+    int            total_prefill_len,
+    int            max_chunk_tokens,
+    int           *out_cached_tokens,
+    int           *out_done) {
+    if (out_cached_tokens) *out_cached_tokens = 0;
+    if (out_done) *out_done = 0;
+    if (!rt || !rt->paged.enabled || !h_full_prompt || total_prefill_len <= 0) return 0;
+    TkmPagedKv *pk = &rt->paged;
+    if (seq_id < 0 || seq_id >= pk->max_sequences || !pk->seq_active[seq_id]) return 0;
+    if (total_prefill_len > pk->max_seq_len) return 0;
+
+    int start_len = pk->seq_len[seq_id];
+    if (start_len >= total_prefill_len) {
+        if (out_done) *out_done = 1;
+        return 1;
+    }
+
+    int32_t *bt = pk->h_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq;
+    int matched = 0;
+
+    /* Full-prompt Zero-Copy CoW Prefix Cache lookup on first chunk */
+    if (start_len == 0 && pk->enable_prefix_caching && !pk->has_recurrent_nodes && !rt->cross_ctx_active) {
+        int parent_blk = -1;
+        uint64_t prev_hash = 0ULL;
+        for (int b_idx = 0; (b_idx + 1) * TKM_PAGED_BLOCK_SIZE <= total_prefill_len; b_idx++) {
+            const int32_t *t16 = h_full_prompt + (size_t)b_idx * TKM_PAGED_BLOCK_SIZE;
+            uint64_t h = paged_hash_block16(prev_hash, t16);
+            int hit_p = -1;
+            for (int p = 0; p < pk->num_blocks; p++) {
+                if (pk->h_block_cached[p] && pk->h_block_parent[p] == parent_blk && pk->h_block_hash[p] == h &&
+                    memcmp(pk->h_block_tokens + (size_t)p * TKM_PAGED_BLOCK_SIZE, t16, TKM_PAGED_BLOCK_SIZE * sizeof(int32_t)) == 0) {
+                    hit_p = p;
+                    break;
+                }
+            }
+            if (hit_p < 0) break;
+            bt[b_idx] = hit_p;
+            pk->h_block_ref_cnt[hit_p]++;
+            pk->h_block_lru[hit_p] = ++pk->lru_clock;
+            parent_blk = hit_p;
+            prev_hash  = h;
+            matched   += TKM_PAGED_BLOCK_SIZE;
+        }
+        if (matched > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(pk->d_history + (size_t)seq_id * (size_t)pk->max_seq_len,
+                                       h_full_prompt, (size_t)matched * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, rt->stream));
+            pk->seq_len[seq_id]    = matched;
+            pk->prefix_cache_hits += (size_t)matched;
+            if (out_cached_tokens) *out_cached_tokens = matched;
+        }
+    }
+
+    int cur_pos   = pk->seq_len[seq_id];
+    int rem_total = total_prefill_len - cur_pos;
+    if (rem_total <= 0) {
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq,
+                                   bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+        if (out_done) *out_done = 1;
+        return 1;
+    }
+
+    int step_len = (max_chunk_tokens > 0 && max_chunk_tokens < rem_total) ? max_chunk_tokens : rem_total;
+    if (!paged_prepare_write_range(rt, seq_id, cur_pos, step_len)) return 0;
+
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table + (size_t)seq_id * (size_t)pk->max_blocks_per_seq,
+                               bt, (size_t)pk->max_blocks_per_seq * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_history + (size_t)seq_id * (size_t)pk->max_seq_len + (size_t)cur_pos,
+                               h_full_prompt + cur_pos, (size_t)step_len * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+
+    int32_t sid32 = (int32_t)seq_id;
+    CUDA_CHECK(cudaMemcpyAsync(pk->d_seq_ids, &sid32, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+
+    int prev_full_blks = cur_pos / TKM_PAGED_BLOCK_SIZE;
+    int S_cap = pk->prefill_chunk_cap;
+    for (int off = 0; off < step_len; off += S_cap) {
+        int clen = (step_len - off < S_cap) ? (step_len - off) : S_cap;
+        int32_t bpos = (int32_t)pk->seq_len[seq_id];
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_rope_pos, &bpos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_base_pos, &bpos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        if (clen < S_cap) {
+            CUDA_CHECK(cudaMemsetAsync(pk->d_tok_in_i32, 0, (size_t)S_cap * sizeof(int32_t), rt->stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_tok_in_i32, h_full_prompt + cur_pos + off,
+                                   (size_t)clen * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        exec_paged_sub_graph(rt, &pk->prefill_graph, pk->d_prefill_arena, pk->prefill_fwd_funcs,
+                             1, clen, S_cap, 1, 0);
+        pk->seq_len[seq_id] += clen;
+    }
+
+    if (pk->enable_prefix_caching && !pk->has_recurrent_nodes && !rt->cross_ctx_active) {
+        int new_full_blks = pk->seq_len[seq_id] / TKM_PAGED_BLOCK_SIZE;
+        for (int b_idx = prev_full_blks; b_idx < new_full_blks; b_idx++) {
+            int parent_blk = (b_idx > 0) ? bt[b_idx - 1] : -1;
+            paged_try_register_cached_block(pk, bt[b_idx], parent_blk,
+                                            h_full_prompt + (size_t)b_idx * TKM_PAGED_BLOCK_SIZE);
+        }
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (out_done) *out_done = (pk->seq_len[seq_id] >= total_prefill_len) ? 1 : 0;
     return 1;
 }
 

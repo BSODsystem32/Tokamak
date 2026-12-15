@@ -111,6 +111,9 @@ void k_speculative_verify_f16(const __half * __restrict__ logits_h,
                               int32_t * __restrict__ d_sampled_tok,
                               const uint32_t * __restrict__ d_bitmask,
                               const int32_t * __restrict__ d_mask_active,
+                              const uint32_t * __restrict__ d_spec_bitmasks,
+                              const int32_t * __restrict__ d_spec_mask_steps,
+                              int mask_words,
                               int32_t * __restrict__ d_out_accepted,
                               const int32_t * __restrict__ d_num_draft_ptr,
                               int start_pos, int num_draft, int V, int max_seq_len) {
@@ -137,6 +140,7 @@ void k_speculative_verify_f16(const __half * __restrict__ logits_h,
 
     TkmSampleCfg cfg = *d_cfg;
     int mask_active = (d_mask_active && *d_mask_active != 0 && d_bitmask) ? 1 : 0;
+    int spec_mask_steps = (d_spec_mask_steps && d_spec_bitmasks && mask_words > 0) ? *d_spec_mask_steps : 0;
     float inv_temp = 1.0f / fmaxf(cfg.temperature, 1e-5f);
 
     for (int j = 0; j <= cur_ndraft; j++) {
@@ -152,8 +156,10 @@ void k_speculative_verify_f16(const __half * __restrict__ logits_h,
         if (hist_len > max_seq_len) hist_len = max_seq_len;
         float gmin = 0.0f, gmax = 0.0f;
         int32_t gargmax = 0, unmasked_cnt = V;
+        const uint32_t *step_bm = (j < spec_mask_steps) ? (d_spec_bitmasks + (size_t)j * (size_t)mask_words) : d_bitmask;
+        int step_mask_active = (j < spec_mask_steps) ? 1 : mask_active;
         sample_prepare_logits_256(ws_b, cfg, d_history, hist_len, V, max_seq_len,
-                                  d_bitmask, mask_active, s_val, s_idx, s_recent, s_i8,
+                                  step_bm, step_mask_active, s_val, s_idx, s_recent, s_i8,
                                   &gmin, &gmax, &gargmax, &unmasked_cnt);
 
         int32_t draft_tok = (j < cur_ndraft) ? d_verify_toks[j + 1] : -1;
@@ -279,9 +285,11 @@ void tkm_gpu_free_kv_cache(TkmRuntime *rt) {
     if (kv->d_sample_rng)        cudaFree(kv->d_sample_rng);
     if (kv->d_sampled_tok_i32)   cudaFree(kv->d_sampled_tok_i32);
     if (kv->d_token_history)     cudaFree(kv->d_token_history);
-    if (kv->d_vocab_bitmask)     cudaFree(kv->d_vocab_bitmask);
-    if (kv->d_vocab_mask_active) cudaFree(kv->d_vocab_mask_active);
-    if (kv->d_spec_out_i32)      cudaFree(kv->d_spec_out_i32);
+    if (kv->d_vocab_bitmask)       cudaFree(kv->d_vocab_bitmask);
+    if (kv->d_vocab_mask_active)   cudaFree(kv->d_vocab_mask_active);
+    if (kv->d_spec_vocab_bitmasks) cudaFree(kv->d_spec_vocab_bitmasks);
+    if (kv->d_spec_mask_steps)     cudaFree(kv->d_spec_mask_steps);
+    if (kv->d_spec_out_i32)        cudaFree(kv->d_spec_out_i32);
     if (kv->d_mm_embeds_h)       cudaFree(kv->d_mm_embeds_h);
     if (kv->d_mm_slot_map)       cudaFree(kv->d_mm_slot_map);
     if (kv->d_kv_pos)            cudaFree(kv->d_kv_pos);
@@ -656,6 +664,12 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     CUDA_CHECK(cudaMemset(kv->d_vocab_bitmask, 0xFF,(size_t)kv->vocab_mask_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&kv->d_vocab_mask_active, sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(kv->d_vocab_mask_active, 0, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&kv->d_spec_vocab_bitmasks,
+                          (size_t)(TKM_MAX_SPEC_DRAFT + 1) * (size_t)kv->vocab_mask_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(kv->d_spec_vocab_bitmasks, 0xFF,
+                          (size_t)(TKM_MAX_SPEC_DRAFT + 1) * (size_t)kv->vocab_mask_words * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&kv->d_spec_mask_steps,   sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(kv->d_spec_mask_steps, 0, sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&kv->d_spec_out_i32,      (TKM_MAX_SPEC_DRAFT + 2) * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(kv->d_spec_out_i32, 0,    (TKM_MAX_SPEC_DRAFT + 2) * sizeof(int32_t)));
     {
@@ -1066,6 +1080,29 @@ int tkm_runtime_set_vocab_bitmask(TkmRuntime *rt, const uint32_t *h_bitmask, int
     return 1;
 }
 
+int tkm_runtime_set_spec_vocab_bitmasks(TkmRuntime *rt, const uint32_t *h_bitmasks,
+                                        int num_steps, int vocab_size) {
+    if (!rt || !rt->kv.enabled || !rt->kv.d_spec_mask_steps || !rt->kv.d_spec_vocab_bitmasks) return 0;
+    if (!h_bitmasks || num_steps <= 0) {
+        int32_t zero = 0;
+        CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_spec_mask_steps, &zero, sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+        return 1;
+    }
+    int out_c = rt->kv.decode_graph.nodes[rt->kv.logits_nid].C;
+    if (vocab_size != out_c) return 0;
+    if (num_steps > TKM_MAX_SPEC_DRAFT + 1) num_steps = TKM_MAX_SPEC_DRAFT + 1;
+    int32_t nsteps = (int32_t)num_steps;
+    CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_spec_vocab_bitmasks, h_bitmasks,
+                               (size_t)num_steps * (size_t)rt->kv.vocab_mask_words * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_spec_mask_steps, &nsteps, sizeof(int32_t),
+                               cudaMemcpyHostToDevice, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
 int tkm_runtime_set_lora_scale(TkmRuntime *rt, float scale_multiplier) {
     if (!rt || !isfinite(scale_multiplier)) return 0;
     int any = 0;
@@ -1189,6 +1226,7 @@ static void record_spec_verify_stream(TkmRuntime *rt) {
         kv->d_sample_cfg, kv->d_sample_rng, kv->d_token_history,
         kv->d_kv_pos, kv->d_sampled_tok_i32,
         kv->d_vocab_bitmask, kv->d_vocab_mask_active,
+        kv->d_spec_vocab_bitmasks, kv->d_spec_mask_steps, kv->vocab_mask_words,
         kv->d_spec_out_i32, kv->d_spec_num_draft,
         0, 1, C_out, kv->max_seq_len);
     for (int i = 1; i <= kv->logits_nid; i++) {
@@ -1318,6 +1356,8 @@ int tkm_runtime_verify_speculative_tokens(
         target_rt->kv.d_token_history,
         target_rt->kv.d_kv_pos, target_rt->kv.d_sampled_tok_i32,
         target_rt->kv.d_vocab_bitmask, target_rt->kv.d_vocab_mask_active,
+        target_rt->kv.d_spec_vocab_bitmasks, target_rt->kv.d_spec_mask_steps,
+        target_rt->kv.vocab_mask_words,
         target_rt->kv.d_spec_out_i32, NULL,
         start_pos, num_draft, C_out, target_rt->kv.max_seq_len);
 
