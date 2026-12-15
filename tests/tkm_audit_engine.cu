@@ -3834,6 +3834,49 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
         }
         tkm_graph_free(&gc);
         tkm_graph_free(&g);
+
+        /* Edge-case guards: invalid clone source, min_lr_ratio clamp, .tkmjit.tmp.* cleanup */
+        TkmGraph g_valid = {0};
+        tkm_parse_dsl(&g_valid,
+            "input: 1x1x8\n"
+            "optimizer: AdamW(sched=cosine, warmup=2, total_steps=10, min_lr_ratio=1.75)\n"
+            "flow:\n  h: FC(4) -> MSELoss\n", 1);
+        TkmGraph g_neg = {0};
+        tkm_parse_dsl(&g_neg,
+            "input: 1x1x8\n"
+            "optimizer: AdamW(sched=linear, warmup=2, total_steps=10, min_lr_ratio=-0.5)\n"
+            "flow:\n  h: FC(4) -> MSELoss\n", 1);
+        TkmGraph bad_src = {0};
+        bad_src.num_nodes = 5;
+        bad_src.nodes = NULL;
+        int bad_clone = tkm_graph_clone(&g_valid, &bad_src);
+        int clamp_ok = (fabsf(g_neg.opt.min_lr_ratio - 0.0f) < 1e-6f);
+        tkm_graph_free(&g_neg);
+
+        TkmGraph g_hi = {0};
+        tkm_parse_dsl(&g_hi,
+            "input: 1x1x8\n"
+            "optimizer: AdamW(sched=cosine, warmup=2, total_steps=10, min_lr_ratio=1.75)\n"
+            "flow:\n  h: FC(4) -> MSELoss\n", 1);
+        clamp_ok = clamp_ok && (fabsf(g_hi.opt.min_lr_ratio - 1.0f) < 1e-6f);
+        tkm_graph_free(&g_hi);
+
+        const char *tmp_cdir = "_tmp_jit_clear_audit";
+        tkm_test_mkdir(tmp_cdir);
+        FILE *fa = fopen("_tmp_jit_clear_audit/deadbeef.tkmjit", "wb");
+        if (fa) { fwrite("x", 1, 1, fa); fclose(fa); }
+        FILE *fb = fopen("_tmp_jit_clear_audit/deadbeef.tkmjit.tmp.999.0", "wb");
+        if (fb) { fwrite("y", 1, 1, fb); fclose(fb); }
+        int cleared_cnt = tkm_nvrtc_cache_clear(tmp_cdir);
+        tkm_test_rmdir(tmp_cdir);
+
+        if (bad_clone != 0 || g_valid.num_nodes != 0 || g_valid.nodes != NULL || g_valid.groups != NULL ||
+            !clamp_ok || cleared_cnt != 2) {
+            printf("  [L1.0 Edge Guards FAIL] bad_clone=%d dst_nodes=%d clamp_ok=%d cleared=%d\n",
+                   bad_clone, g_valid.num_nodes, clamp_ok, cleared_cnt);
+            fails++;
+        }
+        tkm_graph_free(&g_valid);
     }
 
     return fails;
@@ -4467,6 +4510,108 @@ static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbo
             free(w_init); free(w_full); free(w_acc);
             tkm_runtime_free(rt_full);
             tkm_runtime_free(rt_acc);
+        }
+    }
+
+    /* 3. Mid-Cycle Accum Reset, Pre-Step Scheduled LR Sync & step_with_dout Accum+Schedule */
+    {
+        const char *dsl_dout =
+            "input: 1x1x8\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01, clip=1.0, init_scale=1.0)\n"
+            "flow:\n"
+            "  h: FC(8) -> LN -> SiLU -> FC(4)\n";
+        TkmRuntime *rt_f = tkm_audit_compile_dsl(dsl_dout, 4, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_a = tkm_audit_compile_dsl(dsl_dout, 2, 1, 1, 1, strict_ieee);
+        if (!rt_f || !rt_a) {
+            printf("  [L1.15 Dout/Reset Compile FAIL]\n");
+            fails++;
+            if (rt_f) tkm_runtime_free(rt_f);
+            if (rt_a) tkm_runtime_free(rt_a);
+        } else {
+            int bad_hi = tkm_runtime_set_lr_schedule(rt_a, TKM_LR_COSINE, 4, 10, 1.5f);
+            int bad_lo = tkm_runtime_set_lr_schedule(rt_a, TKM_LR_COSINE, 4, 10, -0.1f);
+            int ok_sch = tkm_runtime_set_lr_schedule(rt_a, TKM_LR_LINEAR, 2, 4, 0.5f);
+            float lr_init_sched = tkm_runtime_get_current_lr(rt_a); /* base_lr=1e-3, warmup=2 -> 5e-4 */
+
+            tkm_runtime_set_grad_accum_steps(rt_a, 4);
+            float x_dummy[16] = {0}, d_dummy[8] = {0};
+            tkm_runtime_step_with_dout(rt_a, x_dummy, d_dummy, 8e-3f);
+            float lr_pre_step = tkm_runtime_get_current_lr(rt_a); /* base_lr=8e-3, warmup=2, s=0 -> 4e-3 */
+            tkm_runtime_step_with_dout(rt_a, x_dummy, d_dummy, 8e-3f);
+            int idx_after_2 = tkm_runtime_get_grad_accum_index(rt_a);
+            tkm_runtime_set_grad_accum_steps(rt_a, 4); /* same K=4 must still reset idx to 0 */
+            int idx_reset_same = tkm_runtime_get_grad_accum_index(rt_a);
+            tkm_runtime_step_with_dout(rt_a, x_dummy, d_dummy, 8e-3f);
+            tkm_runtime_step_with_dout(rt_a, x_dummy, d_dummy, 8e-3f);
+            tkm_runtime_step_with_dout(rt_a, x_dummy, d_dummy, 8e-3f);
+            int idx_after_3 = tkm_runtime_get_grad_accum_index(rt_a);
+            tkm_runtime_set_grad_accum_steps(rt_a, 2); /* shrink K=4 -> K=2 must reset idx to 0 */
+            int idx_reset_shrink = tkm_runtime_get_grad_accum_index(rt_a);
+
+            /* Synchronize weights between rt_f (B=4, K=1) and rt_a (B=2, K=2) for 3 scheduled steps */
+            tkm_runtime_set_lr_schedule(rt_f, TKM_LR_LINEAR, 2, 4, 0.5f);
+            size_t wb = tkm_runtime_weight_bytes(rt_f), wr = 0;
+            float *wi = (float*)malloc(wb);
+            float *wf = (float*)malloc(wb);
+            float *wa = (float*)malloc(wb);
+            tkm_save_weights_buffer(rt_f, wi, wb, &wr);
+            tkm_load_weights_buffer(rt_a, wi, wr);
+
+            float x4[32], dout4[16];
+            const float base_lr = 1e-2f;
+            float exp_lin_lr[3] = { base_lr * 0.5f, base_lr * 1.0f, base_lr * 0.75f };
+            int lin_lr_ok = 1, mid_idx_ok = 1;
+            for (int s = 0; s < 3; s++) {
+                for (int i = 0; i < 32; i++) x4[i]    = 0.3f * sinf((float)(s * 41 + i + 1) * 0.17f);
+                for (int i = 0; i < 16; i++) dout4[i] = 0.2f * cosf((float)(s * 29 + i + 2) * 0.23f);
+                /* external dout is per-element, scale micro-batch dout by 2 so (d1+d2)/2 == full-batch d_full */
+                float dout2_scaled[16];
+                for (int i = 0; i < 16; i++) dout2_scaled[i] = dout4[i] * 2.0f;
+                tkm_runtime_step_with_dout(rt_f, x4, dout4, base_lr);
+                tkm_runtime_step_with_dout(rt_a, x4,      dout2_scaled,     base_lr);
+                if (tkm_runtime_get_grad_accum_index(rt_a) != 1) mid_idx_ok = 0;
+                tkm_runtime_step_with_dout(rt_a, x4 + 16, dout2_scaled + 8, base_lr);
+                if (tkm_runtime_get_grad_accum_index(rt_a) != 0) mid_idx_ok = 0;
+                if (fabsf(tkm_runtime_get_current_lr(rt_a) - exp_lin_lr[s]) > 1e-6f) lin_lr_ok = 0;
+            }
+
+            tkm_save_weights_buffer(rt_f, wf, wb, &wr);
+            tkm_save_weights_buffer(rt_a, wa, wb, &wr);
+            double max_wd = 0.0;
+            const uint8_t *bf = (const uint8_t*)wf;
+            const uint8_t *ba = (const uint8_t*)wa;
+            size_t off = 2 * sizeof(uint32_t);
+            while (off + sizeof(uint32_t) <= wr) {
+                uint32_t tn = 0;
+                memcpy(&tn, bf + off, sizeof(uint32_t));
+                off += sizeof(uint32_t);
+                if (off + (size_t)tn * sizeof(float) > wr) break;
+                const float *pf = (const float*)(bf + off);
+                const float *pa = (const float*)(ba + off);
+                for (uint32_t k = 0; k < tn; k++) {
+                    double d = fabs((double)pf[k] - (double)pa[k]);
+                    if (d > max_wd) max_wd = d;
+                }
+                off += (size_t)tn * sizeof(float);
+            }
+
+            if (bad_hi != 0 || bad_lo != 0 || !ok_sch ||
+                fabsf(lr_init_sched - 5e-4f) > 1e-7f || fabsf(lr_pre_step - 4e-3f) > 1e-6f ||
+                idx_after_2 != 2 || idx_reset_same != 0 || idx_after_3 != 3 || idx_reset_shrink != 0 ||
+                !mid_idx_ok || !lin_lr_ok || max_wd > 2e-4) {
+                printf("  [L1.15 AccumReset/PreLR/StepWithDout FAIL] bad=%d/%d init_lr=%.2e pre_lr=%.2e idx=%d/%d/%d/%d mid=%d lin=%d wd=%.3e\n",
+                       bad_hi, bad_lo, lr_init_sched, lr_pre_step,
+                       idx_after_2, idx_reset_same, idx_after_3, idx_reset_shrink,
+                       mid_idx_ok, lin_lr_ok, max_wd);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.15 AccumReset/PreLR/StepWithDout PASS] pre_lr=%.2e dout_max_w_diff=%.2e\n",
+                       lr_pre_step, max_wd);
+            }
+
+            free(wi); free(wf); free(wa);
+            tkm_runtime_free(rt_f);
+            tkm_runtime_free(rt_a);
         }
     }
 

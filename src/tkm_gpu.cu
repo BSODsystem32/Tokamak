@@ -2216,6 +2216,16 @@ __global__ void k_advance_rng_seed(uint32_t * __restrict__ d_seed) {
     }
 }
 
+__global__ void k_sync_scheduled_lr(const TkmOptState * __restrict__ st,
+                                    const float * __restrict__ d_base_lr,
+                                    float * __restrict__ d_lr,
+                                    int lr_sched, int warmup_steps, int total_steps, float min_lr_ratio) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (!d_base_lr || !d_lr) return;
+    uint32_t s = st ? st->step : 0u;
+    *d_lr = tkm_compute_scheduled_lr(*d_base_lr, s, lr_sched, warmup_steps, total_steps, min_lr_ratio);
+}
+
 __global__ void k_opt_finalize_scale(TkmOptState * __restrict__ st,
                                      float grad_clip, int dynamic_scale, int accum_steps,
                                      const float * __restrict__ d_base_lr,
@@ -2237,26 +2247,7 @@ __global__ void k_opt_finalize_scale(TkmOptState * __restrict__ st,
         return;
     }
     if (lr_sched != TKM_LR_NONE && d_base_lr && d_lr) {
-        uint32_t s = st->step;
-        float peak   = *d_base_lr;
-        float min_lr = peak * fmaxf(min_lr_ratio, 0.0f);
-        float cur_lr = peak;
-        int ws = (warmup_steps > 0) ? warmup_steps : 0;
-        int ts = (total_steps > 0) ? total_steps : 0;
-        if (ws > 0 && (int)s < ws) {
-            cur_lr = peak * ((float)(s + 1u) / (float)ws);
-        } else if (lr_sched == TKM_LR_COSINE && ts > ws) {
-            int dec_steps = ts - ws;
-            float prog = fminf((float)((int)(s + 1u) - ws) / (float)dec_steps, 1.0f);
-            cur_lr = min_lr + 0.5f * (peak - min_lr) * (1.0f + cosf(3.14159265358979323846f * prog));
-        } else if (lr_sched == TKM_LR_LINEAR && ts > ws) {
-            int dec_steps = ts - ws;
-            float prog = fminf((float)((int)(s + 1u) - ws) / (float)dec_steps, 1.0f);
-            cur_lr = peak + (min_lr - peak) * prog;
-        } else {
-            cur_lr = peak;
-        }
-        *d_lr = cur_lr;
+        *d_lr = tkm_compute_scheduled_lr(*d_base_lr, st->step, lr_sched, warmup_steps, total_steps, min_lr_ratio);
     }
     double clip_coef = 1.0;
     if (grad_clip > 0.0f && true_norm > (double)grad_clip) {
@@ -3169,10 +3160,13 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
 }
 
 static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cuda_src, int training_enabled, int strict_ieee) {
-    if (!g_in || g_in->num_nodes <= 0 || !g_in->nodes) return NULL;
+    if (!g_in || g_in->num_nodes <= 0 || !g_in->nodes || !cuda_src) return NULL;
     cudaFree(0);
     TkmRuntime *rt = (TkmRuntime*)calloc(1, sizeof(TkmRuntime));
-    tkm_graph_clone(&rt->graph, g_in);
+    if (!rt || !tkm_graph_clone(&rt->graph, g_in)) {
+        free(rt);
+        return NULL;
+    }
     tkm_plan_memory_ex(&rt->graph, training_enabled);
     const TkmGraph *g = &rt->graph;
     size_t n_nodes_alloc  = (size_t)(g->num_nodes > 0 ? g->num_nodes : 1);
@@ -3355,8 +3349,12 @@ static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cud
             }
         }
     }
-    CUDA_CHECK(cudaMalloc(&rt->d_lr,      sizeof(float))); CUDA_CHECK(cudaMemcpy(rt->d_lr,      &init_lr, sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc(&rt->d_base_lr, sizeof(float))); CUDA_CHECK(cudaMemcpy(rt->d_base_lr, &init_lr, sizeof(float), cudaMemcpyHostToDevice));
+    {
+        float init_sched_lr = tkm_compute_scheduled_lr(
+            init_lr, 0u, (int)g->opt.lr_sched, g->opt.warmup_steps, g->opt.total_steps, g->opt.min_lr_ratio);
+        CUDA_CHECK(cudaMalloc(&rt->d_lr,      sizeof(float))); CUDA_CHECK(cudaMemcpy(rt->d_lr,      &init_sched_lr, sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&rt->d_base_lr, sizeof(float))); CUDA_CHECK(cudaMemcpy(rt->d_base_lr, &init_lr,       sizeof(float), cudaMemcpyHostToDevice));
+    }
     CUDA_CHECK(cudaMalloc(&rt->d_loss_buf, sizeof(float))); CUDA_CHECK(cudaMemset(rt->d_loss_buf, 0, sizeof(float)));
     CUDA_CHECK(cudaMalloc(&rt->d_corr_buf, sizeof(int)));   CUDA_CHECK(cudaMemset(rt->d_corr_buf, 0, sizeof(int)));
     CUDA_CHECK(cudaMalloc(&rt->d_seed,     sizeof(uint32_t)));
@@ -5846,6 +5844,36 @@ void tkm_gpu_execute_backward_pass(TkmRuntime *rt) {
     tkm_gpu_execute_backward_pass_ex(rt, rt->graph.num_nodes - 1, 0);
 }
 
+void tkm_gpu_run_optimizer_or_advance_rng(TkmRuntime *rt, int run_opt, int accum_steps, int allow_lr_sched) {
+    const TkmGraph *g = &rt->graph;
+    if (run_opt) {
+        if (rt->total_sgd_elems > 0) {
+            int64_t opt_blks64 = (rt->total_sgd_elems + 255) / 256;
+            int red_blks = (opt_blks64 > 512) ? 512 : (int)opt_blks64;
+            int opt_blks = (opt_blks64 > 65535) ? 65535 : (int)opt_blks64;
+            k_opt_reduce_grad_norm<<<red_blks, 256, 0, rt->stream>>>(rt->d_sgd, rt->d_opt_state);
+            k_opt_finalize_scale<<<1, 1, 0, rt->stream>>>(
+                rt->d_opt_state, g->opt.grad_clip, g->opt.dynamic_loss_scale, accum_steps,
+                allow_lr_sched ? rt->d_base_lr : NULL, allow_lr_sched ? rt->d_lr : NULL,
+                allow_lr_sched ? (int)g->opt.lr_sched : (int)TKM_LR_NONE,
+                g->opt.warmup_steps, g->opt.total_steps, g->opt.min_lr_ratio);
+            if (g->opt.type == OPT_ADAMW) {
+                k_tkm_multi_tensor_adamw<<<opt_blks, 256, 0, rt->stream>>>(
+                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
+                    g->opt.beta1, g->opt.beta2, g->opt.eps, g->opt.weight_decay, rt->d_seed);
+            } else {
+                k_tkm_multi_tensor_sgd<<<opt_blks, 256, 0, rt->stream>>>(
+                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
+                    g->opt.momentum, g->opt.weight_decay, rt->d_seed);
+            }
+        } else {
+            k_advance_rng_seed<<<1, 1, 0, rt->stream>>>(rt->d_seed);
+        }
+    } else {
+        k_advance_rng_seed<<<1, 1, 0, rt->stream>>>(rt->d_seed);
+    }
+}
+
 static void record_step_phase_stream(TkmRuntime *rt, int clear_loss, int zero_params,
                                      int accum_param, int run_opt, int accum_steps) {
     const TkmGraph *g = &rt->graph;
@@ -5869,32 +5897,7 @@ static void record_step_phase_stream(TkmRuntime *rt, int clear_loss, int zero_pa
 
     tkm_gpu_execute_forward_pass(rt, 0, B);
     tkm_gpu_execute_backward_pass_ex(rt, g->num_nodes - 1, accum_param);
-
-    if (run_opt) {
-        if (rt->total_sgd_elems > 0) {
-            int64_t opt_blks64 = (rt->total_sgd_elems + 255) / 256;
-            int red_blks = (opt_blks64 > 512) ? 512 : (int)opt_blks64;
-            int opt_blks = (opt_blks64 > 65535) ? 65535 : (int)opt_blks64;
-            k_opt_reduce_grad_norm<<<red_blks, 256, 0, rt->stream>>>(rt->d_sgd, rt->d_opt_state);
-            k_opt_finalize_scale<<<1, 1, 0, rt->stream>>>(
-                rt->d_opt_state, g->opt.grad_clip, g->opt.dynamic_loss_scale, accum_steps,
-                clear_loss ? rt->d_base_lr : NULL, clear_loss ? rt->d_lr : NULL,
-                (int)g->opt.lr_sched, g->opt.warmup_steps, g->opt.total_steps, g->opt.min_lr_ratio);
-            if (g->opt.type == OPT_ADAMW) {
-                k_tkm_multi_tensor_adamw<<<opt_blks, 256, 0, rt->stream>>>(
-                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                    g->opt.beta1, g->opt.beta2, g->opt.eps, g->opt.weight_decay, rt->d_seed);
-            } else {
-                k_tkm_multi_tensor_sgd<<<opt_blks, 256, 0, rt->stream>>>(
-                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                    g->opt.momentum, g->opt.weight_decay, rt->d_seed);
-            }
-        } else {
-            k_advance_rng_seed<<<1, 1, 0, rt->stream>>>(rt->d_seed);
-        }
-    } else {
-        k_advance_rng_seed<<<1, 1, 0, rt->stream>>>(rt->d_seed);
-    }
+    tkm_gpu_run_optimizer_or_advance_rng(rt, run_opt, accum_steps, clear_loss);
 }
 
 void tkm_gpu_record_full_step_stream(TkmRuntime *rt, int clear_loss) {
@@ -6004,6 +6007,11 @@ void tkm_gpu_stage_step_lr(TkmRuntime *rt, float lr) {
         CUDA_CHECK(cudaMemcpyAsync(rt->d_base_lr, rt->h_pin_lr, sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         if (rt->graph.opt.lr_sched == TKM_LR_NONE) {
             CUDA_CHECK(cudaMemcpyAsync(rt->d_lr, rt->h_pin_lr, sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+        } else {
+            k_sync_scheduled_lr<<<1, 1, 0, rt->stream>>>(
+                rt->d_opt_state, rt->d_base_lr, rt->d_lr,
+                (int)rt->graph.opt.lr_sched, rt->graph.opt.warmup_steps,
+                rt->graph.opt.total_steps, rt->graph.opt.min_lr_ratio);
         }
     }
 }
@@ -6028,6 +6036,7 @@ void tkm_gpu_launch_training_step_graph(TkmRuntime *rt, const char *label) {
     }
 
     int idx = rt->grad_accum_idx;
+    if (idx < 0 || idx >= K) idx = 0;
     if (idx == 0) {
         if (!rt->accum_first_captured) {
             CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -6071,6 +6080,7 @@ int tkm_runtime_set_grad_accum_steps(TkmRuntime *rt, int accum_steps) {
         tkm_gpu_invalidate_step_graphs(rt);
         rt->graph.opt.grad_accum_steps = accum_steps;
     }
+    rt->grad_accum_idx = 0;
     return 1;
 }
 
@@ -6081,13 +6091,22 @@ int tkm_runtime_get_grad_accum_index(const TkmRuntime *rt) {
 int tkm_runtime_set_lr_schedule(TkmRuntime *rt, TkmLrSchedType sched,
                                 int warmup_steps, int total_steps, float min_lr_ratio) {
     if (!rt || !rt->training_enabled) return 0;
+    if (sched < TKM_LR_NONE || sched > TKM_LR_CONSTANT_WARMUP) return 0;
     if (warmup_steps < 0 || total_steps < 0) return 0;
+    if (!isfinite(min_lr_ratio) || min_lr_ratio < 0.0f || min_lr_ratio > 1.0f) return 0;
+    if ((sched == TKM_LR_COSINE || sched == TKM_LR_LINEAR) && total_steps <= warmup_steps) {
+        fprintf(stderr, "[TKM Warning] tkm_runtime_set_lr_schedule: total_steps (%d) <= warmup_steps (%d) for %s schedule; LR will remain at peak after warmup.\n",
+                total_steps, warmup_steps, sched == TKM_LR_COSINE ? "cosine" : "linear");
+    }
     tkm_gpu_invalidate_step_graphs(rt);
     rt->graph.opt.lr_sched     = sched;
     rt->graph.opt.warmup_steps = warmup_steps;
     rt->graph.opt.total_steps  = total_steps;
     rt->graph.opt.min_lr_ratio = min_lr_ratio;
     rt->last_lr = -1.0f;
+    k_sync_scheduled_lr<<<1, 1, 0, rt->stream>>>(
+        rt->d_opt_state, rt->d_base_lr, rt->d_lr,
+        (int)sched, warmup_steps, total_steps, min_lr_ratio);
     return 1;
 }
 

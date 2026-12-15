@@ -530,6 +530,7 @@ void tkm_gpu_ensure_step_label_mode(TkmRuntime *rt, int want_i32);
 void tkm_gpu_invalidate_step_graphs(TkmRuntime *rt);
 void tkm_gpu_stage_step_lr(TkmRuntime *rt, float lr);
 void tkm_gpu_launch_training_step_graph(TkmRuntime *rt, const char *label);
+void tkm_gpu_run_optimizer_or_advance_rng(TkmRuntime *rt, int run_opt, int accum_steps, int allow_lr_sched);
 extern "C" TkmRuntime *tkm_runtime_ignite_ex(const TkmGraph *g, const char *cuda_src, int training_enabled, int strict_ieee);
 void *tkm_gpu_resolve_arg_ptr(TkmRuntime *rt, const TkmKernelArg *a);
 void tkm_gpu_free_kv_cache(TkmRuntime *rt);
@@ -840,7 +841,29 @@ __global__ void k_embedding_bwd_h2(const int32_t * __restrict__ token_ids,
                                    const __half2 * __restrict__ dout_h2,
                                    float * __restrict__ dtable_f32,
                                    int rows, int C2, int vocab_size);
+__host__ __device__ __forceinline__ float tkm_compute_scheduled_lr(
+    float peak, uint32_t s, int lr_sched, int warmup_steps, int total_steps, float min_lr_ratio) {
+    if (lr_sched == TKM_LR_NONE) return peak;
+    float ratio = fminf(fmaxf(min_lr_ratio, 0.0f), 1.0f);
+    float min_lr = peak * ratio;
+    int ws = (warmup_steps > 0) ? warmup_steps : 0;
+    int ts = (total_steps > 0) ? total_steps : 0;
+    if (ws > 0 && (int)s < ws) {
+        return peak * ((float)(s + 1u) / (float)ws);
+    } else if (lr_sched == TKM_LR_COSINE && ts > ws) {
+        int dec_steps = ts - ws;
+        float prog = fminf((float)((int)(s + 1u) - ws) / (float)dec_steps, 1.0f);
+        return min_lr + 0.5f * (peak - min_lr) * (1.0f + cosf(3.14159265358979323846f * prog));
+    } else if (lr_sched == TKM_LR_LINEAR && ts > ws) {
+        int dec_steps = ts - ws;
+        float prog = fminf((float)((int)(s + 1u) - ws) / (float)dec_steps, 1.0f);
+        return peak + (min_lr - peak) * prog;
+    }
+    return peak;
+}
+
 __global__ void k_opt_begin_step(TkmOptState * __restrict__ st);
+__global__ void k_advance_rng_seed(uint32_t * __restrict__ d_seed);
 __global__ __launch_bounds__(256, 4)
 void k_opt_reduce_grad_norm(const SgdTensorList * __restrict__ sgd, TkmOptState * __restrict__ st);
 __global__ void k_opt_finalize_scale(TkmOptState * __restrict__ st,

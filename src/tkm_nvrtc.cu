@@ -403,12 +403,43 @@ static void nvrtc_store_cached_module(const char *cache_dir, const char *cache_f
 #endif
 }
 
+static int is_nvrtc_cache_artifact_name(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    size_t nlen = strlen(name);
+    if (nlen > 7 && strcmp(name + nlen - 7, ".tkmjit") == 0) return 1;
+    if (strstr(name, ".tkmjit.tmp.") != NULL) return 1;
+    return 0;
+}
+
+static void nvrtc_dump_compile_log_and_abort(nvrtcProgram prog, const char *uname, char *full_src) {
+    size_t lsz = 0;
+    nvrtcGetProgramLogSize(prog, &lsz);
+    char *log = (char*)malloc(lsz + 1);
+    if (log) {
+        nvrtcGetProgramLog(prog, log);
+        log[lsz] = '\0';
+        fprintf(stderr, "=== NVRTC Compile Log (%s) ===\n%s\n", uname, log);
+        free(log);
+    }
+    nvrtcDestroyProgram(&prog);
+    free(full_src);
+    exit(1);
+}
+
 } /* anonymous namespace */
 
 void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
                                   const char *unit_name, CUmodule *out_mod) {
+    if (!cuda_src || !out_mod) {
+        fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
+        exit(1);
+    }
     size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
     char *full_src = (char*)malloc(full_len);
+    if (!full_src) {
+        fprintf(stderr, "[NVRTC Error] Out of memory allocating JIT source buffer (%zu bytes).\n", full_len);
+        exit(1);
+    }
     snprintf(full_src, full_len, "%s\n%s", NVRTC_STANDALONE_PRELUDE, cuda_src);
     size_t src_bytes = strlen(full_src);
 
@@ -472,7 +503,8 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
         const char *opts_strict[] = { sm_opt, "-std=c++14" };
         const char **opts = strict_ieee ? opts_strict : opts_fast;
         int num_opts = strict_ieee ? 2 : 3;
-        if (nvrtcCompileProgram(prog_sm, num_opts, opts) == NVRTC_SUCCESS) {
+        nvrtcResult res_sm = nvrtcCompileProgram(prog_sm, num_opts, opts);
+        if (res_sm == NVRTC_SUCCESS) {
             size_t csz = 0;
             if (nvrtcGetCUBINSize(prog_sm, &csz) == NVRTC_SUCCESS && csz > 64) {
                 bin_buf = (char*)malloc(csz + 1);
@@ -483,6 +515,8 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
                     is_cubin = 1;
                 }
             }
+        } else if (res_sm != NVRTC_ERROR_INVALID_OPTION) {
+            nvrtc_dump_compile_log_and_abort(prog_sm, uname, full_src);
         }
         NVRTC_CHECK(nvrtcDestroyProgram(&prog_sm));
     }
@@ -498,19 +532,17 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
         const char **opts = strict_ieee ? opts_strict : opts_fast;
         int num_opts = strict_ieee ? 2 : 3;
         if (nvrtcCompileProgram(prog, num_opts, opts) != NVRTC_SUCCESS) {
-            size_t lsz; nvrtcGetProgramLogSize(prog, &lsz);
-            char *log = (char*)malloc(lsz + 1);
-            if (log) {
-                nvrtcGetProgramLog(prog, log);
-                log[lsz] = '\0';
-                fprintf(stderr, "=== NVRTC Compile Log (%s) ===\n%s\n", uname, log);
-                free(log);
-            }
-            exit(1);
+            nvrtc_dump_compile_log_and_abort(prog, uname, full_src);
         }
         size_t ptx_sz = 0;
         NVRTC_CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
         bin_buf = (char*)malloc(ptx_sz + 1);
+        if (!bin_buf) {
+            fprintf(stderr, "[NVRTC Error] Out of memory allocating PTX buffer (%zu bytes).\n", ptx_sz + 1);
+            nvrtcDestroyProgram(&prog);
+            free(full_src);
+            exit(1);
+        }
         NVRTC_CHECK(nvrtcGetPTX(prog, bin_buf));
         bin_buf[ptx_sz] = '\0';
         bin_sz = ptx_sz;
@@ -558,13 +590,14 @@ extern "C" int tkm_nvrtc_cache_clear(const char *cache_dir) {
     int removed = 0;
 #ifdef _WIN32
     char pattern[1024];
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.tkmjit", resolved);
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.tkmjit*", resolved);
     if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return 0;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                is_nvrtc_cache_artifact_name(fd.cFileName)) {
                 char fpath[1280];
                 int fn = snprintf(fpath, sizeof(fpath), "%s\\%s", resolved, fd.cFileName);
                 if (fn > 0 && (size_t)fn < sizeof(fpath) && remove(fpath) == 0) {
@@ -579,8 +612,7 @@ extern "C" int tkm_nvrtc_cache_clear(const char *cache_dir) {
     if (dp) {
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
-            size_t nlen = strlen(de->d_name);
-            if (nlen > 7 && strcmp(de->d_name + nlen - 7, ".tkmjit") == 0) {
+            if (is_nvrtc_cache_artifact_name(de->d_name)) {
                 char fpath[1280];
                 int fn = snprintf(fpath, sizeof(fpath), "%s/%s", resolved, de->d_name);
                 if (fn > 0 && (size_t)fn < sizeof(fpath) && remove(fpath) == 0) {

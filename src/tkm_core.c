@@ -132,36 +132,50 @@ void tkm_graph_free(TkmGraph *g) {
 
 int tkm_graph_clone(TkmGraph *dst, const TkmGraph *src) {
     if (!dst || !src) return 0;
+    if (src->num_nodes < 0 || src->num_groups < 0) {
+        if (dst != src) tkm_graph_free(dst);
+        return 0;
+    }
+    if ((src->num_nodes > 0 && !src->nodes) || (src->num_groups > 0 && !src->groups)) {
+        if (dst != src) tkm_graph_free(dst);
+        return 0;
+    }
     if (dst == src) return 1;
+
+    TkmNode *new_nodes = NULL;
+    PlasmaGroup *new_groups = NULL;
+    int ncap = 0, gcap = 0;
+
+    if (src->num_nodes > 0) {
+        ncap = src->nodes_cap >= src->num_nodes ? src->nodes_cap : src->num_nodes;
+        new_nodes = (TkmNode*)calloc((size_t)ncap, sizeof(TkmNode));
+        if (!new_nodes) {
+            tkm_graph_free(dst);
+            return 0;
+        }
+        memcpy(new_nodes, src->nodes, (size_t)src->num_nodes * sizeof(TkmNode));
+    }
+    if (src->num_groups > 0) {
+        gcap = src->groups_cap >= src->num_groups ? src->groups_cap : src->num_groups;
+        new_groups = (PlasmaGroup*)calloc((size_t)gcap, sizeof(PlasmaGroup));
+        if (!new_groups) {
+            free(new_nodes);
+            tkm_graph_free(dst);
+            return 0;
+        }
+        memcpy(new_groups, src->groups, (size_t)src->num_groups * sizeof(PlasmaGroup));
+    }
+
     if (dst->init_magic == TKM_GRAPH_INIT_MAGIC) {
         free(dst->nodes);
         free(dst->groups);
     }
     *dst = *src;
     dst->init_magic = TKM_GRAPH_INIT_MAGIC;
-    dst->nodes = NULL;
-    dst->groups = NULL;
-    dst->nodes_cap = 0;
-    dst->groups_cap = 0;
-    if (src->num_nodes > 0) {
-        int ncap = src->nodes_cap >= src->num_nodes ? src->nodes_cap : src->num_nodes;
-        dst->nodes = (TkmNode*)calloc((size_t)ncap, sizeof(TkmNode));
-        if (!dst->nodes) return 0;
-        memcpy(dst->nodes, src->nodes, (size_t)src->num_nodes * sizeof(TkmNode));
-        dst->nodes_cap = ncap;
-    }
-    if (src->num_groups > 0) {
-        int gcap = src->groups_cap >= src->num_groups ? src->groups_cap : src->num_groups;
-        dst->groups = (PlasmaGroup*)calloc((size_t)gcap, sizeof(PlasmaGroup));
-        if (!dst->groups) {
-            free(dst->nodes);
-            dst->nodes = NULL;
-            dst->nodes_cap = 0;
-            return 0;
-        }
-        memcpy(dst->groups, src->groups, (size_t)src->num_groups * sizeof(PlasmaGroup));
-        dst->groups_cap = gcap;
-    }
+    dst->nodes      = new_nodes;
+    dst->nodes_cap  = ncap;
+    dst->groups     = new_groups;
+    dst->groups_cap = gcap;
     return 1;
 }
 
@@ -461,14 +475,26 @@ static void parse_optimizer_spec(TkmOptimizerCfg *opt, const char **p) {
                     opt->warmup_steps = ((int)val > 0) ? (int)val : 0;
                 else if (!strcmp(key, "total_steps") || !strcmp(key, "max_steps") || !strcmp(key, "decay_steps"))
                     opt->total_steps = ((int)val > 0) ? (int)val : 0;
-                else if (!strcmp(key, "min_lr_ratio"))
+                else if (!strcmp(key, "min_lr_ratio")) {
+                    if (val < 0.0f || val > 1.0f) {
+                        float clamped = (val < 0.0f) ? 0.0f : 1.0f;
+                        fprintf(stderr, "[TKM Warning] optimizer min_lr_ratio (%.4g) out of [0, 1]; clamped to %.4g.\n",
+                                (double)val, (double)clamped);
+                        val = clamped;
+                    }
                     opt->min_lr_ratio = val;
+                }
             }
         }
         skip_ws(p);
         if (**p == ',') (*p)++;
     }
     if (**p == ')') (*p)++;
+    if ((opt->lr_sched == TKM_LR_COSINE || opt->lr_sched == TKM_LR_LINEAR) &&
+        opt->total_steps <= opt->warmup_steps) {
+        fprintf(stderr, "[TKM Warning] optimizer %s schedule has total_steps (%d) <= warmup_steps (%d); LR will remain at peak after warmup.\n",
+                opt->lr_sched == TKM_LR_COSINE ? "cosine" : "linear", opt->total_steps, opt->warmup_steps);
+    }
 }
 
 typedef struct {

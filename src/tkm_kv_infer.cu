@@ -1743,30 +1743,9 @@ int tkm_runtime_backward_weighted_tokens(
     tkm_gpu_execute_backward_pass_ex(rt, logits_nid, zero_grads_first ? 0 : 1);
 
     if (apply_optimizer) {
-        if (lr != rt->last_lr) {
-            rt->last_lr = lr;
-            *rt->h_pin_lr = lr;
-            CUDA_CHECK(cudaMemcpyAsync(rt->d_lr, rt->h_pin_lr, sizeof(float), cudaMemcpyHostToDevice, rt->stream));
-        }
+        tkm_gpu_stage_step_lr(rt, lr);
         k_opt_begin_step<<<1, 1, 0, rt->stream>>>(rt->d_opt_state);
-        if (rt->total_sgd_elems > 0) {
-            int64_t opt_blks64 = (rt->total_sgd_elems + 255) / 256;
-            int red_blks = (opt_blks64 > 512) ? 512 : (int)opt_blks64;
-            int opt_blks = (opt_blks64 > 65535) ? 65535 : (int)opt_blks64;
-            k_opt_reduce_grad_norm<<<red_blks, 256, 0, rt->stream>>>(rt->d_sgd, rt->d_opt_state);
-            k_opt_finalize_scale<<<1, 1, 0, rt->stream>>>(
-                rt->d_opt_state, g->opt.grad_clip, g->opt.dynamic_loss_scale, 1,
-                NULL, NULL, TKM_LR_NONE, 0, 0, 0.0f);
-            if (g->opt.type == OPT_ADAMW) {
-                k_tkm_multi_tensor_adamw<<<opt_blks, 256, 0, rt->stream>>>(
-                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                    g->opt.beta1, g->opt.beta2, g->opt.eps, g->opt.weight_decay, rt->d_seed);
-            } else {
-                k_tkm_multi_tensor_sgd<<<opt_blks, 256, 0, rt->stream>>>(
-                    rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                    g->opt.momentum, g->opt.weight_decay, rt->d_seed);
-            }
-        }
+        tkm_gpu_run_optimizer_or_advance_rng(rt, 1, 1, 1);
     }
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     return 1;
@@ -2499,26 +2478,31 @@ int tkm_runtime_step_with_dout(
     }
     if (last_nid <= 0) return 0;
 
-    if (lr != rt->last_lr) {
-        rt->last_lr = lr;
-        *rt->h_pin_lr = lr;
-        CUDA_CHECK(cudaMemcpyAsync(rt->d_lr, rt->h_pin_lr, sizeof(float), cudaMemcpyHostToDevice, rt->stream));
-    }
+    tkm_gpu_stage_step_lr(rt, lr);
+
+    int K = (g->opt.grad_accum_steps > 1) ? g->opt.grad_accum_steps : 1;
+    int idx = (K > 1) ? rt->grad_accum_idx : 0;
+    if (idx < 0 || idx >= K) idx = 0;
+    int zero_params = (idx == 0) ? 1 : 0;
+    int accum_param = (idx == 0) ? 0 : 1;
+    int run_opt     = (idx == K - 1) ? 1 : 0;
 
     size_t in_elems = (size_t)B * (size_t)g->nodes[0].H * (size_t)g->nodes[0].W * (size_t)g->nodes[0].C;
     size_t out_elems = (size_t)B * (size_t)g->nodes[last_nid].H * (size_t)g->nodes[last_nid].W * (size_t)g->nodes[last_nid].C;
 
     CUDA_CHECK(cudaMemsetAsync(rt->d_grad_arena, 0, g->grad_arena_bytes, rt->stream));
-    for (int i = 0; i < rt->h_sgd.count; i++) {
-        if (rt->h_sgd.zero_grad_each_step[i]) {
-            CUDA_CHECK(cudaMemsetAsync((void*)rt->h_sgd.grad[i], 0, (size_t)rt->h_sgd.size[i] * sizeof(float), rt->stream));
+    if (zero_params) {
+        for (int i = 0; i < rt->h_sgd.count; i++) {
+            if (rt->h_sgd.zero_grad_each_step[i]) {
+                CUDA_CHECK(cudaMemsetAsync((void*)rt->h_sgd.grad[i], 0, (size_t)rt->h_sgd.size[i] * sizeof(float), rt->stream));
+            }
         }
+        if (rt->d_diff_cond_grad_f32 && rt->diff_cond_dim > 0) {
+            CUDA_CHECK(cudaMemsetAsync(rt->d_diff_cond_grad_f32, 0,
+                                       (size_t)B * (size_t)rt->diff_cond_dim * sizeof(float), rt->stream));
+        }
+        k_opt_begin_step<<<1, 1, 0, rt->stream>>>(rt->d_opt_state);
     }
-    if (rt->d_diff_cond_grad_f32 && rt->diff_cond_dim > 0) {
-        CUDA_CHECK(cudaMemsetAsync(rt->d_diff_cond_grad_f32, 0,
-                                   (size_t)B * (size_t)rt->diff_cond_dim * sizeof(float), rt->stream));
-    }
-    k_opt_begin_step<<<1, 1, 0, rt->stream>>>(rt->d_opt_state);
 
     CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     k_f32_to_f16<<<(int)((in_elems + 255) / 256), 256, 0, rt->stream>>>(
@@ -2532,26 +2516,10 @@ int tkm_runtime_step_with_dout(
     k_f32_to_f16<<<(int)((out_elems + 255) / 256), 256, 0, rt->stream>>>(
         d_dout_f32, (__half*)(rt->d_grad_arena + g->nodes[last_nid].grad_offset), (int)out_elems);
 
-    tkm_gpu_execute_backward_pass_ex(rt, last_nid, 0);
+    tkm_gpu_execute_backward_pass_ex(rt, last_nid, accum_param);
+    tkm_gpu_run_optimizer_or_advance_rng(rt, run_opt, K, 1);
+    rt->grad_accum_idx = (K > 1) ? ((idx + 1) % K) : 0;
 
-    if (rt->total_sgd_elems > 0) {
-        int64_t opt_blks64 = (rt->total_sgd_elems + 255) / 256;
-        int red_blks = (opt_blks64 > 512) ? 512 : (int)opt_blks64;
-        int opt_blks = (opt_blks64 > 65535) ? 65535 : (int)opt_blks64;
-        k_opt_reduce_grad_norm<<<red_blks, 256, 0, rt->stream>>>(rt->d_sgd, rt->d_opt_state);
-        k_opt_finalize_scale<<<1, 1, 0, rt->stream>>>(
-            rt->d_opt_state, g->opt.grad_clip, g->opt.dynamic_loss_scale, 1,
-            NULL, NULL, TKM_LR_NONE, 0, 0, 0.0f);
-        if (g->opt.type == OPT_ADAMW) {
-            k_tkm_multi_tensor_adamw<<<opt_blks, 256, 0, rt->stream>>>(
-                rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                g->opt.beta1, g->opt.beta2, g->opt.eps, g->opt.weight_decay, rt->d_seed);
-        } else {
-            k_tkm_multi_tensor_sgd<<<opt_blks, 256, 0, rt->stream>>>(
-                rt->d_sgd, rt->d_opt_state, rt->d_lr,
-                g->opt.momentum, g->opt.weight_decay, rt->d_seed);
-        }
-    }
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     CUDA_CHECK(cudaFree(d_dout_f32));
     return 1;
