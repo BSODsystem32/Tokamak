@@ -1734,6 +1734,18 @@ static uint16_t merge_f32_to_fp16_bits(float v) {
     return bits;
 }
 
+int tkm_st_read_lora_eff_scale(const TkmRuntime *rt, int nid, float *out_scale) {
+    if (!rt || !out_scale || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    if (st->lora_r <= 0) return 0;
+    float eff = st->lora_alpha / (float)st->lora_r;
+    if (st->d_lora_scale) {
+        CUDA_CHECK(cudaMemcpy(&eff, st->d_lora_scale, sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    *out_scale = eff;
+    return 1;
+}
+
 int tkm_runtime_merge_lora(TkmRuntime *rt) {
     if (!rt) return 0;
     const TkmGraph *g = &rt->graph;
@@ -1746,9 +1758,7 @@ int tkm_runtime_merge_lora(TkmRuntime *rt) {
         if (K <= 0 || N <= 0) continue;
 
         float eff_scale = st->lora_alpha / (float)st->lora_r;
-        if (st->d_lora_scale) {
-            CUDA_CHECK(cudaMemcpy(&eff_scale, st->d_lora_scale, sizeof(float), cudaMemcpyDeviceToHost));
-        }
+        tkm_st_read_lora_eff_scale(rt, nid, &eff_scale);
 
         float *h_W = (float*)malloc((size_t)K * (size_t)N * sizeof(float));
         if (!h_W) return 0;
@@ -1881,9 +1891,10 @@ int tkm_runtime_merge_lora(TkmRuntime *rt) {
             if (Ns <= 0) continue;
             float *z_A = (float*)calloc((size_t)K * (size_t)r, sizeof(float));
             float *z_B = (float*)calloc((size_t)r * (size_t)Ns, sizeof(float));
-            if (z_A && z_B) tkm_st_write_lora_slice(rt, nid, s, z_A, z_B);
+            int z_ok = (z_A && z_B && tkm_st_write_lora_slice(rt, nid, s, z_A, z_B));
             free(z_A);
             free(z_B);
+            if (!z_ok) return 0;
         }
     }
     return 1;

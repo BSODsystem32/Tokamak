@@ -388,7 +388,7 @@ typedef struct {
 
 typedef struct {
     char             model_id[128];
-    char             api_key[256];
+    char             api_key[4096];
     HfModelConfig    mcfg;
     TkmTokenizer    *tok;
     TkmVocabTrie    *vocab_trie;
@@ -2860,18 +2860,19 @@ static void srv_mark_job_completed(SrvEngine *eng) {
     srv_mutex_unlock(&eng->queue.mu);
 }
 
-static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl, int cancelled) {
+/* finish_mode: 0 = completed normally, 1 = cancelled/disconnected, 2 = failed (e.g. 503 already counted) */
+static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl, int finish_mode) {
     if (!sl->active) return;
     tkm_runtime_paged_free_seq(eng->rt, sl->seq_id);
 
     srv_mutex_lock(&eng->queue.mu);
     eng->metrics.prompt_tokens_total     += (uint64_t)sl->n_prompt;
     eng->metrics.completion_tokens_total += (uint64_t)sl->gen_cnt;
-    if (cancelled) eng->metrics.requests_cancelled++;
-    else           eng->metrics.requests_completed++;
+    if (finish_mode == 1)      eng->metrics.requests_cancelled++;
+    else if (finish_mode == 0) eng->metrics.requests_completed++;
     srv_mutex_unlock(&eng->queue.mu);
 
-    if (!cancelled) {
+    if (finish_mode == 0) {
         if (sl->in_tool_call == 0) {
             if (sl->pending_text.len > 0) {
                 srv_emit_text(&sl->req, sl->sock, sl->req_id, sl->created,
@@ -3268,7 +3269,7 @@ static void *worker_thread_main(void *arg)
                     srv_mutex_lock(&eng->queue.mu);
                     eng->metrics.requests_503++;
                     srv_mutex_unlock(&eng->queue.mu);
-                    srv_paged_finalize_slot(eng, sl, 1);
+                    srv_paged_finalize_slot(eng, sl, 2);
                     active_cnt--;
                 } else {
                     sl->cached_tokens += cached_step;
@@ -3872,7 +3873,7 @@ int main(int argc, char **argv) {
         if (csock == TKM_INVALID_SOCK) continue;
         setsockopt(csock, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt_yes, sizeof(opt_yes));
 
-        char method[16] = "", path[256] = "", content_type[256] = "", auth_hdr[320] = "";
+        char method[16] = "", path[256] = "", content_type[256] = "", auth_hdr[4096] = "";
         char *body = NULL;
         size_t blen = 0;
         if (!read_http_request(csock, method, sizeof(method), path, sizeof(path),

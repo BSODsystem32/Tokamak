@@ -55,6 +55,7 @@ int tkm_audit_dequant_w4a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 int tkm_audit_dequant_w8a16_to_f32(TkmRuntime *rt, int nid, float *h_W_kn);
 int tkm_st_node_lora_info(const TkmRuntime *rt, int nid,
                           int *lora_r, float *lora_alpha, int *num_slices, int *slice_n, int *in_dim);
+int tkm_st_read_lora_eff_scale(const TkmRuntime *rt, int nid, float *out_scale);
 int tkm_st_read_lora_slice(TkmRuntime *rt, int nid, int slice_idx, float *h_A, float *h_B);
 int tkm_st_write_lora_slice(TkmRuntime *rt, int nid, int slice_idx, const float *h_A, const float *h_B);
 int tkm_st_node_moe_info(const TkmRuntime *rt, int nid,
@@ -1247,32 +1248,37 @@ static void insert_col_slice(float *dst, int rows, int total_cols,
     }
 }
 
-static void merge_lora_slices_into_f32(TkmRuntime *rt, int nid, float *h_W, int K, int N,
-                                       int lora_r, float lora_alpha, int num_slices, const int *slice_n) {
-    if (!h_W || lora_r <= 0 || num_slices <= 0) return;
+static int merge_lora_slices_into_f32(TkmRuntime *rt, int nid, float *h_W, int K, int N,
+                                      int lora_r, float lora_alpha, int num_slices, const int *slice_n) {
+    if (!h_W || lora_r <= 0 || num_slices <= 0) return 1;
     float eff_scale = lora_alpha / (float)lora_r;
+    tkm_st_read_lora_eff_scale(rt, nid, &eff_scale);
     int col_off = 0;
     for (int s = 0; s < num_slices; s++) {
         int Ns = slice_n[s];
         if (Ns <= 0 || col_off + Ns > N) { col_off += Ns; continue; }
         float *h_A = (float*)malloc((size_t)K * (size_t)lora_r * sizeof(float));
         float *h_B = (float*)malloc((size_t)lora_r * (size_t)Ns * sizeof(float));
-        if (h_A && h_B && tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
-            for (int k = 0; k < K; k++) {
-                float *w_row = h_W + (size_t)k * (size_t)N + (size_t)col_off;
-                const float *a_row = h_A + (size_t)k * (size_t)lora_r;
-                for (int j = 0; j < lora_r; j++) {
-                    float a = a_row[j] * eff_scale;
-                    if (a == 0.0f) continue;
-                    const float *b_row = h_B + (size_t)j * (size_t)Ns;
-                    for (int c = 0; c < Ns; c++) w_row[c] += a * b_row[c];
-                }
+        if (!h_A || !h_B || !tkm_st_read_lora_slice(rt, nid, s, h_A, h_B)) {
+            free(h_A);
+            free(h_B);
+            return 0;
+        }
+        for (int k = 0; k < K; k++) {
+            float *w_row = h_W + (size_t)k * (size_t)N + (size_t)col_off;
+            const float *a_row = h_A + (size_t)k * (size_t)lora_r;
+            for (int j = 0; j < lora_r; j++) {
+                float a = a_row[j] * eff_scale;
+                if (a == 0.0f) continue;
+                const float *b_row = h_B + (size_t)j * (size_t)Ns;
+                for (int c = 0; c < Ns; c++) w_row[c] += a * b_row[c];
             }
         }
         free(h_A);
         free(h_B);
         col_off += Ns;
     }
+    return 1;
 }
 
 int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
@@ -1471,10 +1477,19 @@ int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
         }
 
         int bn = has_bias ? tkm_audit_get_node_bias_elems(rt, nid) : 0;
-        float *h_W     = (has_W && !is_aliased_W && !w_exported && in_dim * out_dim > 0) ? (float*)malloc((size_t)in_dim * out_dim * sizeof(float)) : NULL;
-        float *h_bias  = (has_bias  && bn > 0) ? (float*)malloc((size_t)bn * sizeof(float)) : NULL;
-        float *h_w_vec = (has_w_vec && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
-        float *h_beta  = (has_beta  && C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+        int want_W     = (has_W && !is_aliased_W && !w_exported && in_dim > 0 && out_dim > 0);
+        int want_bias  = (has_bias && bn > 0);
+        int want_w_vec = (has_w_vec && C > 0);
+        int want_beta  = (has_beta && C > 0);
+        float *h_W     = want_W     ? (float*)malloc((size_t)in_dim * (size_t)out_dim * sizeof(float)) : NULL;
+        float *h_bias  = want_bias  ? (float*)malloc((size_t)bn * sizeof(float)) : NULL;
+        float *h_w_vec = want_w_vec ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+        float *h_beta  = want_beta  ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+        if ((want_W && !h_W) || (want_bias && !h_bias) || (want_w_vec && !h_w_vec) || (want_beta && !h_beta)) {
+            free(h_W); free(h_bias); free(h_w_vec); free(h_beta);
+            free_exports(exports, cnt);
+            return 0;
+        }
 
         if (h_W && quant_type == TKM_QUANT_W4A16) {
             tkm_audit_dequant_w4a16_to_f32(rt, nid, h_W);
@@ -1487,10 +1502,14 @@ int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
         }
 
         if (h_W && merge_lora && lora_r > 0 && num_slices_lora > 0) {
-            merge_lora_slices_into_f32(rt, nid, h_W, in_dim, out_dim, lora_r, lora_alpha, num_slices_lora, lora_slice_n);
+            if (!merge_lora_slices_into_f32(rt, nid, h_W, in_dim, out_dim, lora_r, lora_alpha, num_slices_lora, lora_slice_n)) {
+                free(h_W); free(h_bias); free(h_w_vec); free(h_beta);
+                free_exports(exports, cnt);
+                return 0;
+            }
         }
 
-        if (h_W && is_2d_proj && (target_qt == TKM_QUANT_W4A16 || target_qt == TKM_QUANT_W8A16)) {
+        if (h_W && (is_2d_proj || is_emb) && (target_qt == TKM_QUANT_W4A16 || target_qt == TKM_QUANT_W8A16)) {
             const char *scopes[3];
             int widths[3], col_offs[3];
             int ns = is_emb ? 1 : gather_fc_slices(g, nid, q_N, scopes, widths, col_offs);

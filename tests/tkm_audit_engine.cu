@@ -5163,6 +5163,9 @@ static int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int strict_
                 }
             }
 
+            /* Exercise non-default dynamic LoRA scale multiplier (0.5x) for merge + exports */
+            tkm_runtime_set_lora_scale(rt_lora, 0.5f);
+
             int32_t toks[4] = { 2, 7, 13, 21 };
             float y_before[128] = {0}, y_merged[128] = {0}, y_w8[128] = {0}, y_gguf[128] = {0};
             tkm_runtime_forward_tokens(rt_lora, toks, y_before, 128);
