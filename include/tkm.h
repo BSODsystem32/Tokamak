@@ -356,6 +356,9 @@ TKM_API TkmRuntime *tkm_runtime_ignite_inference(const TkmGraph *g, const char *
 TKM_API TkmRuntime *tkm_load_file(const char *tkm_path, int batch_size);
 TKM_API TkmRuntime *tkm_load_string(const char *dsl_text, int batch_size);
 TKM_API TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_size);
+TKM_API TkmRuntime *tkm_load_file_inference(const char *tkm_path, int batch_size);
+TKM_API TkmRuntime *tkm_load_string_inference(const char *dsl_text, int batch_size);
+TKM_API TkmRuntime *tkm_load_buffer_inference(const char *dsl_data, size_t dsl_size, int batch_size);
 
 /* Standard NHWC float + uint8_t classification APIs (100% v5.x compatible) */
 TKM_API float       tkm_runtime_step(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, float lr);

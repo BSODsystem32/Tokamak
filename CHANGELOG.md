@@ -2,6 +2,16 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.0.1 highlights
+
+Tokamak 13.0.1 adds **One-Shot Inference-Only Loader C APIs** and publishes **v13.0 Hardware Benchmark Leaderboards**:
+
+* **One-Shot Inference-Only Loaders (`include/tkm.h`, `src/tkm_gpu.cu`, `docs/C_API.md`)**:
+  * Adds `tkm_load_file_inference`, `tkm_load_string_inference`, and `tkm_load_buffer_inference` backed by `tkm_plan_memory_ex(g, 0)` and `tkm_runtime_ignite_inference`, skipping FP32 master weights, gradient buffers, optimizer moments, and the backward activation arena (~3x–4x lower VRAM on unquantized FP16/BF16 inference models).
+  * Adds audit coverage in `tests/tkm_audit_engine.cu` (`test_1_18`) verified with `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck` — 0 errors).
+* **v13.0 Hardware Benchmarks (`README.MD`)**:
+  * Publishes RTX 3060 Laptop (`sm_86`, 6 GB VRAM, CUDA 13.3) leaderboards covering built-in `tkm.exe bench`, 1B-scale LLaMA Zero-Host-Update CUDA Graph Decode (up to **267.7 tok/s** in **584 MB VRAM** with `W4A16 + INT4 KV`, and **120.9 tok/s** / **4,919 tok/s** prefill in **1,610 MB** with native `FP16`), `FP16`/`BF16`/`FP8`/`W8A16`/`W4A16` precision matrix, `checkpoint` (-86.5% Arena VRAM), and `DiT`/`UNet` diffusion training.
+
 ## v13.0.0 highlights
 
 Tokamak 13.0.0 delivers a **Native `BF16` Full Training & Inference Pipeline (`sm_80+`), `FP8` (`E4M3FN` / `E5M2`) Quantized Storage + `sm_89+` `cublasLt` Tensor Core GEMMs, and Single-Node Multi-GPU Pipeline & Tensor Parallelism**:

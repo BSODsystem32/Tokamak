@@ -220,7 +220,10 @@ tkm.exe numcheck
 ```
 
 ### 3. Multi-Architecture Hardware Benchmark Leaderboard (`bench`)
-Runs built-in benchmark suite across 4 major architectures (ResNet, ConvNeXt, SIREN, LLaMA):
+Measured on **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6,144 MiB VRAM, CUDA 13.3, Windows 11).
+
+#### Built-in Multi-Architecture Training Suite (`tkm.exe bench`)
+Runs end-to-end Fwd + Bwd + SGD captured into a single `cudaGraphExec_t` across 4 architectures (ResNet, ConvNeXt, SIREN, LLaMA):
 ```bash
 tkm.exe bench
 ```
@@ -228,12 +231,44 @@ tkm.exe bench
 =========================================================================================
  Architecture                       | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s
 ------------------------------------+-------+--------+------------------+---------+----------
- ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  94.94 MB (48.3%) |   6.024 |   84995.5
- ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  95.83 MB (62.5%) |   6.896 |   37120.8
- SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   0.992 | 1032665.8
- Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  38.136 |     839.1
+ ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  59.72 MB (67.5%) |   6.460 |   79257.6
+ ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  69.29 MB (72.9%) |   8.672 |   29522.0
+ SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   1.099 |  931936.8
+ Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  61.288 |     522.1
 =========================================================================================
 ```
+
+#### 1B-Scale LLaMA Autoregressive Inference (Zero-Host-Update CUDA Graph Decode)
+16-Layer LLaMA architecture (`d=2048`, 32 Q-heads / 8 KV-heads, `head_dim=64`, SwiGLU `FFN=5632`, `Vocab=32,000`, `MaxSeq=2048`, 787M params, 4.16 MB Arena) ignited via `tkm_load_string_inference` / `tkm_runtime_ignite_inference` with in-graph GPU greedy sampling (`prompt=128`, `decode=128` tokens):
+
+| Configuration | Allocated VRAM | Prefill (`tok/s`) | Decode (`ms/tok`) | Decode (`tok/s`) | Speedup vs FP16 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **FP16 + FP16 KV** | 1,610 MB | **4,918.9** | 8.268 ms | 120.9 tok/s | 1.00x |
+| **W8A16 + FP16 KV** | 982 MB (-39%) | 2,472.6 | 4.374 ms | 228.6 tok/s | 1.89x |
+| **W4A16 + FP16 KV** | 624 MB (-61%) | 2,472.1 | 3.808 ms | 262.6 tok/s | 2.17x |
+| **W4A16 + INT8 KV** | 592 MB (-63%) | 2,849.8 | 3.754 ms | 266.4 tok/s | 2.20x |
+| **W4A16 + INT4 KV** | **584 MB (-64%)** | 2,355.6 | **3.735 ms** | **267.7 tok/s** | **2.21x** |
+
+#### v13.0 Precision & Quantization Matrix (8-Layer 1024d Transformer, 91.2M params)
+Inference-only forward pass (`B=1, Seq=128`, 3.19 MB Arena) and full AdamW CUDA-Graph training (`B=8, Seq=128`, 294.06 MB Arena) on `sm_86`:
+
+| Mode / Precision | Inference VRAM | Forward (`ms`) | Forward (`tok/s`) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **FP16** (Native) | 220 MB | **3.057 ms** | **41,872 tok/s** | Train: `43.78 ms/step` (`23,392 tok/s`) |
+| **BF16** (Native) | 220 MB | 3.129 ms | 40,911 tok/s | FP32 dynamic range; Train: `52.80 ms/step` (`19,394 tok/s`) |
+| **W8A16** | 142 MB (-35%) | 4.091 ms | 31,286 tok/s | Frozen quantized weights + fused dequant GEMM |
+| **W4A16** | **84 MB (-62%)** | 5.382 ms | 23,785 tok/s | Group-wise 4-bit weights (`gs=128`) |
+| **FP8 (E4M3FN)** | 140 MB (-36%) | 6.578 ms | 19,459 tok/s | `sm_86` software dequant fallback (`sm_89+` uses native `cublasLt` FP8 Tensor Cores) |
+| **FP8 (E5M2)** | 140 MB (-36%) | 6.625 ms | 19,320 tok/s | `sm_86` software dequant fallback (`sm_89+` uses native `cublasLt` FP8 Tensor Cores) |
+
+#### v12.2 Activation Checkpointing & Diffusion Training (`AdamW` CUDA Graph)
+
+| Workload | Arena VRAM | Savings | Latency (`ms/step`) | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| **16L BF16 Transformer (`B=16, Seq=256`) — Standard** | 1,220.25 MB | baseline | 124.847 ms | 32,808 tok/s |
+| **16L BF16 Transformer (`B=16, Seq=256`) — `checkpoint`** | **164.12 MB** | **-86.5%** | 161.924 ms (+29.7%) | 25,296 tok/s |
+| **DiT Rectified-Flow (`4L + AdaLN-Zero + 2D-RoPE`, `B=32`)** | 193.82 MB | — | 18.414 ms | **1,737.8 samples/s** |
+| **Multi-Scale UNet + Spatial Attn (`32x32x4`, `B=32`)** | 163.11 MB | — | 24.391 ms | **1,312.0 samples/s** |
 
 ### LLaMA 3 8B-Style Decoder
 `models/llama3_style.tkm` describes the Llama 3 8B decoder dimensions:
