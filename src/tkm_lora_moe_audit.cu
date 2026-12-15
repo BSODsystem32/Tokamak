@@ -86,16 +86,38 @@ int tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out
 int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bias,
                                 float *h_w_vec, float *h_beta, int from_fp16_w) {
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    CUDA_CHECK(cudaSetDevice(rt->device_id));
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
     int bn = st->bias_elems > 0 ? st->bias_elems : C;
     int wn = st->in_dim * st->out_dim;
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     if (h_W && wn > 0) {
-        if ((from_fp16_w || !st->d_W_master) && st->d_W_h) {
+        if ((st->quant_type == TKM_QUANT_FP8_E4M3 || st->quant_type == TKM_QUANT_FP8_E5M2) && st->d_W_fp8) {
+            int K = st->in_dim, N = st->out_dim;
+            int is_e5m2 = (st->quant_type == TKM_QUANT_FP8_E5M2) ? 1 : 0;
+            uint8_t *h_q = (uint8_t*)malloc((size_t)wn);
+            float t_sc = 1.0f;
+            float *h_rs = (float*)malloc((size_t)N * sizeof(float));
+            if (h_q && h_rs) {
+                CUDA_CHECK(cudaMemcpy(h_q, st->d_W_fp8, (size_t)wn, cudaMemcpyDeviceToHost));
+                if (st->d_W_fp8_scale) CUDA_CHECK(cudaMemcpy(&t_sc, st->d_W_fp8_scale, sizeof(float), cudaMemcpyDeviceToHost));
+                if (st->d_W_fp8_row_scales) CUDA_CHECK(cudaMemcpy(h_rs, st->d_W_fp8_row_scales, (size_t)N * sizeof(float), cudaMemcpyDeviceToHost));
+                else for (int n = 0; n < N; n++) h_rs[n] = 1.0f;
+                for (int n = 0; n < N; n++) {
+                    float sc = t_sc * h_rs[n];
+                    for (int k = 0; k < K; k++) {
+                        h_W[(size_t)k * (size_t)N + (size_t)n] = tkm_fp8_to_f32(h_q[(size_t)n * (size_t)K + (size_t)k], is_e5m2) * sc;
+                    }
+                }
+            }
+            free(h_q);
+            free(h_rs);
+        } else if ((from_fp16_w || !st->d_W_master) && st->d_W_h) {
             float *d_tmp = NULL;
             CUDA_CHECK(cudaMalloc(&d_tmp, (size_t)wn * sizeof(float)));
-            k_f16_to_f32<<<(wn + 255) / 256, 256, 0, rt->stream>>>(st->d_W_h, d_tmp, wn);
+            k_f16_to_f32<<<(wn + 255) / 256, 256, 0, rt->stream>>>(st->d_W_h, d_tmp, wn, is_bf16);
             CUDA_CHECK(cudaMemcpyAsync(h_W, d_tmp, (size_t)wn * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
             CUDA_CHECK(cudaStreamSynchronize(rt->stream));
             CUDA_CHECK(cudaFree(d_tmp));
@@ -112,11 +134,44 @@ int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bi
 int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, const float *h_bias,
                                  const float *h_w_vec, const float *h_beta) {
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    CUDA_CHECK(cudaSetDevice(rt->device_id));
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
     int bn = st->bias_elems > 0 ? st->bias_elems : C;
     int wn = st->in_dim * st->out_dim;
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (h_W && wn > 0) {
+        if ((st->quant_type == TKM_QUANT_FP8_E4M3 || st->quant_type == TKM_QUANT_FP8_E5M2) && st->d_W_fp8) {
+            int K = st->in_dim, N = st->out_dim;
+            int is_e5m2 = (st->quant_type == TKM_QUANT_FP8_E5M2) ? 1 : 0;
+            float fp8_max = is_e5m2 ? 57344.0f : 448.0f;
+            float amax = 0.0f;
+            for (int i = 0; i < wn; i++) {
+                float a = fabsf(h_W[i]);
+                if (a > amax) amax = a;
+            }
+            float t_sc = (amax > 1e-12f) ? (amax / fp8_max) : 1.0f;
+            float inv_sc = 1.0f / t_sc;
+            uint8_t *h_q = (uint8_t*)malloc((size_t)wn);
+            float *h_rs = (float*)malloc((size_t)N * sizeof(float));
+            if (h_q && h_rs) {
+                for (int n = 0; n < N; n++) {
+                    h_rs[n] = 1.0f;
+                    for (int k = 0; k < K; k++) {
+                        float v = h_W[(size_t)k * (size_t)N + (size_t)n] * inv_sc;
+                        h_q[(size_t)n * (size_t)K + (size_t)k] = tkm_f32_to_fp8(v, is_e5m2);
+                    }
+                }
+                CUDA_CHECK(cudaMemcpyAsync(st->d_W_fp8, h_q, (size_t)wn, cudaMemcpyHostToDevice, rt->stream));
+                if (st->d_W_fp8_scale)
+                    CUDA_CHECK(cudaMemcpyAsync(st->d_W_fp8_scale, &t_sc, sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+                if (st->d_W_fp8_row_scales)
+                    CUDA_CHECK(cudaMemcpyAsync(st->d_W_fp8_row_scales, h_rs, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+                CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+            }
+            free(h_q);
+            free(h_rs);
+        }
         if (st->d_W_master)
             CUDA_CHECK(cudaMemcpyAsync(st->d_W_master, h_W, (size_t)wn * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         if (st->d_W_h) {
@@ -127,7 +182,7 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
                 CUDA_CHECK(cudaMemcpyAsync(d_tmp, h_W, (size_t)wn * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
                 d_src = d_tmp;
             }
-            k_f32_to_f16<<<(wn + 255) / 256, 256, 0, rt->stream>>>(d_src, st->d_W_h, wn);
+            k_f32_to_f16<<<(wn + 255) / 256, 256, 0, rt->stream>>>(d_src, st->d_W_h, wn, is_bf16);
             if (d_tmp) {
                 CUDA_CHECK(cudaStreamSynchronize(rt->stream));
                 CUDA_CHECK(cudaFree(d_tmp));
@@ -476,6 +531,7 @@ int tkm_runtime_eval_tokens(TkmRuntime *rt, const int32_t *h_tokens, const int32
 
 size_t tkm_runtime_forward_tokens(TkmRuntime *rt, const int32_t *h_tokens, float *h_output, size_t output_capacity) {
     if (!rt || !h_tokens || !h_output) return 0;
+    CUDA_CHECK(cudaSetDevice(rt->device_id));
     size_t out_elems = tkm_runtime_output_elements(rt);
     if (out_elems == 0 || output_capacity < out_elems) return 0;
     size_t tok_elems = (size_t)rt->graph.batch_size * rt->graph.nodes[0].H * rt->graph.nodes[0].W;
@@ -485,10 +541,11 @@ size_t tkm_runtime_forward_tokens(TkmRuntime *rt, const int32_t *h_tokens, float
     while (last_id > 0 && rt->graph.nodes[last_id].dead) last_id--;
     tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     float *d_out_f32 = NULL;
     CUDA_CHECK(cudaMalloc(&d_out_f32, out_elems * sizeof(float)));
     k_f16_to_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
-        (const __half*)(rt->d_arena + rt->graph.nodes[last_id].out_offset), d_out_f32, (int)out_elems);
+        (const __half*)(rt->d_arena + rt->graph.nodes[last_id].out_offset), d_out_f32, (int)out_elems, is_bf16);
     CUDA_CHECK(cudaMemcpyAsync(h_output, d_out_f32, out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     CUDA_CHECK(cudaFree(d_out_f32));

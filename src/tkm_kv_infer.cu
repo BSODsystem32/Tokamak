@@ -700,9 +700,9 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
 
     /* Warm up cuBLAS FP16 Tensor Core module before stream capture */
     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-        8, 8, 8, rt->d_one, kv->d_decode_arena, CUDA_R_16F, 8,
-        kv->d_decode_arena, CUDA_R_16F, 8, rt->d_zero,
-        kv->d_decode_arena + 128, CUDA_R_16F, 8,
+        8, 8, 8, rt->d_one, kv->d_decode_arena, rt->act_cuda_type, 8,
+        kv->d_decode_arena, rt->act_cuda_type, 8, rt->d_zero,
+        kv->d_decode_arena + 128, rt->act_cuda_type, 8,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     CUDA_CHECK(cudaMemsetAsync(kv->d_decode_arena, 0, d_arena_sz, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));

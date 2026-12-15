@@ -296,6 +296,12 @@ static void parse_args(const char **p, TkmNode *n) {
                 } else if (!strcmp(qmode, "w8a16") || !strcmp(qmode, "int8") || !strcmp(qmode, "q8") ||
                            !strcmp(qmode, "W8A16") || !strcmp(qmode, "INT8")) {
                     n->quant_type = TKM_QUANT_W8A16;
+                } else if (!strcmp(qmode, "fp8") || !strcmp(qmode, "fp8_e4m3") || !strcmp(qmode, "e4m3") ||
+                           !strcmp(qmode, "FP8") || !strcmp(qmode, "FP8_E4M3") || !strcmp(qmode, "F8_E4M3")) {
+                    n->quant_type = TKM_QUANT_FP8_E4M3;
+                } else if (!strcmp(qmode, "fp8_e5m2") || !strcmp(qmode, "e5m2") ||
+                           !strcmp(qmode, "FP8_E5M2") || !strcmp(qmode, "F8_E5M2")) {
+                    n->quant_type = TKM_QUANT_FP8_E5M2;
                 } else {
                     n->quant_type = TKM_QUANT_NONE;
                 }
@@ -683,6 +689,17 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             parse_optimizer_spec(&g->opt, p);
             continue;
         }
+        if (match_kw(p, "dtype") || match_kw(p, "precision")) {
+            skip_ws(p); if (**p == ':') (*p)++;
+            char dmode[32];
+            read_label_ident(p, dmode, sizeof(dmode));
+            if (!strcmp(dmode, "bf16") || !strcmp(dmode, "BF16") || !strcmp(dmode, "bfloat16")) {
+                g->compute_dtype = TKM_DTYPE_BF16;
+            } else {
+                g->compute_dtype = TKM_DTYPE_FP16;
+            }
+            continue;
+        }
         if (match_kw(p, "quant")) {
             skip_ws(p); if (**p == ':') (*p)++;
             char qmode[32];
@@ -693,6 +710,12 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             } else if (!strcmp(qmode, "w8a16") || !strcmp(qmode, "int8") || !strcmp(qmode, "q8") ||
                        !strcmp(qmode, "W8A16") || !strcmp(qmode, "INT8")) {
                 g->default_quant = TKM_QUANT_W8A16;
+            } else if (!strcmp(qmode, "fp8") || !strcmp(qmode, "fp8_e4m3") || !strcmp(qmode, "e4m3") ||
+                       !strcmp(qmode, "FP8") || !strcmp(qmode, "FP8_E4M3") || !strcmp(qmode, "F8_E4M3")) {
+                g->default_quant = TKM_QUANT_FP8_E4M3;
+            } else if (!strcmp(qmode, "fp8_e5m2") || !strcmp(qmode, "e5m2") ||
+                       !strcmp(qmode, "FP8_E5M2") || !strcmp(qmode, "F8_E5M2")) {
+                g->default_quant = TKM_QUANT_FP8_E5M2;
             } else {
                 g->default_quant = TKM_QUANT_NONE;
             }
@@ -977,6 +1000,16 @@ int tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid) {
         g->nodes[i].ckpt_id = cid;
     }
     return cid;
+}
+
+void tkm_graph_set_dtype(TkmGraph *g, TkmDType dtype) {
+    if (!g) return;
+    g->compute_dtype = (dtype == TKM_DTYPE_BF16) ? TKM_DTYPE_BF16 : TKM_DTYPE_FP16;
+}
+
+TkmDType tkm_graph_get_dtype(const TkmGraph *g) {
+    if (!g) return TKM_DTYPE_FP16;
+    return g->compute_dtype;
 }
 
 void tkm_graph_set_checkpointing(TkmGraph *g, int enabled) {

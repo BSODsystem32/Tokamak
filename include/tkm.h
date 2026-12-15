@@ -54,10 +54,17 @@ typedef enum {
 } TkmOptType;
 
 typedef enum {
-    TKM_QUANT_NONE  = 0,
-    TKM_QUANT_FP16  = 0,
-    TKM_QUANT_W4A16 = 1,
-    TKM_QUANT_W8A16 = 2
+    TKM_DTYPE_FP16 = 0,
+    TKM_DTYPE_BF16 = 1
+} TkmDType;
+
+typedef enum {
+    TKM_QUANT_NONE     = 0,
+    TKM_QUANT_FP16     = 0,
+    TKM_QUANT_W4A16    = 1,
+    TKM_QUANT_W8A16    = 2,
+    TKM_QUANT_FP8_E4M3 = 3,
+    TKM_QUANT_FP8_E5M2 = 4
 } TkmQuantType;
 
 typedef enum {
@@ -284,6 +291,7 @@ typedef struct TkmGraph {
     TkmOptimizerCfg  opt;
     TkmQuantType     default_quant;
     TkmKvQuantType   default_kv_quant;
+    TkmDType         compute_dtype;
     int              default_quant_group;
     int              default_lora_r;
     float            default_lora_alpha;
@@ -322,6 +330,8 @@ TKM_API int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
 TKM_API int   tkm_graph_alloc_node(TkmGraph *g);
 TKM_API int   tkm_graph_alloc_group(TkmGraph *g);
 TKM_API void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
+TKM_API void  tkm_graph_set_dtype(TkmGraph *g, TkmDType dtype);
+TKM_API TkmDType tkm_graph_get_dtype(const TkmGraph *g);
 TKM_API void  tkm_graph_set_checkpointing(TkmGraph *g, int enabled);
 TKM_API int   tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid);
 TKM_API void  tkm_infer_shapes(TkmGraph *g);
@@ -817,6 +827,39 @@ TKM_API int         tkm_runtime_set_lr_schedule(
     int            total_steps,
     float          min_lr_ratio);
 TKM_API float       tkm_runtime_get_current_lr(TkmRuntime *rt);
+
+/* =========================================================================
+   v13.0.0 Native BF16 / FP8 Tensor Core & Single-Node Multi-GPU API
+   ========================================================================= */
+TKM_API TkmDType    tkm_runtime_get_dtype(const TkmRuntime *rt);
+TKM_API int         tkm_runtime_has_native_fp8_tc(const TkmRuntime *rt);
+TKM_API int         tkm_gpu_device_count(void);
+TKM_API int         tkm_gpu_can_access_peer(int src_dev, int dst_dev);
+TKM_API TkmRuntime *tkm_runtime_ignite_on_device(const TkmGraph *g, const char *cuda_src,
+                                                 int device_id, int training_enabled);
+TKM_API int         tkm_runtime_get_device(const TkmRuntime *rt);
+
+typedef struct TkmPipelineEngine TkmPipelineEngine;
+TKM_API TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_stages);
+TKM_API size_t             tkm_pipeline_forward(TkmPipelineEngine *pipe,
+                                                const float *h_input,
+                                                float *h_output,
+                                                size_t output_capacity);
+TKM_API size_t             tkm_pipeline_forward_tokens(TkmPipelineEngine *pipe,
+                                                       const int32_t *h_tokens,
+                                                       float *h_output,
+                                                       size_t output_capacity);
+TKM_API int                tkm_pipeline_uses_p2p(const TkmPipelineEngine *pipe, int link_idx);
+TKM_API void               tkm_pipeline_free(TkmPipelineEngine *pipe);
+
+/* Multi-GPU / Multi-Stream Tensor Parallelism Collectives */
+TKM_API int         tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
+                                             const float *const *h_inputs,
+                                             float *h_out_sum, size_t elems);
+TKM_API int         tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
+                                             const float *h_input,
+                                             float *h_out_concat, int rows,
+                                             const int *shard_cols, int total_cols);
 
 #ifdef __cplusplus
 }

@@ -5232,11 +5232,385 @@ static int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int strict_
     return fails;
 }
 
+static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int dev, int training) {
+    TkmGraph g;
+    tkm_graph_init(&g);
+    tkm_parse_dsl(&g, dsl, batch);
+    tkm_infer_shapes(&g);
+    tkm_optimize_and_bind_ex(&g, 1, 1);
+    tkm_plan_memory_ex(&g, training);
+    char *src = tkm_codegen_cuda_string(&g);
+    TkmRuntime *rt = src ? tkm_runtime_ignite_on_device(&g, src, dev, training) : NULL;
+    free(src);
+    tkm_graph_free(&g);
+    return rt;
+}
+
+static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+
+    /* ---- 1. Native BF16 Transformer Forward (WMMA BF16 GQA) & AdamW Training ---- */
+    {
+        const char *dsl_fp16 =
+            "input: tokens 1x16\n"
+            "flow:\n"
+            "  emb: Embedding(64, 128)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  f: { b: RMSNorm(1e-5) -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(64, bias=false)\n";
+
+        const char *dsl_bf16 =
+            "dtype: bf16\n"
+            "input: tokens 1x16\n"
+            "flow:\n"
+            "  emb: Embedding(64, 128)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  f: { b: RMSNorm(1e-5) -> { g: FC(128, bias=false)->SiLU, u: FC(128, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(64, bias=false)\n";
+
+        TkmRuntime *rt16 = tkm_audit_compile_dsl(dsl_fp16, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rtbf = tkm_audit_compile_dsl(dsl_bf16, 1, 1, 1, 0, strict_ieee);
+        int dtype_ok = (rtbf && tkm_runtime_get_dtype(rtbf) == TKM_DTYPE_BF16 &&
+                        rt16 && tkm_runtime_get_dtype(rt16) == TKM_DTYPE_FP16);
+
+        if (rt16 && rtbf) {
+            const TkmGraph *g16 = tkm_runtime_get_graph(rt16);
+            for (int nid = 1; nid < g16->num_nodes; nid++) {
+                if (g16->nodes[nid].dead) continue;
+                int C = g16->nodes[nid].C;
+                int in_dim = 0, out_dim = 0;
+                if (g16->nodes[nid].op == OP_EMBEDDING) {
+                    in_dim = g16->nodes[nid].vocab_size;
+                    out_dim = C;
+                } else if (g16->nodes[nid].op == OP_FC || g16->nodes[nid].op == OP_FC_QKV_FUSED || g16->nodes[nid].op == OP_FC_TWIN_FUSED) {
+                    in_dim = g16->nodes[g16->nodes[nid].in0].C;
+                    out_dim = C;
+                }
+                int wn = in_dim * out_dim;
+                float *hW = (wn > 0) ? (float*)malloc((size_t)wn * sizeof(float)) : NULL;
+                float *hw = (C > 0) ? (float*)malloc((size_t)C * sizeof(float)) : NULL;
+                tkm_audit_read_node_weights(rt16, nid, hW, NULL, hw, NULL, 1);
+                tkm_audit_write_node_weights(rtbf, nid, hW, NULL, hw, NULL);
+                free(hW);
+                free(hw);
+            }
+        }
+
+        int32_t toks[16];
+        for (int i = 0; i < 16; i++) toks[i] = (i * 7 + 3) % 64;
+        float out16[16 * 64], outbf[16 * 64];
+        size_t n16 = rt16 ? tkm_runtime_forward_tokens(rt16, toks, out16, 16 * 64) : 0;
+        size_t nbf = rtbf ? tkm_runtime_forward_tokens(rtbf, toks, outbf, 16 * 64) : 0;
+
+        float max_diff = 0.0f;
+        int finite_ok = (n16 == 16 * 64 && nbf == 16 * 64);
+        if (finite_ok) {
+            for (size_t i = 0; i < n16; i++) {
+                if (!isfinite(out16[i]) || !isfinite(outbf[i])) { finite_ok = 0; break; }
+                float d = fabsf(out16[i] - outbf[i]);
+                if (d > max_diff) max_diff = d;
+            }
+        }
+        int fwd_ok = dtype_ok && finite_ok && (max_diff < 0.15f);
+        if (!fwd_ok) fails++;
+        if (verbose || !fwd_ok) {
+            printf("  [L1.18 BF16 Native Transformer Forward] %s (dtype=%d max_diff=%.3e)\n",
+                   fwd_ok ? "PASS" : "FAIL", (int)(rtbf ? tkm_runtime_get_dtype(rtbf) : -1), max_diff);
+        }
+        tkm_runtime_free(rt16);
+        tkm_runtime_free(rtbf);
+
+        /* BF16 Training Convergence (AdamW + WMMA BF16 GQA Backward + SoftmaxCE) */
+        const char *dsl_bf16_train =
+            "dtype: bf16\n"
+            "optimizer: adamw(beta1=0.9, beta2=0.999, wd=0.0)\n"
+            "input: tokens 1x16\n"
+            "flow:\n"
+            "  emb: Embedding(32, 128)\n"
+            "  a: { b: RMSNorm(1e-5) -> { q: FC(128, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
+            " -> GQA(q=2, kv=1, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  out: RMSNorm(1e-5) -> FC(32, bias=false) -> SoftmaxCE\n";
+        TkmRuntime *rttr = tkm_audit_compile_dsl(dsl_bf16_train, 1, 1, 1, 1, strict_ieee);
+        int32_t tr_toks[16], tr_lbls[16];
+        for (int i = 0; i < 16; i++) { tr_toks[i] = i % 32; tr_lbls[i] = (i + 1) % 32; }
+        float l0 = 0.0f, l5 = 0.0f;
+        int tr_finite = (rttr != NULL);
+        for (int s = 0; s < 6 && tr_finite; s++) {
+            float l = tkm_runtime_step_tokens(rttr, tr_toks, tr_lbls, 0.01f);
+            if (!isfinite(l)) tr_finite = 0;
+            if (s == 0) l0 = l;
+            if (s == 5) l5 = l;
+        }
+        int tr_ok = tr_finite && (l5 < l0);
+        if (!tr_ok) fails++;
+        if (verbose || !tr_ok) {
+            printf("  [L1.18 BF16 Native Transformer AdamW Training] %s (loss0=%.4f -> loss5=%.4f)\n",
+                   tr_ok ? "PASS" : "FAIL", l0, l5);
+        }
+        tkm_runtime_free(rttr);
+    }
+
+    /* ---- 2. FP8 (E4M3FN & E5M2) Storage, Dequant & GEMM Equivalence ---- */
+    {
+        const char *dsl_ref =
+            "input: 1x16x64\n"
+            "flow:\n"
+            "  l1: FC(64, bias=false) -> SiLU\n"
+            "  l2: FC(32, bias=false)\n";
+        const char *dsl_e4m3 =
+            "quant: fp8_e4m3\n"
+            "input: 1x16x64\n"
+            "flow:\n"
+            "  l1: FC(64, bias=false) -> SiLU\n"
+            "  l2: FC(32, bias=false)\n";
+        const char *dsl_e5m2 =
+            "dtype: bf16\n"
+            "quant: fp8_e5m2\n"
+            "input: 1x16x64\n"
+            "flow:\n"
+            "  l1: FC(64, bias=false) -> SiLU\n"
+            "  l2: FC(32, bias=false)\n";
+
+        TkmRuntime *rref = tkm_audit_compile_dsl(dsl_ref,  1, 1, 1, 0, strict_ieee);
+        TkmRuntime *re4  = tkm_audit_compile_dsl(dsl_e4m3, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *re5  = tkm_audit_compile_dsl(dsl_e5m2, 1, 1, 1, 0, strict_ieee);
+
+        float *w1 = (float*)malloc(64 * 64 * sizeof(float));
+        float *w2 = (float*)malloc(64 * 32 * sizeof(float));
+        float *w1_rt = (float*)malloc(64 * 64 * sizeof(float));
+        for (int i = 0; i < 64 * 64; i++) w1[i] = 0.12f * sinf((float)i * 0.17f);
+        for (int i = 0; i < 64 * 32; i++) w2[i] = 0.12f * cosf((float)i * 0.13f);
+
+        int fc1 = -1, fc2 = -1;
+        if (rref) {
+            const TkmGraph *gref = tkm_runtime_get_graph(rref);
+            for (int i = 1; i < gref->num_nodes; i++) {
+                if (!gref->nodes[i].dead && gref->nodes[i].op == OP_FC) {
+                    if (fc1 < 0) fc1 = i; else fc2 = i;
+                }
+            }
+        }
+        if (fc1 > 0 && fc2 > 0 && rref && re4 && re5) {
+            tkm_audit_write_node_weights(rref, fc1, w1, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(rref, fc2, w2, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(re4,  fc1, w1, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(re4,  fc2, w2, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(re5,  fc1, w1, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(re5,  fc2, w2, NULL, NULL, NULL);
+            tkm_audit_read_node_weights(re4, fc1, w1_rt, NULL, NULL, NULL, 1);
+        }
+
+        float w_err = 0.0f;
+        for (int i = 0; i < 64 * 64; i++) {
+            float d = fabsf(w1[i] - w1_rt[i]);
+            if (d > w_err) w_err = d;
+        }
+
+        float inp[16 * 64], oref[16 * 32], oe4[16 * 32], oe5[16 * 32];
+        for (int i = 0; i < 16 * 64; i++) inp[i] = 0.4f * sinf((float)i * 0.07f + 0.5f);
+        size_t nr = rref ? tkm_runtime_forward(rref, inp, oref, 16 * 32) : 0;
+        size_t n4 = re4  ? tkm_runtime_forward(re4,  inp, oe4,  16 * 32) : 0;
+        size_t n5 = re5  ? tkm_runtime_forward(re5,  inp, oe5,  16 * 32) : 0;
+
+        float d_e4 = 0.0f, d_e5 = 0.0f;
+        int ok_fp8 = (nr == 16 * 32 && n4 == 16 * 32 && n5 == 16 * 32);
+        if (ok_fp8) {
+            for (size_t i = 0; i < nr; i++) {
+                if (!isfinite(oe4[i]) || !isfinite(oe5[i])) { ok_fp8 = 0; break; }
+                float e4 = fabsf(oref[i] - oe4[i]);
+                float e5 = fabsf(oref[i] - oe5[i]);
+                if (e4 > d_e4) d_e4 = e4;
+                if (e5 > d_e5) d_e5 = e5;
+            }
+        }
+        ok_fp8 = ok_fp8 && (w_err < 0.05f) && (d_e4 < 0.12f) && (d_e5 < 0.25f);
+        if (!ok_fp8) fails++;
+        if (verbose || !ok_fp8) {
+            printf("  [L1.18 FP8 E4M3FN & E5M2 Quantized GEMM] %s (w_err=%.3e e4m3=%.3e e5m2=%.3e native_tc=%d)\n",
+                   ok_fp8 ? "PASS" : "FAIL", w_err, d_e4, d_e5, re4 ? tkm_runtime_has_native_fp8_tc(re4) : 0);
+        }
+
+        free(w1); free(w2); free(w1_rt);
+        tkm_runtime_free(rref); tkm_runtime_free(re4); tkm_runtime_free(re5);
+    }
+
+    /* ---- 3. Multi-GPU / Multi-Stream Pipeline Parallelism Equivalence ---- */
+    {
+        const char *dsl_full =
+            "dtype: bf16\n"
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n"
+            "  l2: FC(32, bias=false)\n";
+        const char *dsl_s0 =
+            "dtype: bf16\n"
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n";
+        const char *dsl_s1 =
+            "dtype: bf16\n"
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  l2: FC(32, bias=false)\n";
+
+        int dev_cnt = tkm_gpu_device_count();
+        int dev0 = 0;
+        int dev1 = (dev_cnt > 1) ? 1 : 0;
+
+        TkmRuntime *rfull = tkm_audit_compile_dsl_on_dev(dsl_full, 1, dev0, 0);
+        TkmRuntime *rs0   = tkm_audit_compile_dsl_on_dev(dsl_s0,   1, dev0, 0);
+        TkmRuntime *rs1   = tkm_audit_compile_dsl_on_dev(dsl_s1,   1, dev1, 0);
+
+        float *w1 = (float*)malloc(64 * 64 * sizeof(float));
+        float *w2 = (float*)malloc(64 * 32 * sizeof(float));
+        float *rn = (float*)malloc(64 * sizeof(float));
+        for (int i = 0; i < 64 * 64; i++) w1[i] = 0.1f * sinf((float)i * 0.11f);
+        for (int i = 0; i < 64 * 32; i++) w2[i] = 0.1f * cosf((float)i * 0.09f);
+        for (int i = 0; i < 64; i++)      rn[i] = 1.0f + 0.05f * sinf((float)i);
+
+        int f_fc1 = -1, f_rn = -1, f_fc2 = -1;
+        int s0_fc1 = -1, s0_rn = -1, s1_fc2 = -1;
+        if (rfull && rs0 && rs1) {
+            const TkmGraph *gf = tkm_runtime_get_graph(rfull);
+            const TkmGraph *gs0 = tkm_runtime_get_graph(rs0);
+            const TkmGraph *gs1 = tkm_runtime_get_graph(rs1);
+            for (int i = 1; i < gf->num_nodes; i++) {
+                if (gf->nodes[i].dead) continue;
+                if (gf->nodes[i].op == OP_FC) { if (f_fc1 < 0) f_fc1 = i; else f_fc2 = i; }
+                if (gf->nodes[i].op == OP_RMSNORM) f_rn = i;
+            }
+            for (int i = 1; i < gs0->num_nodes; i++) {
+                if (gs0->nodes[i].dead) continue;
+                if (gs0->nodes[i].op == OP_FC) s0_fc1 = i;
+                if (gs0->nodes[i].op == OP_RMSNORM) s0_rn = i;
+            }
+            for (int i = 1; i < gs1->num_nodes; i++) {
+                if (!gs1->nodes[i].dead && gs1->nodes[i].op == OP_FC) s1_fc2 = i;
+            }
+            tkm_audit_write_node_weights(rfull, f_fc1, w1, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(rfull, f_rn,  NULL, NULL, rn, NULL);
+            tkm_audit_write_node_weights(rfull, f_fc2, w2, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(rs0,   s0_fc1, w1, NULL, NULL, NULL);
+            tkm_audit_write_node_weights(rs0,   s0_rn,  NULL, NULL, rn, NULL);
+            tkm_audit_write_node_weights(rs1,   s1_fc2, w2, NULL, NULL, NULL);
+        }
+
+        TkmRuntime *stages[2] = { rs0, rs1 };
+        TkmPipelineEngine *pipe = (rs0 && rs1) ? tkm_pipeline_create(stages, 2) : NULL;
+
+        float inp[8 * 64], ofull[8 * 32], opipe[8 * 32];
+        for (int i = 0; i < 8 * 64; i++) inp[i] = 0.5f * cosf((float)i * 0.05f);
+        size_t nf = rfull ? tkm_runtime_forward(rfull, inp, ofull, 8 * 32) : 0;
+        size_t np = pipe  ? tkm_pipeline_forward(pipe, inp, opipe, 8 * 32) : 0;
+
+        float max_diff = 0.0f;
+        int pipe_ok = (pipe != NULL && nf == 8 * 32 && np == 8 * 32);
+        if (pipe_ok) {
+            for (size_t i = 0; i < nf; i++) {
+                float d = fabsf(ofull[i] - opipe[i]);
+                if (d > max_diff) max_diff = d;
+            }
+            if (max_diff > 1e-5f) pipe_ok = 0;
+        }
+        if (!pipe_ok) fails++;
+        if (verbose || !pipe_ok) {
+            printf("  [L1.18 Multi-GPU/Stream Pipeline Parallelism] %s (devs=%d p2p=%d max_diff=%.3e)\n",
+                   pipe_ok ? "PASS" : "FAIL", dev_cnt, pipe ? tkm_pipeline_uses_p2p(pipe, 0) : 0, max_diff);
+        }
+
+        tkm_pipeline_free(pipe);
+        free(w1); free(w2); free(rn);
+        tkm_runtime_free(rfull); tkm_runtime_free(rs0); tkm_runtime_free(rs1);
+    }
+
+    /* ---- 4. Tensor Parallelism: Column-Parallel All-Gather & Row-Parallel All-Reduce ---- */
+    {
+        const char *dsl_col_full = "input: 1x8x64\nflow:\n  l: FC(64, bias=false)\n";
+        const char *dsl_col_half = "input: 1x8x64\nflow:\n  l: FC(32, bias=false)\n";
+        const char *dsl_row_full = "input: 1x8x64\nflow:\n  l: FC(32, bias=false)\n";
+        const char *dsl_row_half = "input: 1x8x32\nflow:\n  l: FC(32, bias=false)\n";
+
+        int dev_cnt = tkm_gpu_device_count();
+        int dev0 = 0, dev1 = (dev_cnt > 1) ? 1 : 0;
+
+        TkmRuntime *rcf = tkm_audit_compile_dsl_on_dev(dsl_col_full, 1, dev0, 0);
+        TkmRuntime *rc0 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev0, 0);
+        TkmRuntime *rc1 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev1, 0);
+        TkmRuntime *rrf = tkm_audit_compile_dsl_on_dev(dsl_row_full, 1, dev0, 0);
+        TkmRuntime *rr0 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev0, 0);
+        TkmRuntime *rr1 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev1, 0);
+
+        float *wc = (float*)malloc(64 * 64 * sizeof(float));
+        float *wc0 = (float*)malloc(64 * 32 * sizeof(float));
+        float *wc1 = (float*)malloc(64 * 32 * sizeof(float));
+        for (int k = 0; k < 64; k++) {
+            for (int n = 0; n < 64; n++) {
+                float v = 0.1f * sinf((float)(k * 64 + n) * 0.07f);
+                wc[k * 64 + n] = v;
+                if (n < 32) wc0[k * 32 + n] = v;
+                else        wc1[k * 32 + (n - 32)] = v;
+            }
+        }
+        tkm_audit_write_node_weights(rcf, 1, wc,  NULL, NULL, NULL);
+        tkm_audit_write_node_weights(rc0, 1, wc0, NULL, NULL, NULL);
+        tkm_audit_write_node_weights(rc1, 1, wc1, NULL, NULL, NULL);
+
+        float inp64[8 * 64], out_cf[8 * 64], out_cg[8 * 64];
+        for (int i = 0; i < 8 * 64; i++) inp64[i] = 0.5f * sinf((float)i * 0.09f);
+        tkm_runtime_forward(rcf, inp64, out_cf, 8 * 64);
+        TkmRuntime *col_shards[2] = { rc0, rc1 };
+        int shard_cols[2] = { 32, 32 };
+        int cg_ok = tkm_tp_gather_concat_f32(col_shards, 2, inp64, out_cg, 8, shard_cols, 64);
+        float col_diff = 0.0f;
+        for (int i = 0; i < 8 * 64; i++) {
+            float d = fabsf(out_cf[i] - out_cg[i]);
+            if (d > col_diff) col_diff = d;
+        }
+
+        float *wr = (float*)malloc(64 * 32 * sizeof(float));
+        for (int i = 0; i < 64 * 32; i++) wr[i] = 0.1f * cosf((float)i * 0.06f);
+        tkm_audit_write_node_weights(rrf, 1, wr,           NULL, NULL, NULL);
+        tkm_audit_write_node_weights(rr0, 1, wr,           NULL, NULL, NULL);
+        tkm_audit_write_node_weights(rr1, 1, wr + 32 * 32, NULL, NULL, NULL);
+
+        float x0[8 * 32], x1[8 * 32], out_rf[8 * 32], out_rs[8 * 32];
+        for (int r = 0; r < 8; r++) {
+            memcpy(x0 + r * 32, inp64 + r * 64,      32 * sizeof(float));
+            memcpy(x1 + r * 32, inp64 + r * 64 + 32, 32 * sizeof(float));
+        }
+        tkm_runtime_forward(rrf, inp64, out_rf, 8 * 32);
+        TkmRuntime *row_shards[2] = { rr0, rr1 };
+        const float *row_inps[2] = { x0, x1 };
+        int rs_ok = tkm_tp_allreduce_sum_f32(row_shards, 2, row_inps, out_rs, 8 * 32);
+        float row_diff = 0.0f;
+        for (int i = 0; i < 8 * 32; i++) {
+            float d = fabsf(out_rf[i] - out_rs[i]);
+            if (d > row_diff) row_diff = d;
+        }
+
+        int tp_ok = cg_ok && rs_ok && (col_diff < 1e-3f) && (row_diff < 2e-3f);
+        if (!tp_ok) fails++;
+        if (verbose || !tp_ok) {
+            printf("  [L1.18 Tensor Parallelism (Col Gather & Row Reduce)] %s (col_diff=%.3e row_diff=%.3e)\n",
+                   tp_ok ? "PASS" : "FAIL", col_diff, row_diff);
+        }
+
+        free(wc); free(wc0); free(wc1); free(wr);
+        tkm_runtime_free(rcf); tkm_runtime_free(rc0); tkm_runtime_free(rc1);
+        tkm_runtime_free(rrf); tkm_runtime_free(rr0); tkm_runtime_free(rr1);
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v12.3 CHUNKED PREFILL, SPEC GRAMMAR MASK & LORA EXPORT GATE          \n");
+    printf("  LAYER 1 (LATEST): v13.0 NATIVE BF16, FP8 TENSOR CORE & MULTI-GPU PARALLELISM GATE      \n");
     printf("=========================================================================================\n");
-    int fails = test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
+    int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -5267,6 +5641,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_15_v12_1_cache_dynir_and_grad_accum(strict_ieee, verbose);
     fails += test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
     fails += test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
+    fails += test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

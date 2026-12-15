@@ -1107,7 +1107,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
                               int * __restrict__ corr_acc,
                               int rows, int cols, int is_eval,
                               int valid_rows, int loss_kind, float gamma,
-                              int denom_rows_arg) {
+                              int denom_rows_arg, int is_bf16) {
     int warp_in_blk = threadIdx.x >> 5;
     int lane        = threadIdx.x & 31;
     int r           = blockIdx.x * 8 + warp_in_blk;
@@ -1119,7 +1119,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
 
     if (!is_eval && (lbl < 0 || lbl >= cols)) {
         if (dz_row) {
-            for (int c = lane; c < cols; c += 32) dz_row[c] = __float2half(0.0f);
+            for (int c = lane; c < cols; c += 32) tkm_st_act(&dz_row[c], 0.0f, is_bf16);
         }
         return;
     }
@@ -1127,7 +1127,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     float mx = -1e30f;
     int pred = cols;
     for (int c = lane; c < cols; c += 32) {
-        float v = __half2float(z_row[c]);
+        float v = tkm_ld_act(&z_row[c], is_bf16);
         if (v > mx || (v == mx && c < pred)) { mx = v; pred = c; }
     }
     for (int m = 16; m >= 1; m >>= 1) {
@@ -1143,14 +1143,14 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     if (is_eval) return;
 
     float sum = 0.0f;
-    for (int c = lane; c < cols; c += 32) sum += expf(__half2float(z_row[c]) - mx);
+    for (int c = lane; c < cols; c += 32) sum += expf(tkm_ld_act(&z_row[c], is_bf16) - mx);
     for (int m = 16; m >= 1; m >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, m);
 
     int denom_rows = (d_valid_cnt != NULL) ? (*d_valid_cnt) : denom_rows_arg;
     float inv_rows = 1.0f / (float)(denom_rows > 0 ? denom_rows : 1);
     float lscale   = (d_loss_scale != NULL) ? (*d_loss_scale) : 1.0f;
 
-    float raw_target_prob = expf(__half2float(z_row[lbl]) - mx) / sum;
+    float raw_target_prob = expf(tkm_ld_act(&z_row[lbl], is_bf16) - mx) / sum;
     float target_prob = fmaxf(raw_target_prob, 1e-7f);
     float one_minus_p = fmaxf(1.0f - raw_target_prob, 0.0f);
     float focal_weight = powf(one_minus_p, gamma);
@@ -1163,7 +1163,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     float brier_dot = 0.0f;
     if (loss_kind == 2) {
         for (int c = lane; c < cols; c += 32) {
-            float prob = expf(__half2float(z_row[c]) - mx) / sum;
+            float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) / sum;
             brier_dot += prob * (prob - (c == lbl ? 1.0f : 0.0f));
         }
         for (int m = 16; m >= 1; m >>= 1) brier_dot += __shfl_xor_sync(0xffffffff, brier_dot, m);
@@ -1171,7 +1171,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
 
     if (lane == 0 && loss_acc) {
         if (loss_kind == 0) {
-            float log_py = (__half2float(z_row[lbl]) - mx) - logf(sum);
+            float log_py = (tkm_ld_act(&z_row[lbl], is_bf16) - mx) - logf(sum);
             atomicAdd(loss_acc, -log_py * inv_rows);
         } else if (loss_kind == 1) {
             atomicAdd(loss_acc, -focal_weight * logf(target_prob) * inv_rows);
@@ -1180,7 +1180,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
 
     float mse_row_sum = 0.0f;
     for (int c = lane; c < cols; c += 32) {
-        float prob = expf(__half2float(z_row[c]) - mx) / sum;
+        float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) / sum;
         float target = (c == lbl) ? 1.0f : 0.0f;
         float grad;
         if (loss_kind == 0) {
@@ -1192,7 +1192,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
             mse_row_sum += diff * diff;
             grad = (2.0f / (float)cols) * prob * (diff - brier_dot);
         }
-        dz_row[c] = __float2half(grad * inv_rows * lscale);
+        tkm_st_act(&dz_row[c], grad * inv_rows * lscale, is_bf16);
     }
     if (loss_kind == 2 && loss_acc) {
         for (int m = 16; m >= 1; m >>= 1) mse_row_sum += __shfl_xor_sync(0xffffffff, mse_row_sum, m);
@@ -1253,4 +1253,164 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
             dz_row[c] = __float2half((prob - target) * w * ls);
         }
     }
+}
+
+/* =========================================================================
+   v13.0.0 FP8 (E4M3FN / E5M2) Storage, Dequantization & sm_89+ cublasLt Path
+   ========================================================================= */
+__global__ void k_fp8_init_default(uint8_t * __restrict__ w_fp8, float * __restrict__ d_scale,
+                                   float * __restrict__ d_row_scales, int K, int N,
+                                   int is_e5m2, float init_scale) {
+    size_t total = (size_t)K * (size_t)N;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0 && d_scale) *d_scale = (init_scale > 0.0f) ? init_scale : 1.0f;
+    if (idx < (size_t)N && d_row_scales) d_row_scales[idx] = 1.0f;
+    if (idx >= total) return;
+    /* Deterministic pseudo-random init in [-1, 1] scaled by init_scale */
+    uint32_t h = (uint32_t)idx * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float u = ((float)(h & 0xFFFFu) / 32767.5f) - 1.0f;
+    w_fp8[idx] = tkm_f32_to_fp8(u, is_e5m2);
+}
+
+/* Dequantize W_fp8[N, K] (row-major out_dim x in_dim) into column-tile [K, n_tile]
+   in row-major layout out_act[k * n_tile + n_local] matching cublasGemmEx(OP_N, OP_N) */
+__global__ __launch_bounds__(256, 4)
+void k_fp8_dequant_tile(const uint8_t * __restrict__ w_fp8,
+                        const float * __restrict__ d_scale,
+                        const float * __restrict__ d_row_scales,
+                        __half * __restrict__ out_act,
+                        int K, int N, int n_start, int n_tile,
+                        int is_e5m2, int is_bf16) {
+    size_t total = (size_t)K * (size_t)n_tile;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int k = (int)(idx / (size_t)n_tile);
+    int nl = (int)(idx - (size_t)k * (size_t)n_tile);
+    int n = n_start + nl;
+    float t_scale = d_scale ? (*d_scale) : 1.0f;
+    float r_scale = d_row_scales ? d_row_scales[n] : 1.0f;
+    uint8_t q = w_fp8[(size_t)n * (size_t)K + (size_t)k];
+    float val = tkm_fp8_to_f32(q, is_e5m2) * t_scale * r_scale;
+    tkm_st_act(&out_act[idx], val, is_bf16);
+}
+
+/* Single-block max-abs reduction + dynamic E4M3 quantization for sm_89+ cublasLt */
+__global__ __launch_bounds__(256, 4)
+void k_fp8_quantize_act(const __half * __restrict__ in_act,
+                        uint8_t * __restrict__ out_fp8,
+                        float * __restrict__ d_act_scale,
+                        int n_elems, int is_bf16) {
+    __shared__ float s_max[8];
+    float local_max = 0.0f;
+    for (int i = threadIdx.x; i < n_elems; i += blockDim.x) {
+        float v = fabsf(tkm_ld_act(&in_act[i], is_bf16));
+        if (v > local_max) local_max = v;
+    }
+    for (int m = 16; m >= 1; m >>= 1) {
+        float om = __shfl_xor_sync(0xffffffffu, local_max, m);
+        if (om > local_max) local_max = om;
+    }
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (lane == 0) s_max[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float bm = (lane < 8) ? s_max[lane] : 0.0f;
+        for (int m = 4; m >= 1; m >>= 1) {
+            float om = __shfl_xor_sync(0xffffffffu, bm, m);
+            if (om > bm) bm = om;
+        }
+        if (lane == 0) {
+            float sc = (bm > 1e-12f) ? (bm / 448.0f) : 1.0f;
+            s_max[0] = sc;
+            if (d_act_scale) *d_act_scale = sc;
+        }
+    }
+    __syncthreads();
+    float inv_sc = 1.0f / s_max[0];
+    for (int i = threadIdx.x; i < n_elems; i += blockDim.x) {
+        float v = tkm_ld_act(&in_act[i], is_bf16) * inv_sc;
+        out_fp8[i] = tkm_f32_to_fp8(v, 0);
+    }
+}
+
+/* sm_89+ Native cublasLtMatmul FP8 Tensor Core GEMM:
+   Computes out_act[rows, N_out] = in_act[rows, K] @ W_fp8[N_out, K]^T
+   In column-major cuBLAS terms: D[N_out, rows] = W_fp8[K, N_out]^T @ in_fp8[K, rows]
+   Strictly adheres to CUDA 13.3 cublasLt.h requirements (TN layout, 16-elem alignment,
+   CUBLAS_COMPUTE_32F, CUDA_R_32F scales, A/B device scale pointers, FAST_ACCUM).
+   Returns 1 if executed natively on sm_89+, 0 to fall back to tiled dequant + cublasGemmEx. */
+int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
+                              int is_e5m2, const void *d_in_act, void *d_out_act,
+                              int rows, int K, int N_out) {
+    if (!rt || !rt->cublas_lt || rt->sm_arch < 89) return 0;
+    if ((rows % 16) != 0 || (K % 16) != 0 || (N_out % 16) != 0) return 0;
+    size_t act_elems = (size_t)rows * (size_t)K;
+    if (!rt->d_fp8_act_ws || rt->fp8_act_ws_elems < act_elems || !rt->d_fp8_act_scale) return 0;
+
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+    k_fp8_quantize_act<<<1, 256, 0, rt->stream>>>(
+        (const __half*)d_in_act, rt->d_fp8_act_ws, rt->d_fp8_act_scale,
+        (int)act_elems, is_bf16);
+
+    cublasLtMatmulDesc_t desc = NULL;
+    cublasLtMatrixLayout_t a_desc = NULL, b_desc = NULL, d_desc = NULL;
+    cublasLtMatmulPreference_t pref = NULL;
+    int ok = 0;
+
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    {
+        cublasOperation_t op_a = CUBLAS_OP_T;
+        cublasOperation_t op_b = CUBLAS_OP_N;
+        int8_t fast_accum = 1;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pmode, sizeof(pmode)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_W_scale, sizeof(d_W_scale)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &rt->d_fp8_act_scale, sizeof(rt->d_fp8_act_scale)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        (void)cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
+    }
+
+    {
+        cudaDataType_t w_type = is_e5m2 ? CUDA_R_8F_E5M2 : CUDA_R_8F_E4M3;
+        cudaDataType_t d_type = rt->act_cuda_type;
+        if (cublasLtMatrixLayoutCreate(&a_desc, w_type, (uint64_t)K, (uint64_t)N_out, (int64_t)K) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)rows, (int64_t)K) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatrixLayoutCreate(&d_desc, d_type, (uint64_t)N_out, (uint64_t)rows, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    }
+
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    {
+        size_t ws_bytes = 8u * 1024u * 1024u;
+        (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            rt->cublas_lt, desc, a_desc, b_desc, d_desc, d_desc, pref, 1, &heur, &returned);
+        if (hs == CUBLAS_STATUS_SUCCESS && returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
+            cublasStatus_t ms = cublasLtMatmul(
+                rt->cublas_lt, desc,
+                rt->d_one,
+                d_W_fp8, a_desc,
+                rt->d_fp8_act_ws, b_desc,
+                rt->d_zero,
+                d_out_act, d_desc,
+                d_out_act, d_desc,
+                &heur.algo,
+                rt->d_cublas_ws, ws_bytes,
+                rt->stream);
+            if (ms == CUBLAS_STATUS_SUCCESS) ok = 1;
+        }
+    }
+
+cleanup:
+    if (pref)   cublasLtMatmulPreferenceDestroy(pref);
+    if (d_desc) cublasLtMatrixLayoutDestroy(d_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (desc)   cublasLtMatmulDescDestroy(desc);
+    return ok;
 }
