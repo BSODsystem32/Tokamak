@@ -1907,6 +1907,36 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         uint8_t *is_pinned = (uint8_t*)calloc((size_t)N, sizeof(uint8_t));
         int *blk_lo = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
         int *blk_hi = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+        /* Normalize interleaved ckpt_id runs so every checkpoint block occupies a
+           disjoint, contiguous topological interval in g->nodes[1..N-1]. */
+        {
+            int orig_max = g->num_ckpt_blocks;
+            uint8_t *seen_cid = (uint8_t*)calloc((size_t)(orig_max + 1), sizeof(uint8_t));
+            int active_orig = 0;
+            int active_mapped = 0;
+            for (int i = 1; i < N; i++) {
+                TkmNode *n = &g->nodes[i];
+                if (n->dead || n->ckpt_id <= 0 || n->ckpt_id > orig_max) continue;
+                int orig = n->ckpt_id;
+                if (orig == active_orig) {
+                    n->ckpt_id = active_mapped;
+                } else {
+                    if (!seen_cid[orig]) {
+                        seen_cid[orig] = 1;
+                        active_mapped = orig;
+                    } else {
+                        active_mapped = ++g->num_ckpt_blocks;
+                    }
+                    active_orig = orig;
+                    n->ckpt_id = active_mapped;
+                }
+            }
+            free(seen_cid);
+            if (g->num_ckpt_blocks > orig_max) {
+                blk_lo = (int*)realloc(blk_lo, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+                blk_hi = (int*)realloc(blk_hi, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+            }
+        }
         for (int c = 0; c <= g->num_ckpt_blocks; c++) {
             blk_lo[c] = N;
             blk_hi[c] = -1;

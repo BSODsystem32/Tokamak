@@ -5173,10 +5173,10 @@ void tkm_gpu_exec_fc_or_quant_lora_bwd(TkmRuntime *rt, int nid, const TkmNode *n
 }
 
 static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_examples,
-                                  int start_nid, int stop_nid, int recompute_only) {
+                                  int start_nid, int stop_nid, int recompute_ckpt_id) {
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
-    uint8_t *executed_grp = recompute_only ? NULL : rt->h_exec_grp_scratch;
+    uint8_t *executed_grp = (recompute_ckpt_id > 0) ? NULL : rt->h_exec_grp_scratch;
     if (executed_grp && g->num_groups > 0) memset(executed_grp, 0, (size_t)g->num_groups);
 
     int lo = (start_nid > 1) ? start_nid : 1;
@@ -5189,7 +5189,7 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
         if (n->plasma_grp >= 0) {
             int gid = n->plasma_grp;
             if (g->groups[gid].out_node_id == i && (!executed_grp || !executed_grp[gid])) {
-                if (recompute_only && !n->ckpt_recompute) continue;
+                if (recompute_ckpt_id > 0 && (!n->ckpt_recompute || n->ckpt_id != recompute_ckpt_id)) continue;
                 if (executed_grp) executed_grp[gid] = 1;
                 if (is_eval && g->groups[gid].is_coord_group) {
                     const TkmNode *in0 = &g->nodes[g->groups[gid].anchor_id];
@@ -5203,7 +5203,7 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
             }
             continue;
         }
-        if (recompute_only && !n->ckpt_recompute) continue;
+        if (recompute_ckpt_id > 0 && (!n->ckpt_recompute || n->ckpt_id != recompute_ckpt_id)) continue;
 
         void *in_ptr  = rt->d_arena + g->nodes[n->in0].out_offset;
         void *out_ptr = rt->d_arena + n->out_offset;
@@ -5607,7 +5607,7 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 if (g->nodes[k].ckpt_recompute) has_recomp = 1;
             }
             if (has_recomp) {
-                execute_forward_range(rt, 0, B, blk_lo, blk_hi, 1);
+                execute_forward_range(rt, 0, B, blk_lo, blk_hi, cid);
             }
             last_recomputed_ckpt = cid;
         }

@@ -29,6 +29,8 @@ typedef int tkm_sock_t;
 
 #include <time.h>
 #include <math.h>
+#include <errno.h>
+#include <limits.h>
 #include "hf_vlm_common.h"
 #include "hf_whisper_common.h"
 #include "hf_diffusion_common.h"
@@ -2178,6 +2180,93 @@ static void process_audio_job(SrvEngine *eng, SrvJob *job, int translate_task) {
 /* =========================================================================
    v12.0.0 OpenAI Diffusion /v1/images/generations
    ========================================================================= */
+static int srv_parse_strict_int(const char *s, int *out) {
+    if (!s || !out) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (!*s) return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || errno != 0) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0' || v < INT_MIN || v > INT_MAX) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int srv_parse_strict_float(const char *s, float *out) {
+    if (!s || !out) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (!*s) return 0;
+    errno = 0;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || errno == ERANGE || !isfinite(v)) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+static int srv_parse_strict_u64(const char *s, uint64_t *out) {
+    if (!s || !out) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (!*s || *s == '-') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == s || errno != 0) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int srv_extract_multipart_field_name(const uint8_t *hdr, size_t hlen, char *out_name, size_t cap) {
+    if (!hdr || hlen == 0 || !out_name || cap == 0) return 0;
+    out_name[0] = '\0';
+    size_t pos = 0;
+    const char *cd_key = "content-disposition:";
+    const size_t cd_len = 20;
+    while (pos < hlen) {
+        size_t line_start = pos;
+        while (pos < hlen && hdr[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < hlen && hdr[pos] == '\n') pos++;
+        if (line_end > line_start && hdr[line_end - 1] == '\r') line_end--;
+        size_t llen = line_end - line_start;
+        if (llen < cd_len) continue;
+        int match = 1;
+        for (size_t k = 0; k < cd_len; k++) {
+            char c = (char)hdr[line_start + k];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != cd_key[k]) { match = 0; break; }
+        }
+        if (!match) continue;
+        /* Scan parameters inside this Content-Disposition header line only */
+        for (size_t p = line_start + cd_len; p + 6 < line_end; p++) {
+            char prev = (char)hdr[p - 1];
+            if (prev != ';' && prev != ' ' && prev != '\t') continue;
+            if ((hdr[p] == 'n' || hdr[p] == 'N') &&
+                (hdr[p + 1] == 'a' || hdr[p + 1] == 'A') &&
+                (hdr[p + 2] == 'm' || hdr[p + 2] == 'M') &&
+                (hdr[p + 3] == 'e' || hdr[p + 3] == 'E') &&
+                hdr[p + 4] == '=' && hdr[p + 5] == '"') {
+                size_t s = p + 6;
+                size_t oi = 0;
+                while (s < line_end && hdr[s] != '"' && oi + 1 < cap) {
+                    out_name[oi++] = (char)hdr[s++];
+                }
+                if (s < line_end && hdr[s] == '"') {
+                    out_name[oi] = '\0';
+                    return oi > 0 ? 1 : 0;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int parse_multipart_image_edit_request(
     const char *content_type, const uint8_t *body, size_t body_len,
     TkmImage *out_init, int *has_init,
@@ -2217,10 +2306,8 @@ static int parse_multipart_image_edit_request(
         if (!hdr_end) break;
 
         size_t hlen = (size_t)(hdr_end - part_start);
-        char phdr[512];
-        size_t hc = hlen < sizeof(phdr) - 1 ? hlen : sizeof(phdr) - 1;
-        memcpy(phdr, part_start, hc);
-        phdr[hc] = '\0';
+        char field_name[64];
+        int has_field = srv_extract_multipart_field_name(part_start, hlen, field_name, sizeof(field_name));
 
         const uint8_t *val_start = hdr_end + 4;
         size_t vrem = (size_t)(body + body_len - val_start);
@@ -2230,42 +2317,60 @@ static int parse_multipart_image_edit_request(
         if (vlen >= 2 && val_start[vlen - 2] == '\r' && val_start[vlen - 1] == '\n') vlen -= 2;
         else if (vlen >= 1 && val_start[vlen - 1] == '\n') vlen -= 1;
 
-        if (strstr(phdr, "name=\"image\"") || strstr(phdr, "name=\"image[]\"")) {
+        if (!has_field) {
+            cur = next_b;
+            continue;
+        }
+        if (strcmp(field_name, "image") == 0 || strcmp(field_name, "image[]") == 0) {
             if (*has_init) { tkm_image_free(out_init); *has_init = 0; }
             if (tkm_image_load_memory(val_start, vlen, out_init)) *has_init = 1;
-        } else if (strstr(phdr, "name=\"mask\"")) {
+        } else if (strcmp(field_name, "mask") == 0) {
             if (*has_mask) { tkm_image_free(out_mask); *has_mask = 0; }
             if (tkm_image_load_memory(val_start, vlen, out_mask)) *has_mask = 1;
-        } else if (strstr(phdr, "name=\"prompt\"") && vlen > 0) {
+        } else if (strcmp(field_name, "prompt") == 0 && vlen > 0) {
             free(*out_prompt);
             *out_prompt = (char*)malloc(vlen + 1);
             if (*out_prompt) { memcpy(*out_prompt, val_start, vlen); (*out_prompt)[vlen] = '\0'; }
-        } else if (strstr(phdr, "name=\"negative_prompt\"") && vlen > 0) {
+        } else if (strcmp(field_name, "negative_prompt") == 0 && vlen > 0) {
             free(*out_neg);
             *out_neg = (char*)malloc(vlen + 1);
             if (*out_neg) { memcpy(*out_neg, val_start, vlen); (*out_neg)[vlen] = '\0'; }
-        } else if (strstr(phdr, "name=\"size\"") && vlen > 0 && vlen < 32) {
+        } else if (strcmp(field_name, "size") == 0 && vlen > 0 && vlen < 32) {
             char sbuf[32]; memcpy(sbuf, val_start, vlen); sbuf[vlen] = '\0';
-            const char *xp = strchr(sbuf, 'x');
+            char *xp = strchr(sbuf, 'x');
             if (!xp) xp = strchr(sbuf, 'X');
-            if (xp) { *out_w = atoi(sbuf); *out_h = atoi(xp + 1); }
-        } else if (strstr(phdr, "name=\"n\"") && vlen > 0 && vlen < 16) {
+            if (xp) {
+                *xp = '\0';
+                int pw = 0, ph = 0;
+                if (srv_parse_strict_int(sbuf, &pw) && srv_parse_strict_int(xp + 1, &ph) && pw > 0 && ph > 0) {
+                    *out_w = pw;
+                    *out_h = ph;
+                }
+            }
+        } else if (strcmp(field_name, "n") == 0 && vlen > 0 && vlen < 16) {
             char tbuf[16]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
-            *out_n = atoi(tbuf);
-        } else if ((strstr(phdr, "name=\"steps\"") || strstr(phdr, "name=\"num_inference_steps\"")) && vlen > 0 && vlen < 16) {
+            int pn = 0;
+            if (srv_parse_strict_int(tbuf, &pn) && pn > 0) *out_n = pn;
+        } else if ((strcmp(field_name, "steps") == 0 || strcmp(field_name, "num_inference_steps") == 0) && vlen > 0 && vlen < 16) {
             char tbuf[16]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
-            *out_steps = atoi(tbuf);
-        } else if (strstr(phdr, "name=\"guidance_scale\"") && vlen > 0 && vlen < 32) {
+            int ps = 0;
+            if (srv_parse_strict_int(tbuf, &ps) && ps > 0) *out_steps = ps;
+        } else if (strcmp(field_name, "guidance_scale") == 0 && vlen > 0 && vlen < 32) {
             char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
-            *out_cfg = strtof(tbuf, NULL);
-        } else if (strstr(phdr, "name=\"strength\"") && vlen > 0 && vlen < 32) {
+            float pcfg = 0.0f;
+            if (srv_parse_strict_float(tbuf, &pcfg) && pcfg >= 0.0f) *out_cfg = pcfg;
+        } else if (strcmp(field_name, "strength") == 0 && vlen > 0 && vlen < 32) {
             char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
-            *out_strength = strtof(tbuf, NULL);
-        } else if (strstr(phdr, "name=\"seed\"") && vlen > 0 && vlen < 32) {
+            float pstr = 0.0f;
+            if (srv_parse_strict_float(tbuf, &pstr) && pstr >= 0.0f) *out_strength = pstr;
+        } else if (strcmp(field_name, "seed") == 0 && vlen > 0 && vlen < 32) {
             char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
-            *out_seed = (uint64_t)strtoull(tbuf, NULL, 10);
-            *has_seed = 1;
-        } else if (strstr(phdr, "name=\"scheduler\"") && vlen > 0) {
+            uint64_t pseed = 0;
+            if (srv_parse_strict_u64(tbuf, &pseed)) {
+                *out_seed = pseed;
+                *has_seed = 1;
+            }
+        } else if (strcmp(field_name, "scheduler") == 0 && vlen > 0) {
             size_t sc = vlen < sched_cap - 1 ? vlen : sched_cap - 1;
             memcpy(out_sched, val_start, sc);
             out_sched[sc] = '\0';
@@ -3346,12 +3451,12 @@ int main(int argc, char **argv) {
     }
 
     if (diffusion_dir && diffusion_dir[0]) {
-        if (!hf_diffusion_pipeline_init(&eng->diffusion, diffusion_dir, 0, 0, diffusion_quant_cli,
-                                        group_override, diffusion_lora_cli, diffusion_low_vram)) {
+        if (!hf_diffusion_pipeline_init_ex(&eng->diffusion, diffusion_dir, 0, 0, diffusion_quant_cli,
+                                           group_override, diffusion_lora_cli, diffusion_low_vram,
+                                           diffusion_tiled_vae, 0)) {
             fprintf(stderr, "[Error] Failed to initialize Diffusion pipeline from %s\n", diffusion_dir);
             return 1;
         }
-        if (diffusion_tiled_vae) eng->diffusion.tiled_vae = 1;
         eng->has_diffusion = 1;
         const char *s1 = strrchr(diffusion_dir, '/');
         const char *s2 = strrchr(diffusion_dir, '\\');

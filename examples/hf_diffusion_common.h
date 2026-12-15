@@ -1575,6 +1575,13 @@ static void hf_diff_bucket_insert(HfDiffBucketEntry *cache, int cap,
     cache[slot].rt        = rt;
 }
 
+static int hf_diff_vae_scale(const HfDiffusionPipeline *p) {
+    if (p && p->cfg.has_vae && p->cfg.vae_num_blocks > 1 && p->cfg.vae_num_blocks <= 6) {
+        return 1 << (p->cfg.vae_num_blocks - 1);
+    }
+    return 8;
+}
+
 static TkmRuntime *hf_diff_acquire_denoiser(HfDiffusionPipeline *p, int lat_h, int lat_w, int batch) {
     if (p->low_vram) {
         return hf_diff_load_denoiser(p->pipeline_dir, &p->cfg, lat_h, lat_w, batch, p->lora_path);
@@ -1587,12 +1594,13 @@ static TkmRuntime *hf_diff_acquire_denoiser(HfDiffusionPipeline *p, int lat_h, i
         hf_diff_bucket_insert(p->denoise_cache, HF_DIFF_BUCKET_CACHE_CAP,
                               lat_h, lat_w, batch, hit, &p->cache_clock);
     }
+    int vae_scale    = hf_diff_vae_scale(p);
     p->denoise_rt    = hit;
     p->denoise_batch = batch;
-    p->denoise_w     = lat_w * 8;
-    p->denoise_h     = lat_h * 8;
-    p->img_w         = lat_w * 8;
-    p->img_h         = lat_h * 8;
+    p->denoise_w     = lat_w * vae_scale;
+    p->denoise_h     = lat_h * vae_scale;
+    p->img_w         = lat_w * vae_scale;
+    p->img_h         = lat_h * vae_scale;
     return hit;
 }
 
@@ -1608,9 +1616,10 @@ static TkmRuntime *hf_diff_acquire_vae_decoder(HfDiffusionPipeline *p, int lat_h
         hf_diff_bucket_insert(p->vae_dec_cache, HF_DIFF_BUCKET_CACHE_CAP,
                               lat_h, lat_w, 1, hit, &p->cache_clock);
     }
+    int vae_scale = hf_diff_vae_scale(p);
     p->vae_rt = hit;
-    p->vae_w  = lat_w * 8;
-    p->vae_h  = lat_h * 8;
+    p->vae_w  = lat_w * vae_scale;
+    p->vae_h  = lat_h * vae_scale;
     return hit;
 }
 
@@ -1957,9 +1966,10 @@ static int hf_diff_prepare_latent_mask(
 
 static void hf_diffusion_pipeline_free(HfDiffusionPipeline *p);
 
-static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_dir,
-                                      int img_w, int img_h, const char *quant_str,
-                                      int group_size, const char *lora_path, int low_vram) {
+static int hf_diffusion_pipeline_init_ex(HfDiffusionPipeline *p, const char *pipe_dir,
+                                         int img_w, int img_h, const char *quant_str,
+                                         int group_size, const char *lora_path, int low_vram,
+                                         int tiled_vae, int vae_tile_px) {
     if (!p || !pipe_dir) return 0;
     memset(p, 0, sizeof(*p));
     if (img_w > HF_DIFF_MAX_IMAGE_DIM || img_h > HF_DIFF_MAX_IMAGE_DIM) {
@@ -1970,6 +1980,7 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
     snprintf(p->pipeline_dir, sizeof(p->pipeline_dir), "%s", pipe_dir);
     if (lora_path) snprintf(p->lora_path, sizeof(p->lora_path), "%s", lora_path);
     p->low_vram        = low_vram;
+    p->tiled_vae       = tiled_vae ? 1 : 0;
     p->vae_tile_lat    = 64;
     p->vae_overlap_lat = 8;
 
@@ -1980,7 +1991,13 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
     }
     if (group_size > 0) p->cfg.quant_group_size = group_size;
 
-    int def_px = p->cfg.sample_size * 8;
+    int vae_scale = hf_diff_vae_scale(p);
+    if (vae_tile_px >= 128) {
+        int tl = vae_tile_px / vae_scale;
+        p->vae_tile_lat = (tl >= 16) ? tl : 16;
+    }
+
+    int def_px = p->cfg.sample_size * vae_scale;
     if (def_px < HF_DIFF_MIN_IMAGE_DIM) def_px = 512;
     if (def_px > HF_DIFF_MAX_IMAGE_DIM) def_px = HF_DIFF_MAX_IMAGE_DIM;
     p->img_w = (img_w > 0) ? ((img_w / 64) * 64) : def_px;
@@ -1996,7 +2013,7 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
     }
 
     if (!low_vram) {
-        int lat_h = p->img_h / 8, lat_w = p->img_w / 8;
+        int lat_h = p->img_h / vae_scale, lat_w = p->img_w / vae_scale;
         if (p->cfg.has_text_encoder) {
             p->txt_rt = hf_diff_load_clip_text(pipe_dir, &p->cfg);
             if (!p->txt_rt) { hf_diffusion_pipeline_free(p); return 0; }
@@ -2009,6 +2026,13 @@ static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_d
         }
     }
     return 1;
+}
+
+static int hf_diffusion_pipeline_init(HfDiffusionPipeline *p, const char *pipe_dir,
+                                      int img_w, int img_h, const char *quant_str,
+                                      int group_size, const char *lora_path, int low_vram) {
+    return hf_diffusion_pipeline_init_ex(p, pipe_dir, img_w, img_h, quant_str,
+                                         group_size, lora_path, low_vram, 0, 0);
 }
 
 static void hf_diffusion_pipeline_free(HfDiffusionPipeline *p) {

@@ -115,13 +115,10 @@ int main(int argc, char **argv) {
 
     HfDiffusionPipeline pipe;
     double t0 = hf_now_ms();
-    if (!hf_diffusion_pipeline_init(&pipe, model_dir, img_w, img_h, quant_str, group_size, lora_path, low_vram)) {
+    if (!hf_diffusion_pipeline_init_ex(&pipe, model_dir, img_w, img_h, quant_str,
+                                       group_size, lora_path, low_vram, tiled_vae, vae_tile_px)) {
         fprintf(stderr, "[hf_diffusion] Failed to initialize Diffusers pipeline from '%s'\n", model_dir);
         return 1;
-    }
-    if (tiled_vae) {
-        pipe.tiled_vae    = 1;
-        pipe.vae_tile_lat = (vae_tile_px >= 128) ? (vae_tile_px / 8) : 64;
     }
     double load_ms = hf_now_ms() - t0;
 
