@@ -2,6 +2,33 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.0.0 highlights
+
+Tokamak 13.0.0 delivers a **Native `BF16` Full Training & Inference Pipeline (`sm_80+`), `FP8` (`E4M3FN` / `E5M2`) Quantized Storage + `sm_89+` `cublasLt` Tensor Core GEMMs, and Single-Node Multi-GPU Pipeline & Tensor Parallelism**:
+
+* **Native `BF16` Full Pipeline (`include/tkm.h`, `src/tkm_core.c`, `src/tkm_nvrtc.cu`, `src/tkm_gpu.cu`, `src/tkm_v12_kernels.cuh`)**:
+  * Adds `TkmDType` (`TKM_DTYPE_FP16`, `TKM_DTYPE_BF16`), DSL `dtype: bf16` / `dtype: fp16`, and C APIs `tkm_graph_set_dtype`, `tkm_graph_get_dtype`, and `tkm_runtime_get_dtype`.
+  * Extends the standalone NVRTC prelude (`#ifdef TKM_USE_BF16` using `cvt.rn.bf16.f32` on `sm_80+`) and `tkm_gpu_compile_nvrtc_module_ex` so all 79 Plasma Fwd/Bwd kernels natively support `BF16` with automatic SHA-256 CUBIN disk cache isolation.
+  * Propagates `CUDA_R_16BF` across `cublasGemmEx`, templates `k_gqa_flash_attn_tc_{fwd,bwd_dq,bwd_dkv}` for native `__nv_bfloat16` WMMA Tensor Core execution (with `TkmWmmaActTrait` guarding `< sm_80` compilation), and extends `k_v12_spatial_attn_*`, `k_v12_mse_loss_fwd_bwd_h`, Softmax/Loss, Embedding, Diffusion, Multi-Tensor SGD/AdamW, LoRA, Safetensors/GGUF weight I/O, and audit APIs. Explicitly rejects unsupported combinations (`BF16 + KV-cache`, `BF16 + Paged KV`, `BF16 + W4A16/W8A16/MoE_FFN`, and `BF16` on `< sm_80`).
+* **`FP8` (`E4M3FN` / `E5M2`) Storage, Dequantization & `sm_89+` `cublasLt` (`src/tkm_quant_moe_kernels.cu`, `src/tkm_gpu.cu`, `build.bat`, `Makefile`)**:
+  * Adds `TKM_QUANT_FP8_E4M3`, `TKM_QUANT_FP8_E5M2`, DSL `quant: fp8_e4m3` / `quant: fp8_e5m2`, and `tkm_runtime_has_native_fp8_tc`.
+  * Implements CUDA Graph-safe two-stage multi-block dynamic E4M3 activation quantization (`k_fp8_amax_reduce_act` + `k_fp8_quantize_act_scaled` with NaN/Inf filtering), native `sm_89+` `cublasLtMatmul` FP8 Tensor Core GEMMs (`tkm_gpu_fp8_cublaslt_gemm` with `k_fp8_apply_row_scales` epilogue), and automatic `sm_80+` tiled dequantization fallback (`k_fp8_dequant_tile`) for both `FP16` and `BF16` activations.
+* **Single-Node Multi-GPU Pipeline & Tensor Parallelism (`src/tkm_multigpu.cu`, `src/tkm_gpu.cu`)**:
+  * Adds an 8th modular CUDA unit (`src/tkm_multigpu.cu`), device-bound runtime ignition (`tkm_runtime_ignite_on_device`, `tkm_runtime_get_device`), and `cudaSetDevice(rt->device_id)` guards across runtime entrypoints.
+  * Implements `tkm_gpu_device_count`, `tkm_gpu_can_access_peer`, `TkmPipelineEngine` (`tkm_pipeline_{create,forward,forward_tokens,uses_p2p,free}` using NVLink/PCIe `cudaMemcpyPeerAsync`, same-GPU D2D + events, or `cudaHostAllocPortable` pinned-host staging), and Tensor Parallelism collectives (`tkm_tp_allreduce_sum_f32` Row-Parallel and `tkm_tp_gather_concat_f32` Column-Parallel).
+
+## v12.3.0 highlights
+
+Tokamak 12.3.0 delivers **Production `tkm_serve` Hardening, Chunked Prefill, Grammar-Constrained Speculative Decoding, and Non-Destructive LoRA Merge + `.safetensors` / `.gguf` Export**:
+
+* **Production Serving Hardening (`examples/tkm_serve.c`)**:
+  * Adds `--api-key` Bearer token authentication, SSE client disconnect cancellation, Prometheus `GET /metrics` instrumentation, bounded request timeouts/queue limits, and graceful shutdown.
+* **Chunked Prefill & Grammar-Constrained Speculative Decoding (`src/tkm_paged_kv.cu`, `src/tkm_kv_infer.cu`, `src/tkm_grammar.c`)**:
+  * Adds `tkm_runtime_paged_prefill_chunk` to interleave long prompt prefill chunks with active decode ticks in `tkm_serve`, reducing tail decode latency under mixed workloads.
+  * Adds `tkm_runtime_spec_set_step_bitmasks` and per-step grammar bitmask verification inside `k_speculative_verify_f16` so JSON/CFG-constrained generation remains lossless under speculative decoding.
+* **In-Place LoRA Merge & Quantized `.safetensors` / `.gguf` Exporters (`src/tkm_lora_moe_audit.cu`, `src/tkm_safetensors.c`, `src/tkm_gguf.c`)**:
+  * Adds `tkm_runtime_merge_lora` (honoring dynamic `d_lora_scale`), `tkm_save_safetensors_ex` (with optional non-destructive LoRA merge and on-the-fly `W4A16`/`W8A16` quantization), and `tkm_save_gguf` (`F16` / `F32` / `Q8_0` / `Q4_0` export).
+
 ## v12.2.0 highlights
 
 Tokamak 12.2.0 delivers **CUDA-Graph Activation Checkpointing (Gradient Checkpointing), Feathered Tiled VAE Encode/Decode with LRU Resolution Bucket Caching, and Complete `AutoencoderKL` Encoder + Img2Img + Inpainting (`/v1/images/edits`) + Prompt Emphasis + GPU Batch Generation**:

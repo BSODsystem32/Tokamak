@@ -671,6 +671,59 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
                                     int warmup_steps, int total_steps, float min_lr_ratio);
   float tkm_runtime_get_current_lr(TkmRuntime *rt);
   ```
+* **Activation Checkpointing & Extended Diffusion Sampling (`v12.2.0`)**:
+  ```c
+  void  tkm_graph_set_checkpointing(TkmGraph *g, int enable);
+  void  tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid, int ckpt_id);
+  int   tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
+                                        const float *h_init_latents, const float *h_clean_latents,
+                                        const float *h_inpaint_mask_hw, float strength,
+                                        float *h_out_latents, size_t latent_capacity);
+  ```
+* **Chunked Prefill, Grammar Speculative Verification & LoRA / Quantized Exporters (`v12.3.0`)**:
+  ```c
+  int   tkm_runtime_paged_prefill_chunk(TkmRuntime *rt, int seq_id, const int32_t *h_tokens,
+                                        int chunk_len, int is_final_chunk, float *h_last_logits);
+  int   tkm_runtime_spec_set_step_bitmasks(TkmRuntime *rt, const uint32_t *h_bitmasks,
+                                           int num_steps, int words_per_step);
+  int   tkm_runtime_merge_lora(TkmRuntime *rt);
+  int   tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
+                                TkmQuantType export_quant, int group_size, int merge_lora);
+  int   tkm_save_gguf(TkmRuntime *rt, const char *path, TkmGgufExportType export_type, int merge_lora);
+  ```
+* **Native `BF16`, `FP8` Tensor Core & Single-Node Multi-GPU Parallelism (`v13.0.0`)**:
+  ```c
+  typedef enum { TKM_DTYPE_FP16 = 0, TKM_DTYPE_BF16 = 1 } TkmDType;
+
+  void               tkm_graph_set_dtype(TkmGraph *g, TkmDType dtype);
+  TkmDType           tkm_graph_get_dtype(const TkmGraph *g);
+  TkmDType           tkm_runtime_get_dtype(const TkmRuntime *rt);
+  int                tkm_runtime_has_native_fp8_tc(const TkmRuntime *rt);
+
+  int                tkm_gpu_device_count(void);
+  int                tkm_gpu_can_access_peer(int src_dev, int dst_dev);
+  TkmRuntime        *tkm_runtime_ignite_on_device(const TkmGraph *g, const char *cuda_src,
+                                                  int device_id, int training_enabled);
+  int                tkm_runtime_get_device(const TkmRuntime *rt);
+
+  typedef struct TkmPipelineEngine TkmPipelineEngine;
+  TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_stages);
+  size_t             tkm_pipeline_forward(TkmPipelineEngine *pipe, const float *h_input,
+                                          float *h_output, size_t output_capacity);
+  size_t             tkm_pipeline_forward_tokens(TkmPipelineEngine *pipe, const int32_t *h_tokens,
+                                                 float *h_output, size_t output_capacity);
+  int                tkm_pipeline_uses_p2p(const TkmPipelineEngine *pipe, int link_idx);
+  void               tkm_pipeline_free(TkmPipelineEngine *pipe);
+
+  int                tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
+                                              const float *const *h_inputs,
+                                              float *h_out_sum, size_t elems);
+  int                tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
+                                              const float *h_input, float *h_out_concat,
+                                              int rows, const int *shard_cols, int total_cols);
+  ```
+  * `tkm_pipeline_forward` / `tkm_pipeline_forward_tokens` execute a single batch sequentially across pipeline stages (micro-batch 1F1B overlap is not yet implemented).
+  * `TKM_DTYPE_BF16` requires an `sm_80+` GPU and explicitly rejects unsupported combinations (`W4A16`/`W8A16`, `OP_MOE_FFN`, dense KV-cache, and Paged KV-cache).
 
 ### 6.3 Runtime size queries
 
@@ -695,14 +748,16 @@ These queries return allocation sizes in **elements or bytes**, as named:
 
 The queries do not allocate memory and remain valid until the runtime is freed.
 
-#### Quantization & KV-Cache IR enums (`v7.0.0` / `v7.1.0`)
+#### Quantization & KV-Cache IR enums (`v7.0.0` / `v7.1.0` / `v13.0.0`)
 
 ```c
 typedef enum {
-    TKM_QUANT_NONE  = 0,
-    TKM_QUANT_FP16  = 0,
-    TKM_QUANT_W4A16 = 1,
-    TKM_QUANT_W8A16 = 2
+    TKM_QUANT_NONE     = 0,
+    TKM_QUANT_FP16     = 0,
+    TKM_QUANT_W4A16    = 1,
+    TKM_QUANT_W8A16    = 2,
+    TKM_QUANT_FP8_E4M3 = 3,
+    TKM_QUANT_FP8_E5M2 = 4
 } TkmQuantType;
 
 typedef enum {

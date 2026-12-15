@@ -38,16 +38,32 @@ optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_s
 ```
 `loss_scale` accepts either `dynamic` (starts at `1024.0`, halves on Inf/NaN while skipping the weight update inside the CUDA Graph, doubles every 2000 clean steps up to `65536.0`) or a fixed positive float (e.g., `loss_scale=128.0`). `accum_steps` (default `1`) accumulates gradients across $K$ micro-batches using captured CUDA Graphs before applying $1/K$ mean scaling, global L2 norm clipping, and weight updates; `sched` (`none` | `cosine` | `linear` | `warmup`) computes warmup and decay directly on the GPU per optimizer step without host synchronization. Decoupled weight decay (`wd`) is automatically applied only to 2D/4D weight matrices (`Embedding`, `FC`, `Conv`), never to 1D biases or normalization scales.
 
-### 1.4 Weight & KV-Cache Quantization and LoRA / QLoRA Directives (`quant:`, `kv_quant:`, `lora:`) (`v7.0.0` / `v7.1.0`)
-Enables group-wise 4-bit (`W4A16`: 8 packed INT4 nibbles per `uint32_t`, per-group FP16 scales and zero-points) or 8-bit (`W8A16`: symmetric `int8_t` weights with per-group FP16 scales) weight quantization, quantized autoregressive KV-caches (`kv_quant:`), and low-rank LoRA fine-tuning across transformer trunk `FC` layers:
+### 1.4 Weight & KV-Cache Quantization and LoRA / QLoRA Directives (`quant:`, `kv_quant:`, `lora:`) (`v7.0.0` / `v7.1.0` / `v13.0.0`)
+Enables group-wise 4-bit (`W4A16`: 8 packed INT4 nibbles per `uint32_t`, per-group FP16 scales and zero-points), 8-bit (`W8A16`: symmetric `int8_t` weights with per-group FP16 scales), or FP8 (`fp8` / `fp8_e4m3` / `fp8_e5m2`: 1-byte FP8 weights with tensor + per-row FP32 scales, dispatched via native `sm_89+` `cublasLtMatmul` or `sm_80+` tiled dequantization fallback) weight quantization, quantized autoregressive KV-caches (`kv_quant:`), and low-rank LoRA fine-tuning across transformer trunk `FC` layers:
 ```yaml
-quant: w4a16(group=128)     # Weight modes: w4a16/int4/q4, w8a16/int8/q8, fp16/none (default group=128)
+quant: w4a16(group=128)     # Weight modes: w4a16/int4/q4, w8a16/int8/q8, fp8/fp8_e4m3, fp8_e5m2, fp16/bf16/none
 kv_quant: int8              # Autoregressive KV-Cache precision: fp16 (default), int8 (q8), int4 (q4)
 lora: r=16, alpha=32        # Or lora: (r=16, alpha=32)
 ```
-* **Trunk & Embedding Quantization**: Top-level `quant:` propagates automatically to non-tied, non-terminal trunk `FC`, `MoE`, and `GatedDeltaNet` layers (skipping `FC(..., tie=...)` and terminal output/loss heads). `Embedding(vocab, dim, quant=w8a16|w4a16|fp16, group=128)` enables quantized lookup tables that automatically share vocab-tiled dequantized weights with any tied `FC(vocab, tie=emb)`. Individual `FC`, `MoE`, and `GatedDeltaNet` nodes can also override `quant=w4a16|w8a16|fp16`, `group=<G>`, `lora_r=<R>`, or `lora_alpha=<A>` inline.
+* **Trunk & Embedding Quantization**: Top-level `quant:` propagates automatically to non-tied, non-terminal trunk `FC`, `MoE`, and `GatedDeltaNet` layers (skipping `FC(..., tie=...)` and terminal output/loss heads). `Embedding(vocab, dim, quant=w8a16|w4a16|fp16, group=128)` enables quantized lookup tables that automatically share vocab-tiled dequantized weights with any tied `FC(vocab, tie=emb)`. Individual `FC`, `MoE`, and `GatedDeltaNet` nodes can also override `quant=w4a16|w8a16|fp8_e4m3|fp8_e5m2|fp16`, `group=<G>`, `lora_r=<R>`, or `lora_alpha=<A>` inline. Unrecognized `quant:` strings emit a parser warning to `stderr` and fall back to `NONE`.
 * **Automatic `freeze_base` Mode**: Whenever any layer in the graph has `lora_r > 0`, the runtime sets `freeze_base = 1`, freezing all base `FC` weights/biases, norms, and `Embedding` tables (allocating zero gradients and zero optimizer states for frozen base parameters) while training only the FP32-mastered LoRA adapters ($A \in \mathbb{R}^{r \times d_{\text{in}}}$, $B \in \mathbb{R}^{d_{\text{out}} \times r}$ scaled by $\alpha / r$).
-* **Alignment Constraints**: `W4A16` requires `group % 8 == 0`, `in_dim % group == 0`, and `in_dim % 8 == 0` (`W8A16` requires `in_dim % group == 0`). Weight-tied `FC(..., tie=...)` shares quantization from its target `Embedding` and cannot attach LoRA adapters directly.
+* **Alignment Constraints**: `W4A16` requires `group % 8 == 0`, `in_dim % group == 0`, and `in_dim % 8 == 0` (`W8A16` requires `in_dim % group == 0`; native `sm_89+` `cublasLt` FP8 requires `rows % 16 == 0`, `in_dim % 16 == 0`, and `out_dim % 16 == 0`, otherwise falling back transparently to tiled dequantization). Weight-tied `FC(..., tie=...)` shares quantization from its target `Embedding` and cannot attach LoRA adapters directly.
+
+### 1.5 Compute Precision (`dtype:` / `precision:`) (`v13.0.0`)
+Selects the runtime activation and Tensor Core compute precision across NVRTC Plasma kernels, `cublasGemmEx`, WMMA FlashAttention, and training/inference buffers:
+```yaml
+dtype: bf16       # Options: fp16 (default) | bf16 (requires sm_80+ GPU)
+```
+* Unrecognized `dtype:` values emit a parser warning to `stderr` and default to `fp16`.
+* `dtype: bf16` requires an `sm_80+` GPU and supports dense `BF16` & `FP8` layers, WMMA & spatial `GQA`/`CrossGQA`, Diffusion/`MSELoss`, LoRA, Safetensors/GGUF weight I/O, and Multi-GPU Pipeline/TP. Combining `bf16` with `W4A16`/`W8A16`, `MoE_FFN`, dense KV-cache, or Paged KV-cache is explicitly rejected at runtime.
+
+### 1.6 Activation Checkpointing (`checkpoint:`) (`v12.2.0`)
+Enables CUDA-Graph-safe gradient checkpointing (rematerialization during backward) globally or per repeated block:
+```yaml
+checkpoint: true
+flow:
+  layer x 6 checkpoint: { ... }   # Per-block checkpointing
+```
 
 ---
 
