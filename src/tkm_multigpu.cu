@@ -84,15 +84,11 @@ extern "C" TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_s
     for (int i = 0; i < num_stages; i++) {
         pipe->stages[i] = stages[i];
         int oid = find_last_live_node(&stages[i]->graph);
-        if (oid < 0) {
-            (void)cudaSetDevice(saved_dev);
-            tkm_pipeline_free(pipe);
-            return NULL;
-        }
+        if (oid < 0) goto cleanup;
         pipe->out_nids[i] = oid;
 
-        CUDA_CHECK(cudaSetDevice(stages[i]->device_id));
-        CUDA_CHECK(cudaEventCreateWithFlags(&pipe->stage_done[i], cudaEventDisableTiming));
+        MG_CUDA_OK(cudaSetDevice(stages[i]->device_id));
+        MG_CUDA_OK(cudaEventCreateWithFlags(&pipe->stage_done[i], cudaEventDisableTiming));
     }
 
     for (int i = 0; i < num_stages - 1; i++) {
@@ -105,9 +101,7 @@ extern "C" TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_s
         if (out_elems != in_elems || out_elems == 0 || s0->compute_dtype != s1->compute_dtype) {
             fprintf(stderr, "[TKM MultiGPU Error] Pipeline link %d->%d mismatch (out=%zu, in=%zu, dtype=%d vs %d).\n",
                     i, i + 1, out_elems, in_elems, (int)s0->compute_dtype, (int)s1->compute_dtype);
-            (void)cudaSetDevice(saved_dev);
-            tkm_pipeline_free(pipe);
-            return NULL;
+            goto cleanup;
         }
         size_t bytes = out_elems * sizeof(__half);
         pipe->link_bytes[i] = bytes;
@@ -117,7 +111,7 @@ extern "C" TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_s
         } else {
             int can = 0;
             if (cudaDeviceCanAccessPeer(&can, s1->device_id, s0->device_id) == cudaSuccess && can) {
-                CUDA_CHECK(cudaSetDevice(s1->device_id));
+                MG_CUDA_OK(cudaSetDevice(s1->device_id));
                 cudaError_t pe = cudaDeviceEnablePeerAccess(s0->device_id, 0);
                 if (pe == cudaErrorPeerAccessAlreadyEnabled) {
                     (void)cudaGetLastError();
@@ -128,17 +122,18 @@ extern "C" TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_s
                 }
             }
             if (!pipe->use_p2p[i]) {
-                if (cudaHostAlloc(&pipe->h_staging[i], bytes, cudaHostAllocPortable) != cudaSuccess) {
-                    (void)cudaSetDevice(saved_dev);
-                    tkm_pipeline_free(pipe);
-                    return NULL;
-                }
+                MG_CUDA_OK(cudaHostAlloc(&pipe->h_staging[i], bytes, cudaHostAllocPortable));
             }
         }
     }
 
     (void)cudaSetDevice(saved_dev);
     return pipe;
+
+cleanup:
+    (void)cudaSetDevice(saved_dev);
+    tkm_pipeline_free(pipe);
+    return NULL;
 }
 
 extern "C" int tkm_pipeline_uses_p2p(const TkmPipelineEngine *pipe, int link_idx) {
@@ -155,10 +150,12 @@ static size_t pipeline_execute_stages(TkmPipelineEngine *pipe, float *h_output, 
 
     int saved_dev = 0;
     (void)cudaGetDevice(&saved_dev);
+    float *d_out_f32 = NULL;
+    size_t ret = 0;
 
     for (int i = 0; i < pipe->num_stages; i++) {
         TkmRuntime *si = pipe->stages[i];
-        CUDA_CHECK(cudaSetDevice(si->device_id));
+        MG_CUDA_OK(cudaSetDevice(si->device_id));
         tkm_gpu_execute_forward_pass(si, 1, si->graph.batch_size);
 
         if (i < last_idx) {
@@ -168,35 +165,42 @@ static size_t pipeline_execute_stages(TkmPipelineEngine *pipe, float *h_output, 
             size_t      bytes   = pipe->link_bytes[i];
 
             if (si->device_id == sj->device_id) {
-                CUDA_CHECK(cudaEventRecord(pipe->stage_done[i], si->stream));
-                CUDA_CHECK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
-                CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, sj->stream));
+                MG_CUDA_OK(cudaEventRecord(pipe->stage_done[i], si->stream));
+                MG_CUDA_OK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
+                MG_CUDA_OK(cudaMemcpyAsync(dst_ptr, src_ptr, bytes, cudaMemcpyDeviceToDevice, sj->stream));
             } else if (pipe->use_p2p[i]) {
-                CUDA_CHECK(cudaEventRecord(pipe->stage_done[i], si->stream));
-                CUDA_CHECK(cudaSetDevice(sj->device_id));
-                CUDA_CHECK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
-                CUDA_CHECK(cudaMemcpyPeerAsync(dst_ptr, sj->device_id, src_ptr, si->device_id, bytes, sj->stream));
+                MG_CUDA_OK(cudaEventRecord(pipe->stage_done[i], si->stream));
+                MG_CUDA_OK(cudaSetDevice(sj->device_id));
+                MG_CUDA_OK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
+                MG_CUDA_OK(cudaMemcpyPeerAsync(dst_ptr, sj->device_id, src_ptr, si->device_id, bytes, sj->stream));
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(pipe->h_staging[i], src_ptr, bytes, cudaMemcpyDeviceToHost, si->stream));
-                CUDA_CHECK(cudaEventRecord(pipe->stage_done[i], si->stream));
-                CUDA_CHECK(cudaSetDevice(sj->device_id));
-                CUDA_CHECK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
-                CUDA_CHECK(cudaMemcpyAsync(dst_ptr, pipe->h_staging[i], bytes, cudaMemcpyHostToDevice, sj->stream));
+                MG_CUDA_OK(cudaMemcpyAsync(pipe->h_staging[i], src_ptr, bytes, cudaMemcpyDeviceToHost, si->stream));
+                MG_CUDA_OK(cudaEventRecord(pipe->stage_done[i], si->stream));
+                MG_CUDA_OK(cudaSetDevice(sj->device_id));
+                MG_CUDA_OK(cudaStreamWaitEvent(sj->stream, pipe->stage_done[i], 0));
+                MG_CUDA_OK(cudaMemcpyAsync(dst_ptr, pipe->h_staging[i], bytes, cudaMemcpyHostToDevice, sj->stream));
             }
         }
     }
 
-    CUDA_CHECK(cudaSetDevice(s_last->device_id));
-    int is_bf16 = (s_last->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    float *d_out_f32 = NULL;
-    CUDA_CHECK(cudaMalloc(&d_out_f32, out_elems * sizeof(float)));
-    k_f16_to_f32<<<((int)out_elems + 255) / 256, 256, 0, s_last->stream>>>(
-        (const __half*)(s_last->d_arena + n_final->out_offset), d_out_f32, (int)out_elems, is_bf16);
-    CUDA_CHECK(cudaMemcpyAsync(h_output, d_out_f32, out_elems * sizeof(float), cudaMemcpyDeviceToHost, s_last->stream));
-    CUDA_CHECK(cudaStreamSynchronize(s_last->stream));
-    CUDA_CHECK(cudaFree(d_out_f32));
+    {
+        int is_bf16 = (s_last->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+        MG_CUDA_OK(cudaSetDevice(s_last->device_id));
+        MG_CUDA_OK(cudaMalloc(&d_out_f32, out_elems * sizeof(float)));
+        k_f16_to_f32<<<((int)out_elems + 255) / 256, 256, 0, s_last->stream>>>(
+            (const __half*)(s_last->d_arena + n_final->out_offset), d_out_f32, (int)out_elems, is_bf16);
+        MG_CUDA_OK(cudaMemcpyAsync(h_output, d_out_f32, out_elems * sizeof(float), cudaMemcpyDeviceToHost, s_last->stream));
+        MG_CUDA_OK(cudaStreamSynchronize(s_last->stream));
+        ret = out_elems;
+    }
+
+cleanup:
+    if (d_out_f32) {
+        (void)cudaSetDevice(s_last->device_id);
+        cudaFree(d_out_f32);
+    }
     (void)cudaSetDevice(saved_dev);
-    return out_elems;
+    return ret;
 }
 
 extern "C" size_t tkm_pipeline_forward(TkmPipelineEngine *pipe,
@@ -207,16 +211,22 @@ extern "C" size_t tkm_pipeline_forward(TkmPipelineEngine *pipe,
     TkmRuntime *s0 = pipe->stages[0];
     int saved_dev = 0;
     (void)cudaGetDevice(&saved_dev);
-    CUDA_CHECK(cudaSetDevice(s0->device_id));
+    int staged = 0;
 
-    int in_elems = s0->graph.batch_size * s0->graph.nodes[0].H * s0->graph.nodes[0].W * s0->graph.nodes[0].C;
-    int is_bf16 = (s0->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    CUDA_CHECK(cudaMemcpyAsync(s0->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
-                               cudaMemcpyHostToDevice, s0->stream));
-    k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, s0->stream>>>(
-        s0->d_input_f32, (__half*)(s0->d_arena + s0->graph.nodes[0].out_offset), in_elems, is_bf16);
+    {
+        int in_elems = s0->graph.batch_size * s0->graph.nodes[0].H * s0->graph.nodes[0].W * s0->graph.nodes[0].C;
+        int is_bf16 = (s0->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+        MG_CUDA_OK(cudaSetDevice(s0->device_id));
+        MG_CUDA_OK(cudaMemcpyAsync(s0->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
+                                   cudaMemcpyHostToDevice, s0->stream));
+        k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, s0->stream>>>(
+            s0->d_input_f32, (__half*)(s0->d_arena + s0->graph.nodes[0].out_offset), in_elems, is_bf16);
+        staged = 1;
+    }
+
+cleanup:
     (void)cudaSetDevice(saved_dev);
-    return pipeline_execute_stages(pipe, h_output, output_capacity);
+    return staged ? pipeline_execute_stages(pipe, h_output, output_capacity) : 0;
 }
 
 extern "C" size_t tkm_pipeline_forward_tokens(TkmPipelineEngine *pipe,
@@ -227,13 +237,19 @@ extern "C" size_t tkm_pipeline_forward_tokens(TkmPipelineEngine *pipe,
     TkmRuntime *s0 = pipe->stages[0];
     int saved_dev = 0;
     (void)cudaGetDevice(&saved_dev);
-    CUDA_CHECK(cudaSetDevice(s0->device_id));
+    int staged = 0;
 
-    size_t tok_elems = (size_t)s0->graph.batch_size * s0->graph.nodes[0].H * s0->graph.nodes[0].W;
-    CUDA_CHECK(cudaMemcpyAsync(s0->d_tokens_i32, h_tokens, tok_elems * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, s0->stream));
+    {
+        size_t tok_elems = (size_t)s0->graph.batch_size * s0->graph.nodes[0].H * s0->graph.nodes[0].W;
+        MG_CUDA_OK(cudaSetDevice(s0->device_id));
+        MG_CUDA_OK(cudaMemcpyAsync(s0->d_tokens_i32, h_tokens, tok_elems * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s0->stream));
+        staged = 1;
+    }
+
+cleanup:
     (void)cudaSetDevice(saved_dev);
-    return pipeline_execute_stages(pipe, h_output, output_capacity);
+    return staged ? pipeline_execute_stages(pipe, h_output, output_capacity) : 0;
 }
 
 extern "C" void tkm_pipeline_free(TkmPipelineEngine *pipe) {

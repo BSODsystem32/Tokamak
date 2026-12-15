@@ -5249,9 +5249,15 @@ static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int 
 static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
+    int gpu_maj = 0, gpu_min = 0;
+    cudaDeviceGetAttribute(&gpu_maj, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&gpu_min, cudaDevAttrComputeCapabilityMinor, 0);
+    int has_bf16_hw = ((gpu_maj * 10 + gpu_min) >= 80) ? 1 : 0;
 
     /* ---- 1. Native BF16 Transformer Forward (WMMA BF16 GQA) & AdamW Training ---- */
-    {
+    if (!has_bf16_hw) {
+        if (verbose) printf("  [L1.18 BF16 Native Transformer] SKIP (sm_%d%d < sm_80)\n", gpu_maj, gpu_min);
+    } else {
         const char *dsl_fp16 =
             "input: tokens 1x16\n"
             "flow:\n"
@@ -5366,13 +5372,19 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
             "flow:\n"
             "  l1: FC(64, bias=false) -> SiLU\n"
             "  l2: FC(32, bias=false)\n";
-        const char *dsl_e5m2 =
-            "dtype: bf16\n"
-            "quant: fp8_e5m2\n"
-            "input: 1x16x64\n"
-            "flow:\n"
-            "  l1: FC(64, bias=false) -> SiLU\n"
-            "  l2: FC(32, bias=false)\n";
+        const char *dsl_e5m2 = has_bf16_hw
+            ? "dtype: bf16\n"
+              "quant: fp8_e5m2\n"
+              "input: 1x16x64\n"
+              "flow:\n"
+              "  l1: FC(64, bias=false) -> SiLU\n"
+              "  l2: FC(32, bias=false)\n"
+            : "dtype: fp16\n"
+              "quant: fp8_e5m2\n"
+              "input: 1x16x64\n"
+              "flow:\n"
+              "  l1: FC(64, bias=false) -> SiLU\n"
+              "  l2: FC(32, bias=false)\n";
 
         TkmRuntime *rref = tkm_audit_compile_dsl(dsl_ref,  1, 1, 1, 0, strict_ieee);
         TkmRuntime *re4  = tkm_audit_compile_dsl(dsl_e4m3, 1, 1, 1, 0, strict_ieee);
@@ -5460,22 +5472,15 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
 
     /* ---- 3. Multi-GPU / Multi-Stream Pipeline Parallelism Equivalence ---- */
     {
-        const char *dsl_full =
-            "dtype: bf16\n"
-            "input: 1x8x64\n"
-            "flow:\n"
-            "  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n"
-            "  l2: FC(32, bias=false)\n";
-        const char *dsl_s0 =
-            "dtype: bf16\n"
-            "input: 1x8x64\n"
-            "flow:\n"
-            "  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n";
-        const char *dsl_s1 =
-            "dtype: bf16\n"
-            "input: 1x8x64\n"
-            "flow:\n"
-            "  l2: FC(32, bias=false)\n";
+        const char *dsl_full = has_bf16_hw
+            ? "dtype: bf16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n  l2: FC(32, bias=false)\n"
+            : "dtype: fp16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n  l2: FC(32, bias=false)\n";
+        const char *dsl_s0 = has_bf16_hw
+            ? "dtype: bf16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n"
+            : "dtype: fp16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n";
+        const char *dsl_s1 = has_bf16_hw
+            ? "dtype: bf16\ninput: 1x8x64\nflow:\n  l2: FC(32, bias=false)\n"
+            : "dtype: fp16\ninput: 1x8x64\nflow:\n  l2: FC(32, bias=false)\n";
 
         int dev_cnt = tkm_gpu_device_count();
         int dev0 = 0;
@@ -5627,7 +5632,9 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     }
 
     /* ---- 5. BF16 Non-TC Attention (hd=32), LoRA, Safetensors & Explicit Rejection ---- */
-    {
+    if (!has_bf16_hw) {
+        if (verbose) printf("  [L1.18 BF16 Non-TC Attn, LoRA/Safetensors & Guards] SKIP (sm_%d%d < sm_80)\n", gpu_maj, gpu_min);
+    } else {
         const char *dsl_hd32_f16 =
             "dtype: fp16\n"
             "input: 1x8x64\n"

@@ -208,9 +208,9 @@ int tkm_audit_read_node_grads(TkmRuntime *rt, int nid, float *h_dW, float *h_dbi
     NodeGpuState *st = &rt->nstate[nid];
     int C = rt->graph.nodes[nid].C;
     int bn = st->bias_elems > 0 ? st->bias_elems : C;
-    int wn = st->in_dim * st->out_dim;
+    size_t wn = (st->in_dim > 0 && st->out_dim > 0) ? ((size_t)st->in_dim * (size_t)st->out_dim) : 0;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
-    if (h_dW     && st->d_dW     && wn > 0) CUDA_CHECK(cudaMemcpy(h_dW,     st->d_dW,     (size_t)wn * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_dW     && st->d_dW     && wn > 0) CUDA_CHECK(cudaMemcpy(h_dW,     st->d_dW,     wn * sizeof(float), cudaMemcpyDeviceToHost));
     if (h_dbias  && st->d_dbias  && bn > 0) CUDA_CHECK(cudaMemcpy(h_dbias,  st->d_dbias,  (size_t)bn * sizeof(float), cudaMemcpyDeviceToHost));
     if (h_dw_vec && st->d_dw_vec && C > 0)  CUDA_CHECK(cudaMemcpy(h_dw_vec, st->d_dw_vec, (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
     if (h_dbeta  && st->d_dbeta  && C > 0)  CUDA_CHECK(cudaMemcpy(h_dbeta,  st->d_dbeta,  (size_t)C  * sizeof(float), cudaMemcpyDeviceToHost));
