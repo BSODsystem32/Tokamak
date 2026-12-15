@@ -346,6 +346,9 @@ static void parse_args(const char **p, TkmNode *n) {
                          !strcmp(key, "scale_factor") || !strcmp(key, "len") || !strcmp(key, "max_len")) n->k = (int)v;
                 else if (!strcmp(key, "s")) n->s = (int)v;
                 else if (!strcmp(key, "p")) n->p = (int)v;
+                else if (!strcmp(key, "pad_r") || !strcmp(key, "pr")) n->pad_r = (int)v;
+                else if (!strcmp(key, "pad_b") || !strcmp(key, "pb")) n->pad_b = (int)v;
+                else if (!strcmp(key, "pad_rb") || !strcmp(key, "asym_pad")) { n->pad_r = (int)v; n->pad_b = (int)v; }
                 else if (!strcmp(key, "groups") || !strcmp(key, "num_groups")) {
                     if (n->op == OP_GROUPNORM) n->norm_groups = (int)v;
                     else n->conv_groups = (int)v;
@@ -781,6 +784,24 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             continue;
         }
 
+        int explicit_ckpt = 0;
+        if (match_kw(p, "checkpoint") || match_kw(p, "grad_checkpoint")) {
+            skip_ws(p);
+            if (**p == ':') {
+                (*p)++;
+                char cmode[32];
+                read_label_ident(p, cmode, sizeof(cmode));
+                if (!strcmp(cmode, "1") || !strcmp(cmode, "true") || !strcmp(cmode, "on") ||
+                    !strcmp(cmode, "yes") || !strcmp(cmode, "TRUE") || !strcmp(cmode, "ON")) {
+                    g->default_checkpoint = 1;
+                } else {
+                    g->default_checkpoint = 0;
+                }
+                continue;
+            }
+            explicit_ckpt = 1;
+        }
+
         char label[32];
         read_label_ident(p, label, sizeof(label));
         if (!label[0]) break;
@@ -799,20 +820,40 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             }
         }
         skip_ws(p);
+        if (match_kw(p, "checkpoint") || match_kw(p, "grad_checkpoint")) {
+            explicit_ckpt = 1;
+            skip_ws(p);
+        }
         if (**p == ':') (*p)++;
         skip_ws(p);
+        if (match_kw(p, "checkpoint") || match_kw(p, "grad_checkpoint")) {
+            explicit_ckpt = 1;
+            skip_ws(p);
+        }
 
-        if (**p == '{' && has_repeat && repeat_cnt >= 1) {
+        if (**p == '{' && ((has_repeat && repeat_cnt >= 1) || explicit_ckpt)) {
             (*p)++;
             const char *body_start = *p;
-            for (int r = 0; r < repeat_cnt; r++) {
+            int total_iters = has_repeat ? repeat_cnt : 1;
+            for (int r = 0; r < total_iters; r++) {
                 char iter_scope[128], idx_part[48];
-                snprintf(idx_part, sizeof(idx_part), "%s.%d", label, r);
-                join_scope(iter_scope, sizeof(iter_scope), parent_scope, idx_part);
+                if (has_repeat) {
+                    snprintf(idx_part, sizeof(idx_part), "%s.%d", label, r);
+                    join_scope(iter_scope, sizeof(iter_scope), parent_scope, idx_part);
+                } else {
+                    join_scope(iter_scope, sizeof(iter_scope), parent_scope, label);
+                }
+                int blk_start = g->num_nodes;
                 const char *iter_p = body_start;
                 cur_tail = parse_statement_block(g, &iter_p, cur_tail, 1, iter_scope, symtab);
+                if ((explicit_ckpt || g->default_checkpoint) && g->num_nodes > blk_start) {
+                    int cid = ++g->num_ckpt_blocks;
+                    for (int k = blk_start; k < g->num_nodes; k++) {
+                        if (g->nodes[k].ckpt_id == 0) g->nodes[k].ckpt_id = cid;
+                    }
+                }
                 record_scope_sym(symtab, iter_scope, cur_tail);
-                if (r == repeat_cnt - 1) *p = iter_p;
+                if (r == total_iters - 1) *p = iter_p;
             }
             record_scope_sym(symtab, label, cur_tail);
         } else {
@@ -837,6 +878,8 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     g->default_lora_r          = 0;
     g->default_lora_alpha      = 32.0f;
     g->freeze_base             = 0;
+    g->default_checkpoint      = 0;
+    g->num_ckpt_blocks         = 0;
     g->opt.type                = OPT_SGD;
     g->opt.momentum            = 0.9f;
     g->opt.beta1               = 0.9f;
@@ -924,6 +967,64 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     free(is_term_head);
 }
 
+int tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid) {
+    if (!g || !g->nodes || g->num_nodes <= 0) return 0;
+    if (start_nid < 1) start_nid = 1;
+    if (end_nid >= g->num_nodes) end_nid = g->num_nodes - 1;
+    if (start_nid > end_nid) return 0;
+    int cid = ++g->num_ckpt_blocks;
+    for (int i = start_nid; i <= end_nid; i++) {
+        g->nodes[i].ckpt_id = cid;
+    }
+    return cid;
+}
+
+void tkm_graph_set_checkpointing(TkmGraph *g, int enabled) {
+    if (!g) return;
+    if (!enabled) {
+        g->default_checkpoint = 0;
+        g->num_ckpt_blocks = 0;
+        if (g->nodes) {
+            for (int i = 0; i < g->num_nodes; i++) {
+                g->nodes[i].ckpt_id = 0;
+                g->nodes[i].ckpt_recompute = 0;
+                g->nodes[i].recomp_birth = -1;
+                g->nodes[i].recomp_death = -1;
+            }
+        }
+        return;
+    }
+    g->default_checkpoint = 1;
+    if (!g->nodes || g->num_ckpt_blocks > 0 || g->num_nodes <= 2) return;
+
+    /* Auto-segment repeated scope prefixes (e.g. "layer.0.", "blocks.1.") on already-parsed graphs */
+    char cur_prefix[64] = "";
+    int seg_start = -1;
+    for (int i = 1; i < g->num_nodes; i++) {
+        const char *sc = g->nodes[i].scope_name;
+        char pfx[64] = "";
+        const char *d1 = strchr(sc, '.');
+        if (d1 && isdigit((unsigned char)d1[1])) {
+            const char *d2 = strchr(d1 + 1, '.');
+            size_t len = d2 ? (size_t)(d2 - sc) : strlen(sc);
+            if (len > 0 && len < sizeof(pfx)) {
+                memcpy(pfx, sc, len);
+                pfx[len] = '\0';
+            }
+        }
+        if (strcmp(pfx, cur_prefix) != 0) {
+            if (cur_prefix[0] != '\0' && seg_start >= 1) {
+                tkm_graph_mark_checkpoint_range(g, seg_start, i - 1);
+            }
+            snprintf(cur_prefix, sizeof(cur_prefix), "%s", pfx);
+            seg_start = pfx[0] ? i : -1;
+        }
+    }
+    if (cur_prefix[0] != '\0' && seg_start >= 1) {
+        tkm_graph_mark_checkpoint_range(g, seg_start, g->num_nodes - 1);
+    }
+}
+
 static int resolve_tie_target(const TkmGraph *g, int upto_id, const char *target) {
     for (int i = 1; i < upto_id; i++) {
         const TkmNode *cand = &g->nodes[i];
@@ -943,8 +1044,8 @@ void tkm_infer_shapes(TkmGraph *g) {
         n->H = in0->H; n->W = in0->W; n->C = in0->C;
         switch (n->op) {
             case OP_CONV:
-                n->H = (in0->H + 2 * n->p - n->k) / n->s + 1;
-                n->W = (in0->W + 2 * n->p - n->k) / n->s + 1;
+                n->H = (in0->H + 2 * n->p + n->pad_b - n->k) / n->s + 1;
+                n->W = (in0->W + 2 * n->p + n->pad_r - n->k) / n->s + 1;
                 n->C = n->c_out;
                 break;
             case OP_CONV1D: {
@@ -1521,7 +1622,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             exit(1);
         }
         if (!n->dead && n->op == OP_CONV) {
-            if (n->k <= 0 || n->s <= 0 || n->p < 0 || n->H <= 0 || n->W <= 0 || n->C <= 0) {
+            if (n->k <= 0 || n->s <= 0 || n->p < 0 || n->pad_r < 0 || n->pad_b < 0 ||
+                n->H <= 0 || n->W <= 0 || n->C <= 0) {
                 fprintf(stderr, "[TKM Shape Error] Conv node #%d (%s) has invalid kernel/stride/padding/output shape.\n",
                         i, n->tag);
                 exit(1);
@@ -1594,6 +1696,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0 || cn->cat != CAT_COORD) break;
+                if (cn->ckpt_id != n->ckpt_id) break;
                 const TkmOpSpec *spec = tkm_find_spec_by_node(cn);
                 int is_pix = spec && (spec->res_flags & (RES_AUG_PIXEL | RES_AUG_COLOR));
                 if (seen_pixel_op && !is_pix) break;
@@ -1645,6 +1748,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0) break;
+                if (cn->ckpt_id != n->ckpt_id) break;
                 if (cn->cat != CAT_NORM && cn->cat != CAT_FLUID) break;
                 if ((cn->C % 2) != 0) break;
                 if ((cn->op == OP_ADD || cn->op == OP_MUL) && cn->in1 >= 0 &&
@@ -1679,17 +1783,26 @@ static void extend_death(TkmGraph *g, int nid, int step_t) {
 }
 
 static int intervals_overlap(int b0, int d0, int b1, int d1) {
+    if (b0 < 0 || d0 < 0 || b1 < 0 || d1 < 0) return 0;
     return !(d0 < b1 || d1 < b0);
 }
 
+static int node_liveness_overlaps(const TkmNode *a, const TkmNode *b) {
+    if (intervals_overlap(a->live_birth, a->live_death, b->live_birth, b->live_death)) return 1;
+    if (intervals_overlap(a->live_birth, a->live_death, b->recomp_birth, b->recomp_death)) return 1;
+    if (intervals_overlap(a->recomp_birth, a->recomp_death, b->live_birth, b->live_death)) return 1;
+    if (intervals_overlap(a->recomp_birth, a->recomp_death, b->recomp_birth, b->recomp_death)) return 1;
+    return 0;
+}
+
 static int range_conflicts(const TkmGraph *g, const int *placed_ids, int num_placed,
-                           int birth, int death, size_t cand_off, size_t cand_bytes,
+                           const TkmNode *cand_node, size_t cand_off, size_t cand_bytes,
                            size_t *out_next_block_start) {
     size_t next_start = (size_t)-1;
     size_t cand_end = cand_off + cand_bytes;
     for (int p = 0; p < num_placed; p++) {
         const TkmNode *pn = &g->nodes[placed_ids[p]];
-        if (!intervals_overlap(birth, death, pn->live_birth, pn->live_death)) continue;
+        if (!node_liveness_overlaps(cand_node, pn)) continue;
         size_t p0 = pn->out_offset, p1 = p0 + pn->out_bytes;
         if (cand_off < p1 && p0 < cand_end) return 1;
         if (p0 >= cand_end && p0 < next_start) next_start = p0;
@@ -1733,8 +1846,11 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
 
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
-        n->live_birth = -1;
-        n->live_death = -1;
+        n->live_birth     = -1;
+        n->live_death     = -1;
+        n->ckpt_recompute = 0;
+        n->recomp_birth   = -1;
+        n->recomp_death   = -1;
         if (n->dead) continue;
         last_live_id = i;
 
@@ -1785,6 +1901,105 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         }
     }
 
+    /* Determine checkpoint-interior nodes whose activations can expire after block forward
+       and be recomputed deterministically right before block backward. */
+    if (training_enabled && g->num_ckpt_blocks > 0 && N > 1) {
+        uint8_t *is_pinned = (uint8_t*)calloc((size_t)N, sizeof(uint8_t));
+        int *blk_lo = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+        int *blk_hi = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+        for (int c = 0; c <= g->num_ckpt_blocks; c++) {
+            blk_lo[c] = N;
+            blk_hi[c] = -1;
+        }
+        for (int i = 0; i < N; i++) {
+            const TkmNode *n = &g->nodes[i];
+            if (n->dead) continue;
+            int cid = n->ckpt_id;
+            if (cid > 0 && cid <= g->num_ckpt_blocks) {
+                if (i < blk_lo[cid]) blk_lo[cid] = i;
+                if (i > blk_hi[cid]) blk_hi[cid] = i;
+            }
+            if (i == 0 || i == last_live_id || i == chunk_head_id || i == chunk_loss_id ||
+                n->op == OP_INPUT || n->op == OP_SOFTMAX_CE || n->op == OP_SOFTMAX_FOCAL ||
+                n->op == OP_SOFTMAX_MSE || n->op == OP_MSE_LOSS) {
+                is_pinned[i] = 1;
+            }
+            if (n->plasma_grp >= 0) {
+                const PlasmaGroup *pg = &g->groups[n->plasma_grp];
+                if (pg->out_node_id != i) continue;
+                int u = pg->anchor_id;
+                if (u >= 0 && u < N && g->nodes[u].ckpt_id > 0 && g->nodes[u].ckpt_id != cid)
+                    is_pinned[u] = 1;
+                for (int a = 0; a < pg->fwd_sig.num_args; a++) {
+                    if (pg->fwd_sig.args[a].kind == KARG_BRANCH_IN) {
+                        int bn = pg->fwd_sig.args[a].node_id;
+                        if (bn >= 0 && bn < N && g->nodes[bn].ckpt_id > 0 && g->nodes[bn].ckpt_id != cid)
+                            is_pinned[bn] = 1;
+                    }
+                }
+                for (int a = 0; a < pg->bwd_sig.num_args; a++) {
+                    if (pg->bwd_sig.args[a].kind == KARG_BRANCH_IN) {
+                        int bn = pg->bwd_sig.args[a].node_id;
+                        if (bn >= 0 && bn < N && g->nodes[bn].ckpt_id > 0 && g->nodes[bn].ckpt_id != cid)
+                            is_pinned[bn] = 1;
+                    }
+                }
+            } else {
+                int ins[3] = { n->in0, n->in1, n->in2 };
+                for (int k = 0; k < 3; k++) {
+                    int u = ins[k];
+                    if (u >= 0 && u < N && g->nodes[u].ckpt_id > 0 && g->nodes[u].ckpt_id != cid)
+                        is_pinned[u] = 1;
+                }
+            }
+        }
+
+        for (int i = 1; i < N; i++) {
+            TkmNode *n = &g->nodes[i];
+            if (n->dead || n->out_buf_id < 0) continue;
+            int cid = n->ckpt_id;
+            if (cid > 0 && cid <= g->num_ckpt_blocks && !is_pinned[i] && blk_lo[cid] <= blk_hi[cid]) {
+                n->ckpt_recompute = 1;
+                n->recomp_birth   = 2 * N - blk_hi[cid];
+                n->recomp_death   = 2 * N - blk_lo[cid];
+            }
+        }
+
+        /* Any non-recomputed (pinned or external) tensor read by a recomputed op inside block cid
+           must stay alive in d_arena until block cid finishes its recompute+backward window (2*N - blk_lo[cid]). */
+        for (int i = 1; i < N; i++) {
+            const TkmNode *n = &g->nodes[i];
+            if (n->dead || !n->ckpt_recompute) continue;
+            int cid = n->ckpt_id;
+            int recomp_end_t = 2 * N - blk_lo[cid];
+            if (n->plasma_grp >= 0) {
+                const PlasmaGroup *pg = &g->groups[n->plasma_grp];
+                if (pg->out_node_id != i) continue;
+                int u = pg->anchor_id;
+                if (u >= 0 && u < N && !g->nodes[u].ckpt_recompute)
+                    extend_death(g, u, recomp_end_t);
+                for (int a = 0; a < pg->fwd_sig.num_args; a++) {
+                    if (pg->fwd_sig.args[a].kind == KARG_BRANCH_IN) {
+                        int bn = pg->fwd_sig.args[a].node_id;
+                        if (bn >= 0 && bn < N && !g->nodes[bn].ckpt_recompute)
+                            extend_death(g, bn, recomp_end_t);
+                    }
+                }
+            } else {
+                int ins[3] = { n->in0, n->in1, n->in2 };
+                for (int k = 0; k < 3; k++) {
+                    int u = ins[k];
+                    if (u >= 0 && u < N && !g->nodes[u].ckpt_recompute)
+                        extend_death(g, u, recomp_end_t);
+                }
+            }
+        }
+
+        free(blk_hi);
+        free(blk_lo);
+        free(is_pinned);
+    }
+
     /* Backward liveness readers of forward activations (t = N + 1 .. 2*N - 1) */
     if (training_enabled) {
         for (int i = N - 1; i >= 1; i--) {
@@ -1794,10 +2009,14 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
             if (n->plasma_grp >= 0) {
                 const PlasmaGroup *pg = &g->groups[n->plasma_grp];
                 if (pg->out_node_id != i) continue;
-                extend_death(g, pg->anchor_id, bwd_t);
+                if (pg->anchor_id >= 0 && !g->nodes[pg->anchor_id].ckpt_recompute)
+                    extend_death(g, pg->anchor_id, bwd_t);
                 for (int a = 0; a < pg->bwd_sig.num_args; a++) {
-                    if (pg->bwd_sig.args[a].kind == KARG_BRANCH_IN)
-                        extend_death(g, pg->bwd_sig.args[a].node_id, bwd_t);
+                    if (pg->bwd_sig.args[a].kind == KARG_BRANCH_IN) {
+                        int bn = pg->bwd_sig.args[a].node_id;
+                        if (bn >= 0 && !g->nodes[bn].ckpt_recompute)
+                            extend_death(g, bn, bwd_t);
+                    }
                 }
             } else {
                 switch (n->op) {
@@ -1816,21 +2035,29 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
                     case OP_GROUPNORM:
                     case OP_MSE_LOSS:
                     case OP_EMBEDDING:
-                        extend_death(g, n->in0, bwd_t);
+                        if (n->in0 >= 0 && !g->nodes[n->in0].ckpt_recompute)
+                            extend_death(g, n->in0, bwd_t);
                         break;
                     case OP_ADALN:
                     case OP_MUL:
-                        extend_death(g, n->in0, bwd_t);
-                        extend_death(g, n->in1, bwd_t);
+                        if (n->in0 >= 0 && !g->nodes[n->in0].ckpt_recompute)
+                            extend_death(g, n->in0, bwd_t);
+                        if (n->in1 >= 0 && !g->nodes[n->in1].ckpt_recompute)
+                            extend_death(g, n->in1, bwd_t);
                         break;
                     case OP_GQA_ATTN:
-                        extend_death(g, i,      bwd_t);
-                        extend_death(g, n->in0, bwd_t);
-                        extend_death(g, n->in1, bwd_t);
-                        extend_death(g, n->in2, bwd_t);
+                        if (!n->ckpt_recompute)
+                            extend_death(g, i, bwd_t);
+                        if (n->in0 >= 0 && !g->nodes[n->in0].ckpt_recompute)
+                            extend_death(g, n->in0, bwd_t);
+                        if (n->in1 >= 0 && !g->nodes[n->in1].ckpt_recompute)
+                            extend_death(g, n->in1, bwd_t);
+                        if (n->in2 >= 0 && !g->nodes[n->in2].ckpt_recompute)
+                            extend_death(g, n->in2, bwd_t);
                         break;
                     case OP_SOFTMAX:
-                        extend_death(g, i, bwd_t);
+                        if (!n->ckpt_recompute)
+                            extend_death(g, i, bwd_t);
                         break;
                     default:
                         break;
@@ -1865,7 +2092,7 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         for (int c = 0; c < nc; c++) {
             size_t cand = cands[c];
             size_t next_blk = (size_t)-1;
-            if (range_conflicts(g, placed_ids, num_placed, n->live_birth, n->live_death, cand, bytes, &next_blk))
+            if (range_conflicts(g, placed_ids, num_placed, n, cand, bytes, &next_blk))
                 continue;
             if (cand + bytes <= peak_bytes) {
                 size_t gap_end = (next_blk < peak_bytes) ? next_blk : peak_bytes;
@@ -1916,8 +2143,17 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
             g->freeze_base ? " (QLoRA/LoRA Base Frozen)" : "",
             g->opt.grad_accum_steps > 1 ? g->opt.grad_accum_steps : 1,
             sched_s);
-    fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)\n\n",
-            naive_mb, peak_mb, saved);
+    int recomp_cnt = 0;
+    for (int i = 1; i < g->num_nodes; i++) {
+        if (!g->nodes[i].dead && g->nodes[i].ckpt_recompute) recomp_cnt++;
+    }
+    fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)%s\n",
+            naive_mb, peak_mb, saved,
+            g->num_ckpt_blocks > 0 ? "" : "\n");
+    if (g->num_ckpt_blocks > 0) {
+        fprintf(out, "  [Checkpointing] %d Checkpoint Blocks | %d Interior Activations Recomputed on Backward\n\n",
+                g->num_ckpt_blocks, recomp_cnt);
+    }
     fprintf(out, " ID | %-22s | %-16s | In:(0,1) | Out Shape     | Memory Confinement\n", "Scope / Tag", "OpType");
     fprintf(out, "----+------------------------+------------------+----------+---------------+----------------------------------\n");
     for (int i = 0; i < g->num_nodes; i++) {

@@ -44,6 +44,71 @@ void k_v12_randn_f32(float * __restrict__ out, int n, uint64_t seed, uint32_t st
 }
 
 __global__ __launch_bounds__(256, 4)
+void k_v12_randn_batch_f32(float * __restrict__ out, int B_lat, int L, uint64_t base_seed, uint32_t step_ctr) {
+    int total = B_lat * L;
+    int idx   = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int b = idx / L;
+    int l = idx % L;
+    float2 g = v12_philox_normal2(base_seed + (uint64_t)b, (uint64_t)(l >> 1), step_ctr);
+    out[idx] = (l & 1) ? g.y : g.x;
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_v12_diff_q_marginal(const float * __restrict__ clean_f32,
+                           const float * __restrict__ eps_f32,
+                           float * __restrict__ out_f32,
+                           int total, int sched_type,
+                           float t_val, float alpha_bar, float sigma_val) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float x0  = clean_f32[idx];
+    float eps = eps_f32[idx];
+    if (sched_type == 0) { /* TKM_SCHED_RECTIFIED_FLOW */
+        out_f32[idx] = (1.0f - t_val) * x0 + t_val * eps;
+    } else if (sched_type == 2) { /* TKM_SCHED_EULER_DISCRETE (sigma-space) */
+        out_f32[idx] = x0 + sigma_val * eps;
+    } else {
+        float a_t = sqrtf(fmaxf(alpha_bar, 1e-8f));
+        float s_t = sqrtf(fmaxf(1.0f - alpha_bar, 0.0f));
+        out_f32[idx] = a_t * x0 + s_t * eps;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_v12_diff_inpaint_blend(float * __restrict__ latents_f32,
+                              const float * __restrict__ clean_f32,
+                              const float * __restrict__ eps_f32,
+                              const float * __restrict__ mask_hw,
+                              int B_lat, int HW, int C_lat, int sched_type, int is_final_step,
+                              float t_next, float ab_next, float sig_next) {
+    int L = HW * C_lat;
+    int total = B_lat * L;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int l = idx % L;
+    int hw = l / C_lat;
+    float m = fminf(fmaxf(__ldg(&mask_hw[hw]), 0.0f), 1.0f);
+    float x0 = clean_f32[idx];
+    float x_known;
+    if (is_final_step) {
+        x_known = x0;
+    } else {
+        float eps = eps_f32[idx];
+        if (sched_type == 0) {
+            x_known = (1.0f - t_next) * x0 + t_next * eps;
+        } else if (sched_type == 2) {
+            x_known = x0 + sig_next * eps;
+        } else {
+            float a_t = sqrtf(fmaxf(ab_next, 1e-8f));
+            float s_t = sqrtf(fmaxf(1.0f - ab_next, 0.0f));
+            x_known = a_t * x0 + s_t * eps;
+        }
+    }
+    latents_f32[idx] = m * latents_f32[idx] + (1.0f - m) * x_known;
+}
+
+__global__ __launch_bounds__(256, 4)
 void k_v12_scale_f32_inplace(float * __restrict__ buf, float scale, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) buf[idx] *= scale;
@@ -416,9 +481,11 @@ float tkm_runtime_step_diffusion(TkmRuntime *rt, const float *h_clean_latents,
     return *rt->h_pin_loss;
 }
 
-int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
-                                 const float *h_init_latents,
-                                 float *h_out_latents, size_t latent_capacity) {
+int tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
+                                    const float *h_init_latents,
+                                    const float *h_latent_mask,
+                                    float strength,
+                                    float *h_out_latents, size_t latent_capacity) {
     if (!rt || !h_out_latents) return 0;
     TkmDiffusionCfg scfg = cfg ? *cfg : tkm_diffusion_cfg_default();
     const TkmGraph *g = &rt->graph;
@@ -437,7 +504,9 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     }
     if (pred_nid <= 0) return 0;
 
-    int L = g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
+    int HW    = g->nodes[0].H * g->nodes[0].W;
+    int C_lat = g->nodes[0].C;
+    int L     = HW * C_lat;
     int L_out = g->nodes[pred_nid].H * g->nodes[pred_nid].W * g->nodes[pred_nid].C;
     if (L <= 0 || L != L_out) {
         fprintf(stderr, "[TKM API Error] tkm_runtime_sample_diffusion requires matching input/output latent size (%d vs %d).\n",
@@ -450,8 +519,21 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     size_t lat_elems = (size_t)B_lat * (size_t)L;
     if (latent_capacity < lat_elems) return 0;
 
+    int is_img2img = (h_init_latents != NULL && (strength < 0.9999f || h_latent_mask != NULL)) ? 1 : 0;
+    if (is_img2img && strength <= 0.0f) {
+        memcpy(h_out_latents, h_init_latents, lat_elems * sizeof(float));
+        return 1;
+    }
+    if (strength > 1.0f) strength = 1.0f;
+
     int N_steps = (scfg.num_infer_steps > 0) ? scfg.num_infer_steps : 25;
     int T_train = (scfg.num_train_timesteps > 1) ? scfg.num_train_timesteps : 1000;
+    int start_step = 0;
+    if (is_img2img && strength < 0.9999f) {
+        start_step = (int)floorf((1.0f - strength) * (float)N_steps + 1e-5f);
+        if (start_step < 0) start_step = 0;
+        if (start_step >= N_steps) start_step = N_steps - 1;
+    }
 
     if (!rt->d_diff_timesteps_f32) {
         CUDA_CHECK(cudaMalloc(&rt->d_diff_timesteps_f32, (size_t)B * sizeof(float)));
@@ -465,7 +547,14 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
         build_alphas_cumprod_host(&scfg, T_train, h_ab);
     }
 
+    int *t_indices = (int*)malloc((size_t)N_steps * sizeof(int));
+    if (!t_indices) {
+        free(h_ab);
+        return 0;
+    }
+
     float *d_lat_f32 = NULL, *d_prev_x0 = NULL, *h_pin_ts = NULL;
+    float *d_clean_f32 = NULL, *d_base_eps = NULL, *d_mask_hw = NULL;
     CUDA_CHECK(cudaMalloc(&d_lat_f32, lat_elems * sizeof(float)));
     if (scfg.sched_type == TKM_SCHED_DPMSOLVER_2M) {
         CUDA_CHECK(cudaMalloc(&d_prev_x0, lat_elems * sizeof(float)));
@@ -473,21 +562,6 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     }
     CUDA_CHECK(cudaMallocHost(&h_pin_ts, (size_t)N_steps * (size_t)B * sizeof(float)));
 
-    uint64_t seed = scfg.seed ? scfg.seed : 42ULL;
-    if (h_init_latents) {
-        CUDA_CHECK(cudaMemcpyAsync(d_lat_f32, h_init_latents, lat_elems * sizeof(float),
-                                   cudaMemcpyHostToDevice, rt->stream));
-    } else {
-        int n2 = ((int)lat_elems + 1) / 2;
-        k_v12_randn_f32<<<(n2 + 255) / 256, 256, 0, rt->stream>>>(d_lat_f32, (int)lat_elems, seed, 0u);
-    }
-
-    int *t_indices = (int*)malloc((size_t)N_steps * sizeof(int));
-    if (!t_indices) {
-        free(h_ab); cudaFreeHost(h_pin_ts); cudaFree(d_lat_f32);
-        if (d_prev_x0) cudaFree(d_prev_x0);
-        return 0;
-    }
     for (int s = 0; s < N_steps; s++) {
         if (scfg.sched_type == TKM_SCHED_RECTIFIED_FLOW) {
             float u = 1.0f - (float)s / (float)N_steps;
@@ -508,10 +582,55 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
         }
     }
 
-    if (scfg.sched_type == TKM_SCHED_EULER_DISCRETE && h_ab) {
-        float ab0 = h_ab[t_indices[0]];
-        float sig0 = sqrtf(fmaxf((1.0f - ab0) / fmaxf(ab0, 1e-8f), 1e-8f));
-        k_v12_scale_f32_inplace<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(d_lat_f32, sig0, (int)lat_elems);
+    uint64_t seed = scfg.seed ? scfg.seed : 42ULL;
+    if (is_img2img) {
+        CUDA_CHECK(cudaMalloc(&d_clean_f32, lat_elems * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_base_eps,  lat_elems * sizeof(float)));
+        CUDA_CHECK(cudaMemcpyAsync(d_clean_f32, h_init_latents, lat_elems * sizeof(float),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        k_v12_randn_batch_f32<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(
+            d_base_eps, B_lat, L, seed, 0u);
+        if (h_latent_mask) {
+            CUDA_CHECK(cudaMalloc(&d_mask_hw, (size_t)HW * sizeof(float)));
+            CUDA_CHECK(cudaMemcpyAsync(d_mask_hw, h_latent_mask, (size_t)HW * sizeof(float),
+                                       cudaMemcpyHostToDevice, rt->stream));
+        }
+
+        float t0 = 1.0f, ab0 = 1.0f, sig0 = 1.0f;
+        if (scfg.sched_type == TKM_SCHED_RECTIFIED_FLOW) {
+            float sh = (scfg.flow_shift > 0.0f) ? scfg.flow_shift : 1.0f;
+            float u0 = 1.0f - (float)start_step / (float)N_steps;
+            t0 = (sh * u0) / (1.0f + (sh - 1.0f) * u0);
+        } else if (h_ab) {
+            int ti0 = t_indices[start_step];
+            ab0  = h_ab[ti0];
+            sig0 = sqrtf(fmaxf((1.0f - ab0) / fmaxf(ab0, 1e-8f), 1e-8f));
+            t0   = (float)ti0 / (float)T_train;
+        }
+        k_v12_diff_q_marginal<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(
+            d_clean_f32, d_base_eps, d_lat_f32, (int)lat_elems,
+            (int)scfg.sched_type, t0, ab0, sig0);
+    } else if (h_init_latents) {
+        CUDA_CHECK(cudaMemcpyAsync(d_lat_f32, h_init_latents, lat_elems * sizeof(float),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        if (scfg.sched_type == TKM_SCHED_EULER_DISCRETE && h_ab) {
+            float ab0 = h_ab[t_indices[0]];
+            float sig0 = sqrtf(fmaxf((1.0f - ab0) / fmaxf(ab0, 1e-8f), 1e-8f));
+            k_v12_scale_f32_inplace<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(d_lat_f32, sig0, (int)lat_elems);
+        }
+    } else {
+        if (B_lat == 1) {
+            int n2 = ((int)lat_elems + 1) / 2;
+            k_v12_randn_f32<<<(n2 + 255) / 256, 256, 0, rt->stream>>>(d_lat_f32, (int)lat_elems, seed, 0u);
+        } else {
+            k_v12_randn_batch_f32<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(
+                d_lat_f32, B_lat, L, seed, 0u);
+        }
+        if (scfg.sched_type == TKM_SCHED_EULER_DISCRETE && h_ab) {
+            float ab0 = h_ab[t_indices[0]];
+            float sig0 = sqrtf(fmaxf((1.0f - ab0) / fmaxf(ab0, 1e-8f), 1e-8f));
+            k_v12_scale_f32_inplace<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(d_lat_f32, sig0, (int)lat_elems);
+        }
     }
 
     if (!rt->diff_fwd_captured || rt->diff_fwd_pred_nid != pred_nid) {
@@ -534,7 +653,7 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     int stage_tot = B * L;
     float prev_h = 0.0f;
 
-    for (int s = 0; s < N_steps; s++) {
+    for (int s = start_step; s < N_steps; s++) {
         CUDA_CHECK(cudaMemcpyAsync(rt->d_diff_timesteps_f32,
                                    h_pin_ts + (size_t)s * (size_t)B,
                                    (size_t)B * sizeof(float),
@@ -573,9 +692,17 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
         k_v12_diff_solver_step<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(
             d_lat_f32, d_prev_x0, d_out,
             B_lat, L, cfg_active, scfg.guidance_scale,
-            (int)scfg.sched_type, (int)scfg.pred_type, s,
+            (int)scfg.sched_type, (int)scfg.pred_type, s - start_step,
             t_cur, t_next, ab_t, ab_prev, sig_cur, sig_next,
             prev_h, scfg.eta, seed);
+
+        if (d_mask_hw && d_clean_f32 && d_base_eps) {
+            int is_final = (s + 1 >= N_steps) ? 1 : 0;
+            k_v12_diff_inpaint_blend<<<((int)lat_elems + 255) / 256, 256, 0, rt->stream>>>(
+                d_lat_f32, d_clean_f32, d_base_eps, d_mask_hw,
+                B_lat, HW, C_lat, (int)scfg.sched_type, is_final,
+                t_next, ab_prev, sig_next);
+        }
 
         if (scfg.sched_type == TKM_SCHED_DPMSOLVER_2M && ab_prev < 0.99999f) {
             float lam_t    = 0.5f * logf(fmaxf(ab_t, 1e-8f) / fmaxf(1.0f - ab_t, 1e-8f));
@@ -592,8 +719,18 @@ int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     free(h_ab);
     cudaFreeHost(h_pin_ts);
     cudaFree(d_lat_f32);
-    if (d_prev_x0) cudaFree(d_prev_x0);
+    if (d_prev_x0)   cudaFree(d_prev_x0);
+    if (d_clean_f32) cudaFree(d_clean_f32);
+    if (d_base_eps)  cudaFree(d_base_eps);
+    if (d_mask_hw)   cudaFree(d_mask_hw);
     return 1;
+}
+
+int tkm_runtime_sample_diffusion(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
+                                 const float *h_init_latents,
+                                 float *h_out_latents, size_t latent_capacity) {
+    return tkm_runtime_sample_diffusion_ex(rt, cfg, h_init_latents, NULL, 1.0f,
+                                           h_out_latents, latent_capacity);
 }
 
 } /* extern "C" */

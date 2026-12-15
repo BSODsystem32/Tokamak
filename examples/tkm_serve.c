@@ -251,7 +251,8 @@ enum {
     SRV_JOB_EMBEDDINGS         = 1,
     SRV_JOB_AUDIO_TRANSCRIBE   = 2,
     SRV_JOB_AUDIO_TRANSLATE    = 3,
-    SRV_JOB_IMAGE_GEN          = 4
+    SRV_JOB_IMAGE_GEN          = 4,
+    SRV_JOB_IMAGE_EDIT         = 5
 };
 
 enum {
@@ -2177,7 +2178,105 @@ static void process_audio_job(SrvEngine *eng, SrvJob *job, int translate_task) {
 /* =========================================================================
    v12.0.0 OpenAI Diffusion /v1/images/generations
    ========================================================================= */
+static int parse_multipart_image_edit_request(
+    const char *content_type, const uint8_t *body, size_t body_len,
+    TkmImage *out_init, int *has_init,
+    TkmImage *out_mask, int *has_mask,
+    char **out_prompt, char **out_neg,
+    int *out_w, int *out_h, int *out_n, int *out_steps,
+    float *out_cfg, float *out_strength, uint64_t *out_seed, int *has_seed,
+    char *out_sched, size_t sched_cap) {
+    const char *btag = strstr(content_type, "boundary=");
+    if (!btag) btag = strstr(content_type, "BOUNDARY=");
+    if (!btag) return 0;
+    btag += 9;
+    char boundary[160] = "--";
+    size_t bi = 2;
+    if (*btag == '"') {
+        btag++;
+        while (*btag && *btag != '"' && bi + 1 < sizeof(boundary)) boundary[bi++] = *btag++;
+    } else {
+        while (*btag && *btag != ';' && *btag != ' ' && *btag != '\r' && *btag != '\n' && bi + 1 < sizeof(boundary)) {
+            boundary[bi++] = *btag++;
+        }
+    }
+    boundary[bi] = '\0';
+    size_t blen = strlen(boundary);
+    if (blen <= 2) return 0;
+
+    const uint8_t *cur = srv_memmem(body, body_len, (const uint8_t*)boundary, blen);
+    while (cur) {
+        const uint8_t *part_start = cur + blen;
+        size_t rem_after = (size_t)(body + body_len - part_start);
+        if (rem_after >= 2 && part_start[0] == '-' && part_start[1] == '-') break;
+        if (rem_after >= 2 && part_start[0] == '\r' && part_start[1] == '\n') part_start += 2;
+        else if (rem_after >= 1 && part_start[0] == '\n') part_start += 1;
+
+        size_t rem = (size_t)(body + body_len - part_start);
+        const uint8_t *hdr_end = srv_memmem(part_start, rem, (const uint8_t*)"\r\n\r\n", 4);
+        if (!hdr_end) break;
+
+        size_t hlen = (size_t)(hdr_end - part_start);
+        char phdr[512];
+        size_t hc = hlen < sizeof(phdr) - 1 ? hlen : sizeof(phdr) - 1;
+        memcpy(phdr, part_start, hc);
+        phdr[hc] = '\0';
+
+        const uint8_t *val_start = hdr_end + 4;
+        size_t vrem = (size_t)(body + body_len - val_start);
+        const uint8_t *next_b = srv_memmem(val_start, vrem, (const uint8_t*)boundary, blen);
+        if (!next_b) break;
+        size_t vlen = (size_t)(next_b - val_start);
+        if (vlen >= 2 && val_start[vlen - 2] == '\r' && val_start[vlen - 1] == '\n') vlen -= 2;
+        else if (vlen >= 1 && val_start[vlen - 1] == '\n') vlen -= 1;
+
+        if (strstr(phdr, "name=\"image\"") || strstr(phdr, "name=\"image[]\"")) {
+            if (*has_init) { tkm_image_free(out_init); *has_init = 0; }
+            if (tkm_image_load_memory(val_start, vlen, out_init)) *has_init = 1;
+        } else if (strstr(phdr, "name=\"mask\"")) {
+            if (*has_mask) { tkm_image_free(out_mask); *has_mask = 0; }
+            if (tkm_image_load_memory(val_start, vlen, out_mask)) *has_mask = 1;
+        } else if (strstr(phdr, "name=\"prompt\"") && vlen > 0) {
+            free(*out_prompt);
+            *out_prompt = (char*)malloc(vlen + 1);
+            if (*out_prompt) { memcpy(*out_prompt, val_start, vlen); (*out_prompt)[vlen] = '\0'; }
+        } else if (strstr(phdr, "name=\"negative_prompt\"") && vlen > 0) {
+            free(*out_neg);
+            *out_neg = (char*)malloc(vlen + 1);
+            if (*out_neg) { memcpy(*out_neg, val_start, vlen); (*out_neg)[vlen] = '\0'; }
+        } else if (strstr(phdr, "name=\"size\"") && vlen > 0 && vlen < 32) {
+            char sbuf[32]; memcpy(sbuf, val_start, vlen); sbuf[vlen] = '\0';
+            const char *xp = strchr(sbuf, 'x');
+            if (!xp) xp = strchr(sbuf, 'X');
+            if (xp) { *out_w = atoi(sbuf); *out_h = atoi(xp + 1); }
+        } else if (strstr(phdr, "name=\"n\"") && vlen > 0 && vlen < 16) {
+            char tbuf[16]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
+            *out_n = atoi(tbuf);
+        } else if ((strstr(phdr, "name=\"steps\"") || strstr(phdr, "name=\"num_inference_steps\"")) && vlen > 0 && vlen < 16) {
+            char tbuf[16]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
+            *out_steps = atoi(tbuf);
+        } else if (strstr(phdr, "name=\"guidance_scale\"") && vlen > 0 && vlen < 32) {
+            char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
+            *out_cfg = strtof(tbuf, NULL);
+        } else if (strstr(phdr, "name=\"strength\"") && vlen > 0 && vlen < 32) {
+            char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
+            *out_strength = strtof(tbuf, NULL);
+        } else if (strstr(phdr, "name=\"seed\"") && vlen > 0 && vlen < 32) {
+            char tbuf[32]; memcpy(tbuf, val_start, vlen); tbuf[vlen] = '\0';
+            *out_seed = (uint64_t)strtoull(tbuf, NULL, 10);
+            *has_seed = 1;
+        } else if (strstr(phdr, "name=\"scheduler\"") && vlen > 0) {
+            size_t sc = vlen < sched_cap - 1 ? vlen : sched_cap - 1;
+            memcpy(out_sched, val_start, sc);
+            out_sched[sc] = '\0';
+        }
+        cur = next_b;
+    }
+    return (*has_init && *out_prompt && (*out_prompt)[0]) ? 1 : 0;
+}
+
 static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
+    int is_edit = (job->job_kind == SRV_JOB_IMAGE_EDIT) ? 1 : 0;
     if (!eng->has_diffusion) {
         send_http_json(job->sock, 400, "Bad Request",
                        "{\"error\":{\"message\":\"Diffusion pipeline not loaded (launch server with --diffusion <pipeline_dir>)\"}}");
@@ -2186,88 +2285,188 @@ static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
     }
     if (!job->body || job->body_len == 0) {
         send_http_json(job->sock, 400, "Bad Request",
-                       "{\"error\":{\"message\":\"Empty JSON body for /v1/images/generations\"}}");
+                       "{\"error\":{\"message\":\"Empty request body for /v1/images endpoint\"}}");
         tkm_close_sock(job->sock);
         return;
     }
 
     char *prompt = NULL, *neg_prompt = NULL;
-    size_t plen = 0, nlen = 0;
-    const char *fp = find_top_key(job->body, "prompt");
-    if (fp && *fp == '"') parse_json_str_alloc(fp, &prompt, &plen);
-    if (!prompt || plen == 0) {
-        free(prompt);
-        send_http_json(job->sock, 400, "Bad Request",
-                       "{\"error\":{\"message\":\"Missing required string field 'prompt'\"}}");
-        tkm_close_sock(job->sock);
-        return;
-    }
-    const char *fn = find_top_key(job->body, "negative_prompt");
-    if (fn && *fn == '"') parse_json_str_alloc(fn, &neg_prompt, &nlen);
+    TkmImage init_img = {0}, mask_img = {0};
+    int has_init = 0, has_mask = 0;
+    int req_w = 0, req_h = 0, n_imgs = 1;
+    int steps = eng->diffusion.cfg.is_dit ? 20 : 25;
+    float guidance = eng->diffusion.cfg.is_dit ? 4.5f : 7.5f;
+    float strength = -1.0f;
+    uint64_t seed = ((uint64_t)time(NULL) * 6364136223846793005ULL) ^ 0x9E3779B97F4A7C15ULL;
+    int has_seed = 0;
+    char sched_buf[32] = "";
 
-    int req_w = 0, req_h = 0;
-    const char *fsz = find_top_key(job->body, "size");
-    if (fsz && *fsz == '"') {
-        char *szs = NULL; size_t szl = 0;
-        int bad_size = 1;
-        if (parse_json_str_alloc(fsz, &szs, &szl) && szs) {
-            const char *xpos = strchr(szs, 'x');
-            if (!xpos) xpos = strchr(szs, 'X');
-            if (xpos) {
-                req_w = atoi(szs);
-                req_h = atoi(xpos + 1);
-                if (req_w >= HF_DIFF_MIN_IMAGE_DIM && req_w <= HF_DIFF_MAX_IMAGE_DIM &&
-                    req_h >= HF_DIFF_MIN_IMAGE_DIM && req_h <= HF_DIFF_MAX_IMAGE_DIM) {
-                    bad_size = 0;
-                }
-            }
-            free(szs);
-        }
-        if (bad_size) {
-            free(prompt);
-            free(neg_prompt);
+    int is_mp = (strstr(job->content_type, "multipart/form-data") != NULL ||
+                 strstr(job->content_type, "MULTIPART/FORM-DATA") != NULL);
+    if (is_mp) {
+        if (!parse_multipart_image_edit_request(
+                job->content_type, (const uint8_t*)job->body, job->body_len,
+                &init_img, &has_init, &mask_img, &has_mask,
+                &prompt, &neg_prompt, &req_w, &req_h, &n_imgs, &steps,
+                &guidance, &strength, &seed, &has_seed, sched_buf, sizeof(sched_buf))) {
+            if (has_init) tkm_image_free(&init_img);
+            if (has_mask) tkm_image_free(&mask_img);
+            free(prompt); free(neg_prompt);
             send_http_json(job->sock, 400, "Bad Request",
-                           "{\"error\":{\"message\":\"Invalid 'size': width and height must be in [64, 2048] (e.g. '512x512')\"}}");
+                           "{\"error\":{\"message\":\"Invalid multipart /v1/images/edits request (requires valid 'image' and 'prompt')\"}}");
             tkm_close_sock(job->sock);
             return;
         }
+    } else {
+        size_t plen = 0, nlen = 0;
+        const char *fp = find_top_key(job->body, "prompt");
+        if (fp && *fp == '"') parse_json_str_alloc(fp, &prompt, &plen);
+        if (!prompt || plen == 0) {
+            free(prompt);
+            send_http_json(job->sock, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Missing required string field 'prompt'\"}}");
+            tkm_close_sock(job->sock);
+            return;
+        }
+        const char *fn = find_top_key(job->body, "negative_prompt");
+        if (fn && *fn == '"') parse_json_str_alloc(fn, &neg_prompt, &nlen);
+
+        const char *fimg = find_top_key(job->body, "image");
+        if (fimg && *fimg == '"') {
+            char *ib64 = NULL; size_t ilen = 0;
+            if (parse_json_str_alloc(fimg, &ib64, &ilen) && ib64) {
+                if (tkm_image_load_base64(ib64, ilen, &init_img)) has_init = 1;
+                free(ib64);
+            }
+            if (!has_init) {
+                free(prompt); free(neg_prompt);
+                send_http_json(job->sock, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"Failed to decode base64 'image'\"}}");
+                tkm_close_sock(job->sock);
+                return;
+            }
+        } else if (is_edit) {
+            free(prompt); free(neg_prompt);
+            send_http_json(job->sock, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Missing required 'image' field for /v1/images/edits\"}}");
+            tkm_close_sock(job->sock);
+            return;
+        }
+
+        const char *fmsk = find_top_key(job->body, "mask");
+        if (fmsk && *fmsk == '"') {
+            char *mb64 = NULL; size_t mlen = 0;
+            if (parse_json_str_alloc(fmsk, &mb64, &mlen) && mb64) {
+                if (tkm_image_load_base64(mb64, mlen, &mask_img)) has_mask = 1;
+                free(mb64);
+            }
+            if (!has_mask) {
+                if (has_init) tkm_image_free(&init_img);
+                free(prompt); free(neg_prompt);
+                send_http_json(job->sock, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"Failed to decode base64 'mask'\"}}");
+                tkm_close_sock(job->sock);
+                return;
+            }
+        }
+
+        const char *fsz = find_top_key(job->body, "size");
+        if (fsz && *fsz == '"') {
+            char *szs = NULL; size_t szl = 0;
+            int bad_size = 1;
+            if (parse_json_str_alloc(fsz, &szs, &szl) && szs) {
+                const char *xpos = strchr(szs, 'x');
+                if (!xpos) xpos = strchr(szs, 'X');
+                if (xpos) {
+                    req_w = atoi(szs);
+                    req_h = atoi(xpos + 1);
+                    if (req_w >= HF_DIFF_MIN_IMAGE_DIM && req_w <= HF_DIFF_MAX_IMAGE_DIM &&
+                        req_h >= HF_DIFF_MIN_IMAGE_DIM && req_h <= HF_DIFF_MAX_IMAGE_DIM) {
+                        bad_size = 0;
+                    }
+                }
+                free(szs);
+            }
+            if (bad_size) {
+                if (has_init) tkm_image_free(&init_img);
+                if (has_mask) tkm_image_free(&mask_img);
+                free(prompt); free(neg_prompt);
+                send_http_json(job->sock, 400, "Bad Request",
+                               "{\"error\":{\"message\":\"Invalid 'size': width and height must be in [64, 2048] (e.g. '512x512')\"}}");
+                tkm_close_sock(job->sock);
+                return;
+            }
+        }
+
+        const char *fnum = find_top_key(job->body, "n");
+        if (fnum && isdigit((unsigned char)*fnum)) n_imgs = atoi(fnum);
+
+        const char *fst = find_top_key(job->body, "steps");
+        if (!fst) fst = find_top_key(job->body, "num_inference_steps");
+        if (fst && isdigit((unsigned char)*fst)) steps = atoi(fst);
+
+        const char *fg = find_top_key(job->body, "guidance_scale");
+        if (fg && (*fg == '-' || isdigit((unsigned char)*fg))) guidance = strtof(fg, NULL);
+
+        const char *fstr = find_top_key(job->body, "strength");
+        if (fstr && (*fstr == '.' || isdigit((unsigned char)*fstr))) strength = strtof(fstr, NULL);
+
+        const char *fsd = find_top_key(job->body, "seed");
+        if (fsd && isdigit((unsigned char)*fsd)) { seed = (uint64_t)strtoull(fsd, NULL, 10); has_seed = 1; }
+
+        const char *fsc = find_top_key(job->body, "scheduler");
+        if (fsc && *fsc == '"') {
+            char *scs = NULL; size_t scl = 0;
+            if (parse_json_str_alloc(fsc, &scs, &scl) && scs) {
+                snprintf(sched_buf, sizeof(sched_buf), "%s", scs);
+                free(scs);
+            }
+        }
     }
 
-    int n_imgs = 1;
-    const char *fnum = find_top_key(job->body, "n");
-    if (fnum && isdigit((unsigned char)*fnum)) {
-        n_imgs = atoi(fnum);
-        if (n_imgs < 1) n_imgs = 1;
-        if (n_imgs > 4) n_imgs = 4;
+    if ((req_w != 0 && (req_w < HF_DIFF_MIN_IMAGE_DIM || req_w > HF_DIFF_MAX_IMAGE_DIM)) ||
+        (req_h != 0 && (req_h < HF_DIFF_MIN_IMAGE_DIM || req_h > HF_DIFF_MAX_IMAGE_DIM))) {
+        if (has_init) tkm_image_free(&init_img);
+        if (has_mask) tkm_image_free(&mask_img);
+        free(prompt); free(neg_prompt);
+        send_http_json(job->sock, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Invalid 'size': width and height must be in [64, 2048]\"}}");
+        tkm_close_sock(job->sock);
+        return;
     }
-
-    int steps = eng->diffusion.cfg.is_dit ? 20 : 25;
-    const char *fst = find_top_key(job->body, "steps");
-    if (!fst) fst = find_top_key(job->body, "num_inference_steps");
-    if (fst && isdigit((unsigned char)*fst)) steps = atoi(fst);
-    if (steps < 1) steps = 1;
+    (void)has_seed;
+    if (n_imgs < 1) n_imgs = 1;
+    if (n_imgs > 4) n_imgs = 4;
+    if (steps < 1)  steps = 1;
     if (steps > 200) steps = 200;
-
-    float guidance = eng->diffusion.cfg.is_dit ? 4.5f : 7.5f;
-    const char *fg = find_top_key(job->body, "guidance_scale");
-    if (fg && (*fg == '-' || isdigit((unsigned char)*fg))) guidance = strtof(fg, NULL);
-
-    uint64_t seed = ((uint64_t)time(NULL) * 6364136223846793005ULL) ^ 0x9E3779B97F4A7C15ULL;
-    const char *fsd = find_top_key(job->body, "seed");
-    if (fsd && isdigit((unsigned char)*fsd)) seed = (uint64_t)strtoull(fsd, NULL, 10);
+    if (strength < 0.0f) strength = (has_init && !has_mask) ? 0.75f : 1.0f;
 
     TkmDiffusionSchedType sched = (eng->diffusion.cfg.pred_type == TKM_PRED_FLOW_MATCH || eng->diffusion.cfg.is_dit)
         ? TKM_SCHED_RECTIFIED_FLOW : TKM_SCHED_DPMSOLVER_2M;
-    const char *fsc = find_top_key(job->body, "scheduler");
-    if (fsc && *fsc == '"') {
-        char *scs = NULL; size_t scl = 0;
-        if (parse_json_str_alloc(fsc, &scs, &scl) && scs) {
-            if (!strcmp(scs, "flow") || !strcmp(scs, "rectified_flow")) sched = TKM_SCHED_RECTIFIED_FLOW;
-            else if (!strcmp(scs, "ddim"))  sched = TKM_SCHED_DDIM;
-            else if (!strcmp(scs, "euler")) sched = TKM_SCHED_EULER_DISCRETE;
-            else if (!strcmp(scs, "dpm++") || !strcmp(scs, "dpmsolver")) sched = TKM_SCHED_DPMSOLVER_2M;
-            free(scs);
-        }
+    if (sched_buf[0]) {
+        if (!strcmp(sched_buf, "flow") || !strcmp(sched_buf, "rectified_flow")) sched = TKM_SCHED_RECTIFIED_FLOW;
+        else if (!strcmp(sched_buf, "ddim"))  sched = TKM_SCHED_DDIM;
+        else if (!strcmp(sched_buf, "euler")) sched = TKM_SCHED_EULER_DISCRETE;
+        else if (!strcmp(sched_buf, "dpm++") || !strcmp(sched_buf, "dpmsolver")) sched = TKM_SCHED_DPMSOLVER_2M;
+    }
+
+    TkmImage imgs[4];
+    memset(imgs, 0, sizeof(imgs));
+    int ok_all = hf_diffusion_generate_images_ex(
+        &eng->diffusion, prompt, neg_prompt ? neg_prompt : "",
+        req_w, req_h, steps, guidance, sched, seed,
+        has_init ? &init_img : NULL, has_mask ? &mask_img : NULL,
+        strength, n_imgs, imgs);
+    if (has_init) tkm_image_free(&init_img);
+    if (has_mask) tkm_image_free(&mask_img);
+    free(prompt);
+    free(neg_prompt);
+
+    if (!ok_all) {
+        send_http_json(job->sock, 500, "Internal Server Error",
+                       "{\"error\":{\"message\":\"Diffusion image generation failed\"}}");
+        tkm_close_sock(job->sock);
+        return;
     }
 
     SrvBuf rb = {NULL, 0, 0};
@@ -2275,21 +2474,14 @@ static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
     snprintf(head, sizeof(head), "{\"created\":%ld,\"data\":[", (long)time(NULL));
     sbuf_append(&rb, head);
 
-    int ok_all = 1;
     for (int k = 0; k < n_imgs; k++) {
-        TkmImage img;
-        memset(&img, 0, sizeof(img));
-        if (!hf_diffusion_generate_image(&eng->diffusion, prompt, neg_prompt ? neg_prompt : "",
-                                         req_w, req_h, steps, guidance, sched, seed + (uint64_t)k, &img)) {
-            ok_all = 0;
-            break;
-        }
         uint8_t *png_bytes = NULL;
         size_t png_len = 0;
-        int ok_png = tkm_image_save_png_memory(&img, &png_bytes, &png_len);
-        tkm_image_free(&img);
+        int ok_png = tkm_image_save_png_memory(&imgs[k], &png_bytes, &png_len);
+        tkm_image_free(&imgs[k]);
         if (!ok_png || !png_bytes) {
             free(png_bytes);
+            for (int r = k + 1; r < n_imgs; r++) tkm_image_free(&imgs[r]);
             ok_all = 0;
             break;
         }
@@ -2299,13 +2491,11 @@ static void process_image_gen_job(SrvEngine *eng, SrvJob *job) {
         sbuf_append(&rb, "\"}");
         free(png_bytes);
     }
-    free(prompt);
-    free(neg_prompt);
 
     if (!ok_all) {
         free(rb.data);
         send_http_json(job->sock, 500, "Internal Server Error",
-                       "{\"error\":{\"message\":\"Diffusion image generation failed\"}}");
+                       "{\"error\":{\"message\":\"Diffusion PNG serialization failed\"}}");
         tkm_close_sock(job->sock);
         return;
     }
@@ -2584,7 +2774,7 @@ static void *worker_thread_main(void *arg)
 
             if (job.job_kind == SRV_JOB_AUDIO_TRANSCRIBE) process_audio_job(eng, &job, 0);
             else if (job.job_kind == SRV_JOB_AUDIO_TRANSLATE) process_audio_job(eng, &job, 1);
-            else if (job.job_kind == SRV_JOB_IMAGE_GEN) process_image_gen_job(eng, &job);
+            else if (job.job_kind == SRV_JOB_IMAGE_GEN || job.job_kind == SRV_JOB_IMAGE_EDIT) process_image_gen_job(eng, &job);
             else if (job.job_kind == SRV_JOB_EMBEDDINGS) {
                 if (eng->rt) process_embeddings_job(eng, &job);
                 else {
@@ -2625,7 +2815,7 @@ static void *worker_thread_main(void *arg)
                 int is_vlm_job = (peek.job_kind == SRV_JOB_CHAT && eng->vision_rt &&
                                   srv_chat_body_has_image(peek.body));
                 int needs_exclusive = is_vlm_job || (peek.job_kind == SRV_JOB_EMBEDDINGS) ||
-                                      (peek.job_kind == SRV_JOB_IMAGE_GEN);
+                                      (peek.job_kind == SRV_JOB_IMAGE_GEN) || (peek.job_kind == SRV_JOB_IMAGE_EDIT);
                 if (needs_exclusive && active_cnt > 0) {
                     break; /* Drain active text batch to 0 before running exclusive VLM/embeddings/diffusion job */
                 }
@@ -2642,7 +2832,7 @@ static void *worker_thread_main(void *arg)
                 } else if (peek.job_kind == SRV_JOB_AUDIO_TRANSLATE) {
                     process_audio_job(eng, &peek, 1);
                     srv_mark_job_completed(eng);
-                } else if (peek.job_kind == SRV_JOB_IMAGE_GEN) {
+                } else if (peek.job_kind == SRV_JOB_IMAGE_GEN || peek.job_kind == SRV_JOB_IMAGE_EDIT) {
                     process_image_gen_job(eng, &peek);
                     srv_mark_job_completed(eng);
                 } else if (peek.job_kind == SRV_JOB_EMBEDDINGS) {
@@ -2894,6 +3084,7 @@ int main(int argc, char **argv) {
     const char *diffusion_quant_cli = "fp16";
     const char *diffusion_lora_cli  = NULL;
     int         diffusion_low_vram  = 0;
+    int         diffusion_tiled_vae = 0;
     const char *draft_dir         = NULL;
     const char *host              = "127.0.0.1";
     const char *model_id_arg      = NULL;
@@ -2928,6 +3119,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--diffusion-quant") && i + 1 < argc) diffusion_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--diffusion-lora") && i + 1 < argc)  diffusion_lora_cli = argv[++i];
         else if (!strcmp(argv[i], "--diffusion-low-vram"))              diffusion_low_vram = 1;
+        else if (!strcmp(argv[i], "--diffusion-tiled-vae"))             diffusion_tiled_vae = 1;
         else if (!strcmp(argv[i], "--draft-model") && i + 1 < argc)   draft_dir = argv[++i];
         else if (!strcmp(argv[i], "--host") && i + 1 < argc)          host = argv[++i];
         else if (!strcmp(argv[i], "--port") && i + 1 < argc)          port = atoi(argv[++i]);
@@ -3159,6 +3351,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[Error] Failed to initialize Diffusion pipeline from %s\n", diffusion_dir);
             return 1;
         }
+        if (diffusion_tiled_vae) eng->diffusion.tiled_vae = 1;
         eng->has_diffusion = 1;
         const char *s1 = strrchr(diffusion_dir, '/');
         const char *s2 = strrchr(diffusion_dir, '\\');
@@ -3312,12 +3505,13 @@ int main(int argc, char **argv) {
         if (!strcmp(method, "POST") &&
             (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/embeddings") ||
              !strcmp(path, "/v1/audio/transcriptions") || !strcmp(path, "/v1/audio/translations") ||
-             !strcmp(path, "/v1/images/generations"))) {
+             !strcmp(path, "/v1/images/generations") || !strcmp(path, "/v1/images/edits"))) {
             int jkind = SRV_JOB_CHAT;
             if (!strcmp(path, "/v1/embeddings")) jkind = SRV_JOB_EMBEDDINGS;
             else if (!strcmp(path, "/v1/audio/transcriptions")) jkind = SRV_JOB_AUDIO_TRANSCRIBE;
             else if (!strcmp(path, "/v1/audio/translations"))   jkind = SRV_JOB_AUDIO_TRANSLATE;
             else if (!strcmp(path, "/v1/images/generations"))   jkind = SRV_JOB_IMAGE_GEN;
+            else if (!strcmp(path, "/v1/images/edits"))         jkind = SRV_JOB_IMAGE_EDIT;
             srv_mutex_lock(&eng->queue.mu);
             if (eng->queue.count >= SRV_QUEUE_CAP) {
                 srv_mutex_unlock(&eng->queue.mu);

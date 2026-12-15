@@ -2536,13 +2536,74 @@ static int is_node_resource_active(const TkmGraph *g, int nid) {
     return 0;
 }
 
-static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
+static int is_node_ckpt_save_shared(const TkmGraph *g, int training_enabled, int nid) {
+    if (!training_enabled || nid < 1 || nid >= g->num_nodes) return 0;
+    const TkmNode *n = &g->nodes[nid];
+    if (n->dead || n->ckpt_id <= 0 || n->ckpt_id > g->num_ckpt_blocks) return 0;
+    if (n->plasma_grp >= 0) {
+        int out_nid = g->groups[n->plasma_grp].out_node_id;
+        return (out_nid >= 0 && out_nid < g->num_nodes && g->nodes[out_nid].ckpt_recompute) ? 1 : 0;
+    }
+    return n->ckpt_recompute ? 1 : 0;
+}
+
+static size_t compute_node_ckpt_save_bytes(const TkmGraph *g, int nid) {
+    const TkmNode *n = &g->nodes[nid];
+    int rows = g->batch_size * n->H * n->W;
+    int C = n->C;
+    if (C <= 0 || rows <= 0) return 0;
+    size_t total = 0;
+    if (n->op == OP_MIXPOOL) {
+        size_t msz = (size_t)rows * (size_t)(C / 2) * sizeof(uint16_t);
+        total += (msz + 255u) & ~(size_t)255u;
+    } else if (n->op == OP_GQA_ATTN) {
+        size_t lsz = (size_t)rows * (size_t)n->q_heads * sizeof(float);
+        total += (lsz + 255u) & ~(size_t)255u;
+    } else if (n->op == OP_GROUPNORM) {
+        int G = (n->norm_groups > 0) ? n->norm_groups : 32;
+        size_t ssz = 2u * (size_t)g->batch_size * (size_t)G * sizeof(float);
+        total += (ssz + 255u) & ~(size_t)255u;
+    } else if (n->op == OP_ADALN) {
+        size_t ssz = 2u * (size_t)rows * sizeof(float);
+        total += (ssz + 255u) & ~(size_t)255u;
+    }
+    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    if (spec) {
+        uint32_t f = spec->res_flags;
+        if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
+            size_t istd_elems = (size_t)rows;
+            if (n->op == OP_QKNORM) {
+                int hd = n->head_dim > 0 ? n->head_dim : 64;
+                int nh = (n->q_c > 0 ? (n->q_c + n->k_c) : C) / hd;
+                if (nh < 1) nh = 1;
+                istd_elems *= (size_t)nh;
+            }
+            size_t isz = istd_elems * sizeof(float);
+            total += (isz + 255u) & ~(size_t)255u;
+        }
+        if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
+            size_t xsz = (size_t)rows * (size_t)C * sizeof(__half);
+            total += (xsz + 255u) & ~(size_t)255u;
+        }
+        if (f & RES_SAVE_MASK) {
+            size_t msz = (size_t)rows * (size_t)(C / 2) * sizeof(uint16_t);
+            total += (msz + 255u) & ~(size_t)255u;
+        }
+    }
+    return total;
+}
+
+static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, size_t *ckpt_cur_off) {
     if (!is_node_resource_active(&rt->graph, nid)) return;
     const TkmNode *n = &rt->graph.nodes[nid];
     NodeGpuState *st = &rt->nstate[nid];
     int rows = rt->graph.batch_size * n->H * n->W;
     int C = n->C;
     if (C <= 0) return;
+
+    int share_ckpt_save = (rt->d_ckpt_aux_arena && ckpt_cur_off &&
+                           is_node_ckpt_save_shared(&rt->graph, rt->training_enabled, nid)) ? 1 : 0;
+    st->save_aliased = (uint8_t)share_ckpt_save;
 
     int is_adamw   = (rt->graph.opt.type == OPT_ADAMW);
     int train_base = (rt->training_enabled && !rt->graph.freeze_base);
@@ -3081,21 +3142,41 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
         }
     } else if (n->op == OP_MIXPOOL) {
         size_t msz = (size_t)rows * (C / 2) * sizeof(uint16_t);
-        CUDA_CHECK(cudaMalloc(&st->d_save_mask, msz));
-        CUDA_CHECK(cudaMemset(st->d_save_mask, 0, msz));
+        if (share_ckpt_save) {
+            st->d_save_mask = (uint16_t*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (msz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_mask, msz));
+            CUDA_CHECK(cudaMemset(st->d_save_mask, 0, msz));
+        }
     } else if (n->op == OP_GQA_ATTN) {
         size_t lsz = (size_t)rows * n->q_heads * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&st->d_save_istd, lsz));
-        CUDA_CHECK(cudaMemset(st->d_save_istd, 0, lsz));
+        if (share_ckpt_save) {
+            st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (lsz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_istd, lsz));
+            CUDA_CHECK(cudaMemset(st->d_save_istd, 0, lsz));
+        }
     } else if (n->op == OP_GROUPNORM) {
         int G = (n->norm_groups > 0) ? n->norm_groups : 32;
         size_t ssz = 2u * (size_t)rt->graph.batch_size * (size_t)G * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&st->d_save_istd, ssz));
-        CUDA_CHECK(cudaMemset(st->d_save_istd, 0, ssz));
+        if (share_ckpt_save) {
+            st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (ssz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_istd, ssz));
+            CUDA_CHECK(cudaMemset(st->d_save_istd, 0, ssz));
+        }
     } else if (n->op == OP_ADALN) {
         size_t ssz = 2u * (size_t)rows * sizeof(float);
-        CUDA_CHECK(cudaMalloc(&st->d_save_istd, ssz));
-        CUDA_CHECK(cudaMemset(st->d_save_istd, 0, ssz));
+        if (share_ckpt_save) {
+            st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (ssz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_istd, ssz));
+            CUDA_CHECK(cudaMemset(st->d_save_istd, 0, ssz));
+        }
     }
 
     const TkmOpSpec *spec = tkm_find_spec_by_node(n);
@@ -3144,18 +3225,34 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid) {
             if (nh < 1) nh = 1;
             istd_elems *= (size_t)nh;
         }
-        CUDA_CHECK(cudaMalloc(&st->d_save_istd, istd_elems * sizeof(float)));
-        CUDA_CHECK(cudaMemset(st->d_save_istd, 0, istd_elems * sizeof(float)));
+        size_t isz = istd_elems * sizeof(float);
+        if (share_ckpt_save) {
+            st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (isz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_istd, isz));
+            CUDA_CHECK(cudaMemset(st->d_save_istd, 0, isz));
+        }
     }
     if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
         size_t xsz = (size_t)rows * C * sizeof(__half);
-        CUDA_CHECK(cudaMalloc(&st->d_save_xhat, xsz));
-        CUDA_CHECK(cudaMemset(st->d_save_xhat, 0, xsz));
+        if (share_ckpt_save) {
+            st->d_save_xhat = (__half*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (xsz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_xhat, xsz));
+            CUDA_CHECK(cudaMemset(st->d_save_xhat, 0, xsz));
+        }
     }
     if (f & RES_SAVE_MASK) {
         size_t msz = (size_t)rows * (C / 2) * sizeof(uint16_t);
-        CUDA_CHECK(cudaMalloc(&st->d_save_mask, msz));
-        CUDA_CHECK(cudaMemset(st->d_save_mask, 0, msz));
+        if (share_ckpt_save) {
+            st->d_save_mask = (uint16_t*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+            *ckpt_cur_off += (msz + 255u) & ~(size_t)255u;
+        } else {
+            CUDA_CHECK(cudaMalloc(&st->d_save_mask, msz));
+            CUDA_CHECK(cudaMemset(st->d_save_mask, 0, msz));
+        }
     }
 }
 
@@ -3411,8 +3508,6 @@ static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cud
         }
     }
 
-    memset(&rt->h_sgd, 0, sizeof(SgdTensorList));
-    sgd_host_ensure_cap(&rt->h_sgd, 256);
     for (int i = 0; i < g->num_nodes; i++) {
         if (rt->graph.nodes[i].C == 0 && rt->graph.nodes[i].in0 >= 0) {
             int p_id = rt->graph.nodes[i].in0;
@@ -3420,8 +3515,36 @@ static TkmRuntime *tkm_runtime_ignite_mode(const TkmGraph *g_in, const char *cud
             rt->graph.nodes[i].W = rt->graph.nodes[p_id].W;
             rt->graph.nodes[i].C = (rt->graph.nodes[p_id].c_out > 0) ? rt->graph.nodes[p_id].c_out : rt->graph.nodes[p_id].C;
         }
-        init_node_resources(rt, &rt->h_sgd, i);
     }
+    size_t *ckpt_blk_offsets = NULL;
+    if (training_enabled && rt->graph.num_ckpt_blocks > 0) {
+        ckpt_blk_offsets = (size_t*)calloc((size_t)(rt->graph.num_ckpt_blocks + 1), sizeof(size_t));
+        size_t max_aux = 0;
+        for (int i = 1; i < rt->graph.num_nodes; i++) {
+            int cid = rt->graph.nodes[i].ckpt_id;
+            if (cid > 0 && cid <= rt->graph.num_ckpt_blocks &&
+                is_node_ckpt_save_shared(&rt->graph, training_enabled, i)) {
+                ckpt_blk_offsets[cid] += compute_node_ckpt_save_bytes(&rt->graph, i);
+                if (ckpt_blk_offsets[cid] > max_aux) max_aux = ckpt_blk_offsets[cid];
+            }
+        }
+        if (max_aux > 0) {
+            rt->ckpt_aux_arena_bytes = max_aux;
+            CUDA_CHECK(cudaMalloc(&rt->d_ckpt_aux_arena, max_aux));
+            CUDA_CHECK(cudaMemset(rt->d_ckpt_aux_arena, 0, max_aux));
+        }
+        memset(ckpt_blk_offsets, 0, (size_t)(rt->graph.num_ckpt_blocks + 1) * sizeof(size_t));
+    }
+
+    memset(&rt->h_sgd, 0, sizeof(SgdTensorList));
+    sgd_host_ensure_cap(&rt->h_sgd, 256);
+    for (int i = 0; i < g->num_nodes; i++) {
+        int cid = rt->graph.nodes[i].ckpt_id;
+        size_t *off_ptr = (ckpt_blk_offsets && cid > 0 && cid <= rt->graph.num_ckpt_blocks)
+                          ? &ckpt_blk_offsets[cid] : NULL;
+        init_node_resources(rt, &rt->h_sgd, i, off_ptr);
+    }
+    free(ckpt_blk_offsets);
     rt->total_sgd_elems = (rt->h_sgd.count > 0) ? rt->h_sgd.offset[rt->h_sgd.count] : 0;
     upload_sgd_tensor_list(rt);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -5049,22 +5172,25 @@ void tkm_gpu_exec_fc_or_quant_lora_bwd(TkmRuntime *rt, int nid, const TkmNode *n
     }
 }
 
-void tkm_gpu_execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_examples, int stop_nid) {
+static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_examples,
+                                  int start_nid, int stop_nid, int recompute_only) {
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
-    uint8_t *executed_grp = rt->h_exec_grp_scratch;
-    if (g->num_groups > 0) memset(executed_grp, 0, (size_t)g->num_groups);
+    uint8_t *executed_grp = recompute_only ? NULL : rt->h_exec_grp_scratch;
+    if (executed_grp && g->num_groups > 0) memset(executed_grp, 0, (size_t)g->num_groups);
 
+    int lo = (start_nid > 1) ? start_nid : 1;
     int limit = (stop_nid > 0 && stop_nid < g->num_nodes) ? stop_nid : (g->num_nodes - 1);
-    for (int i = 1; i <= limit; i++) {
+    for (int i = lo; i <= limit; i++) {
         if (rt->kv.enabled && rt->kv.prefill_active && i > rt->kv.logits_nid) break;
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
 
         if (n->plasma_grp >= 0) {
             int gid = n->plasma_grp;
-            if (g->groups[gid].out_node_id == i && !executed_grp[gid]) {
-                executed_grp[gid] = 1;
+            if (g->groups[gid].out_node_id == i && (!executed_grp || !executed_grp[gid])) {
+                if (recompute_only && !n->ckpt_recompute) continue;
+                if (executed_grp) executed_grp[gid] = 1;
                 if (is_eval && g->groups[gid].is_coord_group) {
                     const TkmNode *in0 = &g->nodes[g->groups[gid].anchor_id];
                     const TkmNode *out = &g->nodes[g->groups[gid].out_node_id];
@@ -5077,6 +5203,7 @@ void tkm_gpu_execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_ex
             }
             continue;
         }
+        if (recompute_only && !n->ckpt_recompute) continue;
 
         void *in_ptr  = rt->d_arena + g->nodes[n->in0].out_offset;
         void *out_ptr = rt->d_arena + n->out_offset;
@@ -5275,7 +5402,7 @@ void tkm_gpu_execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_ex
                 const TkmNode *in0 = &g->nodes[n->in0];
                 int kh = n->k > 0 ? n->k : 3, st = n->s > 0 ? n->s : 1, pad = n->p;
                 if (in0->C == 1 && n->C == 32 && in0->H == 28 && in0->W == 28 &&
-                    kh == 3 && st == 1 && pad == 1) {
+                    kh == 3 && st == 1 && pad == 1 && n->pad_r == 0 && n->pad_b == 0) {
                     k_conv1_direct_c1_to_c32_fwd_h<<<B, 256, 0, rt->stream>>>(
                         (const __half*)in_ptr, rt->nstate[i].d_W_h, (__half*)out_ptr, B, in0->H, in0->W);
                 } else {
@@ -5450,6 +5577,10 @@ void tkm_gpu_execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_ex
     }
 }
 
+void tkm_gpu_execute_forward_pass_upto(TkmRuntime *rt, int is_eval, int valid_examples, int stop_nid) {
+    execute_forward_range(rt, is_eval, valid_examples, 1, stop_nid, 0);
+}
+
 void tkm_gpu_execute_forward_pass(TkmRuntime *rt, int is_eval, int valid_examples) {
     tkm_gpu_execute_forward_pass_upto(rt, is_eval, valid_examples, rt->graph.num_nodes - 1);
 }
@@ -5460,10 +5591,26 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
     uint8_t *executed_grp = rt->h_exec_grp_scratch;
     if (g->num_groups > 0) memset(executed_grp, 0, (size_t)g->num_groups);
     int hi = (start_nid > 0 && start_nid < g->num_nodes) ? start_nid : (g->num_nodes - 1);
+    int last_recomputed_ckpt = -1;
     for (int i = hi; i >= 1; i--) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead || n->op == OP_SOFTMAX_CE || n->op == OP_SOFTMAX_FOCAL ||
             n->op == OP_SOFTMAX_MSE || n->op == OP_MSE_LOSS) continue;
+
+        if (n->ckpt_id > 0 && n->ckpt_id != last_recomputed_ckpt) {
+            int cid = n->ckpt_id;
+            int blk_lo = i, blk_hi = i, has_recomp = 0;
+            for (int k = 1; k < g->num_nodes; k++) {
+                if (g->nodes[k].dead || g->nodes[k].ckpt_id != cid) continue;
+                if (k < blk_lo) blk_lo = k;
+                if (k > blk_hi) blk_hi = k;
+                if (g->nodes[k].ckpt_recompute) has_recomp = 1;
+            }
+            if (has_recomp) {
+                execute_forward_range(rt, 0, B, blk_lo, blk_hi, 1);
+            }
+            last_recomputed_ckpt = cid;
+        }
 
         if (n->plasma_grp >= 0) {
             int gid = n->plasma_grp;
@@ -5680,7 +5827,7 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 int kh = n->k > 0 ? n->k : 3, st = n->s > 0 ? n->s : 1, pad = n->p;
                 const float *conv_beta = accum_param ? rt->d_one : rt->d_zero;
                 if (in0->C == 1 && n->C == 32 && in0->H == 28 && in0->W == 28 &&
-                    kh == 3 && st == 1 && pad == 1) {
+                    kh == 3 && st == 1 && pad == 1 && n->pad_r == 0 && n->pad_b == 0) {
                     if (rt->nstate[i].d_dW) {
                         if (!accum_param)
                             CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dW, 0, 9 * 32 * sizeof(float), rt->stream));
@@ -6747,8 +6894,9 @@ void tkm_runtime_free(TkmRuntime *rt) {
     tkm_gpu_invalidate_step_graphs(rt);
     if (rt->diff_fwd_exec)   cudaGraphExecDestroy(rt->diff_fwd_exec);
     if (rt->diff_fwd_graph)  cudaGraphDestroy(rt->diff_fwd_graph);
-    if (rt->d_arena)         cudaFree(rt->d_arena);
-    if (rt->d_grad_arena)    cudaFree(rt->d_grad_arena);
+    if (rt->d_arena)          cudaFree(rt->d_arena);
+    if (rt->d_grad_arena)     cudaFree(rt->d_grad_arena);
+    if (rt->d_ckpt_aux_arena) cudaFree(rt->d_ckpt_aux_arena);
     if (rt->d_input_f32)     cudaFree(rt->d_input_f32);
     if (rt->d_tokens_i32)    cudaFree(rt->d_tokens_i32);
     if (rt->d_labels)        cudaFree(rt->d_labels);
@@ -6912,9 +7060,11 @@ void tkm_runtime_free(TkmRuntime *rt) {
         if (st->d_vbeta)    cudaFree(st->d_vbeta);
         if (st->d_v2beta)   cudaFree(st->d_v2beta);
         if (st->d_dbeta)    cudaFree(st->d_dbeta);
-        if (st->d_save_istd) cudaFree(st->d_save_istd);
-        if (st->d_save_xhat) cudaFree(st->d_save_xhat);
-        if (st->d_save_mask) cudaFree(st->d_save_mask);
+        if (!st->save_aliased) {
+            if (st->d_save_istd) cudaFree(st->d_save_istd);
+            if (st->d_save_xhat) cudaFree(st->d_save_xhat);
+            if (st->d_save_mask) cudaFree(st->d_save_mask);
+        }
     }
     free(rt->nstate);
     free(rt->fwd_funcs);

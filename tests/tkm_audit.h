@@ -116,6 +116,7 @@ int   tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full);
 
 /* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
+int tkm_run_latest_engine_audit(int strict_ieee, int verbose);
 int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);
 
 /* Layer 2: Multi-Tier Mathematical, Analytical Ground-Truth & Boundary Stress Suite */

@@ -4,6 +4,7 @@
 
 #include "tkm_audit.h"
 #include "tkm_image.h"
+#include "../examples/hf_diffusion_common.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -869,6 +870,110 @@ int tkm_run_image_audit(int verbose) {
         free(png_mem);
         tkm_image_free(&img);
         tkm_image_free(&dec);
+    }
+
+    /* 10. v12.2.0 Tiled VAE Raised-Cosine 2D Feathering, Latent Mask & Prompt Emphasis Parser */
+    {
+        /* 10a. Reconstruct a 96x80x3 smooth gradient field from overlapping 48x48 tiles (8px overlap) */
+        const int FH = 96, FW = 80, TH = 48, TW = 48, OV = 8, CH = 3;
+        float *orig    = (float*)malloc((size_t)FH * (size_t)FW * (size_t)CH * sizeof(float));
+        float *acc_rgb = (float*)calloc((size_t)FH * (size_t)FW * (size_t)CH, sizeof(float));
+        float *acc_w   = (float*)calloc((size_t)FH * (size_t)FW, sizeof(float));
+        float *tile    = (float*)malloc((size_t)TH * (size_t)TW * (size_t)CH * sizeof(float));
+        for (int y = 0; y < FH; y++) {
+            for (int x = 0; x < FW; x++) {
+                size_t p = ((size_t)y * (size_t)FW + (size_t)x) * (size_t)CH;
+                orig[p + 0] = -0.8f + 1.6f * ((float)x / (float)(FW - 1));
+                orig[p + 1] =  0.7f - 1.4f * ((float)y / (float)(FH - 1));
+                orig[p + 2] =  0.25f * sinf(0.1f * (float)(x + y));
+            }
+        }
+        int ys[16], xs[16];
+        int ny = hf_diff_build_tile_starts(FH, TH, TH - OV, ys, 16);
+        int nx = hf_diff_build_tile_starts(FW, TW, TW - OV, xs, 16);
+        for (int iy = 0; iy < ny; iy++) {
+            for (int ix = 0; ix < nx; ix++) {
+                int y0 = ys[iy], x0 = xs[ix];
+                for (int ty = 0; ty < TH; ty++) {
+                    memcpy(tile + (size_t)ty * (size_t)TW * (size_t)CH,
+                           orig + ((size_t)(y0 + ty) * (size_t)FW + (size_t)x0) * (size_t)CH,
+                           (size_t)TW * (size_t)CH * sizeof(float));
+                }
+                hf_diff_accum_feathered_tile(acc_rgb, acc_w, FH, FW, CH, tile, y0, x0, TH, TW, OV, OV);
+            }
+        }
+        double max_tile_err = 0.0;
+        int min_w_ok = 1;
+        for (int i = 0; i < FH * FW; i++) {
+            if (acc_w[i] <= 1e-5f) min_w_ok = 0;
+            float iw = 1.0f / acc_w[i];
+            for (int c = 0; c < CH; c++) {
+                double got = (double)(acc_rgb[i * CH + c] * iw);
+                double ref = (double)orig[i * CH + c];
+                double d = fabs(got - ref);
+                if (d > max_tile_err) max_tile_err = d;
+            }
+        }
+        free(orig); free(acc_rgb); free(acc_w); free(tile);
+
+        /* 10b. Latent mask 8x8 area-average downsample (left half black=0, right half white=1) */
+        TkmImage mimg = { 32, 16, 3, (uint8_t*)calloc(32u * 16u * 3u, 1u) };
+        for (int y = 0; y < 16; y++) {
+            for (int x = 16; x < 32; x++) {
+                uint8_t *px = mimg.pixels + (y * 32 + x) * 3;
+                px[0] = px[1] = px[2] = 255;
+            }
+        }
+        float lmask[2 * 4] = {0};
+        int mask_ok = hf_diff_prepare_latent_mask(&mimg, 4, 2, 8, lmask);
+        for (int y = 0; y < 2; y++) {
+            if (fabsf(lmask[y * 4 + 0] - 0.0f) > 1e-6f || fabsf(lmask[y * 4 + 1] - 0.0f) > 1e-6f ||
+                fabsf(lmask[y * 4 + 2] - 1.0f) > 1e-6f || fabsf(lmask[y * 4 + 3] - 1.0f) > 1e-6f) {
+                mask_ok = 0;
+            }
+        }
+        tkm_image_free(&mimg);
+
+        /* 10c. Prompt emphasis parser `(word:1.5)`, `(boost)`, `[deemph]`, `\(` escape & >77-token span */
+        const char *mini_tok_json =
+            "{\"model\":{\"vocab\":{\"<pad>\":0,\"<bos>\":1,\"<eos>\":2,\"a\":3,\"x\":4,\"g\":5,\"l\":6,\"o\":7,\"w\":8,"
+            "\"b\":9,\"r\":10,\"i\":11,\"h\":12,\"t\":13,\"d\":14,\"m\":15,\"(\":16,\")\":17,\"Ġ\":18},\"merges\":[]}}";
+        TkmTokenizer *wtok = tkm_tokenizer_load_buffer(mini_tok_json, strlen(mini_tok_json));
+        HfDiffusionPipeline dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.tok = wtok;
+        dp.cfg.text_max_pos = 77;
+        dp.cfg.bos_token_id = 1;
+        dp.cfg.eos_token_id = 2;
+        dp.cfg.pad_token_id = 0;
+        const char *wprompt = "a (glow:1.5) (bright) [dim] \\(lit\\)";
+        int32_t wids[256] = {0};
+        float   wwts[256] = {0};
+        size_t wn = hf_diff_tokenize_weighted_span(&dp, wprompt, strlen(wprompt), 1.0f, wids, wwts, 0, 256);
+        int saw_15 = 0, saw_11 = 0, saw_inv = 0, saw_10 = 0;
+        for (size_t i = 0; i < wn; i++) {
+            if (fabsf(wwts[i] - 1.5f) < 1e-4f) saw_15 = 1;
+            else if (fabsf(wwts[i] - 1.1f) < 1e-4f) saw_11 = 1;
+            else if (fabsf(wwts[i] - (1.0f / 1.1f)) < 1e-4f) saw_inv = 1;
+            else if (fabsf(wwts[i] - 1.0f) < 1e-4f) saw_10 = 1;
+        }
+        char long_p[220];
+        memset(long_p, 'x', 180);
+        long_p[180] = '\0';
+        int32_t lids[256] = {0};
+        float   lwts[256] = {0};
+        size_t ln = hf_diff_tokenize_weighted_span(&dp, long_p, strlen(long_p), 1.0f, lids, lwts, 0, 256);
+        tkm_tokenizer_free(wtok);
+
+        if (!min_w_ok || max_tile_err > 1e-5 || !mask_ok ||
+            !saw_15 || !saw_11 || !saw_inv || !saw_10 || ln != 180u) {
+            printf("  [Image v12.2 TiledFeather/Mask/PromptWeight FAIL] tile_err=%.3e min_w=%d mask=%d w=(%d,%d,%d,%d) ln=%zu\n",
+                   max_tile_err, min_w_ok, mask_ok, saw_15, saw_11, saw_inv, saw_10, ln);
+            fails++;
+        } else if (verbose) {
+            printf("  [Image v12.2 TiledFeather+Mask+PromptWeight PASS] tile_err=%.2e mask_ok=1 long_toks=%zu\n",
+                   max_tile_err, ln);
+        }
     }
 
     printf("-----------------------------------------------------------------------------------------\n");

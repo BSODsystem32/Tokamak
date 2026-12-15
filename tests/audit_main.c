@@ -6,7 +6,7 @@
 #include <string.h>
 
 int main(int argc, char **argv) {
-    int run_l1 = 1, run_l2 = 1;
+    int run_l1 = 1, run_l2 = 1, run_latest = 0;
     int strict_ieee = 0;
     int verbose = 0;
     int force_headless = 0;
@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--layer1"))          { run_l1 = 1; run_l2 = 0; }
         else if (!strcmp(argv[i], "--layer2"))     { run_l1 = 0; run_l2 = 1; }
+        else if (!strcmp(argv[i], "--latest"))     { run_latest = 1; run_l1 = 0; run_l2 = 0; }
         else if (!strcmp(argv[i], "--strict-ieee")){ strict_ieee = 1; }
         else if (!strcmp(argv[i], "--headless"))   { force_headless = 1; }
         else if (!strcmp(argv[i], "--verbose") || !strcmp(argv[i], "-v")) { verbose = 1; }
@@ -52,6 +53,9 @@ int main(int argc, char **argv) {
             total_fails += tkm_run_image_audit(verbose);
             total_fails += tkm_run_audio_audit(verbose);
         }
+    } else if (run_latest) {
+        total_fails += tkm_run_latest_engine_audit(strict_ieee, verbose);
+        total_fails += tkm_run_image_audit(verbose);
     } else {
         if (run_l1) total_fails += tkm_run_layer1_engine_audit(strict_ieee, verbose);
         if (run_l2) {
