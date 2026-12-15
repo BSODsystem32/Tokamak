@@ -26,6 +26,12 @@ static void print_diff_usage(const char *prog) {
     printf("  --group-size <G>      Quantization group size (default: 64)\n");
     printf("  --lora <path>         Optional PEFT / Diffusers LoRA .safetensors\n");
     printf("  --low-vram            Stage CLIP -> Denoiser -> VAE sequentially for 6 GB GPUs\n");
+    printf("  --tiled-vae           Decode/encode high-res latents via 64x64 feathered VAE tiles\n");
+    printf("  --vae-tile <px>       Tiled VAE tile size in pixels (default: 512)\n");
+    printf("  --init-image <path>   Initial image (PNG/JPEG/BMP/PPM) for Img2Img / Inpainting\n");
+    printf("  --mask <path>         Optional mask image (white=inpaint, black=keep) for Inpainting\n");
+    printf("  --strength <0..1>     Img2Img denoising strength (default: 0.75 for img2img, 1.0 for inpaint)\n");
+    printf("  --batch <N>           Parallel GPU batch count (1..16, default: 1)\n");
     printf("  --out <file.png>      Output PNG path (default: generated.png)\n");
 }
 
@@ -47,12 +53,18 @@ int main(int argc, char **argv) {
     const char *sched_str  = NULL;
     const char *quant_str  = NULL;
     const char *lora_path  = NULL;
+    const char *init_path  = NULL;
+    const char *mask_path  = NULL;
     const char *out_path   = "generated.png";
     int         steps      = 20;
     float       cfg_scale  = 7.5f;
+    float       strength   = -1.0f;
+    int         batch_cnt  = 1;
     int         img_w      = 0, img_h = 0;
     int         group_size = 64;
     int         low_vram   = 0;
+    int         tiled_vae  = 0;
+    int         vae_tile_px = 512;
     uint64_t    seed       = 42ULL;
 
     for (int i = 1; i < argc; i++) {
@@ -66,6 +78,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--group-size") && i + 1 < argc) group_size = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lora") && i + 1 < argc) lora_path = argv[++i];
         else if (!strcmp(argv[i], "--low-vram")) low_vram = 1;
+        else if (!strcmp(argv[i], "--tiled-vae")) tiled_vae = 1;
+        else if (!strcmp(argv[i], "--vae-tile") && i + 1 < argc) { vae_tile_px = atoi(argv[++i]); tiled_vae = 1; }
+        else if (!strcmp(argv[i], "--init-image") && i + 1 < argc) init_path = argv[++i];
+        else if (!strcmp(argv[i], "--mask") && i + 1 < argc) mask_path = argv[++i];
+        else if (!strcmp(argv[i], "--strength") && i + 1 < argc) strength = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_cnt = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
@@ -97,36 +115,93 @@ int main(int argc, char **argv) {
 
     HfDiffusionPipeline pipe;
     double t0 = hf_now_ms();
-    if (!hf_diffusion_pipeline_init(&pipe, model_dir, img_w, img_h, quant_str, group_size, lora_path, low_vram)) {
+    if (!hf_diffusion_pipeline_init_ex(&pipe, model_dir, img_w, img_h, quant_str,
+                                       group_size, lora_path, low_vram, tiled_vae, vae_tile_px)) {
         fprintf(stderr, "[hf_diffusion] Failed to initialize Diffusers pipeline from '%s'\n", model_dir);
         return 1;
     }
     double load_ms = hf_now_ms() - t0;
 
+    if (batch_cnt < 1)  batch_cnt = 1;
+    if (batch_cnt > 16) batch_cnt = 16;
+
+    TkmImage init_img = {0}, mask_img = {0};
+    int has_init = 0, has_mask = 0;
+    if (init_path) {
+        if (!tkm_image_load_file(init_path, &init_img)) {
+            fprintf(stderr, "[hf_diffusion] Failed to load --init-image '%s'\n", init_path);
+            hf_diffusion_pipeline_free(&pipe);
+            return 1;
+        }
+        has_init = 1;
+    }
+    if (mask_path) {
+        if (!has_init) {
+            fprintf(stderr, "[hf_diffusion] --mask requires --init-image\n");
+            hf_diffusion_pipeline_free(&pipe);
+            return 1;
+        }
+        if (!tkm_image_load_file(mask_path, &mask_img)) {
+            fprintf(stderr, "[hf_diffusion] Failed to load --mask '%s'\n", mask_path);
+            tkm_image_free(&init_img);
+            hf_diffusion_pipeline_free(&pipe);
+            return 1;
+        }
+        has_mask = 1;
+    }
+    if (strength < 0.0f) {
+        strength = (has_init && !has_mask) ? 0.75f : 1.0f;
+    }
+
     TkmDiffusionSchedType sched = parse_sched_name(sched_str, pipe.cfg.pred_type);
-    printf("=== [Tokamak v12] HF Diffusers Pure-C Runner (%s, %dx%d, steps=%d, CFG=%.1f, low_vram=%d) ===\n",
-           pipe.cfg.is_dit ? "DiT" : "UNet2D", pipe.img_w, pipe.img_h, steps, cfg_scale, low_vram);
-    printf("  Pipeline Init: %.1f ms | Prompt: \"%s\"\n", load_ms, prompt);
+    printf("=== [Tokamak v12] HF Diffusers Pure-C Runner (%s, %dx%d, steps=%d, CFG=%.1f, batch=%d, low_vram=%d) ===\n",
+           pipe.cfg.is_dit ? "DiT" : "UNet2D", pipe.img_w, pipe.img_h, steps, cfg_scale, batch_cnt, low_vram);
+    printf("  Pipeline Init: %.1f ms | Mode: %s | Prompt: \"%s\"\n",
+           load_ms, has_mask ? "Inpainting" : (has_init ? "Img2Img" : "Text2Img"), prompt);
 
-    TkmImage img = {0};
+    TkmImage *imgs = (TkmImage*)calloc((size_t)batch_cnt, sizeof(TkmImage));
     double g0 = hf_now_ms();
-    if (!hf_diffusion_generate_image(&pipe, prompt, neg_prompt, img_w, img_h,
-                                     steps, cfg_scale, sched, seed, &img)) {
-        fprintf(stderr, "[hf_diffusion] Image generation failed.\n");
-        hf_diffusion_pipeline_free(&pipe);
-        return 1;
-    }
+    int ok_gen = imgs && hf_diffusion_generate_images_ex(
+        &pipe, prompt, neg_prompt, img_w, img_h, steps, cfg_scale, sched, seed,
+        has_init ? &init_img : NULL, has_mask ? &mask_img : NULL, strength, batch_cnt, imgs);
     double gen_ms = hf_now_ms() - g0;
+    if (has_init) tkm_image_free(&init_img);
+    if (has_mask) tkm_image_free(&mask_img);
 
-    if (!tkm_image_save_png(out_path, &img)) {
-        fprintf(stderr, "[hf_diffusion] Failed to write PNG '%s'\n", out_path);
-        tkm_image_free(&img);
+    if (!ok_gen) {
+        fprintf(stderr, "[hf_diffusion] Image generation failed.\n");
+        free(imgs);
         hf_diffusion_pipeline_free(&pipe);
         return 1;
     }
-    printf("  [Done] Generated %dx%d image in %.1f ms -> '%s'\n", img.width, img.height, gen_ms, out_path);
 
-    tkm_image_free(&img);
+    for (int b = 0; b < batch_cnt; b++) {
+        char cur_out[768];
+        if (batch_cnt == 1) {
+            snprintf(cur_out, sizeof(cur_out), "%s", out_path);
+        } else {
+            const char *dot = strrchr(out_path, '.');
+            if (dot) {
+                size_t pfx = (size_t)(dot - out_path);
+                if (pfx > sizeof(cur_out) - 32) pfx = sizeof(cur_out) - 32;
+                memcpy(cur_out, out_path, pfx);
+                snprintf(cur_out + pfx, sizeof(cur_out) - pfx, "_%d%s", b, dot);
+            } else {
+                snprintf(cur_out, sizeof(cur_out), "%s_%d.png", out_path, b);
+            }
+        }
+        if (!tkm_image_save_png(cur_out, &imgs[b])) {
+            fprintf(stderr, "[hf_diffusion] Failed to write PNG '%s'\n", cur_out);
+            for (int k = b; k < batch_cnt; k++) tkm_image_free(&imgs[k]);
+            free(imgs);
+            hf_diffusion_pipeline_free(&pipe);
+            return 1;
+        }
+        printf("  [Done %d/%d] Generated %dx%d image (total %.1f ms) -> '%s'\n",
+               b + 1, batch_cnt, imgs[b].width, imgs[b].height, gen_ms, cur_out);
+        tkm_image_free(&imgs[b]);
+    }
+    free(imgs);
     hf_diffusion_pipeline_free(&pipe);
     return 0;
 }

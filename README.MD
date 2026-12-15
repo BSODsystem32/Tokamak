@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v12.1.0</b></p>
+  <p><b>Current release: v12.2.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.1.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.2.0`).
 
 ---
 
@@ -170,7 +170,7 @@ tkm/
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v12.1.0)
+├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v12.2.0)
 └── README.MD
 ```
 
@@ -377,18 +377,22 @@ curl http://127.0.0.1:18092/v1/audio/transcriptions -F "file=@jfk.wav" -F "model
 tkm.exe run models/tiny_hybrid_ssm.tkm --batch 16 --steps 50
 ```
 
-### 12. Generative Diffusion & Rectified Flow-Matching Engine (`DiT`, `UNet`, `VAE`, `/v1/images/generations`) (v12.0.0)
+### 12. Generative Diffusion, Img2Img, Inpainting & Tiled VAE Engine (`DiT`, `UNet`, `VAE`, `/v1/images/{generations,edits}`) (v12.0.0 – v12.2.0)
 
-Train `DiT` (`AdaLN-Zero` + `2D-RoPE` + `Unpatchify`) or multi-scale `UNet` (`@scope` skip `Concat` + `GroupNorm` + `Upsample2D`) flow-matching models inside a single `cudaGraphExec_t`, run zero-Python Diffusers Text-to-Image pipelines (`CLIP` + `UNet`/`DiT` + `AutoencoderKL` VAE with `Rectified-Flow`, `DDIM`, `Euler`, or `DPM-Solver++ 2M` + `CFG`), or serve OpenAI `POST /v1/images/generations`:
+Train `DiT` (`AdaLN-Zero` + `2D-RoPE` + `Unpatchify`) or multi-scale `UNet` (`@scope` skip `Concat` + `GroupNorm` + `Upsample2D` + `checkpoint: true` Activation Checkpointing) flow-matching models inside a single `cudaGraphExec_t`, run zero-Python Diffusers Text-to-Image, **Img2Img (`--strength`)**, **Inpainting (`--mask`)**, **Prompt Weighting `(word:1.2)` & `>77`-token chunked CLIP**, **GPU Batch Generation (`--batch`)**, and **64x64 Feathered Tiled VAE (`--tiled-vae`)** pipelines with an LRU Resolution Bucket Cache, or serve OpenAI `POST /v1/images/generations` and `POST /v1/images/edits`:
 ```bash
 # 1. Zero-Dependency Class-Conditioned Rectified-Flow DiT / UNet Training + PNG Grid Sampling
 tiny_diffusion_train.exe --arch dit --steps 600 --sample-steps 25 --cfg 2.5 --out dit_samples.png
 tiny_diffusion_train.exe --arch unet --steps 600 --sample-steps 25 --cfg 2.5 --out unet_samples.png
 
-# 2. Pure-C HuggingFace Diffusers Text-to-Image CLI & OpenAI /v1/images/generations Server
-hf_diffusion.exe --model ./tiny-sd --prompt "a glowing tokamak plasma torus" --steps 20 --cfg 7.5 --scheduler dpm++ --low-vram --out out.png
-tkm_serve.exe --diffusion ./tiny-sd --diffusion-low-vram --port 18093
-curl http://127.0.0.1:18093/v1/images/generations -H "Content-Type: application/json" -d "{\"prompt\":\"a glowing tokamak torus\",\"size\":\"512x512\",\"steps\":20}"
+# 2. Pure-C HuggingFace Diffusers Text2Img, Img2Img, Inpainting, Tiled High-Res VAE & Batch CLI
+hf_diffusion.exe --model ./tiny-sd --prompt "a (glowing:1.3) tokamak plasma torus" --steps 20 --cfg 7.5 --scheduler dpm++ --size 1024x1024 --tiled-vae --low-vram --out out.png
+hf_diffusion.exe --model ./tiny-sd --init-image input.png --mask mask.png --strength 0.75 --batch 2 --prompt "futuristic reactor core" --out edit.png
+
+# 3. OpenAI /v1/images/generations & /v1/images/edits (Multipart or Base64 JSON)
+tkm_serve.exe --diffusion ./tiny-sd --diffusion-tiled-vae --port 18093
+curl http://127.0.0.1:18093/v1/images/generations -H "Content-Type: application/json" -d "{\"prompt\":\"a (glowing:1.2) tokamak torus\",\"size\":\"512x512\",\"n\":2,\"steps\":20}"
+curl http://127.0.0.1:18093/v1/images/edits -F image=@input.png -F mask=@mask.png -F prompt="neon plasma rings" -F strength=0.8
 ```
 
 Observed results on an **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)**:

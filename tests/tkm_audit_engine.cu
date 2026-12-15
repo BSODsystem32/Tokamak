@@ -3879,6 +3879,48 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
         tkm_graph_free(&g_valid);
     }
 
+    /* v12.2.0 Headless Activation Checkpointing Arena Savings & Asymmetric Conv(pad_rb=1) Shape Inference */
+    {
+        const char *tr_body =
+            "input: tokens 1x32\n"
+            "flow:\n"
+            "  emb: Embedding(256, 128)\n"
+            "  layer x 8: {\n"
+            "    sa: { b: RMSNorm(1e-6) -> { q: FC(128, bias=false)->RoPE, k: FC(128, bias=false)->RoPE, v: FC(128, bias=false) } -> GQA(q=2, kv=2, d=64, causal=true) -> FC(128, bias=false), s: Identity } -> Add\n"
+            "    ff: { b: RMSNorm(1e-6) -> { g: FC(256, bias=false) -> SiLU, u: FC(256, bias=false) } -> Mul -> FC(128, bias=false), s: Identity } -> Add\n"
+            "  }\n"
+            "  hd: RMSNorm(1e-6) -> FC(256, bias=false) -> SoftmaxCE\n";
+        TkmGraph gb = {0}, gc = {0};
+        tkm_parse_dsl(&gb, tr_body, 2);
+        tkm_optimize_and_bind(&gb);
+        tkm_plan_memory_ex(&gb, 1);
+
+        tkm_parse_dsl(&gc, tr_body, 2);
+        tkm_graph_set_checkpointing(&gc, 1);
+        tkm_optimize_and_bind(&gc);
+        tkm_plan_memory_ex(&gc, 1);
+
+        TkmGraph gconv = {0};
+        tkm_parse_dsl(&gconv,
+                      "input: 8x8x4\nflow:\n"
+                      "  ds: Conv(c=16, k=3, s=2, p=0, pad_rb=1, bias=false)\n", 1);
+        tkm_infer_shapes(&gconv);
+        int conv_ok = (gconv.num_nodes >= 2 && gconv.nodes[1].H == 4 && gconv.nodes[1].W == 4 && gconv.nodes[1].C == 16);
+
+        if (gc.num_ckpt_blocks != 8 || gc.total_arena_bytes >= (gb.total_arena_bytes * 55) / 100 || !conv_ok) {
+            printf("  [L1.0 v12.2 Checkpointing/AsymConv Headless FAIL] ckpt_blks=%d base=%zu ckpt=%zu conv_ok=%d\n",
+                   gc.num_ckpt_blocks, gb.total_arena_bytes, gc.total_arena_bytes, conv_ok);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.0 v12.2 Checkpointing+AsymConv PASS] 8L Arena %.1f KB -> %.1f KB (-%.1f%%) | Conv(pad_rb=1) 8x8->4x4\n",
+                   gb.total_arena_bytes / 1024.0, gc.total_arena_bytes / 1024.0,
+                   100.0 * (1.0 - (double)gc.total_arena_bytes / (double)gb.total_arena_bytes));
+        }
+        tkm_graph_free(&gconv);
+        tkm_graph_free(&gc);
+        tkm_graph_free(&gb);
+    }
+
     return fails;
 }
 
@@ -4618,6 +4660,307 @@ static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbo
     return fails;
 }
 
+static int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Activation Checkpointing Training Parity (6-Layer Transformer + Dropout + GradAccum=2 + AdamW) */
+    {
+        const char *dsl_no_ckpt =
+            "input: tokens 1x16\n"
+            "optimizer: AdamW(wd=0.01, clip=1.0, accum_steps=2)\n"
+            "flow:\n"
+            "  emb: Embedding(64, 64)\n"
+            "  layer x 6: {\n"
+            "    sa: { b: RMSNorm(1e-6) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false) -> Drop(0.2), s: Identity } -> Add\n"
+            "    ff: { b: RMSNorm(1e-6) -> { g: FC(128, bias=false) -> SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false) -> Drop(0.2), s: Identity } -> Add\n"
+            "  }\n"
+            "  hd: RMSNorm(1e-6) -> FC(64, bias=false) -> SoftmaxCE\n";
+        const char *dsl_with_ckpt =
+            "input: tokens 1x16\n"
+            "checkpoint: true\n"
+            "optimizer: AdamW(wd=0.01, clip=1.0, accum_steps=2)\n"
+            "flow:\n"
+            "  emb: Embedding(64, 64)\n"
+            "  layer x 6: {\n"
+            "    sa: { b: RMSNorm(1e-6) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false) -> Drop(0.2), s: Identity } -> Add\n"
+            "    ff: { b: RMSNorm(1e-6) -> { g: FC(128, bias=false) -> SiLU, u: FC(128, bias=false) } -> Mul -> FC(64, bias=false) -> Drop(0.2), s: Identity } -> Add\n"
+            "  }\n"
+            "  hd: RMSNorm(1e-6) -> FC(64, bias=false) -> SoftmaxCE\n";
+
+        /* 1a. Identical PlasmaGroup boundaries (vertical_fusion=0) -> 0-ULP bit-exact recomputation + Dropout RNG */
+        TkmRuntime *rt_u0 = tkm_audit_compile_dsl(dsl_no_ckpt,   2, 1, 0, 1, strict_ieee);
+        TkmRuntime *rt_u1 = tkm_audit_compile_dsl(dsl_with_ckpt, 2, 1, 0, 1, strict_ieee);
+        /* 1b. Full fusion enabled -> >75% arena reduction + FP16 block-boundary parity */
+        TkmRuntime *rt_ref  = tkm_audit_compile_dsl(dsl_no_ckpt,   2, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_ckpt = tkm_audit_compile_dsl(dsl_with_ckpt, 2, 1, 1, 1, strict_ieee);
+        if (!rt_u0 || !rt_u1 || !rt_ref || !rt_ckpt) {
+            printf("  [L1.16 Checkpointing Compile FAIL]\n");
+            fails++;
+        } else {
+            const TkmGraph *gr = tkm_runtime_get_graph(rt_ref);
+            const TkmGraph *gc = tkm_runtime_get_graph(rt_ckpt);
+            int arena_saved = (gc->num_ckpt_blocks == 6 && gc->total_arena_bytes < (gr->total_arena_bytes * 30) / 100);
+
+            size_t wb = tkm_runtime_weight_bytes(rt_ref), wr = 0;
+            void *w_init = malloc(wb), *w_r = malloc(wb), *w_c = malloc(wb);
+            void *w_u0 = malloc(wb), *w_u1 = malloc(wb);
+            tkm_save_weights_buffer(rt_ref, w_init, wb, &wr);
+            tkm_load_weights_buffer(rt_ckpt, w_init, wr);
+            tkm_load_weights_buffer(rt_u0,   w_init, wr);
+            tkm_load_weights_buffer(rt_u1,   w_init, wr);
+
+            int32_t toks[32], lbls[32];
+            double exact_loss_d = 0.0, fused_loss_d = 0.0;
+            for (int step = 0; step < 4; step++) {
+                for (int i = 0; i < 32; i++) {
+                    toks[i] = (step * 7 + i * 3 + 1) % 64;
+                    lbls[i] = (step * 5 + i * 11 + 2) % 64;
+                }
+                float lr_val = 2e-3f;
+                float lu0 = tkm_runtime_step_tokens(rt_u0,   toks, lbls, lr_val);
+                float lu1 = tkm_runtime_step_tokens(rt_u1,   toks, lbls, lr_val);
+                float l_r = tkm_runtime_step_tokens(rt_ref,  toks, lbls, lr_val);
+                float l_c = tkm_runtime_step_tokens(rt_ckpt, toks, lbls, lr_val);
+                double du = fabs((double)lu0 - (double)lu1);
+                double df = fabs((double)l_r - (double)l_c);
+                if (du > exact_loss_d) exact_loss_d = du;
+                if (df > fused_loss_d) fused_loss_d = df;
+            }
+
+            tkm_save_weights_buffer(rt_u0,   w_u0, wb, &wr);
+            tkm_save_weights_buffer(rt_u1,   w_u1, wb, &wr);
+            tkm_save_weights_buffer(rt_ref,  w_r,  wb, &wr);
+            tkm_save_weights_buffer(rt_ckpt, w_c,  wb, &wr);
+
+            double exact_wd = 0.0, fused_wd = 0.0;
+            double dot_f = 0.0, nr_f = 0.0, nc_f = 0.0;
+            size_t off = 2 * sizeof(uint32_t);
+            const uint8_t *bu0 = (const uint8_t*)w_u0, *bu1 = (const uint8_t*)w_u1;
+            const uint8_t *br  = (const uint8_t*)w_r,  *bc  = (const uint8_t*)w_c;
+            while (off + sizeof(uint32_t) <= wr) {
+                uint32_t tn = 0;
+                memcpy(&tn, br + off, sizeof(uint32_t));
+                off += sizeof(uint32_t);
+                if (off + (size_t)tn * sizeof(float) > wr) break;
+                const float *pu0 = (const float*)(bu0 + off), *pu1 = (const float*)(bu1 + off);
+                const float *pr  = (const float*)(br  + off), *pc  = (const float*)(bc  + off);
+                for (uint32_t k = 0; k < tn; k++) {
+                    double du = fabs((double)pu0[k] - (double)pu1[k]);
+                    double df = fabs((double)pr[k]  - (double)pc[k]);
+                    if (du > exact_wd) exact_wd = du;
+                    if (df > fused_wd) fused_wd = df;
+                    dot_f += (double)pr[k] * (double)pc[k];
+                    nr_f  += (double)pr[k] * (double)pr[k];
+                    nc_f  += (double)pc[k] * (double)pc[k];
+                }
+                off += (size_t)tn * sizeof(float);
+            }
+            double fused_cos = (nr_f > 0.0 && nc_f > 0.0) ? (dot_f / (sqrt(nr_f) * sqrt(nc_f))) : 0.0;
+
+            if (!arena_saved || exact_loss_d > 2e-6 || exact_wd > 2e-6 ||
+                fused_loss_d > 5e-3 || fused_wd > 8e-3 || fused_cos < 0.99999) {
+                printf("  [L1.16 Checkpointing Transformer Parity FAIL] saved=%d (%zu->%zu) exact=(%.2e,%.2e) fused=(%.2e,%.2e,cos=%.6f)\n",
+                       arena_saved, gr->total_arena_bytes, gc->total_arena_bytes,
+                       exact_loss_d, exact_wd, fused_loss_d, fused_wd, fused_cos);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.16 Checkpointing Transformer PASS] Arena %zu -> %zu B (-%.1f%%) | exact_w_d=%.2e fused_cos=%.6f\n",
+                       gr->total_arena_bytes, gc->total_arena_bytes,
+                       100.0 * (1.0 - (double)gc->total_arena_bytes / (double)gr->total_arena_bytes),
+                       exact_wd, fused_cos);
+            }
+            free(w_init); free(w_r); free(w_c); free(w_u0); free(w_u1);
+        }
+        if (rt_u0)   tkm_runtime_free(rt_u0);
+        if (rt_u1)   tkm_runtime_free(rt_u1);
+        if (rt_ref)  tkm_runtime_free(rt_ref);
+        if (rt_ckpt) tkm_runtime_free(rt_ckpt);
+    }
+
+    /* 2. UNet @skip Cross-Block Pinned Checkpointing + Asymmetric Conv(pad_rb=1) Input Border GradCheck */
+    {
+        const char *unet_b =
+            "input: 8x8x4\n"
+            "optimizer: AdamW(wd=0.0)\n"
+            "flow:\n"
+            "  d0 checkpoint: {\n"
+            "    h1: Conv(c=8, k=3, s=1, p=1) -> GroupNorm(4) -> SiLU\n"
+            "    h2: Conv(c=8, k=3, s=1, p=1) -> GroupNorm(4) -> SiLU\n"
+            "  }\n"
+            "  ds checkpoint: {\n"
+            "    c1: Conv(c=8, k=3, s=2, p=0, pad_rb=1) -> GroupNorm(4) -> SiLU\n"
+            "    c2: Conv(c=8, k=3, s=1, p=1) -> GroupNorm(4) -> SiLU\n"
+            "  }\n"
+            "  up checkpoint: {\n"
+            "    u1: Upsample2D(2, mode=nearest) -> Conv(c=8, k=3, s=1, p=1) -> GroupNorm(4) -> SiLU\n"
+            "  }\n"
+            "  out: { cur: Identity, skip: @d0 } -> Concat -> Conv(c=4, k=3, s=1, p=1) -> MSELoss\n";
+
+        TkmGraph g0 = {0}, g1 = {0};
+        tkm_parse_dsl(&g0, unet_b, 2);
+        tkm_graph_set_checkpointing(&g0, 0);
+        tkm_optimize_and_bind(&g0);
+        tkm_plan_memory_ex(&g0, 1);
+        char *cu0 = tkm_codegen_cuda_string(&g0);
+        TkmRuntime *rt0 = tkm_runtime_ignite_ex(&g0, cu0, 1, strict_ieee);
+        free(cu0);
+
+        tkm_parse_dsl(&g1, unet_b, 2);
+        tkm_optimize_and_bind(&g1);
+        tkm_plan_memory_ex(&g1, 1);
+        char *cu1 = tkm_codegen_cuda_string(&g1);
+        TkmRuntime *rt1 = tkm_runtime_ignite_ex(&g1, cu1, 1, strict_ieee);
+        free(cu1);
+
+        /* Standalone Asymmetric Conv(pad_rb=1) finite-difference check at bottom-right pixel (y=7, x=7) */
+        TkmRuntime *rt_ac = tkm_audit_compile_dsl(
+            "input: 8x8x4\nflow:\n"
+            "  ds: Conv(c=4, k=3, s=2, p=0, pad_rb=1) -> MSELoss\n",
+            1, 1, 1, 1, strict_ieee);
+
+        if (!rt0 || !rt1 || !rt_ac || g1.num_ckpt_blocks != 3) {
+            printf("  [L1.16 UNet @skip Checkpointing + AsymConv Compile FAIL] blks=%d\n", g1.num_ckpt_blocks);
+            fails++;
+        } else {
+            size_t wb = tkm_runtime_weight_bytes(rt0), wr = 0;
+            void *wi = malloc(wb);
+            tkm_save_weights_buffer(rt0, wi, wb, &wr);
+            tkm_load_weights_buffer(rt1, wi, wr);
+
+            float xin[2 * 8 * 8 * 4], ytg[2 * 8 * 8 * 4];
+            for (int i = 0; i < 2 * 8 * 8 * 4; i++) {
+                xin[i] = 0.3f * sinf(0.13f * (float)i);
+                ytg[i] = 0.2f * cosf(0.07f * (float)i);
+            }
+            float l0 = tkm_runtime_step_regression(rt0, xin, ytg, 1e-3f);
+            float l1 = tkm_runtime_step_regression(rt1, xin, ytg, 1e-3f);
+            l0 = tkm_runtime_step_regression(rt0, xin, ytg, 1e-3f);
+            l1 = tkm_runtime_step_regression(rt1, xin, ytg, 1e-3f);
+
+            float xac[8 * 8 * 4], yac[4 * 4 * 4];
+            for (int i = 0; i < 8 * 8 * 4; i++) xac[i] = 0.4f * cosf(0.19f * (float)(i + 1));
+            for (int i = 0; i < 4 * 4 * 4; i++) yac[i] = -0.3f * sinf(0.23f * (float)(i + 2));
+            tkm_runtime_step_regression(rt_ac, xac, yac, 0.0f);
+            /* Bottom-right input pixel (y=7, x=7, c=0) sits directly adjacent to right/bottom zero-padding! */
+            int br_idx = (7 * 8 + 7) * 4 + 0;
+            float an_dx = tkm_get_grad_sample(rt_ac, 0, br_idx);
+            float eps = 2e-2f;
+            tkm_perturb_tensor(rt_ac, 0, br_idx, eps);
+            float lp = tkm_eval_current_loss(rt_ac);
+            tkm_perturb_tensor(rt_ac, 0, br_idx, -2.0f * eps);
+            float lm = tkm_eval_current_loss(rt_ac);
+            tkm_perturb_tensor(rt_ac, 0, br_idx, eps);
+            double num_dx = ((double)lp - (double)lm) / (2.0 * (double)eps);
+            double fd_rel = fabs((double)an_dx - num_dx) / fmax(1e-4, fmax(fabs((double)an_dx), fabs(num_dx)));
+
+            if (fabsf(l0 - l1) > 1e-5f || fd_rel > 5e-2) {
+                printf("  [L1.16 UNet @skip + AsymConv FAIL] l0=%.5f l1=%.5f an_dx=%.5f num_dx=%.5f fd_rel=%.3e\n",
+                       l0, l1, an_dx, num_dx, fd_rel);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.16 UNet @skip + AsymConv PASS] Arena %zu -> %zu B | loss_d=%.2e AsymConv FD rel_err=%.2e\n",
+                       g0.total_arena_bytes, g1.total_arena_bytes, fabs((double)l0 - (double)l1), fd_rel);
+            }
+            free(wi);
+        }
+        if (rt_ac) tkm_runtime_free(rt_ac);
+        if (rt0)   tkm_runtime_free(rt0);
+        if (rt1)   tkm_runtime_free(rt1);
+        tkm_graph_free(&g0);
+        tkm_graph_free(&g1);
+    }
+
+    /* 3. Extended Diffusion Sampling (`tkm_runtime_sample_diffusion_ex`: Img2Img strength, Inpainting mask & Batch=2) */
+    {
+        const char *diff_dsl =
+            "input: 4x4x4\n"
+            "flow:\n"
+            "  temb: @input -> TimeEmbed(dim=16, max_period=10000) -> FC(16) -> SiLU\n"
+            "  h: { x: @input -> Conv(c=16, k=3, s=1, p=1) -> GroupNorm(4) -> SiLU, t: @temb -> FC(16) } -> Add\n"
+            "  out: Conv(c=4, k=3, s=1, p=1)\n";
+        TkmRuntime *drt = tkm_audit_compile_dsl(diff_dsl, 4, 1, 1, 0, strict_ieee);
+        if (!drt) {
+            printf("  [L1.16 sample_diffusion_ex Compile FAIL]\n");
+            fails++;
+        } else {
+            enum { HW = 16, CL = 4, L = 64, BLAT = 2 };
+            float init_lat[BLAT * L], out_lat[BLAT * L], mask_hw[HW];
+            for (int i = 0; i < BLAT * L; i++) init_lat[i] = 0.5f * cosf(0.21f * (float)i);
+            for (int i = 0; i < HW; i++) mask_hw[i] = (i < HW / 2) ? 0.0f : 1.0f;
+
+            TkmDiffusionCfg cfg = tkm_diffusion_cfg_default();
+            cfg.sched_type      = TKM_SCHED_DPMSOLVER_2M;
+            cfg.pred_type       = TKM_PRED_EPSILON;
+            cfg.num_infer_steps = 10;
+            cfg.guidance_scale  = 2.5f;
+            cfg.seed            = 12345ULL;
+
+            memset(out_lat, 0, sizeof(out_lat));
+            int ok0 = tkm_runtime_sample_diffusion_ex(drt, &cfg, init_lat, NULL, 0.0f, out_lat, BLAT * L);
+            int s0_exact = ok0 && (memcmp(init_lat, out_lat, sizeof(init_lat)) == 0);
+
+            memset(out_lat, 0, sizeof(out_lat));
+            int ok1 = tkm_runtime_sample_diffusion_ex(drt, &cfg, init_lat, mask_hw, 0.6f, out_lat, BLAT * L);
+            double max_unmasked_err = 0.0, masked_delta = 0.0, batch_diff = 0.0;
+            int all_fin = 1;
+            for (int b = 0; b < BLAT; b++) {
+                for (int hw = 0; hw < HW; hw++) {
+                    for (int c = 0; c < CL; c++) {
+                        int idx = b * L + hw * CL + c;
+                        if (!isfinite(out_lat[idx])) all_fin = 0;
+                        double d = fabs((double)out_lat[idx] - (double)init_lat[idx]);
+                        if (hw < HW / 2) {
+                            if (d > max_unmasked_err) max_unmasked_err = d;
+                        } else {
+                            if (d > masked_delta) masked_delta = d;
+                        }
+                        if (b == 1 && hw >= HW / 2) {
+                            double bd = fabs((double)out_lat[L + hw * CL + c] - (double)out_lat[hw * CL + c]);
+                            if (bd > batch_diff) batch_diff = bd;
+                        }
+                    }
+                }
+            }
+
+            cfg.sched_type = TKM_SCHED_RECTIFIED_FLOW;
+            cfg.pred_type  = TKM_PRED_FLOW_MATCH;
+            int ok2 = tkm_runtime_sample_diffusion_ex(drt, &cfg, init_lat, mask_hw, 0.7f, out_lat, BLAT * L);
+            for (int b = 0; b < BLAT; b++) {
+                for (int hw = 0; hw < HW / 2; hw++) {
+                    for (int c = 0; c < CL; c++) {
+                        double d = fabs((double)out_lat[b * L + hw * CL + c] - (double)init_lat[b * L + hw * CL + c]);
+                        if (d > max_unmasked_err) max_unmasked_err = d;
+                    }
+                }
+            }
+
+            if (!s0_exact || !ok1 || !ok2 || !all_fin ||
+                max_unmasked_err > 1e-6 || masked_delta < 1e-4 || batch_diff < 1e-4) {
+                printf("  [L1.16 sample_diffusion_ex FAIL] s0=%d ok1=%d ok2=%d fin=%d unmsk_err=%.3e msk_d=%.3e bdiff=%.3e\n",
+                       s0_exact, ok1, ok2, all_fin, max_unmasked_err, masked_delta, batch_diff);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.16 sample_diffusion_ex PASS] unmasked_err=%.2e masked_delta=%.2e batch_diff=%.2e\n",
+                       max_unmasked_err, masked_delta, batch_diff);
+            }
+            tkm_runtime_free(drt);
+        }
+    }
+
+    return fails;
+}
+
+extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
+    printf("=========================================================================================\n");
+    printf("  LAYER 1 (LATEST): v12.2 CHECKPOINTING, ASYMMETRIC CONV & DIFFUSION EX SANITIZER GATE   \n");
+    printf("=========================================================================================\n");
+    int fails = test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
+    printf("-----------------------------------------------------------------------------------------\n");
+    printf("  Latest Engine Summary: %d failure(s)\n", fails);
+    printf("=========================================================================================\n\n");
+    return fails;
+}
+
 extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 1: NVRTC / .CU KERNEL, MEMORY, FUSION & CUDA GRAPH AUDIT (ZERO-CALCULUS)        \n");
@@ -4640,6 +4983,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(strict_ieee, verbose);
     fails += test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(strict_ieee, verbose);
     fails += test_1_15_v12_1_cache_dynir_and_grad_accum(strict_ieee, verbose);
+    fails += test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

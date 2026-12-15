@@ -686,8 +686,10 @@ const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
    ========================================================================= */
 static int trace_fc_chain(const TkmGraph *g, int end_id, int *out_fc_id, int *chain_nodes, int *len) {
     int stack[TKM_MAX_CHAIN], cnt = 0, cur = end_id;
+    int target_ckpt = (end_id >= 0 && end_id < g->num_nodes) ? g->nodes[end_id].ckpt_id : 0;
     while (cur >= 0 && cnt < TKM_MAX_CHAIN) {
         const TkmNode *n = &g->nodes[cur];
+        if (n->ckpt_id != target_ckpt) return 0;
         if (n->op == OP_FC) {
             *out_fc_id = cur;
             *len = cnt;
@@ -722,6 +724,7 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
             g->nodes[l_fc].quant_group_size != g->nodes[r_fc].quant_group_size ||
             g->nodes[l_fc].lora_r != g->nodes[r_fc].lora_r ||
             g->nodes[l_fc].lora_alpha != g->nodes[r_fc].lora_alpha) return 0;
+        if (g->nodes[l_fc].ckpt_id != n->ckpt_id || g->nodes[r_fc].ckpt_id != n->ckpt_id) return 0;
         return (g->nodes[l_fc].in0 == g->nodes[r_fc].in0 &&
                 g->nodes[l_fc].c_out == g->nodes[r_fc].c_out &&
                 (g->nodes[l_fc].c_out % 2) == 0);
@@ -770,6 +773,8 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
             g->nodes[qf].lora_r != g->nodes[kf].lora_r || g->nodes[kf].lora_r != g->nodes[vf].lora_r ||
             g->nodes[qf].lora_alpha != g->nodes[kf].lora_alpha || g->nodes[kf].lora_alpha != g->nodes[vf].lora_alpha) return 0;
         if ((g->nodes[qf].c_out % 2) != 0 || (g->nodes[kf].c_out % 2) != 0 || (g->nodes[vf].c_out % 2) != 0)
+            return 0;
+        if (g->nodes[qf].ckpt_id != n->ckpt_id || g->nodes[kf].ckpt_id != n->ckpt_id || g->nodes[vf].ckpt_id != n->ckpt_id)
             return 0;
         return (g->nodes[qf].in0 == g->nodes[kf].in0 && g->nodes[kf].in0 == g->nodes[vf].in0);
     }
@@ -873,6 +878,7 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
     TkmNode *prep = &g->nodes[prep_nid];
     memset(prep, 0, sizeof(*prep));
     prep->id = prep_nid;
+    prep->ckpt_id = n->ckpt_id;
     prep->spec_id = tkm_get_spec_index(tkm_find_spec_by_op(OP_QKNORM));
     prep->plasma_grp = -1; prep->out_buf_id = -1; prep->tie_nid = -1;
     prep->dead = 0;
@@ -912,7 +918,7 @@ static int match_scale_fold_rule(const TkmGraph *g, int nid) {
     const TkmNode *n = &g->nodes[nid];
     if (n->op != OP_SCALE || n->in0 < 0) return 0;
     const TkmNode *prev = &g->nodes[n->in0];
-    return (!prev->dead && prev->op == OP_SCALE);
+    return (!prev->dead && prev->op == OP_SCALE && prev->ckpt_id == n->ckpt_id);
 }
 
 static void apply_scale_fold_rule(TkmGraph *g, int nid) {

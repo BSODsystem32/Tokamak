@@ -228,6 +228,7 @@ typedef struct {
     int        moe_shared_gate;
     int        moe_host_offload;
     int        conv_groups;
+    int        pad_r, pad_b;
     int        ctx_dim;
     int        rope_2d;
     int        window_2d;
@@ -246,6 +247,9 @@ typedef struct {
     int        H, W, C;
     int        out_buf_id;
     int        live_birth, live_death;
+    int        ckpt_id;
+    int        ckpt_recompute;
+    int        recomp_birth, recomp_death;
     size_t     out_offset, grad_offset, out_bytes;
 } TkmNode;
 
@@ -284,6 +288,8 @@ typedef struct TkmGraph {
     int              default_lora_r;
     float            default_lora_alpha;
     int              freeze_base;
+    int              default_checkpoint;
+    int              num_ckpt_blocks;
     size_t           total_arena_bytes;
     size_t           grad_arena_bytes;
     size_t           naive_arena_bytes;
@@ -316,6 +322,8 @@ TKM_API int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
 TKM_API int   tkm_graph_alloc_node(TkmGraph *g);
 TKM_API int   tkm_graph_alloc_group(TkmGraph *g);
 TKM_API void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
+TKM_API void  tkm_graph_set_checkpointing(TkmGraph *g, int enabled);
+TKM_API int   tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid);
 TKM_API void  tkm_infer_shapes(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion);
@@ -739,6 +747,15 @@ TKM_API int             tkm_runtime_sample_diffusion(
     TkmRuntime            *rt,
     const TkmDiffusionCfg *cfg,
     const float           *h_init_latents,
+    float                 *h_out_latents,
+    size_t                 latent_capacity);
+
+TKM_API int             tkm_runtime_sample_diffusion_ex(
+    TkmRuntime            *rt,
+    const TkmDiffusionCfg *cfg,
+    const float           *h_init_latents,
+    const float           *h_latent_mask,
+    float                  strength,
     float                 *h_out_latents,
     size_t                 latent_capacity);
 

@@ -2,6 +2,19 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v12.2.0 highlights
+
+Tokamak 12.2.0 delivers **CUDA-Graph Activation Checkpointing (Gradient Checkpointing), Feathered Tiled VAE Encode/Decode with LRU Resolution Bucket Caching, and Complete `AutoencoderKL` Encoder + Img2Img + Inpainting (`/v1/images/edits`) + Prompt Emphasis + GPU Batch Generation**:
+
+* **CUDA-Graph Activation Checkpointing & Shared Auxiliary Save Arena (`include/tkm.h`, `src/tkm_core.c`, `src/tkm_gpu.cu`)**:
+  * Adds `.tkm` DSL `checkpoint: true` and block-level `layer x N checkpoint: { ... }` / `blk checkpoint: { ... }` syntax alongside `tkm_graph_set_checkpointing` and `tkm_graph_mark_checkpoint_range`.
+  * Upgrades `tkm_plan_memory_ex` with two-interval liveness coloring (`[live_birth, live_death]` + `[recomp_birth, recomp_death]`) that pins cross-block boundary and `@skip` tensors while expiring interior block activations after forward and pooling `save_xhat`/`save_istd`/`save_mask` buffers into a single shared `d_ckpt_aux_arena` (**`-78.6%` Arena VRAM** on 6-layer Transformer blocks), with deterministic stateless RNG replay inside captured `cudaGraphExec_t` backward passes.
+* **Feathered Tiled VAE & LRU Resolution Bucket Runtime Cache (`examples/hf_diffusion_common.h`, `examples/hf_diffusion.c`, `examples/tkm_serve.c`)**:
+  * Adds 2D raised-cosine ($C^1$ Hann) feathered `64x64`-latent (`512x512`-pixel) tiled VAE decoding and encoding (`--tiled-vae`, `--vae-tile`, `--diffusion-tiled-vae`) to unlock `1024x1024`–`2048x2048` generation on 6 GB GPUs using a single constant-VRAM tile runtime, plus a 3-slot LRU Resolution Bucket Cache (`HfDiffBucketEntry`) eliminating runtime rebuilds across aspect-ratio switches.
+* **Asymmetric `Conv` Padding, `AutoencoderKL` Encoder, Img2Img, Inpainting, Prompt Weighting & Batching (`src/tkm_diffusion.cu`, `examples/hf_diffusion_common.h`, `examples/tkm_serve.c`)**:
+  * Extends `OP_CONV` with asymmetric right/bottom zero-padding (`pad_r`, `pad_b`, `pad_rb=1`) to match Diffusers `DownEncoderBlock2D` stride-2 convolutions and synthesizes the full `AutoencoderKL` **VAE Encoder** (`encoder.*` + `quant_conv` + scaled Gaussian posterior).
+  * Adds `tkm_runtime_sample_diffusion_ex` supporting `strength` timestep truncation (`img2img`), per-step noise-matched latent mask blending (`inpainting`), and parallel multi-sample GPU batching (`--batch N`, `n > 1`), alongside A1111/Compel `(word:1.2)` / `[word]` mean-preserving prompt emphasis, `>77`-token multi-chunk CLIP conditioning, and OpenAI `POST /v1/images/edits` (multipart & base64 JSON).
+
 ## v12.1.0 highlights
 
 Tokamak 12.1.0 delivers **Modular CUDA Backend Architecture, Persistent SHA-256 NVRTC `CUBIN`/PTX Disk Caching, Dynamically-Scaled IR & 64-Bit Optimizer Tables, and Zero-Sync CUDA-Graph Gradient Accumulation + Device-Side LR Scheduling**:

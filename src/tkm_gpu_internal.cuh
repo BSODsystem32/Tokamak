@@ -175,6 +175,7 @@ struct NodeGpuState {
     float    *d_save_istd;
     __half   *d_save_xhat;
     uint16_t *d_save_mask;
+    uint8_t   save_aliased;
 };
 
 struct TkmDataset {
@@ -364,6 +365,8 @@ struct TkmRuntime {
 
     uint8_t        *d_arena;
     uint8_t        *d_grad_arena;
+    uint8_t        *d_ckpt_aux_arena;
+    size_t          ckpt_aux_arena_bytes;
     float          *d_input_f32;
     int32_t        *d_tokens_i32;
     uint8_t        *d_labels;

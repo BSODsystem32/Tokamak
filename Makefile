@@ -45,7 +45,7 @@ libtkm.so: $(LIB_OBJS)
 tkm: src/main.c libtkm.a include/tkm.h
 	$(NVCC) $(CFLAGS) $(ARCH) src/main.c libtkm.a $(LDFLAGS) -o tkm
 
-tkm_audit: libtkm.a src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h tests/tkm_audit.h tests/tkm_cpu_ref.h
+tkm_audit: libtkm.a src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h examples/hf_common.h examples/hf_diffusion_common.h tests/tkm_audit.h tests/tkm_cpu_ref.h
 	$(NVCC) $(CFLAGS) -Itests $(ARCH) src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c libtkm.a $(LDFLAGS) -o tkm_audit
 
 mnist_idx: examples/mnist_idx.c include/tkm.h libtkm.so
