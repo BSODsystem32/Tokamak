@@ -841,21 +841,26 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
         return;
     }
 
-    int prep_nid = (ql > 0) ? qc[0] : g->num_nodes++;
-    if (prep_nid == qb_id && g->num_nodes < TKM_MAX_NODES) {
-        int bak = g->num_nodes++;
+    int prep_nid = (ql > 0) ? qc[0] : tkm_graph_alloc_node(g);
+    if (prep_nid == qb_id) {
+        int bak = tkm_graph_alloc_node(g);
         g->nodes[bak] = g->nodes[qb_id];
         g->nodes[bak].id = bak;
         g->nodes[bak].dead = 1;
         qb_id = bak;
     }
-    if (prep_nid == q_qkn_id && g->num_nodes < TKM_MAX_NODES) {
-        int bak = g->num_nodes++;
+    if (prep_nid == q_qkn_id) {
+        int bak = tkm_graph_alloc_node(g);
         g->nodes[bak] = g->nodes[q_qkn_id];
         g->nodes[bak].id = bak;
         g->nodes[bak].dead = 1;
         q_qkn_id = bak;
     }
+    /* Re-bind pointers in case tkm_graph_alloc_node reallocated g->nodes */
+    n  = &g->nodes[nid];
+    fq = &g->nodes[qf];
+    fk = &g->nodes[kf];
+    fv = &g->nodes[vf];
     kill_chain_exclude(g, n->in0, src_in);
     kill_chain_exclude(g, n->in1, src_in);
     kill_chain_exclude(g, n->in2, src_in);

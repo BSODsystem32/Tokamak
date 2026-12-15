@@ -2012,7 +2012,7 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
     StShardSet shards;
     if (!resolve_safetensors_shards(path, &shards)) return 0;
 
-    StNodeLoadState *nst = (StNodeLoadState*)calloc((size_t)TKM_MAX_NODES, sizeof(StNodeLoadState));
+    StNodeLoadState *nst = (StNodeLoadState*)calloc((size_t)(g->num_nodes > 0 ? g->num_nodes : 1), sizeof(StNodeLoadState));
     if (!nst) { st_shard_free(&shards); return 0; }
 
     for (int nid = 1; nid < g->num_nodes; nid++) {

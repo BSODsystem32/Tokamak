@@ -3225,6 +3225,7 @@ static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ie
             }
             free(xtok);
             tkm_cpu_ref_free(&cref);
+            tkm_graph_free(gref);
             free(gref);
             tkm_runtime_free(rt_kv);
         }
@@ -3372,6 +3373,7 @@ static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ie
                    hdim, stl.max_abs_err, stm.max_abs_err, n2_l, n2_m);
         }
         tkm_cpu_ref_free(&cref);
+        tkm_graph_free(gref);
         free(gref);
         tkm_runtime_free(rt);
     }
@@ -3656,6 +3658,7 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
     }
 
     free(cuda_src);
+    tkm_graph_free(g);
     free(g);
     return errs > 0 ? 1 : 0;
 }
@@ -3801,6 +3804,38 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
         fails += audit_static_graph_and_nvrtc(cases[i].name, cases[i].dsl, cases[i].batch,
                                               cases[i].peep, cases[i].vert, strict_ieee, verbose);
     }
+
+    /* v12.1.0 Headless Dynamic IR (>4096 nodes / >1024 groups), Clone & Optimizer Schedule Parse */
+    {
+        const char *deep_dsl =
+            "input: 1x1x8\n"
+            "optimizer: AdamW(wd=0.02, clip=0.5, accum_steps=4, sched=cosine, warmup=2, total_steps=5, min_lr_ratio=0.2)\n"
+            "flow:\n"
+            "  blk x 1100: { a: FC(8) -> LN -> SiLU, b: Identity } -> Add\n"
+            "  out: FC(4) -> MSELoss\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, deep_dsl, 1);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory_ex(&g, 0);
+        TkmGraph gc = {0};
+        int clone_ok = tkm_graph_clone(&gc, &g);
+        if (g.num_nodes <= 4096 || g.num_groups <= 1024 || !clone_ok ||
+            gc.num_nodes != g.num_nodes || gc.num_groups != g.num_groups ||
+            gc.total_arena_bytes != g.total_arena_bytes ||
+            g.opt.grad_accum_steps != 4 || g.opt.lr_sched != TKM_LR_COSINE ||
+            g.opt.warmup_steps != 2 || g.opt.total_steps != 5 ||
+            fabsf(g.opt.min_lr_ratio - 0.2f) > 1e-6f) {
+            printf("  [L1.0 Dynamic IR & Opt Parse FAIL] nodes=%d groups=%d clone=%d accum=%d sched=%d\n",
+                   g.num_nodes, g.num_groups, clone_ok, g.opt.grad_accum_steps, (int)g.opt.lr_sched);
+            fails++;
+        } else if (verbose) {
+            printf("  [L1.0 Dynamic IR & Opt Parse PASS] nodes=%d (>4096) groups=%d (>1024) Arena=%.2f KB\n",
+                   g.num_nodes, g.num_groups, g.total_arena_bytes / 1024.0);
+        }
+        tkm_graph_free(&gc);
+        tkm_graph_free(&g);
+    }
+
     return fails;
 }
 
@@ -4235,8 +4270,10 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
     /* 5. GroupNorm / Odd-Bias accum_param=0 Zero-Grad & Programmatic TimeEmbed Default Period */
     {
         TkmGraph *gp = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        tkm_graph_init(gp);
         gp->batch_size = 1;
-        gp->num_nodes  = 2;
+        tkm_graph_alloc_node(gp);
+        tkm_graph_alloc_node(gp);
         gp->nodes[0].id = 0; gp->nodes[0].op = OP_INPUT; gp->nodes[0].cat = CAT_META;
         gp->nodes[0].H  = 1; gp->nodes[0].W  = 1;        gp->nodes[0].C   = 2;
         gp->nodes[0].plasma_grp = -1; gp->nodes[0].out_buf_id = -1; gp->nodes[0].tie_nid = -1;
@@ -4250,6 +4287,7 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
             printf("  [L1.14 Programmatic TimeEmbed Default FAIL] fval=%g (expected 10000)\n", gp->nodes[1].fval);
             fails++;
         }
+        tkm_graph_free(gp);
         free(gp);
 
         const char *dsl_z =
@@ -4290,6 +4328,151 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
     return fails;
 }
 
+static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Persistent NVRTC CUBIN/PTX Disk Cache Cold Miss -> Warm Hit & Bitwise Output Parity */
+    {
+        const char *dsl_cache =
+            "# v12_1_cache_audit_probe_tag\n"
+            "input: 1x1x8\n"
+            "flow:\n"
+            "  h: FC(8) -> LN -> SiLU -> FC(4)\n";
+        tkm_nvrtc_cache_clear(NULL);
+        tkm_nvrtc_cache_reset_stats();
+
+        TkmRuntime *rt1 = tkm_audit_compile_dsl(dsl_cache, 1, 1, 1, 0, strict_ieee);
+        size_t hits1 = 0, misses1 = 0;
+        tkm_nvrtc_cache_get_stats(&hits1, &misses1);
+        if (!rt1 || misses1 < 1) {
+            printf("  [L1.15 NVRTC Cache Cold Compile FAIL] rt1=%p misses=%zu\n", (void*)rt1, misses1);
+            fails++;
+            if (rt1) tkm_runtime_free(rt1);
+        } else {
+            float xin[8] = { 0.25f, -0.5f, 0.75f, 0.1f, -0.3f, 0.9f, -0.2f, 0.4f };
+            float y1[4] = {0}, y2[4] = {0};
+            tkm_runtime_forward(rt1, xin, y1, 4);
+
+            size_t wbytes = tkm_runtime_weight_bytes(rt1), written = 0;
+            void *wbuf = malloc(wbytes);
+            tkm_save_weights_buffer(rt1, wbuf, wbytes, &written);
+            tkm_runtime_free(rt1);
+
+            tkm_nvrtc_cache_reset_stats();
+            TkmRuntime *rt2 = tkm_audit_compile_dsl(dsl_cache, 1, 1, 1, 0, strict_ieee);
+            size_t hits2 = 0, misses2 = 0;
+            tkm_nvrtc_cache_get_stats(&hits2, &misses2);
+            if (!rt2 || hits2 < 1 || misses2 != 0) {
+                printf("  [L1.15 NVRTC Cache Warm Hit FAIL] rt2=%p hits=%zu misses=%zu\n",
+                       (void*)rt2, hits2, misses2);
+                fails++;
+            } else {
+                tkm_load_weights_buffer(rt2, wbuf, written);
+                tkm_runtime_forward(rt2, xin, y2, 4);
+                double max_d = 0.0;
+                for (int i = 0; i < 4; i++) {
+                    double d = fabs((double)y1[i] - (double)y2[i]);
+                    if (d > max_d) max_d = d;
+                }
+                if (max_d > 1e-6) {
+                    printf("  [L1.15 NVRTC Cache Parity FAIL] max_d=%.3e\n", max_d);
+                    fails++;
+                } else if (verbose) {
+                    printf("  [L1.15 NVRTC Cache PASS] ColdMiss=%zu WarmHit=%zu max_d=%.2e\n",
+                           misses1, hits2, max_d);
+                }
+            }
+            if (rt2) tkm_runtime_free(rt2);
+            free(wbuf);
+        }
+    }
+
+    /* 2. Native CUDA-Graph Gradient Accumulation (B=2 x4 == B=8 x1) + In-VRAM Cosine LR Schedule */
+    {
+        const char *dsl_acc =
+            "input: 4x4x4\n"
+            "optimizer: AdamW(wd=0.01, clip=0.5, accum_steps=1, sched=cosine, warmup=2, total_steps=5, min_lr_ratio=0.2)\n"
+            "flow:\n"
+            "  c1: Conv(c=8, k=3, s=1, p=1) -> GroupNorm(2, 1e-5) -> SiLU -> LN -> FC(4) -> MSELoss\n";
+        TkmRuntime *rt_full = tkm_audit_compile_dsl(dsl_acc, 8, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_acc  = tkm_audit_compile_dsl(dsl_acc, 2, 1, 1, 1, strict_ieee);
+        if (!rt_full || !rt_acc) {
+            printf("  [L1.15 GradAccum Compile FAIL]\n");
+            fails++;
+            if (rt_full) tkm_runtime_free(rt_full);
+            if (rt_acc)  tkm_runtime_free(rt_acc);
+        } else {
+            tkm_runtime_set_grad_accum_steps(rt_acc, 4);
+            size_t wb = tkm_runtime_weight_bytes(rt_full), wr = 0;
+            float *w_init = (float*)malloc(wb);
+            float *w_full = (float*)malloc(wb);
+            float *w_acc  = (float*)malloc(wb);
+            tkm_save_weights_buffer(rt_full, w_init, wb, &wr);
+            tkm_load_weights_buffer(rt_acc, w_init, wr);
+
+            enum { SAMPLE_ELEMS = 4 * 4 * 4, BATCH_FULL = 8 };
+            float xin[BATCH_FULL * SAMPLE_ELEMS];
+            float ytg[BATCH_FULL * SAMPLE_ELEMS];
+            const float peak_lr = 1e-2f;
+            float expected_lrs[3] = {
+                peak_lr * 0.5f,
+                peak_lr * 1.0f,
+                peak_lr * 0.2f + 0.5f * (peak_lr * 0.8f) * (1.0f + cosf(3.14159265358979323846f / 3.0f))
+            };
+            int idx_ok = 1, lr_ok = 1;
+            for (int s = 0; s < 3; s++) {
+                for (int i = 0; i < BATCH_FULL * SAMPLE_ELEMS; i++) {
+                    xin[i] = 0.25f * sinf((float)(s * 97 + i + 1) * 0.13f);
+                    ytg[i] = 0.20f * cosf((float)(s * 53 + i + 3) * 0.17f);
+                }
+                tkm_runtime_step_regression(rt_full, xin, ytg, peak_lr);
+                for (int m = 0; m < 4; m++) {
+                    tkm_runtime_step_regression(rt_acc,
+                                                xin + m * 2 * SAMPLE_ELEMS,
+                                                ytg + m * 2 * SAMPLE_ELEMS,
+                                                peak_lr);
+                    if (tkm_runtime_get_grad_accum_index(rt_acc) != ((m + 1) % 4)) idx_ok = 0;
+                }
+                float got_lr = tkm_runtime_get_current_lr(rt_acc);
+                if (fabsf(got_lr - expected_lrs[s]) > 1e-6f) lr_ok = 0;
+            }
+
+            tkm_save_weights_buffer(rt_full, w_full, wb, &wr);
+            tkm_save_weights_buffer(rt_acc,  w_acc,  wb, &wr);
+            double max_wd = 0.0;
+            const uint8_t *bf = (const uint8_t*)w_full;
+            const uint8_t *ba = (const uint8_t*)w_acc;
+            size_t off = 2 * sizeof(uint32_t);
+            while (off + sizeof(uint32_t) <= wr) {
+                uint32_t tn = 0;
+                memcpy(&tn, bf + off, sizeof(uint32_t));
+                off += sizeof(uint32_t);
+                if (off + (size_t)tn * sizeof(float) > wr) break;
+                const float *pf = (const float*)(bf + off);
+                const float *pa = (const float*)(ba + off);
+                for (uint32_t k = 0; k < tn; k++) {
+                    double d = fabs((double)pf[k] - (double)pa[k]);
+                    if (d > max_wd) max_wd = d;
+                }
+                off += (size_t)tn * sizeof(float);
+            }
+            if (!idx_ok || !lr_ok || max_wd > 2e-4) {
+                printf("  [L1.15 GradAccum+CosineLR FAIL] idx_ok=%d lr_ok=%d max_w_diff=%.3e\n",
+                       idx_ok, lr_ok, max_wd);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.15 GradAccum+CosineLR PASS] B=2x4 vs B=8 max_w_diff=%.2e\n", max_wd);
+            }
+
+            free(w_init); free(w_full); free(w_acc);
+            tkm_runtime_free(rt_full);
+            tkm_runtime_free(rt_acc);
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 1: NVRTC / .CU KERNEL, MEMORY, FUSION & CUDA GRAPH AUDIT (ZERO-CALCULUS)        \n");
@@ -4311,6 +4494,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(strict_ieee, verbose);
     fails += test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(strict_ieee, verbose);
     fails += test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(strict_ieee, verbose);
+    fails += test_1_15_v12_1_cache_dynir_and_grad_accum(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

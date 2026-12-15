@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v12.0.0</b></p>
+  <p><b>Current release: v12.1.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.0.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.1.0`).
 
 ---
 
@@ -135,9 +135,17 @@ tkm/
 │   ├── tkm_grammar.c       # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
 │   ├── tkm_image.c         # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
 │   ├── tkm_audio.c         # Standalone Pure-C WAV Decoder, Sinc Resampler & Slaney Mel Frontend
-│   ├── tkm_v11_kernels.cuh # Paged KV-Cache, Grouped/Offloaded MoE, Conv1D, CrossGQA & GDN Kernels
-│   ├── tkm_v12_kernels.cuh # TimeEmbed, GroupNorm, AdaLN, Spatial Attn, MSELoss & Diffusion Solvers
-│   ├── tkm_gpu.cu          # WMMA W4A16, FlashAttention-2, Paged KV, MoE, VLM, SSM & Diffusion Engine
+│   ├── tkm_gpu_internal.cuh # Shared Zero-RDC GPU Runtime Structs & Cross-TU Kernel Prototypes
+│   ├── tkm_sampling_helpers.cuh # Shared Device Top-K / Top-P CDF & Grammar Bitmask Helpers
+│   ├── tkm_v11_kernels.cuh # Conv1D, CrossGQA, GatedDeltaNet SSM & Positional Kernels
+│   ├── tkm_v12_kernels.cuh # TimeEmbed, GroupNorm, AdaLN, Spatial Attn & MSELoss Kernels
+│   ├── tkm_nvrtc.cu        # NVRTC Compiler, Persistent SHA-256 CUBIN/PTX Disk Cache & PTX Audit
+│   ├── tkm_quant_moe_kernels.cu # WMMA W4A16/W8A16 Quantized GEMMs & Token-Grouped Sparse MoE
+│   ├── tkm_gpu.cu          # Core CUDA Graph Runtime, Dynamic Optimizer, GradAccum & LR Scheduler
+│   ├── tkm_kv_infer.cu     # Stateful KV-Cache, Speculative Decoding, VLM & DPO/SimPO/GRPO
+│   ├── tkm_paged_kv.cu     # Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching
+│   ├── tkm_diffusion.cu    # Generative Diffusion, Flow-Matching Training & 4-Solver CFG Sampling
+│   ├── tkm_lora_moe_audit.cu # Safetensors Quant/LoRA/MoE Bridges, Host Offload & Audit Probes
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
@@ -162,7 +170,7 @@ tkm/
 │   └── llama3_style.tkm    # LLaMA 3 8B-shaped decoder graph
 ├── build.bat               # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v12.0.0)
+├── CHANGELOG.md            # Release notes and version highlights (v3.0.0 - v12.1.0)
 └── README.MD
 ```
 

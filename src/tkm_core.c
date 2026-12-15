@@ -111,12 +111,110 @@ static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope)
     snprintf(n->scope_name, sizeof(n->scope_name), "%s_%d", base, n->id);
 }
 
+void tkm_graph_init(TkmGraph *g) {
+    if (!g) return;
+    if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        free(g->nodes);
+        free(g->groups);
+    }
+    memset(g, 0, sizeof(TkmGraph));
+    g->init_magic = TKM_GRAPH_INIT_MAGIC;
+}
+
+void tkm_graph_free(TkmGraph *g) {
+    if (!g) return;
+    if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        free(g->nodes);
+        free(g->groups);
+    }
+    memset(g, 0, sizeof(TkmGraph));
+}
+
+int tkm_graph_clone(TkmGraph *dst, const TkmGraph *src) {
+    if (!dst || !src) return 0;
+    if (dst == src) return 1;
+    if (dst->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        free(dst->nodes);
+        free(dst->groups);
+    }
+    *dst = *src;
+    dst->init_magic = TKM_GRAPH_INIT_MAGIC;
+    dst->nodes = NULL;
+    dst->groups = NULL;
+    dst->nodes_cap = 0;
+    dst->groups_cap = 0;
+    if (src->num_nodes > 0) {
+        int ncap = src->nodes_cap >= src->num_nodes ? src->nodes_cap : src->num_nodes;
+        dst->nodes = (TkmNode*)calloc((size_t)ncap, sizeof(TkmNode));
+        if (!dst->nodes) return 0;
+        memcpy(dst->nodes, src->nodes, (size_t)src->num_nodes * sizeof(TkmNode));
+        dst->nodes_cap = ncap;
+    }
+    if (src->num_groups > 0) {
+        int gcap = src->groups_cap >= src->num_groups ? src->groups_cap : src->num_groups;
+        dst->groups = (PlasmaGroup*)calloc((size_t)gcap, sizeof(PlasmaGroup));
+        if (!dst->groups) {
+            free(dst->nodes);
+            dst->nodes = NULL;
+            dst->nodes_cap = 0;
+            return 0;
+        }
+        memcpy(dst->groups, src->groups, (size_t)src->num_groups * sizeof(PlasmaGroup));
+        dst->groups_cap = gcap;
+    }
+    return 1;
+}
+
+int tkm_graph_alloc_node(TkmGraph *g) {
+    if (!g) return -1;
+    if (g->init_magic != TKM_GRAPH_INIT_MAGIC) {
+        g->init_magic = TKM_GRAPH_INIT_MAGIC;
+    }
+    if (g->num_nodes >= g->nodes_cap) {
+        int new_cap = (g->nodes_cap > 0) ? (g->nodes_cap * 2) : 256;
+        while (new_cap <= g->num_nodes) new_cap *= 2;
+        TkmNode *nn = (TkmNode*)realloc(g->nodes, (size_t)new_cap * sizeof(TkmNode));
+        if (!nn) {
+            fprintf(stderr, "[TKM Error] Out of host memory growing IR nodes to %d.\n", new_cap);
+            exit(1);
+        }
+        memset(nn + g->nodes_cap, 0, (size_t)(new_cap - g->nodes_cap) * sizeof(TkmNode));
+        g->nodes = nn;
+        g->nodes_cap = new_cap;
+    }
+    int id = g->num_nodes++;
+    memset(&g->nodes[id], 0, sizeof(TkmNode));
+    g->nodes[id].id = id;
+    return id;
+}
+
+int tkm_graph_alloc_group(TkmGraph *g) {
+    if (!g) return -1;
+    if (g->init_magic != TKM_GRAPH_INIT_MAGIC) {
+        g->init_magic = TKM_GRAPH_INIT_MAGIC;
+    }
+    if (g->num_groups >= g->groups_cap) {
+        int new_cap = (g->groups_cap > 0) ? (g->groups_cap * 2) : 64;
+        while (new_cap <= g->num_groups) new_cap *= 2;
+        PlasmaGroup *ng = (PlasmaGroup*)realloc(g->groups, (size_t)new_cap * sizeof(PlasmaGroup));
+        if (!ng) {
+            fprintf(stderr, "[TKM Error] Out of host memory growing PlasmaGroups to %d.\n", new_cap);
+            exit(1);
+        }
+        memset(ng + g->groups_cap, 0, (size_t)(new_cap - g->groups_cap) * sizeof(PlasmaGroup));
+        g->groups = ng;
+        g->groups_cap = new_cap;
+    }
+    int gid = g->num_groups++;
+    memset(&g->groups[gid], 0, sizeof(PlasmaGroup));
+    g->groups[gid].id = gid;
+    return gid;
+}
+
 static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in2,
                     const char *tag, const char *scope_path) {
-    int id = g->num_nodes++;
+    int id = tkm_graph_alloc_node(g);
     TkmNode *n = &g->nodes[id];
-    memset(n, 0, sizeof(TkmNode));
-    n->id = id;
     n->spec_id = tkm_get_spec_index(spec);
     n->op = spec ? spec->op : OP_INPUT;
     n->cat = spec ? spec->cat : CAT_META;
@@ -340,6 +438,14 @@ static void parse_optimizer_spec(TkmOptimizerCfg *opt, const char **p) {
                     opt->init_loss_scale = read_num(p);
                     opt->dynamic_loss_scale = 0;
                 }
+            } else if (!strcmp(key, "sched") || !strcmp(key, "lr_sched") || !strcmp(key, "schedule")) {
+                char smode[32];
+                read_label_ident(p, smode, sizeof(smode));
+                if (!strcmp(smode, "cosine") || !strcmp(smode, "cos")) opt->lr_sched = TKM_LR_COSINE;
+                else if (!strcmp(smode, "linear") || !strcmp(smode, "lin")) opt->lr_sched = TKM_LR_LINEAR;
+                else if (!strcmp(smode, "warmup") || !strcmp(smode, "constant_warmup") || !strcmp(smode, "constant"))
+                    opt->lr_sched = TKM_LR_CONSTANT_WARMUP;
+                else opt->lr_sched = TKM_LR_NONE;
             } else {
                 float val = read_num(p);
                 if (!strcmp(key, "momentum") || !strcmp(key, "mom")) opt->momentum = val;
@@ -349,6 +455,14 @@ static void parse_optimizer_spec(TkmOptimizerCfg *opt, const char **p) {
                 else if (!strcmp(key, "wd") || !strcmp(key, "weight_decay")) opt->weight_decay = val;
                 else if (!strcmp(key, "grad_clip") || !strcmp(key, "clip")) opt->grad_clip = val;
                 else if (!strcmp(key, "init_scale")) opt->init_loss_scale = val;
+                else if (!strcmp(key, "accum_steps") || !strcmp(key, "grad_accum") || !strcmp(key, "grad_accum_steps"))
+                    opt->grad_accum_steps = ((int)val > 1) ? (int)val : 1;
+                else if (!strcmp(key, "warmup") || !strcmp(key, "warmup_steps"))
+                    opt->warmup_steps = ((int)val > 0) ? (int)val : 0;
+                else if (!strcmp(key, "total_steps") || !strcmp(key, "max_steps") || !strcmp(key, "decay_steps"))
+                    opt->total_steps = ((int)val > 0) ? (int)val : 0;
+                else if (!strcmp(key, "min_lr_ratio"))
+                    opt->min_lr_ratio = val;
             }
         }
         skip_ws(p);
@@ -363,8 +477,9 @@ typedef struct {
 } TkmScopeSym;
 
 typedef struct {
-    TkmScopeSym entries[TKM_MAX_NODES];
-    int         count;
+    TkmScopeSym *entries;
+    int          count;
+    int          cap;
 } TkmScopeTable;
 
 static void record_scope_sym(TkmScopeTable *tab, const char *name, int tail_nid) {
@@ -375,11 +490,16 @@ static void record_scope_sym(TkmScopeTable *tab, const char *name, int tail_nid)
             return;
         }
     }
-    if (tab->count < TKM_MAX_NODES) {
-        snprintf(tab->entries[tab->count].name, sizeof(tab->entries[tab->count].name), "%s", name);
-        tab->entries[tab->count].tail_nid = tail_nid;
-        tab->count++;
+    if (tab->count >= tab->cap) {
+        int ncap = (tab->cap > 0) ? (tab->cap * 2) : 256;
+        TkmScopeSym *ne = (TkmScopeSym*)realloc(tab->entries, (size_t)ncap * sizeof(TkmScopeSym));
+        if (!ne) return;
+        tab->entries = ne;
+        tab->cap = ncap;
     }
+    snprintf(tab->entries[tab->count].name, sizeof(tab->entries[tab->count].name), "%s", name);
+    tab->entries[tab->count].tail_nid = tail_nid;
+    tab->count++;
 }
 
 static int lookup_scope_sym(const TkmScopeTable *tab, const TkmGraph *g, const char *name) {
@@ -683,7 +803,7 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
 }
 
 void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
-    memset(g, 0, sizeof(TkmGraph));
+    tkm_graph_init(g);
     g->batch_size              = batch_size;
     g->default_rng             = RNG_WANG_XORSHIFT32;
     g->default_quant           = TKM_QUANT_NONE;
@@ -700,15 +820,21 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     g->opt.grad_clip           = 0.0f;
     g->opt.init_loss_scale     = 1.0f;
     g->opt.dynamic_loss_scale  = 0;
+    g->opt.grad_accum_steps    = 1;
+    g->opt.lr_sched            = TKM_LR_NONE;
+    g->opt.warmup_steps        = 0;
+    g->opt.total_steps         = 0;
+    g->opt.min_lr_ratio        = 0.0f;
 
-    TkmScopeTable *symtab = (TkmScopeTable*)calloc(1, sizeof(TkmScopeTable));
+    TkmScopeTable symtab = { NULL, 0, 0 };
     const char *p = dsl_text;
-    parse_statement_block(g, &p, -1, 0, "", symtab);
-    free(symtab);
+    parse_statement_block(g, &p, -1, 0, "", &symtab);
+    free(symtab.entries);
 
     /* Identify terminal head FCs (no downstream compute trunk ops; only logits/unpatchify/loss ops) */
-    uint8_t *is_term_head = (uint8_t*)calloc((size_t)TKM_MAX_NODES, sizeof(uint8_t));
-    uint8_t *reach        = (uint8_t*)malloc((size_t)TKM_MAX_NODES * sizeof(uint8_t));
+    size_t n_alloc = (size_t)(g->num_nodes > 0 ? g->num_nodes : 1);
+    uint8_t *is_term_head = (uint8_t*)calloc(n_alloc, sizeof(uint8_t));
+    uint8_t *reach        = (uint8_t*)malloc(n_alloc * sizeof(uint8_t));
     for (int i = 0; i < g->num_nodes; i++) {
         if (g->nodes[i].dead || g->nodes[i].op != OP_FC) continue;
         memset(reach, 0, (size_t)g->num_nodes);
@@ -1432,10 +1558,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         if (n->dead || n->plasma_grp >= 0) continue;
 
         if (n->cat == CAT_COORD) {
-            int gid = g->num_groups++;
+            int gid = tkm_graph_alloc_group(g);
             PlasmaGroup *pg = &g->groups[gid];
-            memset(pg, 0, sizeof(*pg));
-            pg->id = gid; pg->anchor_id = n->in0;
+            pg->anchor_id = n->in0;
             pg->H = n->H; pg->W = n->W; pg->C = n->C;
             pg->is_coord_group = 1;
 
@@ -1466,10 +1591,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         }
 
         if (n->op == OP_QKNORM) {
-            int gid = g->num_groups++;
+            int gid = tkm_graph_alloc_group(g);
             PlasmaGroup *pg = &g->groups[gid];
-            memset(pg, 0, sizeof(*pg));
-            pg->id = gid; pg->anchor_id = n->in0;
+            pg->anchor_id = n->in0;
             pg->H = n->H; pg->W = n->W; pg->C = n->C;
             pg->is_qkv_prep = 1;
             pg->node_ids[pg->count++] = i;
@@ -1485,10 +1609,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             int is_odd_bias = (n->op == OP_BIAS && (n->C % 2) != 0);
             if (is_odd_bias || is_bcast_merge) continue;
 
-            int gid = g->num_groups++;
+            int gid = tkm_graph_alloc_group(g);
             PlasmaGroup *pg = &g->groups[gid];
-            memset(pg, 0, sizeof(*pg));
-            pg->id = gid; pg->anchor_id = n->in0;
+            pg->anchor_id = n->in0;
             pg->H = n->H; pg->W = n->W; pg->C = n->C;
             if (n->op == OP_MUL && n->left_len > 0) pg->is_twin_epilogue = 1;
 
@@ -1691,8 +1814,9 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     }
 
     /* Best-fit interval coloring for d_arena (256-byte aligned, provably zero live overlap) */
-    int    *placed_ids = (int*)malloc((size_t)TKM_MAX_NODES * sizeof(int));
-    size_t *cands      = (size_t*)malloc((size_t)(TKM_MAX_NODES + 1) * sizeof(size_t));
+    size_t n_cap_p = (size_t)(N > 0 ? N : 1);
+    int    *placed_ids = (int*)malloc(n_cap_p * sizeof(int));
+    size_t *cands      = (size_t*)malloc((n_cap_p + 1) * sizeof(size_t));
     int num_placed = 0;
     size_t peak_bytes = 0;
 
@@ -1758,9 +1882,14 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
     double peak_mb  = g->total_arena_bytes / (1024.0 * 1024.0);
     double saved    = 100.0 * (1.0 - peak_mb / (naive_mb > 0 ? naive_mb : 1.0));
 
-    fprintf(out, "  [Default PRNG ] %s | [Optimizer] %s%s\n",
+    const char *sched_s = (g->opt.lr_sched == TKM_LR_COSINE) ? " | LR:Cosine" :
+                          (g->opt.lr_sched == TKM_LR_LINEAR) ? " | LR:Linear" :
+                          (g->opt.lr_sched == TKM_LR_CONSTANT_WARMUP) ? " | LR:Warmup" : "";
+    fprintf(out, "  [Default PRNG ] %s | [Optimizer] %s%s (Accum=%d%s)\n",
             tkm_rng_name(g->default_rng), g->opt.type == OPT_ADAMW ? "AdamW" : "Nesterov-SGD",
-            g->freeze_base ? " (QLoRA/LoRA Base Frozen)" : "");
+            g->freeze_base ? " (QLoRA/LoRA Base Frozen)" : "",
+            g->opt.grad_accum_steps > 1 ? g->opt.grad_accum_steps : 1,
+            sched_s);
     fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)\n\n",
             naive_mb, peak_mb, saved);
     fprintf(out, " ID | %-22s | %-16s | In:(0,1) | Out Shape     | Memory Confinement\n", "Scope / Tag", "OpType");

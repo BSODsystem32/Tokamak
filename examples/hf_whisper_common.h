@@ -548,7 +548,7 @@ static int hf_whisper_init(const char *model_path, const char *quant_cli,
     char *dcuda = tkm_codegen_cuda_string(dg);
     out_ctx->enc_rt = tkm_runtime_ignite_inference(eg, ecuda);
     out_ctx->dec_rt = tkm_runtime_ignite_inference(dg, dcuda);
-    free(ecuda); free(dcuda); free(eg); free(dg); free(enc_dsl); free(dec_dsl);
+    free(ecuda); free(dcuda); tkm_graph_free(eg); tkm_graph_free(dg); free(eg); free(dg); free(enc_dsl); free(dec_dsl);
     if (!out_ctx->enc_rt || !out_ctx->dec_rt) { hf_whisper_free(out_ctx); return 0; }
 
     int is_gguf = hf_is_gguf_path(model_path);

@@ -44,15 +44,20 @@ if exist src\tkm.rc (
     set RES_FILE=
 )
 
-echo [Tokamak] 1/4 Building standalone executable tkm.exe...
+set "LIB_SRCS=src\tkm_registry.c src\tkm_core.c src\tkm_codegen.c src\tkm_safetensors.c src\tkm_gguf.c src\tkm_nvrtc.cu src\tkm_quant_moe_kernels.cu src\tkm_gpu.cu src\tkm_kv_infer.cu src\tkm_paged_kv.cu src\tkm_diffusion.cu src\tkm_lora_moe_audit.cu"
+
+echo [Tokamak] 1/4 Building static library tkm_static.lib...
+nvcc --lib %STATIC_FLAGS% %ARCH% %LIB_SRCS% -o tkm_static.lib
+
+if %ERRORLEVEL% neq 0 (
+    echo [Error] tkm_static.lib build failed!
+    exit /b 1
+)
+
+echo [Tokamak] 2/4 Building standalone executable tkm.exe...
 nvcc %FLAGS% %ARCH% ^
-    src\tkm_registry.c ^
-    src\tkm_core.c ^
-    src\tkm_codegen.c ^
-    src\tkm_safetensors.c ^
-    src\tkm_gguf.c ^
-    src\tkm_gpu.cu ^
     src\main.c ^
+    tkm_static.lib ^
     %RES_FILE% ^
     -lnvrtc -lcuda -lcublas ^
     -o tkm.exe
@@ -62,34 +67,14 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
-echo [Tokamak] 2/4 Building shared library tkm.dll (+ tkm.lib)...
+echo [Tokamak] 3/4 Building shared library tkm.dll (+ tkm.lib)...
 nvcc --shared %FLAGS% -DTKM_BUILD_DLL %ARCH% ^
-    src\tkm_registry.c ^
-    src\tkm_core.c ^
-    src\tkm_codegen.c ^
-    src\tkm_safetensors.c ^
-    src\tkm_gguf.c ^
-    src\tkm_gpu.cu ^
+    %LIB_SRCS% ^
     -lnvrtc -lcuda -lcublas ^
     -o tkm.dll
 
 if %ERRORLEVEL% neq 0 (
     echo [Error] tkm.dll build failed!
-    exit /b 1
-)
-
-echo [Tokamak] 3/4 Building static library tkm_static.lib...
-nvcc --lib %STATIC_FLAGS% %ARCH% ^
-    src\tkm_registry.c ^
-    src\tkm_core.c ^
-    src\tkm_codegen.c ^
-    src\tkm_safetensors.c ^
-    src\tkm_gguf.c ^
-    src\tkm_gpu.cu ^
-    -o tkm_static.lib
-
-if %ERRORLEVEL% neq 0 (
-    echo [Error] tkm_static.lib build failed!
     exit /b 1
 )
 

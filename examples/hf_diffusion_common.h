@@ -425,7 +425,7 @@ static TkmRuntime *hf_diff_load_clip_text(const char *pipe_dir, const HfDiffusio
     tkm_plan_memory_ex(g, 0);
     char *cu = tkm_codegen_cuda_string(g);
     TkmRuntime *rt = tkm_runtime_ignite_inference(g, cu);
-    free(cu); free(g); free(ds.buf);
+    free(cu); tkm_graph_free(g); free(g); free(ds.buf);
     if (!rt) return NULL;
 
     char st_dir[768];
@@ -872,7 +872,7 @@ static TkmRuntime *hf_diff_load_denoiser(const char *pipe_dir, const HfDiffusion
     tkm_plan_memory_ex(g, 0);
     char *cu = tkm_codegen_cuda_string(g);
     TkmRuntime *rt = tkm_runtime_ignite_inference(g, cu);
-    free(cu); free(g); free(ds.buf);
+    free(cu); tkm_graph_free(g); free(g); free(ds.buf);
     if (!rt) { hf_free_weight_map(&wm); return NULL; }
 
     int ok = tkm_load_safetensors(rt, st_dir, wm.entries, wm.count);
@@ -985,7 +985,7 @@ static TkmRuntime *hf_diff_load_vae_decoder(const char *pipe_dir, const HfDiffus
     tkm_plan_memory_ex(g, 0);
     char *cu = tkm_codegen_cuda_string(g);
     TkmRuntime *rt = tkm_runtime_ignite_inference(g, cu);
-    free(cu); free(g); free(ds.buf);
+    free(cu); tkm_graph_free(g); free(g); free(ds.buf);
     if (!rt) { hf_free_weight_map(&wm); return NULL; }
 
     int ok = tkm_load_safetensors(rt, vdir, wm.entries, wm.count);

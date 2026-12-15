@@ -1898,6 +1898,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
                    smf.max_abs_err, max_fd);
         }
         tkm_cpu_ref_free(&r1); tkm_cpu_ref_free(&r3);
+        tkm_graph_free(g1); tkm_graph_free(g3);
         free(g1); free(g3);
     }
 
@@ -1933,6 +1934,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
                    max_err, fabs(sum_dx), fabs(sum_dx_xh));
         }
         tkm_cpu_ref_free(&ref);
+        tkm_graph_free(g);
         free(g);
     }
 

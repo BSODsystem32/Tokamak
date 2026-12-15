@@ -162,6 +162,11 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
 * **Pure-C Diffusers Pipeline & OpenAI `/v1/images/generations` (`examples/hf_diffusion_common.h`, `examples/hf_diffusion.c`, `examples/tkm_serve.c`)**:
   * Synthesizes `.tkm` graphs on the fly for CLIP Text Encoder + `UNet2DConditionModel` (`SD 1.5` / `Tiny-SD` / `SD 2.1`) or `DiT` + `AutoencoderKL` VAE Decoder directly from `.safetensors` (with 1D `.bias[r0:r1]` slicing, `4D [O,I,1,1] <-> 2D [O,I]` bridging, and `--low-vram` sequential staging), and serves in-memory Base64 PNGs (`tkm_image_save_png_memory`) via `POST /v1/images/generations`.
 
+### 5.12 Modular GPU Backend, Persistent `CUBIN` Cache, Dynamic IR & Zero-Sync GradAccum (`v12.1.0`)
+* **7-Unit Zero-RDC CUDA Split (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**: Separates NVRTC compilation/caching (`tkm_nvrtc.cu`), quantized/MoE kernels (`tkm_quant_moe_kernels.cu`), core graph/optimizer runtime (`tkm_gpu.cu`), stateful KV/speculative/alignment (`tkm_kv_infer.cu`), Paged-KV continuous batching (`tkm_paged_kv.cu`), generative diffusion (`tkm_diffusion.cu`), and serialization/audit bridges (`tkm_lora_moe_audit.cu`).
+* **SHA-256 `CUBIN`/PTX Disk Cache & Dynamic IR**: Compiles NVRTC Plasma/decode/paged modules directly to `sm_XX` SASS `CUBIN` cached in `.tkm_cache/*.tkmjit` (with payload SHA-256 verification and atomic rename), while dynamically growing `TkmGraph` (`nodes`/`groups`) and 64-bit `SgdTensorList` (`int64_t` offsets) without static array caps.
+* **3-Graph Gradient Accumulation & Device-Side LR Schedule**: Captures `accum_first_exec`, `accum_mid_exec`, and `step_exec` for $K$-step micro-batch accumulation, folding $1/K$ mean scaling and `TKM_LR_{COSINE,LINEAR,CONSTANT_WARMUP}` updates directly into `k_opt_finalize_scale` with zero host sync.
+
 ---
 
 ## 6. Decoupled Two-Tier Verification Suite (`tkm_audit`)

@@ -360,11 +360,12 @@ static void ensure_node_shapes_for_ref(TkmGraph *g) {
 
 void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
     memset(ref, 0, sizeof(*ref));
-    ref->graph  = (TkmGraph*)calloc(1, sizeof(TkmGraph));
-    ref->params = (TkmCpuNodeParams*)calloc(TKM_MAX_NODES, sizeof(TkmCpuNodeParams));
-    ref->acts   = (double**)calloc(TKM_MAX_NODES, sizeof(double*));
-    ref->grads  = (double**)calloc(TKM_MAX_NODES, sizeof(double*));
-    *ref->graph = *g;
+    ref->graph = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    tkm_graph_clone(ref->graph, g);
+    size_t n_alloc = (size_t)(ref->graph->num_nodes > 0 ? ref->graph->num_nodes : 1);
+    ref->params = (TkmCpuNodeParams*)calloc(n_alloc, sizeof(TkmCpuNodeParams));
+    ref->acts   = (double**)calloc(n_alloc, sizeof(double*));
+    ref->grads  = (double**)calloc(n_alloc, sizeof(double*));
     ensure_node_shapes_for_ref(ref->graph);
 
     int B = ref->graph->batch_size;
@@ -531,8 +532,8 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
 
 void tkm_cpu_ref_free(TkmCpuRef *ref) {
     if (!ref) return;
-    if (ref->params && ref->acts && ref->grads) {
-        for (int i = 0; i < TKM_MAX_NODES; i++) {
+    if (ref->params && ref->acts && ref->grads && ref->graph) {
+        for (int i = 0; i < ref->graph->num_nodes; i++) {
             free(ref->acts[i]);
             free(ref->grads[i]);
             free(ref->params[i].W);
@@ -559,6 +560,7 @@ void tkm_cpu_ref_free(TkmCpuRef *ref) {
     free(ref->cond_vec);
     free(ref->cond_dvec);
     free(ref->mse_target);
+    if (ref->graph) tkm_graph_free(ref->graph);
     free(ref->graph);
     free(ref->params);
     free(ref->acts);
@@ -4050,6 +4052,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         tkm_cpu_ref_free(&cref);
     }
 
+    tkm_graph_free(g);
     free(g);
     return fails;
 }

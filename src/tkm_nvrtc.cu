@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// Copyright (c) 2026 BSODsystem32
+
+/* src/tkm_nvrtc.cu -- NVRTC Runtime Compilation, Persistent CUBIN/PTX Cache & PTX Audit */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <process.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <dirent.h>
+#endif
+
+#include <atomic>
+#include <errno.h>
+#include "tkm_gpu_internal.cuh"
+
+static const char *NVRTC_STANDALONE_PRELUDE =
+"typedef unsigned char  uint8_t;\n"
+"typedef unsigned short uint16_t;\n"
+"typedef unsigned int   uint32_t;\n"
+"struct __align__(2) __half  { uint16_t x; };\n"
+"struct __align__(4) __half2 { uint16_t x, y; };\n"
+"__device__ __forceinline__ __half  __ldg(const __half  *p) { return *p; }\n"
+"__device__ __forceinline__ __half2 __ldg(const __half2 *p) { return *p; }\n"
+"__device__ __forceinline__ float __half2float(__half h) {\n"
+"    float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h.x)); return f;\n"
+"}\n"
+"__device__ __forceinline__ __half __float2half(float f) {\n"
+"    __half h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f)); return h;\n"
+"}\n"
+"__device__ __forceinline__ float2 __half22float2(__half2 h) {\n"
+"    __half h0 = {h.x}, h1 = {h.y};\n"
+"    return make_float2(__half2float(h0), __half2float(h1));\n"
+"}\n"
+"__device__ __forceinline__ __half2 __float22half2_rn(float2 f) {\n"
+"    __half h0 = __float2half(f.x), h1 = __float2half(f.y);\n"
+"    __half2 r = {h0.x, h1.x}; return r;\n"
+"}\n"
+"__device__ __forceinline__ __half2 __floats2half2_rn(float fx, float fy) {\n"
+"    return __float22half2_rn(make_float2(fx, fy));\n"
+"}\n"
+"__device__ __forceinline__ float subwarp_reduce_sum(float v, int span) {\n"
+"    for (int m = span; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffff, v, m);\n"
+"    return v;\n"
+"}\n"
+"__device__ __forceinline__ float block_reduce_sum_256(float v, float *s_red) {\n"
+"    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffff, v, m);\n"
+"    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n"
+"    if (lane == 0) s_red[wid] = v;\n"
+"    __syncthreads();\n"
+"    float tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;\n"
+"    if (wid == 0) {\n"
+"        for (int m = 4; m >= 1; m >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, m);\n"
+"        if (lane == 0) s_red[0] = tot;\n"
+"    }\n"
+"    __syncthreads();\n"
+"    float res = s_red[0];\n"
+"    __syncthreads();\n"
+"    return res;\n"
+"}\n"
+"struct RngXorshift32 { uint32_t s; };\n"
+"__device__ __forceinline__ void rng_init(RngXorshift32 *r, uint32_t seed, uint32_t idx) {\n"
+"    uint32_t x = seed ^ (idx * 0x9E3779B9u + 0x7F4A7C15u); r->s = x ? x : 1u;\n"
+"}\n"
+"__device__ __forceinline__ uint32_t rng_u32(RngXorshift32 *r) {\n"
+"    uint32_t x = r->s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return (r->s = x);\n"
+"}\n"
+"struct RngWangXorshift32 { uint32_t s; };\n"
+"__device__ __forceinline__ void rng_init(RngWangXorshift32 *r, uint32_t seed, uint32_t idx) {\n"
+"    uint32_t k = seed ^ idx; k = (~k) + (k << 18); k ^= (k >> 31);\n"
+"    k = (k + (k << 2)) + (k << 4); k ^= (k >> 11); k += (k << 6); k ^= (k >> 22);\n"
+"    r->s = k ? k : 1u;\n"
+"}\n"
+"__device__ __forceinline__ uint32_t rng_u32(RngWangXorshift32 *r) {\n"
+"    uint32_t x = r->s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return (r->s = x);\n"
+"}\n"
+"struct RngPcg32 { unsigned long long state; unsigned long long inc; };\n"
+"__device__ __forceinline__ uint32_t rng_u32(RngPcg32 *r) {\n"
+"    unsigned long long old = r->state;\n"
+"    r->state = old * 6364136223846793005ULL + r->inc;\n"
+"    uint32_t xsh = (uint32_t)(((old >> 18u) ^ old) >> 27u);\n"
+"    uint32_t rot = (uint32_t)(old >> 59u);\n"
+"    return (xsh >> rot) | (xsh << ((32u - rot) & 31u));\n"
+"}\n"
+"__device__ __forceinline__ void rng_init(RngPcg32 *r, uint32_t seed, uint32_t idx) {\n"
+"    r->state = 0ULL; r->inc = ((unsigned long long)idx << 1u) | 1ULL;\n"
+"    rng_u32(r); r->state += (unsigned long long)seed ^ 0x853C49E6748FEA9BULL; rng_u32(r);\n"
+"}\n"
+"struct RngPhilox { uint32_t ctr, key, sub; };\n"
+"__device__ __forceinline__ void rng_init(RngPhilox *r, uint32_t seed, uint32_t idx) {\n"
+"    r->ctr = idx; r->key = seed; r->sub = 0u;\n"
+"}\n"
+"__device__ __forceinline__ uint32_t rng_u32(RngPhilox *r) {\n"
+"    uint32_t c0 = r->ctr, c1 = r->sub++, k0 = r->key;\n"
+"    #pragma unroll\n"
+"    for (int i = 0; i < 7; i++) {\n"
+"        uint32_t hi = __umulhi(0xD2511F53u, c0), lo = 0xD2511F53u * c0;\n"
+"        c0 = hi ^ c1 ^ k0; c1 = lo; k0 += 0x9E3779B9u;\n"
+"    }\n"
+"    return c0;\n"
+"}\n"
+"template <typename RngT> __device__ __forceinline__ float rng_uniform(RngT *r) {\n"
+"    return (float)(rng_u32(r) >> 8) * (1.0f / 16777216.0f);\n"
+"}\n"
+"template <typename RngT> __device__ __forceinline__ float2 rng_normal2(RngT *r) {\n"
+"    float u1 = rng_uniform(r) + 1e-7f, u2 = rng_uniform(r), s, c;\n"
+"    __sincosf(6.2831853f * u2, &s, &c);\n"
+"    float mag = sqrtf(-2.0f * __logf(u1));\n"
+"    return make_float2(mag * c, mag * s);\n"
+"}\n"
+"__device__ __forceinline__ float bilinear_sample_nhwc_h(const __half *src, float fx, float fy, int ch, int H, int W, int C) {\n"
+"    int x0 = (int)floorf(fx), y0 = (int)floorf(fy), x1 = x0 + 1, y1 = y0 + 1;\n"
+"    float ax = fx - x0, ay = fy - y0, v = 0.0f, w = 0.0f;\n"
+"    if (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H) { float wt = (1.f-ax)*(1.f-ay); v += wt * __half2float(src[(y0*W+x0)*C+ch]); w += wt; }\n"
+"    if (x1 >= 0 && x1 < W && y0 >= 0 && y0 < H) { float wt = ax*(1.f-ay);       v += wt * __half2float(src[(y0*W+x1)*C+ch]); w += wt; }\n"
+"    if (x0 >= 0 && x0 < W && y1 >= 0 && y1 < H) { float wt = (1.f-ax)*ay;       v += wt * __half2float(src[(y1*W+x0)*C+ch]); w += wt; }\n"
+"    if (x1 >= 0 && x1 < W && y1 >= 0 && y1 < H) { float wt = ax*ay;             v += wt * __half2float(src[(y1*W+x1)*C+ch]); w += wt; }\n"
+"    return w > 0.0f ? (v / w) : 0.0f;\n"
+"}\n"
+"__device__ __forceinline__ int tkm_reflect_idx(int i, int n) {\n"
+"    if (i < 0) i = -i;\n"
+"    if (i >= n) i = 2 * n - 2 - i;\n"
+"    return i < 0 ? 0 : (i >= n ? n - 1 : i);\n"
+"}\n"
+"__device__ __forceinline__ float bilinear_sample_nhwc_reflect_h(const __half *src, float fx, float fy, int ch, int H, int W, int C) {\n"
+"    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);\n"
+"    float ax = fx - (float)x0, ay = fy - (float)y0;\n"
+"    int rx0 = tkm_reflect_idx(x0, W), rx1 = tkm_reflect_idx(x0 + 1, W);\n"
+"    int ry0 = tkm_reflect_idx(y0, H), ry1 = tkm_reflect_idx(y0 + 1, H);\n"
+"    float v00 = __half2float(src[(ry0 * W + rx0) * C + ch]);\n"
+"    float v10 = __half2float(src[(ry0 * W + rx1) * C + ch]);\n"
+"    float v01 = __half2float(src[(ry1 * W + rx0) * C + ch]);\n"
+"    float v11 = __half2float(src[(ry1 * W + rx1) * C + ch]);\n"
+"    float top = fmaf(ax, v10 - v00, v00);\n"
+"    float bot = fmaf(ax, v11 - v01, v01);\n"
+"    return fmaf(ay, bot - top, top);\n"
+"}\n\n";
+
+
+/* =========================================================================
+   Pure-C SHA-256 & Persistent CUBIN/PTX Disk Cache (.tkm_cache/)
+   ========================================================================= */
+namespace {
+
+struct TkmSha256Ctx {
+    uint32_t state[8];
+    uint64_t bitcount;
+    uint8_t  buffer[64];
+};
+
+static const uint32_t K_SHA256[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static inline uint32_t sha_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i * 4 + 0] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] <<  8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + K_SHA256[i] + w[i];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void sha256_init(TkmSha256Ctx *ctx) {
+    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+    ctx->bitcount = 0;
+}
+
+static void sha256_update(TkmSha256Ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t*)data;
+    size_t idx = (size_t)((ctx->bitcount >> 3) & 63u);
+    ctx->bitcount += (uint64_t)len << 3;
+    if (idx > 0) {
+        size_t take = 64u - idx;
+        if (len < take) {
+            memcpy(ctx->buffer + idx, p, len);
+            return;
+        }
+        memcpy(ctx->buffer + idx, p, take);
+        sha256_transform(ctx->state, ctx->buffer);
+        p += take;
+        len -= take;
+    }
+    while (len >= 64u) {
+        sha256_transform(ctx->state, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0) memcpy(ctx->buffer, p, len);
+}
+
+static void sha256_final(TkmSha256Ctx *ctx, uint8_t out[32]) {
+    size_t idx = (size_t)((ctx->bitcount >> 3) & 63u);
+    ctx->buffer[idx++] = 0x80u;
+    if (idx > 56u) {
+        memset(ctx->buffer + idx, 0, 64u - idx);
+        sha256_transform(ctx->state, ctx->buffer);
+        idx = 0;
+    }
+    memset(ctx->buffer + idx, 0, 56u - idx);
+    for (int i = 0; i < 8; i++) {
+        ctx->buffer[56 + i] = (uint8_t)(ctx->bitcount >> ((7 - i) * 8));
+    }
+    sha256_transform(ctx->state, ctx->buffer);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4 + 0] = (uint8_t)(ctx->state[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >>  8);
+        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
+    }
+}
+
+static void sha256_oneshot(const void *data, size_t len, uint8_t out[32]) {
+    TkmSha256Ctx c;
+    sha256_init(&c);
+    sha256_update(&c, data, len);
+    sha256_final(&c, out);
+}
+
+#define TKM_JIT_CACHE_MAGIC   0x544A4954u /* 'TJIT' */
+#define TKM_JIT_CACHE_VERSION 1u
+
+struct TkmJitCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t is_cubin;
+    uint32_t reserved;
+    uint64_t payload_bytes;
+    uint8_t  payload_sha256[32];
+};
+
+static std::atomic<size_t> g_nvrtc_cache_hits{0};
+static std::atomic<size_t> g_nvrtc_cache_misses{0};
+static std::atomic<uint64_t> g_nvrtc_tmp_seq{0};
+
+static int nvrtc_cache_is_enabled(char *out_dir, size_t dir_cap) {
+    const char *no_cache = getenv("TKM_NO_CACHE");
+    if (no_cache && (strcmp(no_cache, "1") == 0 ||
+                     strcmp(no_cache, "true") == 0 ||
+                     strcmp(no_cache, "TRUE") == 0)) {
+        return 0;
+    }
+    const char *env_dir = getenv("TKM_CACHE_DIR");
+    const char *dir = (env_dir && env_dir[0] != '\0') ? env_dir : ".tkm_cache";
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\')) dlen--;
+    if (dlen + 1 >= dir_cap) return 0;
+    memcpy(out_dir, dir, dlen);
+    out_dir[dlen] = '\0';
+    return 1;
+}
+
+static void nvrtc_ensure_dir_recursive(const char *dir_path) {
+    char tmp[1024];
+    size_t len = strlen(dir_path);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, dir_path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+#ifdef _WIN32
+            if (i == 2 && tmp[1] == ':') continue;
+            char ch = tmp[i]; tmp[i] = '\0'; _mkdir(tmp); tmp[i] = ch;
+#else
+            char ch = tmp[i]; tmp[i] = '\0'; mkdir(tmp, 0755); tmp[i] = ch;
+#endif
+        }
+    }
+#ifdef _WIN32
+    _mkdir(tmp);
+#else
+    mkdir(tmp, 0755);
+#endif
+}
+
+static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mod) {
+    FILE *fp = fopen(cache_file, "rb");
+    if (!fp) return 0;
+    TkmJitCacheHeader hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
+        hdr.magic != TKM_JIT_CACHE_MAGIC ||
+        hdr.version != TKM_JIT_CACHE_VERSION ||
+        hdr.payload_bytes == 0 ||
+        hdr.payload_bytes > (256ULL << 20)) {
+        fclose(fp);
+        return 0;
+    }
+    size_t sz = (size_t)hdr.payload_bytes;
+    char *buf = (char*)malloc(sz + 1);
+    if (!buf) {
+        fclose(fp);
+        return 0;
+    }
+    if (fread(buf, 1, sz, fp) != sz) {
+        free(buf);
+        fclose(fp);
+        remove(cache_file);
+        return 0;
+    }
+    fclose(fp);
+    buf[sz] = '\0';
+
+    uint8_t digest[32];
+    sha256_oneshot(buf, sz, digest);
+    if (memcmp(digest, hdr.payload_sha256, 32) != 0) {
+        free(buf);
+        remove(cache_file);
+        return 0;
+    }
+
+    CUresult cr = cuModuleLoadDataEx(out_mod, buf, 0, 0, 0);
+    free(buf);
+    if (cr != CUDA_SUCCESS) {
+        remove(cache_file);
+        return 0;
+    }
+    return 1;
+}
+
+static void nvrtc_store_cached_module(const char *cache_dir, const char *cache_file,
+                                      const char *payload, size_t payload_sz, uint32_t is_cubin) {
+    nvrtc_ensure_dir_recursive(cache_dir);
+    uint64_t seq = g_nvrtc_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)_getpid();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    char tmp_file[1280];
+    int n = snprintf(tmp_file, sizeof(tmp_file), "%s.tmp.%lu.%llu",
+                     cache_file, pid, (unsigned long long)seq);
+    if (n <= 0 || (size_t)n >= sizeof(tmp_file)) return;
+
+    FILE *fp = fopen(tmp_file, "wb");
+    if (!fp) return;
+
+    TkmJitCacheHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = TKM_JIT_CACHE_MAGIC;
+    hdr.version       = TKM_JIT_CACHE_VERSION;
+    hdr.is_cubin      = is_cubin;
+    hdr.payload_bytes = (uint64_t)payload_sz;
+    sha256_oneshot(payload, payload_sz, hdr.payload_sha256);
+
+    int ok = (fwrite(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr) &&
+              fwrite(payload, 1, payload_sz, fp) == payload_sz &&
+              fflush(fp) == 0);
+    fclose(fp);
+    if (!ok) {
+        remove(tmp_file);
+        return;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp_file, cache_file, MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp_file);
+    }
+#else
+    if (rename(tmp_file, cache_file) != 0) {
+        remove(tmp_file);
+    }
+#endif
+}
+
+} /* anonymous namespace */
+
+void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
+                                  const char *unit_name, CUmodule *out_mod) {
+    size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
+    char *full_src = (char*)malloc(full_len);
+    snprintf(full_src, full_len, "%s\n%s", NVRTC_STANDALONE_PRELUDE, cuda_src);
+    size_t src_bytes = strlen(full_src);
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int major = 8, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+
+    int nvrtc_maj = 0, nvrtc_min = 0;
+    nvrtcVersion(&nvrtc_maj, &nvrtc_min);
+    int drv_ver = 0;
+    cuDriverGetVersion(&drv_ver);
+
+    char cache_dir[960];
+    char cache_file[1152];
+    int use_cache = nvrtc_cache_is_enabled(cache_dir, sizeof(cache_dir));
+    if (use_cache) {
+        TkmSha256Ctx hctx;
+        sha256_init(&hctx);
+        const char *tag = "TKM_JIT_CACHE_V1";
+        sha256_update(&hctx, tag, strlen(tag) + 1);
+        int32_t meta[6] = { nvrtc_maj, nvrtc_min, drv_ver, major, minor, strict_ieee ? 1 : 0 };
+        sha256_update(&hctx, meta, sizeof(meta));
+        sha256_update(&hctx, full_src, src_bytes);
+        uint8_t key[32];
+        sha256_final(&hctx, key);
+
+        char hex[65];
+        static const char HEX_LUT[] = "0123456789abcdef";
+        for (int i = 0; i < 32; i++) {
+            hex[i * 2 + 0] = HEX_LUT[(key[i] >> 4) & 0xFu];
+            hex[i * 2 + 1] = HEX_LUT[key[i] & 0xFu];
+        }
+        hex[64] = '\0';
+        int pn = snprintf(cache_file, sizeof(cache_file), "%s/%s.tkmjit", cache_dir, hex);
+        if (pn > 0 && (size_t)pn < sizeof(cache_file)) {
+            if (nvrtc_try_load_cached_module(cache_file, out_mod)) {
+                g_nvrtc_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                free(full_src);
+                return;
+            }
+        } else {
+            use_cache = 0;
+        }
+    }
+
+    g_nvrtc_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    const char *uname = unit_name ? unit_name : "tkm_jit_kernels.cu";
+    char *bin_buf = NULL;
+    size_t bin_sz = 0;
+    uint32_t is_cubin = 0;
+
+#if CUDA_VERSION >= 11010
+    {
+        nvrtcProgram prog_sm;
+        NVRTC_CHECK(nvrtcCreateProgram(&prog_sm, full_src, uname, 0, NULL, NULL));
+        char sm_opt[32];
+        snprintf(sm_opt, sizeof(sm_opt), "--gpu-architecture=sm_%d%d", major, minor);
+        const char *opts_fast[]   = { sm_opt, "--use_fast_math", "-std=c++14" };
+        const char *opts_strict[] = { sm_opt, "-std=c++14" };
+        const char **opts = strict_ieee ? opts_strict : opts_fast;
+        int num_opts = strict_ieee ? 2 : 3;
+        if (nvrtcCompileProgram(prog_sm, num_opts, opts) == NVRTC_SUCCESS) {
+            size_t csz = 0;
+            if (nvrtcGetCUBINSize(prog_sm, &csz) == NVRTC_SUCCESS && csz > 64) {
+                bin_buf = (char*)malloc(csz + 1);
+                if (bin_buf) {
+                    NVRTC_CHECK(nvrtcGetCUBIN(prog_sm, bin_buf));
+                    bin_buf[csz] = '\0';
+                    bin_sz = csz;
+                    is_cubin = 1;
+                }
+            }
+        }
+        NVRTC_CHECK(nvrtcDestroyProgram(&prog_sm));
+    }
+#endif
+
+    if (!bin_buf) {
+        nvrtcProgram prog;
+        NVRTC_CHECK(nvrtcCreateProgram(&prog, full_src, uname, 0, NULL, NULL));
+        char arch_opt[32];
+        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", major, minor);
+        const char *opts_fast[]   = { arch_opt, "--use_fast_math", "-std=c++14" };
+        const char *opts_strict[] = { arch_opt, "-std=c++14" };
+        const char **opts = strict_ieee ? opts_strict : opts_fast;
+        int num_opts = strict_ieee ? 2 : 3;
+        if (nvrtcCompileProgram(prog, num_opts, opts) != NVRTC_SUCCESS) {
+            size_t lsz; nvrtcGetProgramLogSize(prog, &lsz);
+            char *log = (char*)malloc(lsz + 1);
+            if (log) {
+                nvrtcGetProgramLog(prog, log);
+                log[lsz] = '\0';
+                fprintf(stderr, "=== NVRTC Compile Log (%s) ===\n%s\n", uname, log);
+                free(log);
+            }
+            exit(1);
+        }
+        size_t ptx_sz = 0;
+        NVRTC_CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
+        bin_buf = (char*)malloc(ptx_sz + 1);
+        NVRTC_CHECK(nvrtcGetPTX(prog, bin_buf));
+        bin_buf[ptx_sz] = '\0';
+        bin_sz = ptx_sz;
+        is_cubin = 0;
+        NVRTC_CHECK(nvrtcDestroyProgram(&prog));
+    }
+    free(full_src);
+
+    if (use_cache && bin_buf && bin_sz > 0) {
+        nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
+    }
+
+    CU_CHECK(cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0));
+    free(bin_buf);
+}
+
+extern "C" void tkm_nvrtc_cache_get_stats(size_t *out_hits, size_t *out_misses) {
+    if (out_hits)   *out_hits   = g_nvrtc_cache_hits.load(std::memory_order_relaxed);
+    if (out_misses) *out_misses = g_nvrtc_cache_misses.load(std::memory_order_relaxed);
+}
+
+extern "C" void tkm_nvrtc_cache_reset_stats(void) {
+    g_nvrtc_cache_hits.store(0, std::memory_order_relaxed);
+    g_nvrtc_cache_misses.store(0, std::memory_order_relaxed);
+}
+
+extern "C" int tkm_nvrtc_cache_clear(const char *cache_dir) {
+    char resolved[960];
+    if (cache_dir && cache_dir[0] != '\0') {
+        size_t len = strlen(cache_dir);
+        while (len > 1 && (cache_dir[len - 1] == '/' || cache_dir[len - 1] == '\\')) len--;
+        if (len + 1 >= sizeof(resolved)) return 0;
+        memcpy(resolved, cache_dir, len);
+        resolved[len] = '\0';
+    } else {
+        const char *env_dir = getenv("TKM_CACHE_DIR");
+        const char *d = (env_dir && env_dir[0] != '\0') ? env_dir : ".tkm_cache";
+        size_t len = strlen(d);
+        while (len > 1 && (d[len - 1] == '/' || d[len - 1] == '\\')) len--;
+        if (len + 1 >= sizeof(resolved)) return 0;
+        memcpy(resolved, d, len);
+        resolved[len] = '\0';
+    }
+
+    int removed = 0;
+#ifdef _WIN32
+    char pattern[1024];
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.tkmjit", resolved);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) return 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                char fpath[1280];
+                int fn = snprintf(fpath, sizeof(fpath), "%s\\%s", resolved, fd.cFileName);
+                if (fn > 0 && (size_t)fn < sizeof(fpath) && remove(fpath) == 0) {
+                    removed++;
+                }
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(resolved);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            size_t nlen = strlen(de->d_name);
+            if (nlen > 7 && strcmp(de->d_name + nlen - 7, ".tkmjit") == 0) {
+                char fpath[1280];
+                int fn = snprintf(fpath, sizeof(fpath), "%s/%s", resolved, de->d_name);
+                if (fn > 0 && (size_t)fn < sizeof(fpath) && remove(fpath) == 0) {
+                    removed++;
+                }
+            }
+        }
+        closedir(dp);
+    }
+#endif
+    return removed;
+}
+
+extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee) {
+    if (!cuda_src) return 0;
+    size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
+    char *full_src = (char*)malloc(full_len);
+    if (!full_src) return 0;
+    snprintf(full_src, full_len, "%s\n%s", NVRTC_STANDALONE_PRELUDE, cuda_src);
+
+    nvrtcProgram prog;
+    if (nvrtcCreateProgram(&prog, full_src, "tkm_headless_audit.cu", 0, NULL, NULL) != NVRTC_SUCCESS) {
+        free(full_src);
+        return 0;
+    }
+    const char *opts_fast[]   = { "--gpu-architecture=compute_80", "--use_fast_math", "-std=c++14" };
+    const char *opts_strict[] = { "--gpu-architecture=compute_80", "-std=c++14" };
+    const char **opts = strict_ieee ? opts_strict : opts_fast;
+    int num_opts = strict_ieee ? 2 : 3;
+
+    nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
+    if (res != NVRTC_SUCCESS) {
+        size_t lsz = 0;
+        nvrtcGetProgramLogSize(prog, &lsz);
+        char *log = (char*)malloc(lsz + 1);
+        if (log) {
+            nvrtcGetProgramLog(prog, log);
+            log[lsz] = '\0';
+            fprintf(stderr, "=== NVRTC Headless Audit Compile Log ===\n%s\n", log);
+            free(log);
+        }
+        nvrtcDestroyProgram(&prog);
+        free(full_src);
+        return 0;
+    }
+    size_t ptx_sz = 0;
+    int ok = (nvrtcGetPTXSize(prog, &ptx_sz) == NVRTC_SUCCESS && ptx_sz > 64);
+    nvrtcDestroyProgram(&prog);
+    free(full_src);
+    return ok;
+}
+

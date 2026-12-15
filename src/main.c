@@ -567,6 +567,7 @@ static void print_usage(const char *prog) {
     printf("Tokamak (tkm) -- Markup-to-CUDA Graph JIT Engine (Windows/Linux)\n\n");
     printf("Usage:\n");
     printf("  %s verify-registry\n", prog);
+    printf("  %s cache-clear [dir]\n", prog);
     printf("  %s numcheck\n", prog);
     printf("  %s bench\n", prog);
     printf("  %s demo\n", prog);
@@ -584,6 +585,13 @@ int main(int argc, char **argv) {
         }
         printf("[Registry Check] PASSED: All %d operator specifications and fusion rules are valid.\n",
                tkm_get_spec_count());
+        return 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "cache-clear")) {
+        const char *dir = (argc >= 3) ? argv[2] : NULL;
+        int n = tkm_nvrtc_cache_clear(dir);
+        printf("[JIT Cache] Removed %d cached NVRTC module(s).\n", n);
         return 0;
     }
 
@@ -705,5 +713,6 @@ int main(int argc, char **argv) {
 
     free(cuda_src);
     free(dsl_text);
+    tkm_graph_free(&g_shared_graph);
     return 0;
 }
