@@ -567,6 +567,7 @@ static void print_usage(const char *prog) {
     printf("Tokamak (tkm) -- Markup-to-CUDA Graph JIT Engine (Windows/Linux)\n\n");
     printf("Usage:\n");
     printf("  %s verify-registry\n", prog);
+    printf("  %s list-ops [--cited]\n", prog);
     printf("  %s cache-clear [dir]\n", prog);
     printf("  %s numcheck\n", prog);
     printf("  %s bench\n", prog);
@@ -585,6 +586,31 @@ int main(int argc, char **argv) {
         }
         printf("[Registry Check] PASSED: All %d operator specifications and fusion rules are valid.\n",
                tkm_get_spec_count());
+        return 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "list-ops")) {
+        int cited_only = (argc >= 3 && !strcmp(argv[2], "--cited"));
+        int total = tkm_get_spec_count();
+        int shown = 0;
+        printf("%-16s | %-8s | %-5s | %-7s | %s\n", "Operator", "Mode", "Param", "DefVal", "Citation / Credit");
+        printf("-----------------+----------+-------+---------+----------------------------------------------------------------\n");
+        for (int i = 0; i < total; i++) {
+            const TkmOpSpec *s = tkm_find_spec_by_index(i);
+            if (!s || s->op == OP_NONE || s->op == OP_INPUT) continue;
+            if (cited_only && !s->citation) continue;
+            const char *mode = (s->op == OP_USER_FLUID) ? "Formula" :
+                               (s->cat == CAT_ANCHOR)   ? "Anchor"  :
+                               (s->cat == CAT_NORM)     ? "Norm"    :
+                               (s->cat == CAT_SPATIAL)  ? "Spatial" :
+                               (s->cat == CAT_COORD)    ? "Coord"   : "Fluid";
+            const char *param = (s->res_flags & RES_PARAM_WEIGHT) ? "w" : "-";
+            printf("%-16s | %-8s | %-5s | %7.3g | %s\n",
+                   s->dsl_name, mode, param, (double)s->default_fval,
+                   s->citation ? s->citation : "-");
+            shown++;
+        }
+        printf("\nTotal shown: %d / %d registered operator specs.\n", shown, total);
         return 0;
     }
 

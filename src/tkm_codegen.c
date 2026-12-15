@@ -133,10 +133,13 @@ static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int hd_override,
 static const char *cuda_math_name(const char *name) {
     if (!strcmp(name, "exp")) return "expf";
     if (!strcmp(name, "log") || !strcmp(name, "ln")) return "logf";
+    if (!strcmp(name, "log1p")) return "log1pf";
     if (!strcmp(name, "sqrt")) return "sqrtf";
     if (!strcmp(name, "sin")) return "sinf";
     if (!strcmp(name, "cos")) return "cosf";
     if (!strcmp(name, "tanh")) return "tanhf";
+    if (!strcmp(name, "erf")) return "erff";
+    if (!strcmp(name, "atan")) return "atanf";
     if (!strcmp(name, "abs")) return "fabsf";
     if (!strcmp(name, "max")) return "fmaxf";
     if (!strcmp(name, "min")) return "fminf";

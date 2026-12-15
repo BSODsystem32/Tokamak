@@ -179,6 +179,25 @@ Plasma operators, `MixPool`, and `AvgPool` use CUDA `half2` kernels and require 
 | | `ReLU2` | None | Squared ReLU: $\max(0, x)^2$ (Primer / Nemotron) |
 | | `Snake` | `alpha=1.0` (must be positive) | Periodic activation: $x + \sin^2(\alpha x)/\alpha$; formula-only fused operator used in BigVGAN ([Lee et al., 2023](https://arxiv.org/abs/2206.04658)) |
 | | `SwishW` | `init_w=1.0` | Learnable per-channel Beta-Swish: $x \cdot \sigma(w_c x)$ ([Ramachandran et al., 2017](https://arxiv.org/abs/1710.05941)); registered purely via math formulas (`fwd_expr`, `bwd_expr`, `bwd_w_expr`) with zero handwritten CUDA |
+| | `CELU` | `alpha=1.0` | Continuously Differentiable ELU: $\max(x,0) + \alpha(e^{\min(x,0)/\alpha}-1)$ ([Barron, 2017](https://arxiv.org/abs/1704.07483)); formula-only fused op |
+| | `SELU` | None | Self-Normalizing Scaled ELU: $\lambda(\max(x,0) + \alpha(e^{\min(x,0)}-1))$ ([Klambauer et al., NeurIPS 2017](https://arxiv.org/abs/1706.02515)); formula-only fused op |
+| | `QuickGELU` | `beta=1.702` | Fast Sigmoid-approximated GELU: $x \cdot \sigma(\beta x)$ (OpenAI CLIP, [Radford et al., ICML 2021](https://arxiv.org/abs/2103.00020)); formula-only fused op |
+| | `GELUExact` | None | Exact `erf`-based GELU: $\frac{1}{2}x(1 + \text{erf}(x/\sqrt{2}))$ ([Hendrycks & Gimpel, 2016](https://arxiv.org/abs/1606.08415)); formula-only fused op |
+| | `StarReLU` | None | Variance-preserving squared ReLU: $\frac{2}{\sqrt{5}}\max(x,0)^2 - \frac{1}{\sqrt{5}}$ (MetaFormer, [Yu et al., TPAMI 2023](https://arxiv.org/abs/2210.13452)); formula-only fused op |
+| | `TeLU` | None | Hyperbolic Tangent Exponential Linear Unit: $x \cdot \tanh(e^x)$ ([Fernandez & Mali, 2024](https://arxiv.org/abs/2412.20269)); formula-only fused op |
+| | `Smish` | None | Smooth non-monotonic activation: $x \cdot \tanh(\ln(1 + \sigma(x)))$ (Wang et al., Electronics 2022); formula-only fused op |
+| | `Serf` | None | Log-Softplus Error activation: $x \cdot \text{erf}(\text{softplus}(x))$ ([Nag et al., WACV 2023](https://arxiv.org/abs/2108.09598)); formula-only fused op |
+| | `Logish` | None | Non-monotonic log-sigmoid product: $x \cdot \ln(1 + \sigma(x))$ ([Zhu et al., 2021](https://arxiv.org/abs/2102.07850)); formula-only fused op |
+| | `ISRU` | `alpha=1.0` | Inverse Square Root Unit: $x / \sqrt{1 + \alpha x^2}$ ([Carlile et al., 2017](https://arxiv.org/abs/1710.09967)); formula-only fused op |
+| | `ISRLU` | `alpha=1.0` | Inverse Square Root Linear Unit: $x$ ($x \ge 0$), $x/\sqrt{1+\alpha x^2}$ ($x < 0$) ([Carlile et al., 2017](https://arxiv.org/abs/1710.09967)); formula-only fused op |
+| | `Softsign` | None | Smooth polynomial squashing: $x / (1 + \|x\|)$ (Bergstra et al., 2009; Glorot & Bengio, 2010); formula-only fused op |
+| | `ArcTan` | None | Smooth bounded inverse tangent: $\arctan(x)$; formula-only fused op |
+| | `LogSigmoid` | None | Overflow-safe $\ln(\sigma(x))$; formula-only fused op |
+| | `SirenW` | `init_w=1.0` | Learnable per-channel frequency SIREN: $\sin(w_c x)$ ([Sitzmann et al., NeurIPS 2020](https://arxiv.org/abs/2006.09661)); formula-only learnable op |
+| | `SnakeW` | `init_w=1.0` | Learnable log-frequency Snake: $x + e^{-w_c}\sin^2(e^{w_c}x)$ ([Ziyin et al., 2020](https://arxiv.org/abs/2006.08195); [Lee et al., BigVGAN 2023](https://arxiv.org/abs/2206.04658)); formula-only learnable op |
+| | `MishW` | `init_w=1.0` | Learnable per-channel $\beta$-Mish: $x \cdot \tanh(\text{softplus}(w_c x))$ ([Misra, BMVC 2020](https://arxiv.org/abs/1908.08681)); formula-only learnable op |
+| | `ErfAct` | `init_w=1.0` | Trainable non-monotonic activation: $x \cdot \text{erf}(e^{w_c x})$ ([Biswas et al., 2021](https://arxiv.org/abs/2109.04386)); formula-only learnable op |
+| | `PSerf` | `init_w=1.0` | Parametric Serf with learnable per-channel slope: $x \cdot \text{erf}(\text{softplus}(w_c x))$ ([Biswas et al., 2021](https://arxiv.org/abs/2109.04386)); formula-only learnable op |
 | | `LeakyReLU` | `alpha=0.01` | Leaky ReLU with custom slope on negative axis |
 | | `ELU` | `alpha=1.0` | Exponential Linear Unit: $\alpha(e^x - 1)$ for $x < 0$ |
 | | `GELU` | None | Fast Tanh Gaussian Error Linear Unit |

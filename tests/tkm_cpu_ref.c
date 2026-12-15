@@ -93,6 +93,8 @@ static double expr64_primary(Expr64Parser *ps) {
         if (!strcmp(name, "sin") && !has_b) return sin(a);
         if (!strcmp(name, "cos") && !has_b) return cos(a);
         if (!strcmp(name, "tanh") && !has_b) return tanh(a);
+        if (!strcmp(name, "erf") && !has_b) return erf(a);
+        if (!strcmp(name, "atan") && !has_b) return atan(a);
         if (!strcmp(name, "abs") && !has_b) return fabs(a);
         if (!strcmp(name, "max") && has_b) return fmax(a, b);
         if (!strcmp(name, "min") && has_b) return fmin(a, b);

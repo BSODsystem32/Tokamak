@@ -54,12 +54,12 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_TIME_EMBED,      "TimeEmbed",     CAT_ANCHOR,  RES_NONE, 10000.0f, NULL, NULL },
     { OP_FC_TWIN_FUSED,   "FC_Twin2x",     CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
     { OP_FC_QKV_FUSED,    "FC_QKV3x",      CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
-    { OP_GQA_ATTN,        "GQA",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
-    { OP_CROSS_ATTN,      "CrossGQA",      CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
-    { OP_MOE_FFN,         "MoE",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
-    { OP_GATED_DELTANET,  "GatedDeltaNet", CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL },
-    { OP_GROUPNORM,       "GroupNorm",     CAT_ANCHOR,  RES_PARAM_WEIGHT | RES_PARAM_BETA, 1e-5f, NULL, NULL },
-    { OP_ADALN,           "AdaLN",         CAT_ANCHOR,  RES_NONE, 1e-6f,    NULL, NULL },
+    { OP_GQA_ATTN,        "GQA",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL, NULL, NULL, NULL, "Ainslie et al. (EMNLP 2023, arXiv:2305.13245); Dao et al. (FlashAttention-2, ICLR 2024)" },
+    { OP_CROSS_ATTN,      "CrossGQA",      CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL, NULL, NULL, NULL, "Vaswani et al. (NeurIPS 2017, arXiv:1706.03762); Ainslie et al. (2023)" },
+    { OP_MOE_FFN,         "MoE",           CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL, NULL, NULL, NULL, "Shazeer et al. (ICLR 2017, arXiv:1701.06538); Jiang et al. (Mixtral, arXiv:2401.04088)" },
+    { OP_GATED_DELTANET,  "GatedDeltaNet", CAT_ANCHOR,  RES_NONE, 0.0f,     NULL, NULL, NULL, NULL, NULL, "Yang et al. (ICLR 2025, arXiv:2412.06464)" },
+    { OP_GROUPNORM,       "GroupNorm",     CAT_ANCHOR,  RES_PARAM_WEIGHT | RES_PARAM_BETA, 1e-5f, NULL, NULL, NULL, NULL, NULL, "Wu & He (ECCV 2018, arXiv:1803.08494)" },
+    { OP_ADALN,           "AdaLN",         CAT_ANCHOR,  RES_NONE, 1e-6f,    NULL, NULL, NULL, NULL, NULL, "Peebles & Xie (ICCV 2023, DiT, arXiv:2212.09748)" },
     { OP_MIXPOOL,         "MixPool",       CAT_SPATIAL, RES_NONE, 0.85f,    NULL, NULL },
     { OP_AVGPOOL,         "AvgPool",       CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
     { OP_FLATTEN,         "Flatten",       CAT_SPATIAL, RES_NONE, 0.0f,     NULL, NULL },
@@ -369,19 +369,22 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     {
         OP_SIN, "Sin", CAT_FLUID, RES_NONE, 1.0f,
         "v.x = __sinf(fval * v.x); v.y = __sinf(fval * v.y);",
-        "dy.x *= fval * __cosf(fval * pre.x); dy.y *= fval * __cosf(fval * pre.y);"
+        "dy.x *= fval * __cosf(fval * pre.x); dy.y *= fval * __cosf(fval * pre.y);",
+        NULL, NULL, NULL, "Sitzmann et al. (NeurIPS 2020, SIREN, arXiv:2006.09661)"
     },
     {
         OP_COSGATE, "CosGate", CAT_FLUID, RES_NONE, 0.0f,
         "v.x = v.x * __cosf(v.x); v.y = v.y * __cosf(v.y);",
         "float sx, cx, sy, cy; __sincosf(pre.x, &sx, &cx); __sincosf(pre.y, &sy, &cy);\n"
-        "dy.x *= (cx - pre.x * sx); dy.y *= (cy - pre.y * sy);"
+        "dy.x *= (cx - pre.x * sx); dy.y *= (cy - pre.y * sy);",
+        NULL, NULL, NULL, "Noel et al. (2021, Growing Cosine Unit, arXiv:2108.12943)"
     },
     {
         OP_SOFTCAP, "SoftCap", CAT_FLUID, RES_NONE, 30.0f,
         "v.x = fval * tanhf(v.x / fval); v.y = fval * tanhf(v.y / fval);",
         "float tx = tanhf(pre.x / fval), ty = tanhf(pre.y / fval);\n"
-        "dy.x *= (1.0f - tx * tx); dy.y *= (1.0f - ty * ty);"
+        "dy.x *= (1.0f - tx * tx); dy.y *= (1.0f - ty * ty);",
+        NULL, NULL, NULL, "Gemma Team (Google DeepMind, 2024, Gemma 2, arXiv:2408.00118)"
     },
     {
         OP_CLAMP, "Clamp", CAT_FLUID, RES_NONE, 6.0f,
@@ -399,7 +402,8 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "float2 w = w_vec[tid]; v.x *= w.x; v.y *= w.y;",
         "float2 w = w_vec[tid];\n"
         "acc_dw.x += dy.x * pre.x; acc_dw.y += dy.y * pre.y;\n"
-        "dy.x *= w.x; dy.y *= w.y;"
+        "dy.x *= w.x; dy.y *= w.y;",
+        NULL, NULL, NULL, "Touvron et al. (ICCV 2021, CaiT, arXiv:2103.17239)"
     },
     {
         OP_DYT, "DyT", CAT_FLUID, RES_PARAM_WEIGHT, 0.5f,
@@ -409,7 +413,8 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "float tx = tanhf(fval * pre.x), ty = tanhf(fval * pre.y);\n"
         "acc_dw.x += dy.x * tx; acc_dw.y += dy.y * ty;\n"
         "dy.x *= w.x * fval * (1.0f - tx * tx);\n"
-        "dy.y *= w.y * fval * (1.0f - ty * ty);"
+        "dy.y *= w.y * fval * (1.0f - ty * ty);",
+        NULL, NULL, NULL, "Zhu et al. (CVPR 2025, Dynamic Tanh, arXiv:2503.10622)"
     },
     {
         OP_PRELU, "PReLU", CAT_FLUID, RES_PARAM_WEIGHT, 0.25f,
@@ -420,7 +425,8 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "if (pre.x <= 0.0f) acc_dw.x += dy.x * pre.x * fval;\n"
         "if (pre.y <= 0.0f) acc_dw.y += dy.y * pre.y * fval;\n"
         "dy.x *= (pre.x > 0.0f) ? 1.0f : (w.x * fval);\n"
-        "dy.y *= (pre.y > 0.0f) ? 1.0f : (w.y * fval);"
+        "dy.y *= (pre.y > 0.0f) ? 1.0f : (w.y * fval);",
+        NULL, NULL, NULL, "He et al. (ICCV 2015, Delving Deep into Rectifiers, arXiv:1502.01852)"
     },
     {
         OP_XATLU, "xATLU", CAT_FLUID, RES_PARAM_WEIGHT, 0.5f,
@@ -433,9 +439,10 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "acc_dw.x += dy.x * pre.x * (sx - 1.0f);\n"
         "acc_dw.y += dy.y * pre.y * (sy - 1.0f);\n"
         "dy.x *= (1.0f - w.x) + w.x * sx * (1.0f + pre.x * (1.0f - sx));\n"
-        "dy.y *= (1.0f - w.y) + w.y * sy * (1.0f + pre.y * (1.0f - sy));"
+        "dy.y *= (1.0f - w.y) + w.y * sy * (1.0f + pre.y * (1.0f - sy));",
+        NULL, NULL, NULL, "Chabal et al. (2025, Expanded Adaptive Tanh/Logistic Units)"
     },
-    { OP_ROPE, "RoPE", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL },
+    { OP_ROPE, "RoPE", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL, NULL, NULL, NULL, "Su et al. (Neurocomputing 2024, RoFormer, arXiv:2104.09864)" },
     {
         OP_DROP, "Drop", CAT_FLUID, RES_SAVE_MASK | RES_RNG_SEED, 0.1f,
         "float kp = 1.0f - fval, ikp = 1.0f / kp;\n"
@@ -456,24 +463,181 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
     { OP_SOFTMAX_FOCAL,   "SoftmaxFocal",CAT_ANCHOR, RES_NONE, 2.0f, NULL, NULL },
     { OP_SOFTMAX_MSE,     "SoftmaxMSE",  CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
     { OP_MSE_LOSS,        "MSELoss",     CAT_ANCHOR, RES_NONE, 0.0f, NULL, NULL },
+    /* --- Formula-Defined Research Operators (OP_USER_FLUID: Zero-CUDA, Auto-Fused & Richardson-Verified) --- */
     {
         OP_USER_FLUID, "Softplus", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
         "max(x, 0.0) + log(1.0 + exp(-abs(x)))",
-        "exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))"
+        "exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))",
+        NULL,
+        "Dugas et al. (NeurIPS 2000, Incorporating Second-Order Functional Knowledge)"
     },
     /* Snake activation as used in BigVGAN (Lee et al., ICLR 2023; arXiv:2206.04658). */
     {
         OP_USER_FLUID, "Snake", CAT_FLUID, RES_NONE, 1.0f, NULL, NULL,
         "x + sin(fval * x) * sin(fval * x) / fval",
         "1.0 + sin(2.0 * fval * x)",
-        NULL
+        NULL,
+        "Ziyin et al. (NeurIPS 2020, arXiv:2006.08195); Lee et al. (ICLR 2023, BigVGAN, arXiv:2206.04658)"
     },
     /* Learnable per-channel Beta-Swish (Ramachandran et al., arXiv:1710.05941): formula-only with learnable w! */
     {
         OP_USER_FLUID, "SwishW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
         "x * exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))",
         "(exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x)))) + (w * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)",
-        "(x * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)"
+        "(x * x * exp(-abs(w * x))) / pow(1.0 + exp(-abs(w * x)), 2.0)",
+        "Ramachandran et al. (2017, Searching for Activation Functions, arXiv:1710.05941)"
+    },
+    /* CELU: Continuously Differentiable Exponential Linear Unit (Barron, arXiv:1704.07483). */
+    {
+        OP_USER_FLUID, "CELU", CAT_FLUID, RES_NONE, 1.0f, NULL, NULL,
+        "max(x, 0.0) + fval * (exp(min(x, 0.0) / fval) - 1.0)",
+        "exp(min(x, 0.0) / fval)",
+        NULL,
+        "Barron (2017, Continuously Differentiable Exponential Linear Units, arXiv:1704.07483)"
+    },
+    /* SELU: Scaled Exponential Linear Unit (Klambauer et al., NeurIPS 2017; arXiv:1706.02515). */
+    {
+        OP_USER_FLUID, "SELU", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "1.0507009873554805 * (max(x, 0.0) + 1.6732632423543773 * (exp(min(x, 0.0)) - 1.0))",
+        "1.0507009873554805 * (max(x, 0.0) / max(abs(x), 1e-30) + 1.6732632423543773 * (1.0 - max(x, 0.0) / max(abs(x), 1e-30)) * exp(min(x, 0.0)))",
+        NULL,
+        "Klambauer et al. (NeurIPS 2017, Self-Normalizing Neural Networks, arXiv:1706.02515)"
+    },
+    /* QuickGELU: Fast Sigmoid-approximated GELU used in OpenAI CLIP (Radford et al., ICML 2021). */
+    {
+        OP_USER_FLUID, "QuickGELU", CAT_FLUID, RES_NONE, 1.702f, NULL, NULL,
+        "x * exp(min(fval * x, 0.0)) / (1.0 + exp(-abs(fval * x)))",
+        "(exp(min(fval * x, 0.0)) / (1.0 + exp(-abs(fval * x)))) + (fval * x * exp(-abs(fval * x))) / pow(1.0 + exp(-abs(fval * x)), 2.0)",
+        NULL,
+        "Hendrycks & Gimpel (2016, arXiv:1606.08415); Radford et al. (ICML 2021, CLIP, arXiv:2103.00020)"
+    },
+    /* Exact erf-based GELU (Hendrycks & Gimpel, arXiv:1606.08415). */
+    {
+        OP_USER_FLUID, "GELUExact", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "0.5 * x * (1.0 + erf(x * 0.7071067811865475))",
+        "0.5 * (1.0 + erf(x * 0.7071067811865475)) + x * 0.3989422804014327 * exp(-0.5 * x * x)",
+        NULL,
+        "Hendrycks & Gimpel (2016, Gaussian Error Linear Units, arXiv:1606.08415)"
+    },
+    /* StarReLU: Variance-preserving squared ReLU from MetaFormer Baselines (Yu et al., TPAMI 2023). */
+    {
+        OP_USER_FLUID, "StarReLU", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "0.8944271909999159 * max(x, 0.0) * max(x, 0.0) - 0.4472135954999579",
+        "1.7888543819998317 * max(x, 0.0)",
+        NULL,
+        "Yu et al. (IEEE TPAMI 2023, MetaFormer Baselines for Vision, arXiv:2210.13452)"
+    },
+    /* TeLU: Hyperbolic Tangent Exponential Linear Unit (Fernandez & Mali, arXiv:2412.20269). */
+    {
+        OP_USER_FLUID, "TeLU", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "x * tanh(exp(min(x, 10.0)))",
+        "tanh(exp(min(x, 10.0))) + x * exp(min(x, 10.0)) * (1.0 - tanh(exp(min(x, 10.0))) * tanh(exp(min(x, 10.0))))",
+        NULL,
+        "Fernandez & Mali (2024, TeLU Activation Function for Fast and Stable Deep Learning, arXiv:2412.20269)"
+    },
+    /* Smish: x * tanh(ln(1 + sigmoid(x))) (Wang et al., Electronics 2022). */
+    {
+        OP_USER_FLUID, "Smish", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "x * tanh(log1p(exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))))",
+        "tanh(log1p(exp(min(x, 0.0)) / (1.0 + exp(-abs(x))))) + x * (1.0 - pow(tanh(log1p(exp(min(x, 0.0)) / (1.0 + exp(-abs(x))))), 2.0)) * (exp(-abs(x)) / (pow(1.0 + exp(-abs(x)), 2.0) * (1.0 + exp(min(x, 0.0)) / (1.0 + exp(-abs(x))))))",
+        NULL,
+        "Wang et al. (2022, Smish: A Novel Activation Function for Deep Learning, Electronics 11(4):540)"
+    },
+    /* Serf: x * erf(softplus(x)) (Nag et al., IEEE WACV 2023; arXiv:2108.09598). */
+    {
+        OP_USER_FLUID, "Serf", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "x * erf(max(x, 0.0) + log1p(exp(-abs(x))))",
+        "erf(max(x, 0.0) + log1p(exp(-abs(x)))) + x * 1.1283791670955126 * exp(-pow(max(x, 0.0) + log1p(exp(-abs(x))), 2.0)) * (exp(min(x, 0.0)) / (1.0 + exp(-abs(x))))",
+        NULL,
+        "Nag et al. (IEEE WACV 2023, Serf: Log-Softplus Error Activation Function, arXiv:2108.09598)"
+    },
+    /* Logish: x * ln(1 + sigmoid(x)) (Zhu et al., arXiv:2102.07850). */
+    {
+        OP_USER_FLUID, "Logish", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "x * log1p(exp(min(x, 0.0)) / (1.0 + exp(-abs(x))))",
+        "log1p(exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))) + x * exp(-abs(x)) / (pow(1.0 + exp(-abs(x)), 2.0) * (1.0 + exp(min(x, 0.0)) / (1.0 + exp(-abs(x)))))",
+        NULL,
+        "Zhu et al. (2021, Logish: A New Nonlinear Nonmonotonic Activation Function, arXiv:2102.07850)"
+    },
+    /* ISRU: Inverse Square Root Unit (Carlile et al., arXiv:1710.09967). */
+    {
+        OP_USER_FLUID, "ISRU", CAT_FLUID, RES_NONE, 1.0f, NULL, NULL,
+        "x / sqrt(1.0 + fval * x * x)",
+        "1.0 / ((1.0 + fval * x * x) * sqrt(1.0 + fval * x * x))",
+        NULL,
+        "Carlile et al. (2017, Inverse Square Root Linear Units, arXiv:1710.09967)"
+    },
+    /* ISRLU: Inverse Square Root Linear Unit (Carlile et al., arXiv:1710.09967). */
+    {
+        OP_USER_FLUID, "ISRLU", CAT_FLUID, RES_NONE, 1.0f, NULL, NULL,
+        "max(x, 0.0) + min(x, 0.0) / sqrt(1.0 + fval * min(x, 0.0) * min(x, 0.0))",
+        "1.0 / ((1.0 + fval * min(x, 0.0) * min(x, 0.0)) * sqrt(1.0 + fval * min(x, 0.0) * min(x, 0.0)))",
+        NULL,
+        "Carlile et al. (2017, Inverse Square Root Linear Units, arXiv:1710.09967)"
+    },
+    /* Softsign: Smooth polynomial alternative to tanh (Bergstra et al., 2009; Glorot & Bengio, 2010). */
+    {
+        OP_USER_FLUID, "Softsign", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "x / (1.0 + abs(x))",
+        "1.0 / pow(1.0 + abs(x), 2.0)",
+        NULL,
+        "Bergstra et al. (2009); Glorot & Bengio (AISTATS 2010)"
+    },
+    /* ArcTan: Smooth bounded inverse-tangent activation. */
+    {
+        OP_USER_FLUID, "ArcTan", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "atan(x)",
+        "1.0 / (1.0 + x * x)",
+        NULL,
+        "Standard smooth bounded activation (atan)"
+    },
+    /* LogSigmoid: Overflow-safe log(sigmoid(x)). */
+    {
+        OP_USER_FLUID, "LogSigmoid", CAT_FLUID, RES_NONE, 0.0f, NULL, NULL,
+        "-max(-x, 0.0) - log1p(exp(-abs(x)))",
+        "exp(min(-x, 0.0)) / (1.0 + exp(-abs(x)))",
+        NULL,
+        "Standard numerically stable log-sigmoid"
+    },
+    /* SirenW: Learnable per-channel frequency SIREN (Sitzmann et al., NeurIPS 2020; arXiv:2006.09661). */
+    {
+        OP_USER_FLUID, "SirenW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "sin(w * x)",
+        "w * cos(w * x)",
+        "x * cos(w * x)",
+        "Sitzmann et al. (NeurIPS 2020, SIREN, arXiv:2006.09661)"
+    },
+    /* SnakeW: Learnable log-frequency Snake (a = exp(w) > 0, division-by-zero safe). */
+    {
+        OP_USER_FLUID, "SnakeW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "x + exp(-w) * sin(exp(w) * x) * sin(exp(w) * x)",
+        "1.0 + sin(2.0 * exp(w) * x)",
+        "x * sin(2.0 * exp(w) * x) - exp(-w) * sin(exp(w) * x) * sin(exp(w) * x)",
+        "Ziyin et al. (NeurIPS 2020, arXiv:2006.08195); Lee et al. (ICLR 2023, BigVGAN, arXiv:2206.04658)"
+    },
+    /* MishW: Learnable per-channel beta-Mish (Misra, BMVC 2020; arXiv:1908.08681). */
+    {
+        OP_USER_FLUID, "MishW", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "x * tanh(max(w * x, 0.0) + log1p(exp(-abs(w * x))))",
+        "tanh(max(w * x, 0.0) + log1p(exp(-abs(w * x)))) + w * x * (1.0 - pow(tanh(max(w * x, 0.0) + log1p(exp(-abs(w * x)))), 2.0)) * (exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x))))",
+        "x * x * (1.0 - pow(tanh(max(w * x, 0.0) + log1p(exp(-abs(w * x)))), 2.0)) * (exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x))))",
+        "Misra (BMVC 2020, Mish, arXiv:1908.08681; learnable per-channel beta)"
+    },
+    /* ErfAct: Trainable non-monotonic erf(exp(w * x)) activation (Biswas et al., arXiv:2109.04386). */
+    {
+        OP_USER_FLUID, "ErfAct", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "x * erf(exp(min(w * x, 10.0)))",
+        "erf(exp(min(w * x, 10.0))) + 1.1283791670955126 * w * x * exp(min(w * x, 10.0)) * exp(-exp(min(w * x, 10.0)) * exp(min(w * x, 10.0)))",
+        "1.1283791670955126 * x * x * exp(min(w * x, 10.0)) * exp(-exp(min(w * x, 10.0)) * exp(min(w * x, 10.0)))",
+        "Biswas et al. (2021, ErfAct and PSerf, arXiv:2109.04386)"
+    },
+    /* PSerf: Parametric Serf with learnable per-channel slope w (Biswas et al., arXiv:2109.04386). */
+    {
+        OP_USER_FLUID, "PSerf", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
+        "x * erf(max(w * x, 0.0) + log1p(exp(-abs(w * x))))",
+        "erf(max(w * x, 0.0) + log1p(exp(-abs(w * x)))) + 1.1283791670955126 * w * x * exp(-pow(max(w * x, 0.0) + log1p(exp(-abs(w * x))), 2.0)) * (exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x))))",
+        "1.1283791670955126 * x * x * exp(-pow(max(w * x, 0.0) + log1p(exp(-abs(w * x))), 2.0)) * (exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x))))",
+        "Biswas et al. (2021, ErfAct and PSerf, arXiv:2109.04386)"
     }
 };
 
@@ -574,10 +738,13 @@ static double math_expr_parse_primary(MathExprParser *parser) {
 
         if (!strcmp(name, "exp") && !has_b) return exp(a);
         if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return log(a);
+        if (!strcmp(name, "log1p") && !has_b) return log1p(a);
         if (!strcmp(name, "sqrt") && !has_b) return sqrt(a);
         if (!strcmp(name, "sin") && !has_b) return sin(a);
         if (!strcmp(name, "cos") && !has_b) return cos(a);
         if (!strcmp(name, "tanh") && !has_b) return tanh(a);
+        if (!strcmp(name, "erf") && !has_b) return erf(a);
+        if (!strcmp(name, "atan") && !has_b) return atan(a);
         if (!strcmp(name, "abs") && !has_b) return fabs(a);
         if (!strcmp(name, "max") && has_b) return fmax(a, b);
         if (!strcmp(name, "min") && has_b) return fmin(a, b);
