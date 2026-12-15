@@ -5730,6 +5730,43 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         }
     }
 
+    /* 6. v13.0.1 One-shot inference loader APIs (tkm_load_string_inference / tkm_load_buffer_inference) */
+    {
+        const char *inf_dsl_fp16 =
+            "input: 1x8x32\n"
+            "dtype: fp16\n"
+            "flow:\n"
+            "  l1: RMSNorm(1e-5) -> FC(32, bias=false) -> SiLU -> FC(32, bias=false)\n";
+        const char *inf_dsl_bf16 =
+            "input: 1x8x32\n"
+            "dtype: bf16\n"
+            "flow:\n"
+            "  l1: RMSNorm(1e-5) -> FC(32, bias=false) -> SiLU -> FC(32, bias=false)\n";
+        TkmRuntime *ri_fp16 = tkm_load_string_inference(inf_dsl_fp16, 1);
+        TkmRuntime *ri_bf16 = has_bf16_hw
+            ? tkm_load_buffer_inference(inf_dsl_bf16, strlen(inf_dsl_bf16), 1)
+            : NULL;
+        int inf_ok = (ri_fp16 != NULL) && (!has_bf16_hw || ri_bf16 != NULL);
+        float x_inf[8 * 32], y_inf[8 * 32];
+        for (int i = 0; i < 8 * 32; i++) x_inf[i] = sinf((float)i * 0.13f) * 0.4f;
+        if (inf_ok) {
+            size_t n1 = tkm_runtime_forward(ri_fp16, x_inf, y_inf, 8 * 32);
+            if (n1 != 8 * 32) inf_ok = 0;
+            for (size_t i = 0; i < n1 && inf_ok; i++) if (!isfinite(y_inf[i])) inf_ok = 0;
+        }
+        if (inf_ok && has_bf16_hw) {
+            size_t n2 = tkm_runtime_forward(ri_bf16, x_inf, y_inf, 8 * 32);
+            if (n2 != 8 * 32) inf_ok = 0;
+            for (size_t i = 0; i < n2 && inf_ok; i++) if (!isfinite(y_inf[i])) inf_ok = 0;
+        }
+        if (ri_fp16) tkm_runtime_free(ri_fp16);
+        if (ri_bf16) tkm_runtime_free(ri_bf16);
+        if (!inf_ok) fails++;
+        if (verbose || !inf_ok) {
+            printf("  [L1.18 One-Shot Inference Loaders (FP16/BF16)] %s\n", inf_ok ? "PASS" : "FAIL");
+        }
+    }
+
     return fails;
 }
 

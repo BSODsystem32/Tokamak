@@ -154,10 +154,14 @@ graph and has no inference output through this function.
 
 The normal `tkm_load_file`, `tkm_load_string`, and `tkm_load_buffer` helpers
 create a training-capable runtime. Applications that only need forward
-execution can use the lower-level runtime constructor after preparing a graph
-and generated CUDA source:
+execution can use the one-shot inference loaders (`tkm_load_file_inference`,
+`tkm_load_string_inference`, `tkm_load_buffer_inference`, added in `v13.0.1`)
+to skip FP32 master weights, gradients, and optimizer states (~3x–4x lower VRAM),
+or call the lower-level constructor after preparing a graph and CUDA source:
 
 ```c
+TkmRuntime *rt = tkm_load_file_inference("model.tkm", 1);
+/* or low-level: */
 TkmRuntime *rt = tkm_runtime_ignite_inference(&graph, cuda_source);
 ```
 
@@ -269,6 +273,21 @@ parsing, so the caller may release the source buffer after return.
 - `dsl_size`: non-zero byte count.
 - `batch_size`: positive fixed runtime batch size.
 - Returns: owned runtime, or `NULL`.
+
+#### `tkm_load_file_inference`, `tkm_load_string_inference`, `tkm_load_buffer_inference` (`v13.0.1`)
+
+```c
+TkmRuntime *tkm_load_file_inference(const char *tkm_path, int batch_size);
+TkmRuntime *tkm_load_string_inference(const char *dsl_text, int batch_size);
+TkmRuntime *tkm_load_buffer_inference(const char *dsl_data, size_t dsl_size,
+                                      int batch_size);
+```
+
+Inference-only counterparts to `tkm_load_file`, `tkm_load_string`, and
+`tkm_load_buffer`. Internally calls `tkm_plan_memory_ex(g, 0)` and
+`tkm_runtime_ignite_inference`, omitting FP32 master weights, gradient buffers,
+optimizer moments, and the backward activation arena. Use these for pure
+forward/autoregressive inference to reduce unquantized FP16/BF16 VRAM by ~3x–4x.
 
 ### 6.2 Direct execution
 
@@ -852,7 +871,7 @@ For pure inference, create the runtime, load the checkpoint, then call
 loss/classification graph:
 
 ```c
-TkmRuntime *rt = tkm_load_file("models/llama3_style.tkm", 1);
+TkmRuntime *rt = tkm_load_file_inference("models/llama3_style.tkm", 1);
 if (!rt || !tkm_load_weights(rt, "llama3-trained.bin")) {
     tkm_runtime_free(rt);
     return 1;
@@ -1541,7 +1560,7 @@ size_t last = (128 - 1) * 128256;
 ```
 
 ```c
-TkmRuntime *rt = tkm_load_file("models/llama3_style.tkm", 1);
+TkmRuntime *rt = tkm_load_file_inference("models/llama3_style.tkm", 1);
 size_t input_n = tkm_runtime_input_elements(rt);   /* 1*128*4096 */
 size_t logits_n = tkm_runtime_output_elements(rt); /* 128*128256 */
 float *embeddings = calloc(input_n, sizeof(float));

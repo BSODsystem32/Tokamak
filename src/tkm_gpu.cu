@@ -6326,12 +6326,7 @@ size_t tkm_gpu_runtime_label_elements(const TkmGraph *g) {
     return lbl_elems;
 }
 
-TkmRuntime *tkm_load_string(const char *dsl_text, int batch_size) {
-    if (!dsl_text || batch_size <= 0) return NULL;
-    return tkm_load_buffer(dsl_text, strlen(dsl_text), batch_size);
-}
-
-TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_size) {
+static TkmRuntime *tkm_load_buffer_mode(const char *dsl_data, size_t dsl_size, int batch_size, int training_enabled) {
     if (!dsl_data || dsl_size == 0 || batch_size <= 0 || dsl_size > SIZE_MAX - 1) return NULL;
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
     if (!g) return NULL;
@@ -6344,9 +6339,11 @@ TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_siz
     dsl_text[dsl_size] = '\0';
     tkm_parse_dsl(g, dsl_text, batch_size);
     tkm_optimize_and_bind(g);
-    tkm_plan_memory(g);
+    tkm_plan_memory_ex(g, training_enabled);
     char *cuda_src = tkm_codegen_cuda_string(g);
-    TkmRuntime *rt = tkm_runtime_ignite(g, cuda_src);
+    TkmRuntime *rt = training_enabled
+        ? tkm_runtime_ignite(g, cuda_src)
+        : tkm_runtime_ignite_inference(g, cuda_src);
     free(cuda_src);
     free(dsl_text);
     tkm_graph_free(g);
@@ -6354,7 +6351,7 @@ TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_siz
     return rt;
 }
 
-TkmRuntime *tkm_load_file(const char *tkm_path, int batch_size) {
+static TkmRuntime *tkm_load_file_mode(const char *tkm_path, int batch_size, int training_enabled) {
     if (!tkm_path || batch_size <= 0) return NULL;
     FILE *f = fopen(tkm_path, "rb");
     if (!f) { perror(tkm_path); return NULL; }
@@ -6379,9 +6376,35 @@ TkmRuntime *tkm_load_file(const char *tkm_path, int batch_size) {
     }
     fclose(f);
 
-    TkmRuntime *rt = tkm_load_buffer(dsl, (size_t)sz, batch_size);
+    TkmRuntime *rt = tkm_load_buffer_mode(dsl, (size_t)sz, batch_size, training_enabled);
     free(dsl);
     return rt;
+}
+
+TkmRuntime *tkm_load_string(const char *dsl_text, int batch_size) {
+    if (!dsl_text || batch_size <= 0) return NULL;
+    return tkm_load_buffer_mode(dsl_text, strlen(dsl_text), batch_size, 1);
+}
+
+TkmRuntime *tkm_load_buffer(const char *dsl_data, size_t dsl_size, int batch_size) {
+    return tkm_load_buffer_mode(dsl_data, dsl_size, batch_size, 1);
+}
+
+TkmRuntime *tkm_load_file(const char *tkm_path, int batch_size) {
+    return tkm_load_file_mode(tkm_path, batch_size, 1);
+}
+
+TkmRuntime *tkm_load_string_inference(const char *dsl_text, int batch_size) {
+    if (!dsl_text || batch_size <= 0) return NULL;
+    return tkm_load_buffer_mode(dsl_text, strlen(dsl_text), batch_size, 0);
+}
+
+TkmRuntime *tkm_load_buffer_inference(const char *dsl_data, size_t dsl_size, int batch_size) {
+    return tkm_load_buffer_mode(dsl_data, dsl_size, batch_size, 0);
+}
+
+TkmRuntime *tkm_load_file_inference(const char *tkm_path, int batch_size) {
+    return tkm_load_file_mode(tkm_path, batch_size, 0);
 }
 
 int tkm_gpu_graph_first_embedding_vocab(const TkmGraph *g) {
