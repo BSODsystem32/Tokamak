@@ -12,11 +12,87 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <mma.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <nvrtc.h>
 
 using namespace nvcuda;
+
+/* =========================================================================
+   v13.0.0 Unified FP16 / BF16 / FP8 (E4M3FN & E5M2) Conversion Helpers
+   ========================================================================= */
+static __host__ __device__ __forceinline__ uint16_t tkm_f32_to_bf16_bits(float f) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat16 b = __float2bfloat16(f);
+    return __bfloat16_as_ushort(b);
+#else
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+#endif
+}
+
+static __host__ __device__ __forceinline__ float tkm_bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+#endif
+}
+
+static __device__ __forceinline__ float tkm_ld_act(const __half *p, int is_bf16) {
+    if (is_bf16) return tkm_bf16_bits_to_f32(*(const uint16_t*)p);
+    return __half2float(*p);
+}
+
+static __device__ __forceinline__ void tkm_st_act(__half *p, float v, int is_bf16) {
+    if (is_bf16) *(uint16_t*)p = tkm_f32_to_bf16_bits(v);
+    else *p = __float2half(v);
+}
+
+static __device__ __forceinline__ float2 tkm_ld_act2(const __half2 *p, int is_bf16) {
+    if (is_bf16) {
+        const uint16_t *u = (const uint16_t*)p;
+        return make_float2(tkm_bf16_bits_to_f32(u[0]), tkm_bf16_bits_to_f32(u[1]));
+    }
+    return __half22float2(*p);
+}
+
+static __device__ __forceinline__ void tkm_st_act2(__half2 *p, float x, float y, int is_bf16) {
+    if (is_bf16) {
+        uint16_t *u = (uint16_t*)p;
+        u[0] = tkm_f32_to_bf16_bits(x);
+        u[1] = tkm_f32_to_bf16_bits(y);
+    } else {
+        *p = __floats2half2_rn(x, y);
+    }
+}
+
+template <typename T> static __device__ __forceinline__ T tkm_from_float(float f);
+template <> __device__ __forceinline__ __half tkm_from_float<__half>(float f) { return __float2half(f); }
+template <> __device__ __forceinline__ __nv_bfloat16 tkm_from_float<__nv_bfloat16>(float f) { return __float2bfloat16(f); }
+
+template <typename T> static __device__ __forceinline__ float tkm_to_float(T x);
+template <> __device__ __forceinline__ float tkm_to_float<__half>(__half x) { return __half2float(x); }
+template <> __device__ __forceinline__ float tkm_to_float<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+/* OCP FP8 E4M3FN (max=448.0, bias=7) & E5M2 (max=57344.0, bias=15) exact conversions */
+static __host__ __device__ __forceinline__ uint8_t tkm_f32_to_fp8(float f, int is_e5m2) {
+    return (uint8_t)__nv_cvt_float_to_fp8(f, __NV_SATFINITE, is_e5m2 ? __NV_E5M2 : __NV_E4M3);
+}
+
+static __host__ __device__ __forceinline__ float tkm_fp8_to_f32(uint8_t v, int is_e5m2) {
+    __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)v, is_e5m2 ? __NV_E5M2 : __NV_E4M3);
+    return __half2float(__half(hr));
+}
 
 #define CUDA_CHECK(call) do { \
     cudaError_t _e = (call); \
@@ -107,6 +183,9 @@ struct NodeGpuState {
     int8_t   *d_W_q8;
     __half   *d_W_qscales;
     uint8_t  *d_W_qzeros;
+    uint8_t  *d_W_fp8;
+    float    *d_W_fp8_scale;
+    float    *d_W_fp8_row_scales;
 
     uint32_t *d_moe_down_q4;
     int8_t   *d_moe_down_q8;
@@ -356,10 +435,18 @@ struct TkmPagedKv {
 
 struct TkmRuntime {
     TkmGraph        graph;
+    TkmDType        compute_dtype;
+    cudaDataType_t  act_cuda_type;
+    int             device_id;
+    int             sm_arch;
     int             training_enabled;
     int             strict_ieee;
     cudaStream_t    stream;
     cublasHandle_t  cublas;
+    cublasLtHandle_t cublas_lt;
+    uint8_t        *d_fp8_act_ws;
+    size_t          fp8_act_ws_elems;
+    float          *d_fp8_act_scale;
     CUmodule        nvrtc_mod;
     CUfunction     *fwd_funcs;
     CUfunction     *bwd_funcs;
@@ -491,6 +578,12 @@ static inline cudaError_t tkm_graph_instantiate(cudaGraphExec_t *pExec, cudaGrap
 /* NVRTC compilation & cache interface (src/tkm_nvrtc.cu) */
 void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
                                   const char *unit_name, CUmodule *out_mod);
+void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
+                                     const char *unit_name, CUmodule *out_mod);
+int  tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
+                               const float *d_W_row_scales, int is_e5m2,
+                               const void *d_in_act, void *d_out_act,
+                               int rows, int K, int N_out);
 
 /* Internal cross-module runtime functions */
 void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
@@ -727,7 +820,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
                               int * __restrict__ corr_acc,
                               int rows, int cols, int is_eval,
                               int valid_rows, int loss_kind, float gamma,
-                              int denom_rows_arg);
+                              int denom_rows_arg, int is_bf16);
 __global__ __launch_bounds__(256, 4)
 void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          const int32_t * __restrict__ labels_i32,
@@ -737,9 +830,32 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          __half * __restrict__ dlogits,
                                          float * __restrict__ loss_acc,
                                          int rows, int cols);
-__global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n);
-__global__ void k_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n);
-__global__ void k_fill_f16(__half * __restrict__ dst, int n, float val);
+__global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n, int is_bf16);
+__global__ void k_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n, int is_bf16);
+__global__ void k_fill_f16(__half * __restrict__ dst, int n, float val, int is_bf16);
+__global__ void k_fp8_init_default(uint8_t * __restrict__ w_fp8, float * __restrict__ d_scale,
+                                   float * __restrict__ d_row_scales, int K, int N,
+                                   int is_e5m2, float init_scale);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_dequant_tile(const uint8_t * __restrict__ w_fp8,
+                        const float * __restrict__ d_scale,
+                        const float * __restrict__ d_row_scales,
+                        __half * __restrict__ out_act,
+                        int K, int N, int n_start, int n_tile,
+                        int is_e5m2, int is_bf16);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_amax_reduce_act(const __half * __restrict__ in_act,
+                           float * __restrict__ d_amax_out,
+                           int n_elems, int is_bf16);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_quantize_act_scaled(const __half * __restrict__ in_act,
+                               uint8_t * __restrict__ out_fp8,
+                               float * __restrict__ d_act_scale_pair,
+                               int n_elems, int is_bf16);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_apply_row_scales(__half * __restrict__ out_act,
+                            const float * __restrict__ d_row_scales,
+                            int rows, int N_out, int is_bf16);
 __global__ void k_resident_gather(const __half * __restrict__ images,
                                   const uint8_t * __restrict__ labels,
                                   const uint32_t * __restrict__ order,
@@ -751,7 +867,7 @@ __global__ void k_resident_advance_lr(float * __restrict__ d_lr,
                                       uint32_t * __restrict__ batch_idx,
                                       uint32_t * __restrict__ global_step,
                                       const TkmSchedule * __restrict__ sched);
-__global__ void k_perturb_f16(__half * __restrict__ ptr, int idx, float delta);
+__global__ void k_perturb_f16(__half * __restrict__ ptr, int idx, float delta, int is_bf16);
 __global__ __launch_bounds__(256, 4)
 void k_mixpool2x2_fwd_h2(const __half2 * __restrict__ in, __half2 * __restrict__ out,
                          uint16_t * __restrict__ mask, int N, int H_out, int W_out, int C2, float ratio);
@@ -826,14 +942,14 @@ __global__ void k_kvcache_record_and_advance(int32_t * __restrict__ d_pos, int m
 __global__ void k_accum_hidden_rows_f32(const __half * __restrict__ src_h,
                                         float * __restrict__ acc_f32,
                                         int B, int seq_cap, int row_start,
-                                        int row_count, int H);
+                                        int row_count, int H, int is_bf16 = 0);
 __global__ void k_extract_last_token_f32(const __half * __restrict__ src_h,
                                          float * __restrict__ dst_f32,
-                                         int B, int seq_cap, int last_s, int C);
+                                         int B, int seq_cap, int last_s, int C, int is_bf16 = 0);
 __global__ void k_softmax_fwd_h(const __half * __restrict__ logits, __half * __restrict__ probs,
-                                int rows, int cols);
+                                int rows, int cols, int is_bf16 = 0);
 __global__ void k_softmax_bwd_h(const __half * __restrict__ probs, const __half * __restrict__ dprobs,
-                                __half * __restrict__ dlogits, int rows, int cols);
+                                __half * __restrict__ dlogits, int rows, int cols, int is_bf16 = 0);
 __global__ void k_u8_to_i32(const uint8_t * __restrict__ src, int32_t * __restrict__ dst, int n);
 __global__ void k_f32_to_i32_clamp(const float * __restrict__ src, int32_t * __restrict__ dst, int n, int vocab);
 __global__ void k_embedding_fwd_h2(const int32_t * __restrict__ token_ids,
@@ -845,7 +961,7 @@ __global__ void k_embedding_bwd_h2(const int32_t * __restrict__ token_ids,
                                    const int32_t * __restrict__ mm_slots,
                                    const __half2 * __restrict__ dout_h2,
                                    float * __restrict__ dtable_f32,
-                                   int rows, int C2, int vocab_size);
+                                   int rows, int C2, int vocab_size, int is_bf16 = 0);
 __host__ __device__ __forceinline__ float tkm_compute_scheduled_lr(
     float peak, uint32_t s, int lr_sched, int warmup_steps, int total_steps, float min_lr_ratio) {
     if (lr_sched == TKM_LR_NONE) return peak;
@@ -879,13 +995,15 @@ __global__ void k_opt_finalize_scale(TkmOptState * __restrict__ st,
 __global__ __launch_bounds__(256, 4)
 void k_tkm_multi_tensor_sgd(const SgdTensorList * __restrict__ sgd,
                             const TkmOptState * __restrict__ st,
-                            const float * __restrict__ d_lr, float momentum, float wd, uint32_t * __restrict__ d_seed);
+                            const float * __restrict__ d_lr, float momentum, float wd, uint32_t * __restrict__ d_seed,
+                            int is_bf16 = 0);
 __global__ __launch_bounds__(256, 4)
 void k_tkm_multi_tensor_adamw(const SgdTensorList * __restrict__ sgd,
                               const TkmOptState * __restrict__ st,
                               const float * __restrict__ d_lr,
                               float beta1, float beta2, float eps, float wd,
-                              uint32_t * __restrict__ d_seed);
+                              uint32_t * __restrict__ d_seed,
+                              int is_bf16 = 0);
 __global__ __launch_bounds__(256, 4)
 void k_im2col_1d_h(const __half * __restrict__ src,
                    __half * __restrict__ col,

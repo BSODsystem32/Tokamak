@@ -661,7 +661,8 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
                               const int32_t * __restrict__ d_kv_len,
                               int B, int q_len_cap, int kv_len_cap,
                               int q_heads, int kv_heads, int hd,
-                              int q_stride, int kv_stride, int out_stride, float scale) {
+                              int q_stride, int kv_stride, int out_stride, float scale,
+                              int is_bf16) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
 
@@ -692,7 +693,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
     #pragma unroll
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
-        q_reg[c] = (d < hd) ? __half2float(__ldg(&q_vec[d])) : 0.0f;
+        q_reg[c] = (d < hd) ? tkm_ld_act(&q_vec[d], is_bf16) : 0.0f;
         o_acc[c] = 0.0f;
     }
 
@@ -705,7 +706,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
-            if (d < hd) dot = fmaf(q_reg[c], __half2float(__ldg(&k_vec[d])), dot);
+            if (d < hd) dot = fmaf(q_reg[c], tkm_ld_act(&k_vec[d], is_bf16), dot);
         }
         dot = v12_warp_sum(dot) * scale;
         float m_new = fmaxf(m_prev, dot);
@@ -715,7 +716,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
-            float vv = (d < hd) ? __half2float(__ldg(&v_vec[d])) : 0.0f;
+            float vv = (d < hd) ? tkm_ld_act(&v_vec[d], is_bf16) : 0.0f;
             o_acc[c] = fmaf(o_acc[c], alpha, p * vv);
         }
         m_prev = m_new;
@@ -726,7 +727,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
     #pragma unroll
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
-        if (d < hd) out_vec[d] = __float2half(o_acc[c] * inv_l);
+        if (d < hd) tkm_st_act(&out_vec[d], o_acc[c] * inv_l, is_bf16);
     }
     if (lse_out && lane == 0) {
         lse_out[((size_t)b * (size_t)q_len_cap + (size_t)qi) * (size_t)q_heads + (size_t)qh] =
@@ -747,7 +748,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
                                  int B, int q_len, int kv_len_cap,
                                  int q_heads, int kv_heads, int hd,
                                  int q_stride, int kv_stride, int out_stride,
-                                 float scale, int accum_dq) {
+                                 float scale, int accum_dq, int is_bf16) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int total_warps = B * q_len * q_heads;
@@ -775,9 +776,9 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
     #pragma unroll
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
-        q_reg[c]  = (d < hd) ? __half2float(__ldg(&q_vec[d]))  : 0.0f;
-        do_reg[c] = (d < hd) ? __half2float(__ldg(&do_vec[d])) : 0.0f;
-        float ov  = (d < hd) ? __half2float(__ldg(&o_vec[d]))  : 0.0f;
+        q_reg[c]  = (d < hd) ? tkm_ld_act(&q_vec[d], is_bf16)  : 0.0f;
+        do_reg[c] = (d < hd) ? tkm_ld_act(&do_vec[d], is_bf16) : 0.0f;
+        float ov  = (d < hd) ? tkm_ld_act(&o_vec[d], is_bf16)  : 0.0f;
         D_val     = fmaf(do_reg[c], ov, D_val);
         dq_acc[c] = 0.0f;
     }
@@ -792,8 +793,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
             if (d < hd) {
-                dot = fmaf(q_reg[c],  __half2float(__ldg(&k_vec[d])), dot);
-                dov = fmaf(do_reg[c], __half2float(__ldg(&v_vec[d])), dov);
+                dot = fmaf(q_reg[c],  tkm_ld_act(&k_vec[d], is_bf16), dot);
+                dov = fmaf(do_reg[c], tkm_ld_act(&v_vec[d], is_bf16), dov);
             }
         }
         dot = v12_warp_sum(dot) * scale;
@@ -803,7 +804,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
-            if (d < hd) dq_acc[c] = fmaf(ds, __half2float(__ldg(&k_vec[d])), dq_acc[c]);
+            if (d < hd) dq_acc[c] = fmaf(ds, tkm_ld_act(&k_vec[d], is_bf16), dq_acc[c]);
         }
     }
 
@@ -812,8 +813,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
         if (d < hd) {
-            float prev = accum_dq ? __half2float(dq_vec[d]) : 0.0f;
-            dq_vec[d]  = __float2half(prev + dq_acc[c]);
+            float prev = accum_dq ? tkm_ld_act(&dq_vec[d], is_bf16) : 0.0f;
+            tkm_st_act(&dq_vec[d], prev + dq_acc[c], is_bf16);
         }
     }
 }
@@ -832,7 +833,7 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   int B, int q_len, int kv_len_cap,
                                   int q_heads, int kv_heads, int hd,
                                   int q_stride, int kv_stride, int out_stride,
-                                  float scale, int accum_dkv) {
+                                  float scale, int accum_dkv, int is_bf16) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
@@ -855,8 +856,8 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
     #pragma unroll
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
-        k_reg[c]  = (d < hd) ? __half2float(__ldg(&k_vec[d])) : 0.0f;
-        v_reg[c]  = (d < hd) ? __half2float(__ldg(&v_vec[d])) : 0.0f;
+        k_reg[c]  = (d < hd) ? tkm_ld_act(&k_vec[d], is_bf16) : 0.0f;
+        v_reg[c]  = (d < hd) ? tkm_ld_act(&v_vec[d], is_bf16) : 0.0f;
         dk_acc[c] = 0.0f;
         dv_acc[c] = 0.0f;
     }
@@ -872,9 +873,9 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
             #pragma unroll
             for (int c = 0; c < MAX_CPR; c++) {
                 int d = lane + c * 32;
-                q_loc[c]  = (d < hd) ? __half2float(__ldg(&q_vec[d]))  : 0.0f;
-                do_loc[c] = (d < hd) ? __half2float(__ldg(&do_vec[d])) : 0.0f;
-                float ov  = (d < hd) ? __half2float(__ldg(&o_vec[d]))  : 0.0f;
+                q_loc[c]  = (d < hd) ? tkm_ld_act(&q_vec[d], is_bf16)  : 0.0f;
+                do_loc[c] = (d < hd) ? tkm_ld_act(&do_vec[d], is_bf16) : 0.0f;
+                float ov  = (d < hd) ? tkm_ld_act(&o_vec[d], is_bf16)  : 0.0f;
                 dot   = fmaf(q_loc[c],  k_reg[c], dot);
                 dov   = fmaf(do_loc[c], v_reg[c], dov);
                 D_val = fmaf(do_loc[c], ov,       D_val);
@@ -902,10 +903,10 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
     for (int c = 0; c < MAX_CPR; c++) {
         int d = lane + c * 32;
         if (d < hd) {
-            float pk = accum_dkv ? __half2float(dk_vec[d]) : 0.0f;
-            float pv = accum_dkv ? __half2float(dv_vec[d]) : 0.0f;
-            dk_vec[d] = __float2half(pk + dk_acc[c]);
-            dv_vec[d] = __float2half(pv + dv_acc[c]);
+            float pk = accum_dkv ? tkm_ld_act(&dk_vec[d], is_bf16) : 0.0f;
+            float pv = accum_dkv ? tkm_ld_act(&dv_vec[d], is_bf16) : 0.0f;
+            tkm_st_act(&dk_vec[d], pk + dk_acc[c], is_bf16);
+            tkm_st_act(&dv_vec[d], pv + dv_acc[c], is_bf16);
         }
     }
 }
@@ -919,7 +920,7 @@ void k_v12_mse_loss_fwd_bwd_h(const __half * __restrict__ pred,
                               const float * __restrict__ d_loss_scale,
                               __half * __restrict__ dpred,
                               float * __restrict__ d_loss_buf,
-                              int total_elems, int valid_elems, int is_eval) {
+                              int total_elems, int valid_elems, int is_eval, int is_bf16) {
     __shared__ float s_red[8];
     if (total_elems <= 0) return;
     int norm_n = (valid_elems > 0) ? valid_elems : total_elems;
@@ -931,12 +932,12 @@ void k_v12_mse_loss_fwd_bwd_h(const __half * __restrict__ pred,
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x;
          idx < total_elems;
          idx += gridDim.x * blockDim.x) {
-        float p    = __half2float(__ldg(&pred[idx]));
+        float p    = tkm_ld_act(&pred[idx], is_bf16);
         float t    = target_f32 ? target_f32[idx] : 0.0f;
         float diff = (idx < norm_n) ? (p - t) : 0.0f;
         sq_acc = fmaf(diff, diff, sq_acc);
         if (!is_eval && dpred) {
-            dpred[idx] = __float2half(__half2float(dpred[idx]) + g_sc * diff);
+            tkm_st_act(&dpred[idx], tkm_ld_act(&dpred[idx], is_bf16) + g_sc * diff, is_bf16);
         }
     }
     float blk_sum = v12_cta256_sum(sq_acc, s_red);

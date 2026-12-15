@@ -1,7 +1,7 @@
 NVCC   := nvcc
 ARCH   ?= -arch=sm_86
 CFLAGS := -O3 -Iinclude
-LDFLAGS := -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs -lnvrtc -lcuda -lcublas -lm
+LDFLAGS := -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs -lnvrtc -lcuda -lcublas -lcublasLt -lm
 
 LIB_C_SRCS := src/tkm_registry.c \
         src/tkm_core.c \
@@ -15,7 +15,8 @@ LIB_CU_SRCS := src/tkm_nvrtc.cu \
         src/tkm_kv_infer.cu \
         src/tkm_paged_kv.cu \
         src/tkm_diffusion.cu \
-        src/tkm_lora_moe_audit.cu
+        src/tkm_lora_moe_audit.cu \
+        src/tkm_multigpu.cu
 
 LIB_HDRS := include/tkm.h \
         src/tkm_gpu_internal.cuh \

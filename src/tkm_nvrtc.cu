@@ -31,12 +31,29 @@ static const char *NVRTC_STANDALONE_PRELUDE =
 "struct __align__(4) __half2 { uint16_t x, y; };\n"
 "__device__ __forceinline__ __half  __ldg(const __half  *p) { return *p; }\n"
 "__device__ __forceinline__ __half2 __ldg(const __half2 *p) { return *p; }\n"
+"#ifdef TKM_USE_BF16\n"
+"__device__ __forceinline__ float __half2float(__half h) {\n"
+"    return __uint_as_float(((uint32_t)h.x) << 16);\n"
+"}\n"
+"__device__ __forceinline__ __half __float2half(float f) {\n"
+"    __half h;\n"
+"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+"    asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f));\n"
+"#else\n"
+"    uint32_t u = __float_as_uint(f);\n"
+"    if ((u & 0x7FFFFFFFu) > 0x7F800000u) { h.x = (uint16_t)((u >> 16) | 0x0040u); }\n"
+"    else { uint32_t lsb = (u >> 16) & 1u; h.x = (uint16_t)((u + 0x7FFFu + lsb) >> 16); }\n"
+"#endif\n"
+"    return h;\n"
+"}\n"
+"#else\n"
 "__device__ __forceinline__ float __half2float(__half h) {\n"
 "    float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h.x)); return f;\n"
 "}\n"
 "__device__ __forceinline__ __half __float2half(float f) {\n"
 "    __half h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f)); return h;\n"
 "}\n"
+"#endif\n"
 "__device__ __forceinline__ float2 __half22float2(__half2 h) {\n"
 "    __half h0 = {h.x}, h1 = {h.y};\n"
 "    return make_float2(__half2float(h0), __half2float(h1));\n"
@@ -428,19 +445,20 @@ static void nvrtc_dump_compile_log_and_abort(nvrtcProgram prog, const char *unam
 
 } /* anonymous namespace */
 
-void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
-                                  const char *unit_name, CUmodule *out_mod) {
+void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
+                                     const char *unit_name, CUmodule *out_mod) {
     if (!cuda_src || !out_mod) {
         fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
         exit(1);
     }
-    size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
+    const char *dtype_hdr = (dtype == TKM_DTYPE_BF16) ? "#define TKM_USE_BF16 1\n" : "";
+    size_t full_len = strlen(dtype_hdr) + strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
     char *full_src = (char*)malloc(full_len);
     if (!full_src) {
         fprintf(stderr, "[NVRTC Error] Out of memory allocating JIT source buffer (%zu bytes).\n", full_len);
         exit(1);
     }
-    snprintf(full_src, full_len, "%s\n%s", NVRTC_STANDALONE_PRELUDE, cuda_src);
+    snprintf(full_src, full_len, "%s%s\n%s", dtype_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
     size_t src_bytes = strlen(full_src);
 
     int dev = 0;
@@ -557,6 +575,11 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
 
     CU_CHECK(cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0));
     free(bin_buf);
+}
+
+void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
+                                  const char *unit_name, CUmodule *out_mod) {
+    tkm_gpu_compile_nvrtc_module_ex(strict_ieee, TKM_DTYPE_FP16, cuda_src, unit_name, out_mod);
 }
 
 extern "C" void tkm_nvrtc_cache_get_stats(size_t *out_hits, size_t *out_misses) {

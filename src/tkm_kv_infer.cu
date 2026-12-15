@@ -116,7 +116,7 @@ void k_speculative_verify_f16(const __half * __restrict__ logits_h,
                               int mask_words,
                               int32_t * __restrict__ d_out_accepted,
                               const int32_t * __restrict__ d_num_draft_ptr,
-                              int start_pos, int num_draft, int V, int max_seq_len) {
+                              int start_pos, int num_draft, int V, int max_seq_len, int is_bf16) {
     if (blockIdx.x != 0 || V <= 0) return;
     int tid = threadIdx.x;
     int cur_start  = d_num_draft_ptr ? (*d_kv_pos)        : start_pos;
@@ -146,7 +146,7 @@ void k_speculative_verify_f16(const __half * __restrict__ logits_h,
     for (int j = 0; j <= cur_ndraft; j++) {
         const __half *row_h = logits_h + (size_t)j * (size_t)V;
         for (int v = tid; v < V; v += 256) {
-            float x = __half2float(__ldg(&row_h[v]));
+            float x = tkm_ld_act(&row_h[v], is_bf16);
             if (!isfinite(x)) x = (x > 0.0f) ? 1e30f : -1e30f;
             ws_b[v] = x;
         }
@@ -387,10 +387,11 @@ void tkm_gpu_record_decode_step_stream(TkmRuntime *rt) {
     int B = dg->batch_size;
     int has_emb = (tkm_gpu_graph_first_embedding_vocab(dg) > 0);
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (!has_emb) {
         int in_elems = B * dg->nodes[0].C;
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-            rt->kv.d_decode_in_f32, (__half*)(rt->kv.d_decode_arena + dg->nodes[0].out_offset), in_elems);
+            rt->kv.d_decode_in_f32, (__half*)(rt->kv.d_decode_arena + dg->nodes[0].out_offset), in_elems, is_bf16);
     }
 
     uint8_t *executed_grp = rt->h_exec_grp_scratch;
@@ -488,7 +489,7 @@ void tkm_gpu_record_decode_step_stream(TkmRuntime *rt) {
     int out_elems = B * out_c;
     k_f16_to_f32<<<(out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->kv.d_decode_arena + dg->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, out_elems);
+        rt->kv.d_decode_logits_f32, out_elems, is_bf16);
     k_kvcache_record_and_advance<<<1, 256, 0, rt->stream>>>(
         rt->kv.d_kv_pos, rt->kv.max_seq_len, B,
         has_emb ? rt->kv.d_decode_tok_i32 : NULL, rt->kv.d_token_history);
@@ -502,6 +503,10 @@ void tkm_gpu_record_decode_step_stream(TkmRuntime *rt) {
 
 int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantType kv_quant) {
     if (!rt || max_seq_len <= 0) return 0;
+    if (rt->compute_dtype == TKM_DTYPE_BF16) {
+        fprintf(stderr, "[TKM API Error] KV-cache inference does not yet support BF16 runtimes; use FP16 or standard forward.\n");
+        return 0;
+    }
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
     if (B <= 0) return 0;
@@ -700,9 +705,9 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
 
     /* Warm up cuBLAS FP16 Tensor Core module before stream capture */
     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-        8, 8, 8, rt->d_one, kv->d_decode_arena, CUDA_R_16F, 8,
-        kv->d_decode_arena, CUDA_R_16F, 8, rt->d_zero,
-        kv->d_decode_arena + 128, CUDA_R_16F, 8,
+        8, 8, 8, rt->d_one, kv->d_decode_arena, rt->act_cuda_type, 8,
+        kv->d_decode_arena, rt->act_cuda_type, 8, rt->d_zero,
+        kv->d_decode_arena + 128, rt->act_cuda_type, 8,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     CUDA_CHECK(cudaMemsetAsync(kv->d_decode_arena, 0, d_arena_sz, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -791,8 +796,9 @@ size_t tkm_runtime_prefill(TkmRuntime *rt, const float *h_input, int prompt_len,
             k_f32_to_i32_clamp<<<(in_cap_elems + 255) / 256, 256, 0, rt->stream>>>(
                 rt->d_input_f32, rt->d_tokens_i32, in_cap_elems, emb_v);
         } else {
+            int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
             k_f32_to_f16<<<(in_cap_elems + 255) / 256, 256, 0, rt->stream>>>(
-                rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_cap_elems);
+                rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_cap_elems, is_bf16);
         }
         rt->kv.prefill_chunk_len = clen;
         tkm_gpu_execute_forward_pass(rt, 1, B);
@@ -1228,7 +1234,7 @@ static void record_spec_verify_stream(TkmRuntime *rt) {
         kv->d_vocab_bitmask, kv->d_vocab_mask_active,
         kv->d_spec_vocab_bitmasks, kv->d_spec_mask_steps, kv->vocab_mask_words,
         kv->d_spec_out_i32, kv->d_spec_num_draft,
-        0, 1, C_out, kv->max_seq_len);
+        0, 1, C_out, kv->max_seq_len, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     for (int i = 1; i <= kv->logits_nid; i++) {
         const TkmNode *n = &sg->nodes[i];
         if (n->dead) continue;
@@ -1359,7 +1365,7 @@ int tkm_runtime_verify_speculative_tokens(
         target_rt->kv.d_spec_vocab_bitmasks, target_rt->kv.d_spec_mask_steps,
         target_rt->kv.vocab_mask_words,
         target_rt->kv.d_spec_out_i32, NULL,
-        start_pos, num_draft, C_out, target_rt->kv.max_seq_len);
+        start_pos, num_draft, C_out, target_rt->kv.max_seq_len, (target_rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
 
     int32_t h_spec[TKM_MAX_SPEC_DRAFT + 2];
     CUDA_CHECK(cudaMemcpyAsync(h_spec, target_rt->kv.d_spec_out_i32,
@@ -1463,7 +1469,7 @@ static int prefill_multimodal_core(TkmRuntime *rt, const int32_t *h_tokens, int 
     CUDA_CHECK(cudaMemcpyAsync(d_vis_f32, h_vision_embeds, vis_elems * sizeof(float),
                                cudaMemcpyHostToDevice, rt->stream));
     k_f32_to_f16<<<((int)vis_elems + 255) / 256, 256, 0, rt->stream>>>(
-        d_vis_f32, rt->kv.d_mm_embeds_h, (int)vis_elems);
+        d_vis_f32, rt->kv.d_mm_embeds_h, (int)vis_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     CUDA_CHECK(cudaFree(d_vis_f32));
 
     int32_t *h_slots = (int32_t*)malloc((size_t)B * (size_t)prompt_len * sizeof(int32_t));
@@ -2432,7 +2438,7 @@ int tkm_runtime_set_multimodal_features(
         CUDA_CHECK(cudaMemcpyAsync(d_tmp, h_vision_embeds, n_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(int)((n_elems + 255) / 256), 256, 0, rt->stream>>>(
-            d_tmp, rt->d_mm_train_embeds_h, (int)n_elems);
+            d_tmp, rt->d_mm_train_embeds_h, (int)n_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
         CUDA_CHECK(cudaStreamSynchronize(rt->stream));
         CUDA_CHECK(cudaFree(d_tmp));
     } else {
@@ -2544,9 +2550,10 @@ int tkm_runtime_step_with_dout(
         k_opt_begin_step<<<1, 1, 0, rt->stream>>>(rt->d_opt_state);
     }
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     k_f32_to_f16<<<(int)((in_elems + 255) / 256), 256, 0, rt->stream>>>(
-        rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), (int)in_elems);
+        rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), (int)in_elems, is_bf16);
 
     tkm_gpu_execute_forward_pass_upto(rt, 0, B, last_nid);
 
@@ -2554,7 +2561,7 @@ int tkm_runtime_step_with_dout(
     CUDA_CHECK(cudaMalloc(&d_dout_f32, out_elems * sizeof(float)));
     CUDA_CHECK(cudaMemcpyAsync(d_dout_f32, h_ext_dout, out_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     k_f32_to_f16<<<(int)((out_elems + 255) / 256), 256, 0, rt->stream>>>(
-        d_dout_f32, (__half*)(rt->d_grad_arena + g->nodes[last_nid].grad_offset), (int)out_elems);
+        d_dout_f32, (__half*)(rt->d_grad_arena + g->nodes[last_nid].grad_offset), (int)out_elems, is_bf16);
 
     tkm_gpu_execute_backward_pass_ex(rt, last_nid, accum_param);
     tkm_gpu_run_optimizer_or_advance_rng(rt, run_opt, K, 1);
@@ -2596,7 +2603,7 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
     float *d_tmp = NULL;
     CUDA_CHECK(cudaMalloc(&d_tmp, elems * sizeof(float)));
     CUDA_CHECK(cudaMemcpyAsync(d_tmp, h_encoder_hidden, elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
-    k_f32_to_f16<<<(int)((elems + 255) / 256), 256, 0, rt->stream>>>(d_tmp, rt->d_cross_ctx_h, (int)elems);
+    k_f32_to_f16<<<(int)((elems + 255) / 256), 256, 0, rt->stream>>>(d_tmp, rt->d_cross_ctx_h, (int)elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     int32_t el = (int32_t)enc_seq_len;
     CUDA_CHECK(cudaMemcpyAsync(rt->d_cross_ctx_len, &el, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     if (rt->training_enabled && rt->d_cross_ctx_grad_h) {
@@ -2667,7 +2674,7 @@ int tkm_runtime_get_cross_context_grads(TkmRuntime *rt, float *h_out_enc_grads, 
     size_t elems = (size_t)rt->graph.batch_size * (size_t)rt->cross_ctx_len * (size_t)rt->cross_ctx_dim;
     if (grad_capacity < elems) return 0;
     k_f16_to_f32<<<(int)((elems + 255) / 256), 256, 0, rt->stream>>>(
-        rt->d_cross_ctx_grad_h, rt->d_cross_ctx_grad_f32, (int)elems);
+        rt->d_cross_ctx_grad_h, rt->d_cross_ctx_grad_f32, (int)elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     CUDA_CHECK(cudaMemcpyAsync(h_out_enc_grads, rt->d_cross_ctx_grad_f32,
                                elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
