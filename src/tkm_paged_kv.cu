@@ -984,6 +984,10 @@ static void exec_paged_sub_graph(TkmRuntime *rt, const TkmGraph *sg, uint8_t *ar
 
 int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
     if (!rt) return 0;
+    if (rt->compute_dtype == TKM_DTYPE_BF16) {
+        fprintf(stderr, "[TKM API Error] Paged KV-cache does not yet support BF16 runtimes; use FP16.\n");
+        return 0;
+    }
     TkmPagedKvCfg c = cfg ? *cfg : tkm_paged_kv_cfg_default();
     if (c.block_size <= 0) c.block_size = TKM_PAGED_BLOCK_SIZE;
     if (c.block_size != TKM_PAGED_BLOCK_SIZE) return 0;
@@ -1468,11 +1472,12 @@ int tkm_runtime_paged_prefill_seq(
     if (h_last_logits) {
         const TkmNode *ln = &pk->prefill_graph.nodes[pk->logits_nid];
         const __half *out_h = (const __half*)(pk->d_prefill_arena + ln->out_offset);
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         if (ln->op == OP_FC) {
-            k_f16_to_f32<<<(out_c + 255) / 256, 256, 0, rt->stream>>>(out_h, pk->d_logits_f32, out_c);
+            k_f16_to_f32<<<(out_c + 255) / 256, 256, 0, rt->stream>>>(out_h, pk->d_logits_f32, out_c, is_bf16);
         } else {
             k_extract_last_token_f32<<<(out_c + 255) / 256, 256, 0, rt->stream>>>(
-                out_h, pk->d_logits_f32, 1, S_cap, last_clen - 1, out_c);
+                out_h, pk->d_logits_f32, 1, S_cap, last_clen - 1, out_c, is_bf16);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_last_logits, pk->d_logits_f32,
                                    (size_t)out_c * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
@@ -1678,7 +1683,7 @@ static int paged_exec_decode_batch_internal(
     int out_elems = batch_count * out_c;
     k_f16_to_f32<<<(out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(pk->d_batch_arena + pk->batch_graph.nodes[pk->logits_nid].out_offset),
-        pk->d_logits_f32, out_elems);
+        pk->d_logits_f32, out_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
 
     for (int b = 0; b < batch_count; b++) {
         pk->seq_len[h_seq_ids[b]]++;

@@ -1296,17 +1296,21 @@ void k_fp8_dequant_tile(const uint8_t * __restrict__ w_fp8,
     tkm_st_act(&out_act[idx], val, is_bf16);
 }
 
-/* Single-block max-abs reduction + dynamic E4M3 quantization for sm_89+ cublasLt */
+/* Stage 1 of multi-block dynamic FP8 activation quantization (CUDA Graph safe):
+   Computes global finite max-abs into d_amax_out (must be zero-initialized before launch).
+   Uses IEEE-754 non-negative float bit order for atomicMax. */
 __global__ __launch_bounds__(256, 4)
-void k_fp8_quantize_act(const __half * __restrict__ in_act,
-                        uint8_t * __restrict__ out_fp8,
-                        float * __restrict__ d_act_scale,
-                        int n_elems, int is_bf16) {
+void k_fp8_amax_reduce_act(const __half * __restrict__ in_act,
+                           float * __restrict__ d_amax_out,
+                           int n_elems, int is_bf16) {
     __shared__ float s_max[8];
     float local_max = 0.0f;
-    for (int i = threadIdx.x; i < n_elems; i += blockDim.x) {
-        float v = fabsf(tkm_ld_act(&in_act[i], is_bf16));
-        if (v > local_max) local_max = v;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_elems; i += gridDim.x * blockDim.x) {
+        float raw = tkm_ld_act(&in_act[i], is_bf16);
+        if (isfinite(raw)) {
+            float v = fabsf(raw);
+            if (v > local_max) local_max = v;
+        }
     }
     for (int m = 16; m >= 1; m >>= 1) {
         float om = __shfl_xor_sync(0xffffffffu, local_max, m);
@@ -1322,17 +1326,49 @@ void k_fp8_quantize_act(const __half * __restrict__ in_act,
             float om = __shfl_xor_sync(0xffffffffu, bm, m);
             if (om > bm) bm = om;
         }
-        if (lane == 0) {
-            float sc = (bm > 1e-12f) ? (bm / 448.0f) : 1.0f;
-            s_max[0] = sc;
-            if (d_act_scale) *d_act_scale = sc;
+        if (lane == 0 && d_amax_out && bm > 0.0f && isfinite(bm)) {
+            atomicMax(reinterpret_cast<unsigned int*>(d_amax_out), __float_as_uint(bm));
         }
     }
-    __syncthreads();
-    float inv_sc = 1.0f / s_max[0];
-    for (int i = threadIdx.x; i < n_elems; i += blockDim.x) {
-        float v = tkm_ld_act(&in_act[i], is_bf16) * inv_sc;
+}
+
+/* Stage 2 of multi-block dynamic FP8 E4M3 activation quantization:
+   Reads global finite amax from d_act_scale_pair[1], writes E4M3 scale to d_act_scale_pair[0]
+   (zero data race across blocks), and quantizes all activations in parallel (non-finite -> 0). */
+__global__ __launch_bounds__(256, 4)
+void k_fp8_quantize_act_scaled(const __half * __restrict__ in_act,
+                               uint8_t * __restrict__ out_fp8,
+                               float * __restrict__ d_act_scale_pair,
+                               int n_elems, int is_bf16) {
+    float amax = d_act_scale_pair ? d_act_scale_pair[1] : 0.0f;
+    float sc = (isfinite(amax) && amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    if (blockIdx.x == 0 && threadIdx.x == 0 && d_act_scale_pair) {
+        d_act_scale_pair[0] = sc;
+    }
+    float inv_sc = 1.0f / sc;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_elems; i += gridDim.x * blockDim.x) {
+        float raw = tkm_ld_act(&in_act[i], is_bf16);
+        float v = isfinite(raw) ? (raw * inv_sc) : 0.0f;
         out_fp8[i] = tkm_f32_to_fp8(v, 0);
+    }
+}
+
+/* Post-GEMM per-output-channel row scale epilogue for cublasLt FP8 path,
+   guaranteeing exact parity with k_fp8_dequant_tile when d_W_fp8_row_scales != 1.0f. */
+__global__ __launch_bounds__(256, 4)
+void k_fp8_apply_row_scales(__half * __restrict__ out_act,
+                            const float * __restrict__ d_row_scales,
+                            int rows, int N_out, int is_bf16) {
+    size_t total = (size_t)rows * (size_t)N_out;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        int col = (int)(idx % (size_t)N_out);
+        float rs = d_row_scales[col];
+        if (rs != 1.0f) {
+            float v = tkm_ld_act(&out_act[idx], is_bf16);
+            tkm_st_act(&out_act[idx], v * rs, is_bf16);
+        }
     }
 }
 
@@ -1341,9 +1377,12 @@ void k_fp8_quantize_act(const __half * __restrict__ in_act,
    In column-major cuBLAS terms: D[N_out, rows] = W_fp8[K, N_out]^T @ in_fp8[K, rows]
    Strictly adheres to CUDA 13.3 cublasLt.h requirements (TN layout, 16-elem alignment,
    CUBLAS_COMPUTE_32F, CUDA_R_32F scales, A/B device scale pointers, FAST_ACCUM).
+   Applies d_W_row_scales post-GEMM so behavior matches k_fp8_dequant_tile for arbitrary row scales.
+   Note: activation B matrix is always quantized to E4M3FN (per Ada/Hopper Tensor Core convention).
    Returns 1 if executed natively on sm_89+, 0 to fall back to tiled dequant + cublasGemmEx. */
 int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
-                              int is_e5m2, const void *d_in_act, void *d_out_act,
+                              const float *d_W_row_scales, int is_e5m2,
+                              const void *d_in_act, void *d_out_act,
                               int rows, int K, int N_out) {
     if (!rt || !rt->cublas_lt || rt->sm_arch < 89) return 0;
     if ((rows % 16) != 0 || (K % 16) != 0 || (N_out % 16) != 0) return 0;
@@ -1351,7 +1390,13 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
     if (!rt->d_fp8_act_ws || rt->fp8_act_ws_elems < act_elems || !rt->d_fp8_act_scale) return 0;
 
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    k_fp8_quantize_act<<<1, 256, 0, rt->stream>>>(
+    int q_blks = (int)((act_elems + 255) / 256);
+    if (q_blks > 256) q_blks = 256;
+    if (q_blks < 1) q_blks = 1;
+    CUDA_CHECK(cudaMemsetAsync(rt->d_fp8_act_scale + 1, 0, sizeof(float), rt->stream));
+    k_fp8_amax_reduce_act<<<q_blks, 256, 0, rt->stream>>>(
+        (const __half*)d_in_act, rt->d_fp8_act_scale + 1, (int)act_elems, is_bf16);
+    k_fp8_quantize_act_scaled<<<q_blks, 256, 0, rt->stream>>>(
         (const __half*)d_in_act, rt->d_fp8_act_ws, rt->d_fp8_act_scale,
         (int)act_elems, is_bf16);
 
@@ -1402,7 +1447,17 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
                 &heur.algo,
                 rt->d_cublas_ws, ws_bytes,
                 rt->stream);
-            if (ms == CUBLAS_STATUS_SUCCESS) ok = 1;
+            if (ms == CUBLAS_STATUS_SUCCESS) {
+                if (d_W_row_scales) {
+                    size_t out_tot = (size_t)rows * (size_t)N_out;
+                    int r_blks = (int)((out_tot + 255) / 256);
+                    if (r_blks > 256) r_blks = 256;
+                    if (r_blks < 1) r_blks = 1;
+                    k_fp8_apply_row_scales<<<r_blks, 256, 0, rt->stream>>>(
+                        (__half*)d_out_act, d_W_row_scales, rows, N_out, is_bf16);
+                }
+                ok = 1;
+            }
         }
     }
 

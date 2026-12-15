@@ -5380,7 +5380,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
 
         float *w1 = (float*)malloc(64 * 64 * sizeof(float));
         float *w2 = (float*)malloc(64 * 32 * sizeof(float));
-        float *w1_rt = (float*)malloc(64 * 64 * sizeof(float));
+        float *w1_rt = (float*)calloc(64 * 64, sizeof(float));
         for (int i = 0; i < 64 * 64; i++) w1[i] = 0.12f * sinf((float)i * 0.17f);
         for (int i = 0; i < 64 * 32; i++) w2[i] = 0.12f * cosf((float)i * 0.13f);
 
@@ -5409,28 +5409,49 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
             if (d > w_err) w_err = d;
         }
 
-        float inp[16 * 64], oref[16 * 32], oe4[16 * 32], oe5[16 * 32];
+        float inp[16 * 64], oref[16 * 32], oref_f32[16 * 32], oe4[16 * 32], oe5[16 * 32];
         for (int i = 0; i < 16 * 64; i++) inp[i] = 0.4f * sinf((float)i * 0.07f + 0.5f);
+        /* Exact CPU FP32 reference: FC(64) -> SiLU -> FC(32) */
+        for (int r = 0; r < 16; r++) {
+            float hid[64];
+            for (int j = 0; j < 64; j++) {
+                float acc = 0.0f;
+                for (int k = 0; k < 64; k++) acc += inp[r * 64 + k] * w1[k * 64 + j];
+                hid[j] = acc / (1.0f + expf(-acc));
+            }
+            for (int c = 0; c < 32; c++) {
+                float acc = 0.0f;
+                for (int j = 0; j < 64; j++) acc += hid[j] * w2[j * 32 + c];
+                oref_f32[r * 32 + c] = acc;
+            }
+        }
         size_t nr = rref ? tkm_runtime_forward(rref, inp, oref, 16 * 32) : 0;
         size_t n4 = re4  ? tkm_runtime_forward(re4,  inp, oe4,  16 * 32) : 0;
         size_t n5 = re5  ? tkm_runtime_forward(re5,  inp, oe5,  16 * 32) : 0;
 
+        int dev_maj = 0, dev_min = 0;
+        cudaDeviceGetAttribute(&dev_maj, cudaDevAttrComputeCapabilityMajor, 0);
+        cudaDeviceGetAttribute(&dev_min, cudaDevAttrComputeCapabilityMinor, 0);
+        int expect_native_tc = ((dev_maj * 10 + dev_min) >= 89) ? 1 : 0;
+        int got_native_tc = re4 ? tkm_runtime_has_native_fp8_tc(re4) : -1;
+
         float d_e4 = 0.0f, d_e5 = 0.0f;
-        int ok_fp8 = (nr == 16 * 32 && n4 == 16 * 32 && n5 == 16 * 32);
+        int ok_fp8 = (nr == 16 * 32 && n4 == 16 * 32 && n5 == 16 * 32 && got_native_tc == expect_native_tc);
         if (ok_fp8) {
             for (size_t i = 0; i < nr; i++) {
                 if (!isfinite(oe4[i]) || !isfinite(oe5[i])) { ok_fp8 = 0; break; }
-                float e4 = fabsf(oref[i] - oe4[i]);
-                float e5 = fabsf(oref[i] - oe5[i]);
+                float e4 = fabsf(oref_f32[i] - oe4[i]);
+                float e5 = fabsf(oref_f32[i] - oe5[i]);
                 if (e4 > d_e4) d_e4 = e4;
                 if (e5 > d_e5) d_e5 = e5;
             }
         }
-        ok_fp8 = ok_fp8 && (w_err < 0.05f) && (d_e4 < 0.12f) && (d_e5 < 0.25f);
+        ok_fp8 = ok_fp8 && (w_err < 0.02f) && (d_e4 < 0.03f) && (d_e5 < 0.06f);
         if (!ok_fp8) fails++;
         if (verbose || !ok_fp8) {
-            printf("  [L1.18 FP8 E4M3FN & E5M2 Quantized GEMM] %s (w_err=%.3e e4m3=%.3e e5m2=%.3e native_tc=%d)\n",
-                   ok_fp8 ? "PASS" : "FAIL", w_err, d_e4, d_e5, re4 ? tkm_runtime_has_native_fp8_tc(re4) : 0);
+            printf("  [L1.18 FP8 E4M3FN & E5M2 Quantized GEMM] %s (w_err=%.3e e4m3=%.3e e5m2=%.3e path=%s)\n",
+                   ok_fp8 ? "PASS" : "FAIL", w_err, d_e4, d_e5,
+                   got_native_tc ? "sm89_cublasLt" : "sm80_dequant");
         }
 
         free(w1); free(w2); free(w1_rt);
@@ -5585,22 +5606,121 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         TkmRuntime *row_shards[2] = { rr0, rr1 };
         const float *row_inps[2] = { x0, x1 };
         int rs_ok = tkm_tp_allreduce_sum_f32(row_shards, 2, row_inps, out_rs, 8 * 32);
+        /* Verify out-of-bounds elems mismatch is cleanly rejected (returns 0) */
+        int rs_oob_rejected = (tkm_tp_allreduce_sum_f32(row_shards, 2, row_inps, out_rs, 8 * 32 + 16) == 0);
         float row_diff = 0.0f;
         for (int i = 0; i < 8 * 32; i++) {
             float d = fabsf(out_rf[i] - out_rs[i]);
             if (d > row_diff) row_diff = d;
         }
 
-        int tp_ok = cg_ok && rs_ok && (col_diff < 1e-3f) && (row_diff < 2e-3f);
+        int tp_ok = cg_ok && rs_ok && rs_oob_rejected && (col_diff < 1e-3f) && (row_diff < 2e-3f);
         if (!tp_ok) fails++;
         if (verbose || !tp_ok) {
-            printf("  [L1.18 Tensor Parallelism (Col Gather & Row Reduce)] %s (col_diff=%.3e row_diff=%.3e)\n",
-                   tp_ok ? "PASS" : "FAIL", col_diff, row_diff);
+            printf("  [L1.18 Tensor Parallelism (Col Gather & Row Reduce)] %s (col_diff=%.3e row_diff=%.3e oob_guard=%d)\n",
+                   tp_ok ? "PASS" : "FAIL", col_diff, row_diff, rs_oob_rejected);
         }
 
         free(wc); free(wc0); free(wc1); free(wr);
         tkm_runtime_free(rcf); tkm_runtime_free(rc0); tkm_runtime_free(rc1);
         tkm_runtime_free(rrf); tkm_runtime_free(rr0); tkm_runtime_free(rr1);
+    }
+
+    /* ---- 5. BF16 Non-TC Attention (hd=32), LoRA, Safetensors & Explicit Rejection ---- */
+    {
+        const char *dsl_hd32_f16 =
+            "dtype: fp16\n"
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  a: RMSNorm(1e-5) -> { q: FC(64, bias=false), k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=2, kv=2, d=32, causal=false) -> FC(32, bias=false)\n";
+        const char *dsl_hd32_bf16 =
+            "dtype: bf16\n"
+            "input: 1x8x64\n"
+            "flow:\n"
+            "  a: RMSNorm(1e-5) -> { q: FC(64, bias=false), k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=2, kv=2, d=32, causal=false) -> FC(32, bias=false)\n";
+
+        TkmRuntime *rf = tkm_audit_compile_dsl(dsl_hd32_f16,  1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rb = tkm_audit_compile_dsl(dsl_hd32_bf16, 1, 1, 1, 0, strict_ieee);
+        int ok_hd32 = (rf != NULL && rb != NULL);
+        float hd32_diff = 0.0f;
+        if (ok_hd32) {
+            const TkmGraph *gf = tkm_runtime_get_graph(rf);
+            for (int i = 1; i < gf->num_nodes; i++) {
+                if (gf->nodes[i].dead) continue;
+                int in_d = 0, out_d = 0;
+                tkm_audit_get_node_dims(rf, i, &in_d, &out_d);
+                if (in_d > 0 && out_d > 0) {
+                    float *tw = (float*)malloc((size_t)in_d * (size_t)out_d * sizeof(float));
+                    if (tw) {
+                        tkm_audit_read_node_weights(rf, i, tw, NULL, NULL, NULL, 0);
+                        tkm_audit_write_node_weights(rb, i, tw, NULL, NULL, NULL);
+                        free(tw);
+                    }
+                }
+            }
+            float x_hd[8 * 64], yf[8 * 32], yb[8 * 32];
+            for (int i = 0; i < 8 * 64; i++) x_hd[i] = 0.35f * sinf((float)i * 0.13f);
+            size_t nf = tkm_runtime_forward(rf, x_hd, yf, 8 * 32);
+            size_t nb = tkm_runtime_forward(rb, x_hd, yb, 8 * 32);
+            if (nf != 8 * 32 || nb != 8 * 32) ok_hd32 = 0;
+            for (size_t i = 0; ok_hd32 && i < nf; i++) {
+                if (!isfinite(yb[i])) { ok_hd32 = 0; break; }
+                float d = fabsf(yf[i] - yb[i]);
+                if (d > hd32_diff) hd32_diff = d;
+            }
+            if (hd32_diff > 0.08f) ok_hd32 = 0;
+        }
+        /* Explicit rejection of BF16 + KV-cache / Paged KV / W4A16 */
+        int rej_kv = rb ? (tkm_runtime_enable_kv_cache(rb, 32) == 0) : 0;
+        int rej_pk = rb ? (tkm_runtime_enable_paged_kv(rb, NULL) == 0) : 0;
+        const char *dsl_bf16_w4 =
+            "dtype: bf16\n"
+            "input: 1x8x128\n"
+            "flow:\n"
+            "  l1: FC(128, bias=false, quant=w4a16)\n";
+        TkmRuntime *rw4 = tkm_audit_compile_dsl(dsl_bf16_w4, 1, 1, 1, 0, strict_ieee);
+        int rej_w4 = (rw4 == NULL);
+        if (rw4) tkm_runtime_free(rw4);
+        tkm_runtime_free(rf);
+        tkm_runtime_free(rb);
+
+        /* BF16 + LoRA + Safetensors roundtrip */
+        const char *dsl_bf16_lora =
+            "dtype: bf16\n"
+            "input: 1x8x32\n"
+            "flow:\n"
+            "  l1: FC(32, bias=false, lora=4)\n";
+        TkmRuntime *rl1 = tkm_audit_compile_dsl(dsl_bf16_lora, 1, 1, 1, 0, strict_ieee);
+        TkmRuntime *rl2 = tkm_audit_compile_dsl(dsl_bf16_lora, 1, 1, 1, 0, strict_ieee);
+        int ok_lora_st = (rl1 != NULL && rl2 != NULL);
+        float st_diff = 0.0f;
+        const char *tmp_st = "_audit_v13_bf16_lora.safetensors";
+        if (ok_lora_st) {
+            float x_l[8 * 32], y1[8 * 32], y2[8 * 32];
+            for (int i = 0; i < 8 * 32; i++) x_l[i] = 0.3f * cosf((float)i * 0.11f);
+            ok_lora_st = tkm_runtime_merge_lora(rl1) &&
+                         tkm_save_safetensors(rl1, tmp_st) &&
+                         tkm_load_safetensors(rl2, tmp_st, NULL, 0);
+            if (ok_lora_st) {
+                tkm_runtime_forward(rl1, x_l, y1, 8 * 32);
+                tkm_runtime_forward(rl2, x_l, y2, 8 * 32);
+                for (int i = 0; i < 8 * 32; i++) {
+                    float d = fabsf(y1[i] - y2[i]);
+                    if (d > st_diff) st_diff = d;
+                }
+                if (st_diff > 0.02f) ok_lora_st = 0;
+            }
+            remove(tmp_st);
+        }
+        tkm_runtime_free(rl1);
+        tkm_runtime_free(rl2);
+
+        int aux_ok = ok_hd32 && rej_kv && rej_pk && rej_w4 && ok_lora_st;
+        if (!aux_ok) fails++;
+        if (verbose || !aux_ok) {
+            printf("  [L1.18 BF16 Non-TC Attn, LoRA/Safetensors & Guards] %s (hd32=%.3e st=%.3e rej_kv=%d rej_pk=%d rej_w4=%d)\n",
+                   aux_ok ? "PASS" : "FAIL", hd32_diff, st_diff, rej_kv, rej_pk, rej_w4);
+        }
     }
 
     return fails;

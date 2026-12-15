@@ -581,7 +581,8 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
 void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
                                      const char *unit_name, CUmodule *out_mod);
 int  tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
-                               int is_e5m2, const void *d_in_act, void *d_out_act,
+                               const float *d_W_row_scales, int is_e5m2,
+                               const void *d_in_act, void *d_out_act,
                                int rows, int K, int N_out);
 
 /* Internal cross-module runtime functions */
@@ -819,7 +820,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
                               int * __restrict__ corr_acc,
                               int rows, int cols, int is_eval,
                               int valid_rows, int loss_kind, float gamma,
-                              int denom_rows_arg, int is_bf16 = 0);
+                              int denom_rows_arg, int is_bf16);
 __global__ __launch_bounds__(256, 4)
 void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          const int32_t * __restrict__ labels_i32,
@@ -829,9 +830,9 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          __half * __restrict__ dlogits,
                                          float * __restrict__ loss_acc,
                                          int rows, int cols);
-__global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n, int is_bf16 = 0);
-__global__ void k_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n, int is_bf16 = 0);
-__global__ void k_fill_f16(__half * __restrict__ dst, int n, float val, int is_bf16 = 0);
+__global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n, int is_bf16);
+__global__ void k_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n, int is_bf16);
+__global__ void k_fill_f16(__half * __restrict__ dst, int n, float val, int is_bf16);
 __global__ void k_fp8_init_default(uint8_t * __restrict__ w_fp8, float * __restrict__ d_scale,
                                    float * __restrict__ d_row_scales, int K, int N,
                                    int is_e5m2, float init_scale);
@@ -843,10 +844,18 @@ void k_fp8_dequant_tile(const uint8_t * __restrict__ w_fp8,
                         int K, int N, int n_start, int n_tile,
                         int is_e5m2, int is_bf16);
 __global__ __launch_bounds__(256, 4)
-void k_fp8_quantize_act(const __half * __restrict__ in_act,
-                        uint8_t * __restrict__ out_fp8,
-                        float * __restrict__ d_act_scale,
-                        int n_elems, int is_bf16);
+void k_fp8_amax_reduce_act(const __half * __restrict__ in_act,
+                           float * __restrict__ d_amax_out,
+                           int n_elems, int is_bf16);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_quantize_act_scaled(const __half * __restrict__ in_act,
+                               uint8_t * __restrict__ out_fp8,
+                               float * __restrict__ d_act_scale_pair,
+                               int n_elems, int is_bf16);
+__global__ __launch_bounds__(256, 4)
+void k_fp8_apply_row_scales(__half * __restrict__ out_act,
+                            const float * __restrict__ d_row_scales,
+                            int rows, int N_out, int is_bf16);
 __global__ void k_resident_gather(const __half * __restrict__ images,
                                   const uint8_t * __restrict__ labels,
                                   const uint32_t * __restrict__ order,
@@ -858,7 +867,7 @@ __global__ void k_resident_advance_lr(float * __restrict__ d_lr,
                                       uint32_t * __restrict__ batch_idx,
                                       uint32_t * __restrict__ global_step,
                                       const TkmSchedule * __restrict__ sched);
-__global__ void k_perturb_f16(__half * __restrict__ ptr, int idx, float delta, int is_bf16 = 0);
+__global__ void k_perturb_f16(__half * __restrict__ ptr, int idx, float delta, int is_bf16);
 __global__ __launch_bounds__(256, 4)
 void k_mixpool2x2_fwd_h2(const __half2 * __restrict__ in, __half2 * __restrict__ out,
                          uint16_t * __restrict__ mask, int N, int H_out, int W_out, int C2, float ratio);

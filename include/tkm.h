@@ -839,6 +839,8 @@ TKM_API TkmRuntime *tkm_runtime_ignite_on_device(const TkmGraph *g, const char *
                                                  int device_id, int training_enabled);
 TKM_API int         tkm_runtime_get_device(const TkmRuntime *rt);
 
+/* Multi-GPU Pipeline Engine (single-batch sequential stage-to-stage handoff over P2P / pinned host;
+   micro-batch 1F1B overlap is not yet implemented). */
 typedef struct TkmPipelineEngine TkmPipelineEngine;
 TKM_API TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_stages);
 TKM_API size_t             tkm_pipeline_forward(TkmPipelineEngine *pipe,

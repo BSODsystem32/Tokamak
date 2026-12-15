@@ -121,7 +121,7 @@ void k_v12_diff_q_sample(const float * __restrict__ clean_f32,
                          __half * __restrict__ out_noisy_h,
                          float * __restrict__ out_target_f32,
                          int B, int L, int num_train_ts, int pred_type,
-                         float flow_shift, uint64_t seed, uint32_t step_ctr) {
+                         float flow_shift, uint64_t seed, uint32_t step_ctr, int is_bf16) {
     int total = B * L;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x;
          idx < total;
@@ -143,7 +143,7 @@ void k_v12_diff_q_sample(const float * __restrict__ clean_f32,
             float t = (s * u) / (1.0f + (s - 1.0f) * u);
             t = fminf(fmaxf(t, 1e-4f), 1.0f - 1e-4f);
             if ((idx % L) == 0 && out_timesteps) out_timesteps[b] = t * (float)(num_train_ts > 0 ? num_train_ts : 1000);
-            out_noisy_h[idx]    = __float2half((1.0f - t) * x0 + t * eps);
+            tkm_st_act(&out_noisy_h[idx], (1.0f - t) * x0 + t * eps, is_bf16);
             out_target_f32[idx] = eps - x0;
         } else {
             int T = (num_train_ts > 1) ? num_train_ts : 1000;
@@ -152,7 +152,7 @@ void k_v12_diff_q_sample(const float * __restrict__ clean_f32,
             float ab = alphas_cumprod ? alphas_cumprod[ti] : (1.0f - (float)(ti + 1) / (float)(T + 1));
             float a_t = sqrtf(fmaxf(ab, 1e-8f));
             float s_t = sqrtf(fmaxf(1.0f - ab, 1e-8f));
-            out_noisy_h[idx] = __float2half(a_t * x0 + s_t * eps);
+            tkm_st_act(&out_noisy_h[idx], a_t * x0 + s_t * eps, is_bf16);
             if (pred_type == 1) { /* TKM_PRED_V_PRED */
                 out_target_f32[idx] = a_t * eps - s_t * x0;
             } else {              /* TKM_PRED_EPSILON */
@@ -165,14 +165,14 @@ void k_v12_diff_q_sample(const float * __restrict__ clean_f32,
 __global__ __launch_bounds__(256, 4)
 void k_v12_diff_stage_model_in(const float * __restrict__ latents_f32,
                                __half * __restrict__ arena_in_h,
-                               int B_out, int L, int cfg_active, float in_scale) {
+                               int B_out, int L, int cfg_active, float in_scale, int is_bf16) {
     int B_lat = cfg_active ? (B_out >> 1) : B_out;
     int total = B_out * L;
     int idx   = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int b_out = idx / L, l = idx % L;
     int b_lat = b_out % B_lat;
-    arena_in_h[idx] = __float2half(latents_f32[(size_t)b_lat * (size_t)L + (size_t)l] * in_scale);
+    tkm_st_act(&arena_in_h[idx], latents_f32[(size_t)b_lat * (size_t)L + (size_t)l] * in_scale, is_bf16);
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -184,7 +184,7 @@ void k_v12_diff_solver_step(float * __restrict__ latents_f32,
                             float t_cur, float t_next,
                             float alpha_bar_t, float alpha_bar_prev,
                             float sigma_cur, float sigma_next,
-                            float prev_h, float eta, uint64_t seed) {
+                            float prev_h, float eta, uint64_t seed, int is_bf16) {
     int total = B_lat * L;
     int idx   = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -192,11 +192,11 @@ void k_v12_diff_solver_step(float * __restrict__ latents_f32,
 
     float m_pred;
     if (cfg_active) {
-        float u = __half2float(__ldg(&model_out_h[(size_t)b * (size_t)L + (size_t)l]));
-        float c = __half2float(__ldg(&model_out_h[(size_t)(B_lat + b) * (size_t)L + (size_t)l]));
+        float u = tkm_ld_act(&model_out_h[(size_t)b * (size_t)L + (size_t)l], is_bf16);
+        float c = tkm_ld_act(&model_out_h[(size_t)(B_lat + b) * (size_t)L + (size_t)l], is_bf16);
         m_pred  = fmaf(guidance_scale, c - u, u);
     } else {
-        m_pred  = __half2float(__ldg(&model_out_h[idx]));
+        m_pred  = tkm_ld_act(&model_out_h[idx], is_bf16);
     }
 
     float x = latents_f32[idx];
@@ -363,12 +363,23 @@ int tkm_runtime_set_cond_vector(TkmRuntime *rt, const float *h_cond, int cond_di
         }
     }
     size_t elems = (size_t)B * (size_t)rt->diff_cond_dim;
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     __half *h_tmp = (__half*)calloc(elems, sizeof(__half));
     if (!h_tmp) return 0;
     for (int b = 0; b < B; b++) {
         for (int c = 0; c < cond_dim; c++) {
-            h_tmp[(size_t)b * (size_t)rt->diff_cond_dim + (size_t)c] =
-                __float2half(h_cond[(size_t)b * (size_t)cond_dim + (size_t)c]);
+            float v = h_cond[(size_t)b * (size_t)cond_dim + (size_t)c];
+            size_t dst_i = (size_t)b * (size_t)rt->diff_cond_dim + (size_t)c;
+            if (is_bf16) {
+                uint32_t u = 0;
+                memcpy(&u, &v, 4);
+                uint16_t bf = ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                    ? (uint16_t)((u >> 16) | 0x0040u)
+                    : (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                memcpy(&h_tmp[dst_i], &bf, 2);
+            } else {
+                h_tmp[dst_i] = __float2half(v);
+            }
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(rt->d_diff_cond_h, h_tmp, elems * sizeof(__half),
@@ -412,7 +423,8 @@ float tkm_runtime_step_regression(TkmRuntime *rt, const float *h_input, const fl
         CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-            rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_elems);
+            rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_elems,
+            (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     }
     if (h_target && rt->d_target_f32 && tgt_elems <= rt->target_elems_cap) {
         CUDA_CHECK(cudaMemcpyAsync(rt->d_target_f32, h_target, tgt_elems * sizeof(float),
@@ -473,7 +485,8 @@ float tkm_runtime_step_diffusion(TkmRuntime *rt, const float *h_clean_latents,
     k_v12_diff_q_sample<<<blks, 256, 0, rt->stream>>>(
         rt->d_input_f32, rt->d_diff_alphas_bar, rt->d_diff_timesteps_f32,
         (__half*)(rt->d_arena + g->nodes[0].out_offset), rt->d_target_f32,
-        B, L_in, T, (int)scfg.pred_type, scfg.flow_shift, seed, rt->diff_step_ctr++);
+        B, L_in, T, (int)scfg.pred_type, scfg.flow_shift, seed, rt->diff_step_ctr++,
+        (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
 
     tkm_gpu_launch_training_step_graph(rt, "Diffusion Fwd+MSELoss+Bwd");
     CUDA_CHECK(cudaMemcpyAsync(rt->h_pin_loss, rt->d_loss_buf, sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
@@ -684,8 +697,9 @@ int tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
             }
         }
 
+        int diff_is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         k_v12_diff_stage_model_in<<<(stage_tot + 255) / 256, 256, 0, rt->stream>>>(
-            d_lat_f32, d_arena_in, B, L, cfg_active, in_scale);
+            d_lat_f32, d_arena_in, B, L, cfg_active, in_scale, diff_is_bf16);
 
         CUDA_CHECK(cudaGraphLaunch(rt->diff_fwd_exec, rt->stream));
 
@@ -694,7 +708,7 @@ int tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
             B_lat, L, cfg_active, scfg.guidance_scale,
             (int)scfg.sched_type, (int)scfg.pred_type, s - start_step,
             t_cur, t_next, ab_t, ab_prev, sig_cur, sig_next,
-            prev_h, scfg.eta, seed);
+            prev_h, scfg.eta, seed, diff_is_bf16);
 
         if (d_mask_hw && d_clean_f32 && d_base_eps) {
             int is_final = (s + 1 >= N_steps) ? 1 : 0;

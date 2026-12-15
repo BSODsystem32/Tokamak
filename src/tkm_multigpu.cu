@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 BSODsystem32
 
-/* src/tkm_multigpu.cu -- Single-Node Multi-GPU Pipeline & Tensor Parallelism (CUDA 13.3 P2P + Pinned Fallback) */
+/* src/tkm_multigpu.cu -- Single-Node Multi-GPU Pipeline & Tensor Parallelism (CUDA 13.3 P2P + Pinned Fallback)
+   Note: tkm_pipeline_forward / tkm_pipeline_forward_tokens currently execute a single batch
+   sequentially across stages (no micro-batch 1F1B overlap yet). */
 #include "tkm_gpu_internal.cuh"
+
+#define MG_CUDA_OK(call)                                                                           \
+    do {                                                                                           \
+        cudaError_t _e = (call);                                                                   \
+        if (_e != cudaSuccess) {                                                                   \
+            fprintf(stderr, "[TKM MultiGPU Error] %s failed: %s\n", #call, cudaGetErrorString(_e));\
+            goto cleanup;                                                                          \
+        }                                                                                          \
+    } while (0)
 
 static int find_last_live_node(const TkmGraph *g) {
     if (!g || g->num_nodes <= 0) return -1;
@@ -257,103 +268,116 @@ extern "C" int tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
     int saved_dev = 0;
     (void)cudaGetDevice(&saved_dev);
 
+    int ok = 0;
     cudaEvent_t *ev = (cudaEvent_t*)calloc((size_t)num_shards, sizeof(cudaEvent_t));
     int *out_nids = (int*)calloc((size_t)num_shards, sizeof(int));
-    if (!ev || !out_nids) {
-        free(ev);
-        free(out_nids);
-        return 0;
+    float *d_sum_f32 = NULL;
+    __half *d_peer_tmp = NULL;
+    void *h_pin = NULL;
+    if (!ev || !out_nids) goto cleanup;
+
+    /* 0. Validate every shard & verify output element count matches elems (prevents OOB GPU reads) */
+    for (int s = 0; s < num_shards; s++) {
+        TkmRuntime *rt = shards[s];
+        if (!rt || !h_inputs[s]) goto cleanup;
+        int oid = find_last_live_node(&rt->graph);
+        if (oid < 0) goto cleanup;
+        const TkmNode *n_out = &rt->graph.nodes[oid];
+        size_t shard_elems = (size_t)rt->graph.batch_size * n_out->H * n_out->W * n_out->C;
+        if (shard_elems != elems) {
+            fprintf(stderr, "[TKM MultiGPU Error] TP allreduce shard %d output elems (%zu) != elems (%zu).\n",
+                    s, shard_elems, elems);
+            goto cleanup;
+        }
+        out_nids[s] = oid;
     }
 
     /* 1. Launch all shards concurrently on their respective devices & non-blocking streams */
     for (int s = 0; s < num_shards; s++) {
         TkmRuntime *rt = shards[s];
-        if (!rt || !h_inputs[s]) {
-            free(ev);
-            free(out_nids);
-            (void)cudaSetDevice(saved_dev);
-            return 0;
-        }
-        int oid = find_last_live_node(&rt->graph);
-        if (oid < 0) {
-            free(ev);
-            free(out_nids);
-            (void)cudaSetDevice(saved_dev);
-            return 0;
-        }
-        out_nids[s] = oid;
-        CUDA_CHECK(cudaSetDevice(rt->device_id));
-        CUDA_CHECK(cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming));
+        MG_CUDA_OK(cudaSetDevice(rt->device_id));
+        MG_CUDA_OK(cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming));
         int in_elems = rt->graph.batch_size * rt->graph.nodes[0].H * rt->graph.nodes[0].W * rt->graph.nodes[0].C;
         int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-        CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_inputs[s], (size_t)in_elems * sizeof(float),
+        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_inputs[s], (size_t)in_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
             rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems, is_bf16);
         tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
-        CUDA_CHECK(cudaEventRecord(ev[s], rt->stream));
+        MG_CUDA_OK(cudaEventRecord(ev[s], rt->stream));
     }
 
-    /* 2. Reduce-sum onto shard 0's device using P2P or pinned-host staging fallback */
-    TkmRuntime *r0 = shards[0];
-    CUDA_CHECK(cudaSetDevice(r0->device_id));
-    float *d_sum_f32 = NULL;
-    __half *d_peer_tmp = NULL;
-    CUDA_CHECK(cudaMalloc(&d_sum_f32, elems * sizeof(float)));
-    CUDA_CHECK(cudaMemsetAsync(d_sum_f32, 0, elems * sizeof(float), r0->stream));
-    if (num_shards > 1) {
-        CUDA_CHECK(cudaMalloc(&d_peer_tmp, elems * sizeof(__half)));
-    }
-
-    int blks = (int)((elems + 255) / 256);
-    for (int s = 0; s < num_shards; s++) {
-        TkmRuntime *rs = shards[s];
-        const __half *src_ptr = (const __half*)(rs->d_arena + rs->graph.nodes[out_nids[s]].out_offset);
-        int is_bf16 = (rs->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-        if (s == 0) {
-            k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(src_ptr, d_sum_f32, (int)elems, is_bf16);
-        } else if (rs->device_id == r0->device_id) {
-            CUDA_CHECK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
-            k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(src_ptr, d_sum_f32, (int)elems, is_bf16);
-        } else if (tkm_gpu_can_access_peer(rs->device_id, r0->device_id)) {
-            cudaError_t pe = cudaDeviceEnablePeerAccess(rs->device_id, 0);
-            if (pe == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
-            CUDA_CHECK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
-            CUDA_CHECK(cudaMemcpyPeerAsync(d_peer_tmp, r0->device_id, src_ptr, rs->device_id,
-                                           elems * sizeof(__half), r0->stream));
-            k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(d_peer_tmp, d_sum_f32, (int)elems, is_bf16);
-        } else {
-            void *h_pin = NULL;
-            CUDA_CHECK(cudaHostAlloc(&h_pin, elems * sizeof(__half), cudaHostAllocPortable));
-            CUDA_CHECK(cudaSetDevice(rs->device_id));
-            CUDA_CHECK(cudaMemcpyAsync(h_pin, src_ptr, elems * sizeof(__half), cudaMemcpyDeviceToHost, rs->stream));
-            CUDA_CHECK(cudaEventRecord(ev[s], rs->stream));
-            CUDA_CHECK(cudaSetDevice(r0->device_id));
-            CUDA_CHECK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
-            CUDA_CHECK(cudaMemcpyAsync(d_peer_tmp, h_pin, elems * sizeof(__half), cudaMemcpyHostToDevice, r0->stream));
-            k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(d_peer_tmp, d_sum_f32, (int)elems, is_bf16);
-            CUDA_CHECK(cudaStreamSynchronize(r0->stream));
-            cudaFreeHost(h_pin);
+    /* 2. Reduce-sum onto shard 0's device using P2P or a single pre-allocated pinned-host buffer */
+    {
+        TkmRuntime *r0 = shards[0];
+        MG_CUDA_OK(cudaSetDevice(r0->device_id));
+        MG_CUDA_OK(cudaMalloc(&d_sum_f32, elems * sizeof(float)));
+        MG_CUDA_OK(cudaMemsetAsync(d_sum_f32, 0, elems * sizeof(float), r0->stream));
+        if (num_shards > 1) {
+            MG_CUDA_OK(cudaMalloc(&d_peer_tmp, elems * sizeof(__half)));
         }
+
+        int blks = (int)((elems + 255) / 256);
+        for (int s = 0; s < num_shards; s++) {
+            TkmRuntime *rs = shards[s];
+            const __half *src_ptr = (const __half*)(rs->d_arena + rs->graph.nodes[out_nids[s]].out_offset);
+            int is_bf16 = (rs->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+            if (s == 0) {
+                k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(src_ptr, d_sum_f32, (int)elems, is_bf16);
+            } else if (rs->device_id == r0->device_id) {
+                MG_CUDA_OK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
+                k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(src_ptr, d_sum_f32, (int)elems, is_bf16);
+            } else if (tkm_gpu_can_access_peer(rs->device_id, r0->device_id)) {
+                cudaError_t pe = cudaDeviceEnablePeerAccess(rs->device_id, 0);
+                if (pe == cudaErrorPeerAccessAlreadyEnabled) { (void)cudaGetLastError(); pe = cudaSuccess; }
+                MG_CUDA_OK(pe);
+                MG_CUDA_OK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
+                MG_CUDA_OK(cudaMemcpyPeerAsync(d_peer_tmp, r0->device_id, src_ptr, rs->device_id,
+                                               elems * sizeof(__half), r0->stream));
+                k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(d_peer_tmp, d_sum_f32, (int)elems, is_bf16);
+            } else {
+                if (!h_pin) {
+                    MG_CUDA_OK(cudaHostAlloc(&h_pin, elems * sizeof(__half), cudaHostAllocPortable));
+                }
+                MG_CUDA_OK(cudaSetDevice(rs->device_id));
+                MG_CUDA_OK(cudaMemcpyAsync(h_pin, src_ptr, elems * sizeof(__half), cudaMemcpyDeviceToHost, rs->stream));
+                MG_CUDA_OK(cudaEventRecord(ev[s], rs->stream));
+                MG_CUDA_OK(cudaSetDevice(r0->device_id));
+                MG_CUDA_OK(cudaStreamWaitEvent(r0->stream, ev[s], 0));
+                MG_CUDA_OK(cudaMemcpyAsync(d_peer_tmp, h_pin, elems * sizeof(__half), cudaMemcpyHostToDevice, r0->stream));
+                k_tp_accum_act_to_f32<<<blks, 256, 0, r0->stream>>>(d_peer_tmp, d_sum_f32, (int)elems, is_bf16);
+                MG_CUDA_OK(cudaStreamSynchronize(r0->stream));
+            }
+        }
+
+        MG_CUDA_OK(cudaMemcpyAsync(h_out_sum, d_sum_f32, elems * sizeof(float), cudaMemcpyDeviceToHost, r0->stream));
+        MG_CUDA_OK(cudaStreamSynchronize(r0->stream));
+        ok = 1;
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(h_out_sum, d_sum_f32, elems * sizeof(float), cudaMemcpyDeviceToHost, r0->stream));
-    CUDA_CHECK(cudaStreamSynchronize(r0->stream));
-
-    if (d_peer_tmp) cudaFree(d_peer_tmp);
-    cudaFree(d_sum_f32);
-    for (int s = 0; s < num_shards; s++) {
-        (void)cudaSetDevice(shards[s]->device_id);
-        if (ev[s]) cudaEventDestroy(ev[s]);
+cleanup:
+    if (h_pin) cudaFreeHost(h_pin);
+    if (shards && shards[0]) {
+        (void)cudaSetDevice(shards[0]->device_id);
+        if (d_peer_tmp) cudaFree(d_peer_tmp);
+        if (d_sum_f32)  cudaFree(d_sum_f32);
     }
-    free(ev);
+    if (ev) {
+        for (int s = 0; s < num_shards; s++) {
+            if (ev[s] && shards && shards[s]) {
+                (void)cudaSetDevice(shards[s]->device_id);
+                cudaEventDestroy(ev[s]);
+            }
+        }
+        free(ev);
+    }
     free(out_nids);
     (void)cudaSetDevice(saved_dev);
-    return 1;
+    return ok;
 }
 
-/* Column-Parallel Tensor Parallelism: broadcast input to all shards, run concurrently,
-   and all-gather column slices into [rows, total_cols]. */
+/* Column-Parallel Tensor Parallelism: broadcast input to all shards, launch concurrently
+   across shard devices/streams, and all-gather column slices into [rows, total_cols]. */
 extern "C" int tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
                                         const float *h_input,
                                         float *h_out_concat, int rows,
@@ -361,30 +385,84 @@ extern "C" int tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
     if (!shards || num_shards <= 0 || !h_input || !h_out_concat || !shard_cols || rows <= 0 || total_cols <= 0) {
         return 0;
     }
+    int saved_dev = 0;
+    (void)cudaGetDevice(&saved_dev);
+
+    int ok = 0;
     int col_sum = 0;
+    size_t max_shard_elems = 0;
+    int *out_nids = (int*)calloc((size_t)num_shards, sizeof(int));
+    float **d_out_f32 = (float**)calloc((size_t)num_shards, sizeof(float*));
+    float *tmp = NULL;
+    if (!out_nids || !d_out_f32) goto cleanup;
+
     for (int s = 0; s < num_shards; s++) {
-        if (!shards[s] || shard_cols[s] <= 0) return 0;
+        if (!shards[s] || shard_cols[s] <= 0) goto cleanup;
+        int oid = find_last_live_node(&shards[s]->graph);
+        if (oid < 0) goto cleanup;
+        const TkmNode *n_out = &shards[s]->graph.nodes[oid];
+        size_t s_elems = (size_t)rows * (size_t)shard_cols[s];
+        size_t shard_elems = (size_t)shards[s]->graph.batch_size * n_out->H * n_out->W * n_out->C;
+        if (shard_elems != s_elems) goto cleanup;
+        out_nids[s] = oid;
+        if (s_elems > max_shard_elems) max_shard_elems = s_elems;
         col_sum += shard_cols[s];
     }
-    if (col_sum != total_cols) return 0;
+    if (col_sum != total_cols) goto cleanup;
 
-    int col_off = 0;
+    tmp = (float*)malloc(max_shard_elems * sizeof(float));
+    if (!tmp) goto cleanup;
+
+    /* 1. Launch all shards concurrently on their respective devices & streams */
     for (int s = 0; s < num_shards; s++) {
+        TkmRuntime *rt = shards[s];
         size_t s_elems = (size_t)rows * (size_t)shard_cols[s];
-        float *tmp = (float*)malloc(s_elems * sizeof(float));
-        if (!tmp) return 0;
-        size_t got = tkm_runtime_forward(shards[s], h_input, tmp, s_elems);
-        if (got != s_elems) {
-            free(tmp);
-            return 0;
-        }
-        for (int r = 0; r < rows; r++) {
-            memcpy(h_out_concat + (size_t)r * (size_t)total_cols + (size_t)col_off,
-                   tmp + (size_t)r * (size_t)shard_cols[s],
-                   (size_t)shard_cols[s] * sizeof(float));
-        }
-        free(tmp);
-        col_off += shard_cols[s];
+        int in_elems = rt->graph.batch_size * rt->graph.nodes[0].H * rt->graph.nodes[0].W * rt->graph.nodes[0].C;
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+        MG_CUDA_OK(cudaSetDevice(rt->device_id));
+        MG_CUDA_OK(cudaMalloc(&d_out_f32[s], s_elems * sizeof(float)));
+        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
+                                   cudaMemcpyHostToDevice, rt->stream));
+        k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
+            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems, is_bf16);
+        tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
+        k_f16_to_f32<<<(int)((s_elems + 255) / 256), 256, 0, rt->stream>>>(
+            (const __half*)(rt->d_arena + rt->graph.nodes[out_nids[s]].out_offset),
+            d_out_f32[s], (int)s_elems, is_bf16);
     }
-    return 1;
+
+    /* 2. Collect each shard's output into h_out_concat using a single reusable host buffer */
+    {
+        int col_off = 0;
+        for (int s = 0; s < num_shards; s++) {
+            TkmRuntime *rt = shards[s];
+            size_t s_elems = (size_t)rows * (size_t)shard_cols[s];
+            MG_CUDA_OK(cudaSetDevice(rt->device_id));
+            MG_CUDA_OK(cudaMemcpyAsync(tmp, d_out_f32[s], s_elems * sizeof(float),
+                                       cudaMemcpyDeviceToHost, rt->stream));
+            MG_CUDA_OK(cudaStreamSynchronize(rt->stream));
+            for (int r = 0; r < rows; r++) {
+                memcpy(h_out_concat + (size_t)r * (size_t)total_cols + (size_t)col_off,
+                       tmp + (size_t)r * (size_t)shard_cols[s],
+                       (size_t)shard_cols[s] * sizeof(float));
+            }
+            col_off += shard_cols[s];
+        }
+        ok = 1;
+    }
+
+cleanup:
+    free(tmp);
+    if (d_out_f32) {
+        for (int s = 0; s < num_shards; s++) {
+            if (d_out_f32[s] && shards && shards[s]) {
+                (void)cudaSetDevice(shards[s]->device_id);
+                cudaFree(d_out_f32[s]);
+            }
+        }
+        free(d_out_f32);
+    }
+    free(out_nids);
+    (void)cudaSetDevice(saved_dev);
+    return ok;
 }

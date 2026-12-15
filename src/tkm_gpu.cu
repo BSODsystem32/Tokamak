@@ -475,6 +475,22 @@ void k_gather_multimodal_grads_ctrl_h2(const int32_t * __restrict__ d_ctrl,
 }
 
 
+template <typename T>
+struct TkmWmmaActTrait {
+    using type = __half;
+    static constexpr bool supported = true;
+};
+template <>
+struct TkmWmmaActTrait<__nv_bfloat16> {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    using type = __half;
+    static constexpr bool supported = false;
+#else
+    using type = __nv_bfloat16;
+    static constexpr bool supported = true;
+#endif
+};
+
 template<int HEAD_DIM, typename ActT = __half>
 __global__ __launch_bounds__(64, 4)
 void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
@@ -499,11 +515,15 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     int q_base  = q_blk * 32 + warp_id * 16;
     int out_stride = Q_H * HEAD_DIM;
 
-    __shared__ ActT   s_q[32][HEAD_PAD];
-    __shared__ ActT   s_k[16][HEAD_PAD];
-    __shared__ ActT   s_v[16][HEAD_PAD];
+    static_assert(sizeof(ActT) == 2 && alignof(ActT) >= 2, "ActT must be 16-bit half/bf16 for 32-bit vectorized loads");
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
+    alignas(4) __shared__ WmmaT  s_q[32][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_k[16][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_v[16][HEAD_PAD];
     __shared__ float  s_scores[2][16][SMEM_PAD_16];
-    __shared__ ActT   s_p[2][16][SMEM_PAD_16];
+    alignas(4) __shared__ WmmaT  s_p[2][16][SMEM_PAD_16];
     __shared__ float  s_out[2][16][HEAD_PAD];
 
     const ActT *b_q   = Q_ptr + (size_t)b * Seq * q_row_stride  + q_h * HEAD_DIM;
@@ -523,7 +543,7 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     }
     __syncthreads();
 
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_q[HEAD_DIM / 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_q[HEAD_DIM / 16];
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
         wmma::load_matrix_sync(frag_q[ks], &s_q[warp_id * 16][ks * 16], HEAD_PAD);
@@ -558,7 +578,7 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
         wmma::fill_fragment(frag_s, 0.0f);
         #pragma unroll
         for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::col_major> frag_k;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_k;
             wmma::load_matrix_sync(frag_k, &s_k[0][ks * 16], HEAD_PAD);
             wmma::mma_sync(frag_s, frag_q[ks], frag_k, frag_s);
         }
@@ -592,7 +612,7 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
             for (int c = 0; c < 16; c++) {
                 float sc = s_scores[warp_id][lane][c];
                 float p = (sc <= -1e29f) ? 0.0f : __expf(sc - row_max);
-                s_p[warp_id][lane][c] = tkm_from_float<ActT>(p);
+                s_p[warp_id][lane][c] = tkm_from_float<WmmaT>(p);
                 row_sum += p;
             }
             #pragma unroll
@@ -604,13 +624,13 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
         }
         __syncwarp();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_p;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_p;
         wmma::load_matrix_sync(frag_p, &s_p[warp_id][0][0], SMEM_PAD_16);
         #pragma unroll
         for (int d = 0; d < HEAD_DIM / 16; d++) {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_o;
             wmma::load_matrix_sync(frag_o, &s_out[warp_id][0][d * 16], HEAD_PAD, wmma::mem_row_major);
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::row_major> frag_v;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> frag_v;
             wmma::load_matrix_sync(frag_v, &s_v[0][d * 16], HEAD_PAD);
             wmma::mma_sync(frag_o, frag_p, frag_v, frag_o);
             wmma::store_matrix_sync(&s_out[warp_id][0][d * 16], frag_o, HEAD_PAD, wmma::mem_row_major);
@@ -658,14 +678,18 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
     int q_base  = q_blk * 32 + warp_id * 16;
     int out_stride = Q_H * HEAD_DIM;
 
-    __shared__ ActT   s_q[32][HEAD_PAD];
-    __shared__ ActT   s_do[32][HEAD_PAD];
-    __shared__ ActT   s_k[16][HEAD_PAD];
-    __shared__ ActT   s_v[16][HEAD_PAD];
+    static_assert(sizeof(ActT) == 2 && alignof(ActT) >= 2, "ActT must be 16-bit half/bf16 for 32-bit vectorized loads");
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
+    alignas(4) __shared__ WmmaT  s_q[32][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_do[32][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_k[16][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_v[16][HEAD_PAD];
     __shared__ float  s_s[2][16][SMEM_PAD_16];
     __shared__ float  s_dp[2][16][SMEM_PAD_16];
-    __shared__ ActT   s_ds[2][16][SMEM_PAD_16];
-    __shared__ ActT   s_dq_h[2][16][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_ds[2][16][SMEM_PAD_16];
+    alignas(4) __shared__ WmmaT  s_dq_h[2][16][HEAD_PAD];
 
     const ActT *b_q    = Q_ptr  + (size_t)b * Seq * q_row_stride  + q_h * HEAD_DIM;
     const ActT *b_k    = K_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
@@ -689,8 +713,8 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
     }
     __syncthreads();
 
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_q[HEAD_DIM / 16];
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_do[HEAD_DIM / 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_q[HEAD_DIM / 16];
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_do[HEAD_DIM / 16];
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
         wmma::load_matrix_sync(frag_q[ks],  &s_q[warp_id * 16][ks * 16],  HEAD_PAD);
@@ -733,7 +757,7 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
         wmma::fill_fragment(frag_dp, 0.0f);
         #pragma unroll
         for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::col_major> frag_kt, frag_vt;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_kt, frag_vt;
             wmma::load_matrix_sync(frag_kt, &s_k[0][ks * 16], HEAD_PAD);
             wmma::load_matrix_sync(frag_vt, &s_v[0][ks * 16], HEAD_PAD);
             wmma::mma_sync(frag_s,  frag_q[ks],  frag_kt, frag_s);
@@ -763,16 +787,16 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
                     float cap_d = (softcap > 0.0f) ? (1.0f - t_cap * t_cap) : 1.0f;
                     ds_ij = p_ij * (s_dp[warp_id][lane][c] - D_row) * cap_d * scale;
                 }
-                s_ds[warp_id][lane][c] = tkm_from_float<ActT>(ds_ij);
+                s_ds[warp_id][lane][c] = tkm_from_float<WmmaT>(ds_ij);
             }
         }
         __syncwarp();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_ds;
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_ds;
         wmma::load_matrix_sync(frag_ds, &s_ds[warp_id][0][0], SMEM_PAD_16);
         #pragma unroll
         for (int d = 0; d < HEAD_DIM / 16; d++) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::row_major> frag_k_row;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> frag_k_row;
             wmma::load_matrix_sync(frag_k_row, &s_k[0][d * 16], HEAD_PAD);
             wmma::mma_sync(frag_dq[d], frag_ds, frag_k_row, frag_dq[d]);
         }
@@ -787,7 +811,7 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
         if (lane < 16) {
             #pragma unroll
             for (int c = 0; c < 16; c++) {
-                s_dq_h[warp_id][lane][d * 16 + c] = tkm_from_float<ActT>(s_s[warp_id][lane][c]);
+                s_dq_h[warp_id][lane][d * 16 + c] = tkm_from_float<WmmaT>(s_s[warp_id][lane][c]);
             }
         }
         __syncwarp();
@@ -797,7 +821,7 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
         ActT *dq_row = b_dq + (size_t)(q_base + lane) * q_row_stride;
         #pragma unroll
         for (int d = 0; d < HEAD_DIM; d++) {
-            dq_row[d] = tkm_from_float<ActT>(tkm_to_float<ActT>(dq_row[d]) + tkm_to_float<ActT>(s_dq_h[warp_id][lane][d]));
+            dq_row[d] = tkm_from_float<ActT>(tkm_to_float<ActT>(dq_row[d]) + tkm_to_float<WmmaT>(s_dq_h[warp_id][lane][d]));
         }
     }
 }
@@ -829,12 +853,16 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     int kv_base = kv_blk * 32 + warp_id * 16;
     int out_stride = Q_H * HEAD_DIM;
 
-    __shared__ ActT   s_q[16][HEAD_PAD];
-    __shared__ ActT   s_do[16][HEAD_PAD];
+    static_assert(sizeof(ActT) == 2 && alignof(ActT) >= 2, "ActT must be 16-bit half/bf16 for 32-bit vectorized loads");
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
+    alignas(4) __shared__ WmmaT  s_q[16][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_do[16][HEAD_PAD];
     __shared__ float  s_s[2][16][SMEM_PAD_16];
     __shared__ float  s_dp[2][16][SMEM_PAD_16];
-    __shared__ ActT   s_pt[2][16][SMEM_PAD_16];
-    __shared__ ActT   s_dst[2][16][SMEM_PAD_16];
+    alignas(4) __shared__ WmmaT  s_pt[2][16][SMEM_PAD_16];
+    alignas(4) __shared__ WmmaT  s_dst[2][16][SMEM_PAD_16];
     __shared__ float  s_lse[16];
     __shared__ float  s_D[16];
 
@@ -844,13 +872,13 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     ActT *b_dv      = dV_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
 
     /* Reuse s_q (warp 0) and s_do (warp 1) to stage K_warp and V_warp into register WMMA fragments */
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::col_major> frag_kt[HEAD_DIM / 16];
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::col_major> frag_vt[HEAD_DIM / 16];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_kt[HEAD_DIM / 16];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_vt[HEAD_DIM / 16];
 
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
-        ActT *dst_k = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
+        WmmaT *dst_k = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
         if (g_r < Seq) {
             *reinterpret_cast<uint32_t*>(dst_k) = *reinterpret_cast<const uint32_t*>(&b_k[(size_t)g_r * kv_row_stride + c]);
         } else {
@@ -860,7 +888,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     __syncthreads();
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const ActT *src_k = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
+        const WmmaT *src_k = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
         wmma::load_matrix_sync(frag_kt[ks], src_k, HEAD_PAD);
     }
     __syncthreads();
@@ -868,7 +896,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
-        ActT *dst_v = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
+        WmmaT *dst_v = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
         if (g_r < Seq) {
             *reinterpret_cast<uint32_t*>(dst_v) = *reinterpret_cast<const uint32_t*>(&b_v[(size_t)g_r * kv_row_stride + c]);
         } else {
@@ -878,7 +906,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     __syncthreads();
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const ActT *src_v = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
+        const WmmaT *src_v = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
         wmma::load_matrix_sync(frag_vt[ks], src_v, HEAD_PAD);
     }
     __syncthreads();
@@ -934,7 +962,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             wmma::fill_fragment(frag_dp, 0.0f);
             #pragma unroll
             for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> fq, fdo;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fq, fdo;
                 wmma::load_matrix_sync(fq,  &s_q[0][ks * 16],  HEAD_PAD);
                 wmma::load_matrix_sync(fdo, &s_do[0][ks * 16], HEAD_PAD);
                 wmma::mma_sync(frag_s,  fq,  frag_kt[ks], frag_s);
@@ -965,18 +993,18 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
                         ds_rc = p_rc * (s_dp[warp_id][r][lane] - s_D[r]) * cap_d * scale;
                     }
                     /* Store transposed [16_kv, 16_q] in row-major SMEM */
-                    s_pt[warp_id][lane][r]  = tkm_from_float<ActT>(p_rc);
-                    s_dst[warp_id][lane][r] = tkm_from_float<ActT>(ds_rc);
+                    s_pt[warp_id][lane][r]  = tkm_from_float<WmmaT>(p_rc);
+                    s_dst[warp_id][lane][r] = tkm_from_float<WmmaT>(ds_rc);
                 }
             }
             __syncwarp();
 
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, ActT, wmma::row_major> frag_pt, frag_dst;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> frag_pt, frag_dst;
             wmma::load_matrix_sync(frag_pt,  &s_pt[warp_id][0][0],  SMEM_PAD_16);
             wmma::load_matrix_sync(frag_dst, &s_dst[warp_id][0][0], SMEM_PAD_16);
             #pragma unroll
             for (int d = 0; d < HEAD_DIM / 16; d++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, ActT, wmma::row_major> fq_row, fdo_row;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fq_row, fdo_row;
                 wmma::load_matrix_sync(fq_row,  &s_q[0][d * 16],  HEAD_PAD);
                 wmma::load_matrix_sync(fdo_row, &s_do[0][d * 16], HEAD_PAD);
                 wmma::mma_sync(frag_dk[d], frag_dst, fq_row,  frag_dk[d]);
@@ -2431,9 +2459,7 @@ static void upload_sgd_tensor_list(TkmRuntime *rt) {
     CUDA_CHECK(cudaMemcpy(rt->d_sgd, &ds, sizeof(SgdTensorList), cudaMemcpyHostToDevice));
 }
 
-static thread_local int g_tkm_init_is_bf16 = 0;
-
-static void alloc_and_register_param(SgdTensorList *sgd, int is_adamw, uint8_t apply_wd, uint8_t zero_each_step,
+static void alloc_and_register_param(const TkmRuntime *rt, SgdTensorList *sgd, int is_adamw, uint8_t apply_wd, uint8_t zero_each_step,
                                      float **d_m, __half **d_h, float **d_v, float **d_v2, float **d_g,
                                      int n, float init_scale, float const_val) {
     CUDA_CHECK(cudaMalloc(d_m, (size_t)n * sizeof(float)));
@@ -2460,8 +2486,9 @@ static void alloc_and_register_param(SgdTensorList *sgd, int is_adamw, uint8_t a
     free(h);
 
     if (d_h) {
+        int is_bf16 = (rt && rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         CUDA_CHECK(cudaMalloc(d_h, (size_t)n * sizeof(__half)));
-        k_f32_to_f16<<<(n + 255) / 256, 256>>>(*d_m, *d_h, n, g_tkm_init_is_bf16);
+        k_f32_to_f16<<<(n + 255) / 256, 256>>>(*d_m, *d_h, n, is_bf16);
         CUDA_CHECK(cudaStreamSynchronize(0));
     }
 
@@ -2478,7 +2505,7 @@ static void alloc_and_register_param(SgdTensorList *sgd, int is_adamw, uint8_t a
     sgd->offset[idx + 1]          = sgd->offset[idx] + (int64_t)n;
 }
 
-static void alloc_inference_param(SgdTensorList *sgd, float **d_f, __half **d_h, int n,
+static void alloc_inference_param(const TkmRuntime *rt, SgdTensorList *sgd, float **d_f, __half **d_h, int n,
                                   float init_scale, float const_val) {
     float *h = (float*)malloc((size_t)n * sizeof(float));
     if (!h) {
@@ -2505,7 +2532,7 @@ static void alloc_inference_param(SgdTensorList *sgd, float **d_f, __half **d_h,
             fprintf(stderr, "[TKM Error] Host allocation failed for %d half parameters.\n", n);
             exit(1);
         }
-        if (g_tkm_init_is_bf16) {
+        if (rt && rt->compute_dtype == TKM_DTYPE_BF16) {
             uint16_t *b16 = (uint16_t*)h16;
             for (int i = 0; i < n; i++) b16[i] = tkm_f32_to_bf16_bits(h[i]);
         } else {
@@ -2647,10 +2674,10 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
                 C, n->vocab_size, gs, 0.02f);
             CUDA_CHECK(cudaStreamSynchronize(0));
         } else if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 1, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 1, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      n->vocab_size * C, 0.02f, 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, n->vocab_size * C, 0.02f, 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, n->vocab_size * C, 0.02f, 0.0f);
         }
     } else if (n->op == OP_FC || n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) {
         int in_c = rt->graph.nodes[n->in0].C;
@@ -2718,10 +2745,10 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
                 in_c, C, gs, sqrtf(2.0f / (float)in_c));
             CUDA_CHECK(cudaStreamSynchronize(0));
         } else if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      in_c * C, sqrtf(2.0f / (float)in_c), 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, in_c * C,
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, in_c * C,
                                   sqrtf(2.0f / (float)in_c), 0.0f);
         }
 
@@ -2747,18 +2774,18 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             for (int s = 0; s < st->lora_slices; s++) {
                 int Ns = st->lora_slice_n[s];
                 if (rt->training_enabled) {
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                         &st->d_lora_A_master[s], &st->d_lora_A_h[s],
                         &st->d_lora_vA[s], &st->d_lora_v2A[s], &st->d_lora_dA[s],
                         in_c * st->lora_r, 1.0f / sqrtf((float)in_c), 0.0f);
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                         &st->d_lora_B_master[s], &st->d_lora_B_h[s],
                         &st->d_lora_vB[s], &st->d_lora_v2B[s], &st->d_lora_dB[s],
                         st->lora_r * Ns, 0.0f, 0.0f);
                 } else {
-                    alloc_inference_param(sgd, NULL, &st->d_lora_A_h[s],
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_A_h[s],
                                           in_c * st->lora_r, 1.0f / sqrtf((float)in_c), 0.0f);
-                    alloc_inference_param(sgd, NULL, &st->d_lora_B_h[s],
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_B_h[s],
                                           st->lora_r * Ns, 0.0f, 0.0f);
                 }
             }
@@ -2784,7 +2811,7 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             st->quant_type = TKM_QUANT_W4A16;
             st->quant_group_size = gs;
             st->out_dim = E + has_sg;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
             int N_gu = E * 2 * D;
             size_t gu_words = (size_t)N_gu * (size_t)(in_c / 8);
             size_t gu_grp = (size_t)N_gu * (size_t)(in_c / gs);
@@ -2830,7 +2857,7 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             st->quant_type = TKM_QUANT_W8A16;
             st->quant_group_size = gs;
             st->out_dim = E + has_sg;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, (int)(router_elems + sh_gt_elems), sqrtf(2.0f / (float)in_c), 0.0f);
             int N_gu = E * 2 * D;
             size_t gu_elems_q = (size_t)N_gu * (size_t)in_c;
             size_t gu_grp = (size_t)N_gu * (size_t)(in_c / gs);
@@ -2865,10 +2892,10 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         } else {
             size_t total_fp16 = router_elems + gu_elems + down_elems + sh_gu_elems + sh_dn_elems + sh_gt_elems;
             if (train_base) {
-                alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+                alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                          (int)total_fp16, sqrtf(2.0f / (float)in_c), 0.0f);
             } else {
-                alloc_inference_param(base_sgd, NULL, &st->d_W_h, (int)total_fp16, sqrtf(2.0f / (float)in_c), 0.0f);
+                alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, (int)total_fp16, sqrtf(2.0f / (float)in_c), 0.0f);
             }
         }
         if (n->lora_r > 0) {
@@ -2884,17 +2911,17 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
                 int Ks = st->lora_slice_k[s], Ns = st->lora_slice_n[s];
                 float init_a = (s == 0) ? (1.0f / sqrtf((float)in_c)) : (1.0f / sqrtf((float)D));
                 if (rt->training_enabled) {
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                                              &st->d_lora_A_master[s], &st->d_lora_A_h[s],
                                              &st->d_lora_vA[s], &st->d_lora_v2A[s], &st->d_lora_dA[s],
                                              Ks * st->lora_r, init_a, 0.0f);
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                                              &st->d_lora_B_master[s], &st->d_lora_B_h[s],
                                              &st->d_lora_vB[s], &st->d_lora_v2B[s], &st->d_lora_dB[s],
                                              st->lora_r * Ns, 0.0f, 0.0f);
                 } else {
-                    alloc_inference_param(sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, init_a, 0.0f);
-                    alloc_inference_param(sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, init_a, 0.0f);
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
                 }
             }
         }
@@ -2946,20 +2973,20 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         int G = n->k > 0 ? n->k : 1;
         st->in_dim = (n->pos2d_mode == 2) ? G : (G * G); st->out_dim = C;
         if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 1, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 1, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      st->in_dim * C, 0.02f, 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, st->in_dim * C, 0.02f, 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, st->in_dim * C, 0.02f, 0.0f);
         }
     } else if (n->op == OP_CONV) {
         int in_c = rt->graph.nodes[n->in0].C;
         int kh = n->k > 0 ? n->k : 3;
         st->in_dim = kh * kh * in_c; st->out_dim = C;
         if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      st->in_dim * C, sqrtf(2.0f / (float)st->in_dim), 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, st->in_dim * C,
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, st->in_dim * C,
                                   sqrtf(2.0f / (float)st->in_dim), 0.0f);
         }
     } else if (n->op == OP_CONV1D) {
@@ -2969,10 +2996,10 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         st->in_dim = kw * (in_c / groups);
         st->out_dim = C;
         if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      st->in_dim * C, sqrtf(2.0f / (float)st->in_dim), 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, st->in_dim * C,
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, st->in_dim * C,
                                   sqrtf(2.0f / (float)st->in_dim), 0.0f);
         }
         if (n->causal && kw > 1) {
@@ -2994,19 +3021,19 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         st->out_dim = C * Q_dim + C_ctx * KV_dim;
         int wn = st->in_dim * st->out_dim;
         if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+            alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                      wn, sqrtf(2.0f / (float)C), 0.0f);
         } else {
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
         }
         if (!n->no_bias) {
             int bn = Q_dim + 2 * KV_dim + C;
             st->bias_elems = bn;
             if (train_base) {
-                alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
+                alloc_and_register_param(rt, sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
                                          bn, 0.0f, 0.0f);
             } else {
-                alloc_inference_param(base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
+                alloc_inference_param(rt, base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
                 if (rt->training_enabled) {
                     CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)bn * sizeof(float)));
                     CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)bn * sizeof(float)));
@@ -3042,7 +3069,7 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             st->quant_group_size = gs;
             st->in_dim  = C;
             st->out_dim = 2 * H;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
             int N_qkv = 3 * inner;
             size_t qkv_words = (size_t)N_qkv * (size_t)(C / 8);
             size_t qkv_grp   = (size_t)N_qkv * (size_t)(C / gs);
@@ -3066,7 +3093,7 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             st->quant_group_size = gs;
             st->in_dim  = C;
             st->out_dim = 2 * H;
-            alloc_inference_param(base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
+            alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, C * (2 * H), sqrtf(1.0f / (float)C), 0.0f);
             int N_qkv = 3 * inner;
             size_t qkv_elems = (size_t)N_qkv * (size_t)C;
             size_t qkv_grp   = (size_t)N_qkv * (size_t)(C / gs);
@@ -3086,17 +3113,17 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             st->out_dim = 2 * H + 4 * inner;
             int wn = st->in_dim * st->out_dim;
             if (train_base) {
-                alloc_and_register_param(sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
+                alloc_and_register_param(rt, sgd, is_adamw, 1, 0, &st->d_W_master, &st->d_W_h, &st->d_vW, &st->d_v2W, &st->d_dW,
                                          wn, sqrtf(2.0f / (float)C), 0.0f);
             } else {
-                alloc_inference_param(base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
+                alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, wn, sqrtf(2.0f / (float)C), 0.0f);
             }
         }
         if (train_base) {
-            alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
+            alloc_and_register_param(rt, sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
                                      bn, 0.0f, 0.0f);
         } else {
-            alloc_inference_param(base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
+            alloc_inference_param(rt, base_sgd, &st->d_bias, NULL, bn, 0.0f, 0.0f);
             if (rt->training_enabled) {
                 CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)bn * sizeof(float)));
                 CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)bn * sizeof(float)));
@@ -3122,17 +3149,17 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             for (int s = 0; s < 2; s++) {
                 int Ks = st->lora_slice_k[s], Ns = st->lora_slice_n[s];
                 if (rt->training_enabled) {
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                                              &st->d_lora_A_master[s], &st->d_lora_A_h[s],
                                              &st->d_lora_vA[s], &st->d_lora_v2A[s], &st->d_lora_dA[s],
                                              Ks * st->lora_r, 1.0f / sqrtf((float)Ks), 0.0f);
-                    alloc_and_register_param(sgd, is_adamw, 0, 0,
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 0,
                                              &st->d_lora_B_master[s], &st->d_lora_B_h[s],
                                              &st->d_lora_vB[s], &st->d_lora_v2B[s], &st->d_lora_dB[s],
                                              st->lora_r * Ns, 0.0f, 0.0f);
                 } else {
-                    alloc_inference_param(sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, 1.0f / sqrtf((float)Ks), 0.0f);
-                    alloc_inference_param(sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_A_h[s], Ks * st->lora_r, 1.0f / sqrtf((float)Ks), 0.0f);
+                    alloc_inference_param(rt, sgd, NULL, &st->d_lora_B_h[s], st->lora_r * Ns, 0.0f, 0.0f);
                 }
             }
         }
@@ -3204,9 +3231,9 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
     uint32_t f = spec->res_flags;
     if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0)) {
         if (train_base)
-            alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias, C, 0.0f, 0.0f);
+            alloc_and_register_param(rt, sgd, is_adamw, 0, 1, &st->d_bias, NULL, &st->d_vbias, &st->d_v2bias, &st->d_dbias, C, 0.0f, 0.0f);
         else {
-            alloc_inference_param(base_sgd, &st->d_bias, NULL, C, 0.0f, 0.0f);
+            alloc_inference_param(rt, base_sgd, &st->d_bias, NULL, C, 0.0f, 0.0f);
             if (rt->training_enabled) {
                 CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)C * sizeof(float)));
                 CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)C * sizeof(float)));
@@ -3217,9 +3244,9 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         float init_w = (n->op == OP_LAYERSCALE || n->op == OP_XATLU ||
                         (n->op == OP_USER_FLUID && n->fval != 0.0f)) ? n->fval : 1.0f;
         if (train_base)
-            alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_w_vec, NULL, &st->d_vw_vec, &st->d_v2w_vec, &st->d_dw_vec, C, 0.0f, init_w);
+            alloc_and_register_param(rt, sgd, is_adamw, 0, 1, &st->d_w_vec, NULL, &st->d_vw_vec, &st->d_v2w_vec, &st->d_dw_vec, C, 0.0f, init_w);
         else {
-            alloc_inference_param(base_sgd, &st->d_w_vec, NULL, C, 0.0f, init_w);
+            alloc_inference_param(rt, base_sgd, &st->d_w_vec, NULL, C, 0.0f, init_w);
             if (rt->training_enabled) {
                 CUDA_CHECK(cudaMalloc(&st->d_dw_vec, (size_t)C * sizeof(float)));
                 CUDA_CHECK(cudaMemset(st->d_dw_vec, 0, (size_t)C * sizeof(float)));
@@ -3228,9 +3255,9 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
     }
     if (f & RES_PARAM_BETA) {
         if (train_base)
-            alloc_and_register_param(sgd, is_adamw, 0, 1, &st->d_beta, NULL, &st->d_vbeta, &st->d_v2beta, &st->d_dbeta, C, 0.0f, 0.0f);
+            alloc_and_register_param(rt, sgd, is_adamw, 0, 1, &st->d_beta, NULL, &st->d_vbeta, &st->d_v2beta, &st->d_dbeta, C, 0.0f, 0.0f);
         else {
-            alloc_inference_param(base_sgd, &st->d_beta, NULL, C, 0.0f, 0.0f);
+            alloc_inference_param(rt, base_sgd, &st->d_beta, NULL, C, 0.0f, 0.0f);
             if (rt->training_enabled) {
                 CUDA_CHECK(cudaMalloc(&st->d_dbeta, (size_t)C * sizeof(float)));
                 CUDA_CHECK(cudaMemset(st->d_dbeta, 0, (size_t)C * sizeof(float)));
@@ -3308,7 +3335,34 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
     rt->training_enabled = training_enabled;
     rt->strict_ieee = strict_ieee;
     rt->last_lr = -1.0f;
-    g_tkm_init_is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+
+    if (rt->compute_dtype == TKM_DTYPE_BF16) {
+        if (rt->sm_arch < 80) {
+            fprintf(stderr, "[TKM GPU Error] BF16 requires sm_80+ GPU (detected sm_%d on device %d).\n",
+                    rt->sm_arch, device_id);
+            free(rt->h_exec_grp_scratch);
+            free(rt->bwd_funcs);
+            free(rt->fwd_funcs);
+            free(rt->nstate);
+            tkm_graph_free(&rt->graph);
+            free(rt);
+            return NULL;
+        }
+        for (int i = 1; i < g->num_nodes; i++) {
+            const TkmNode *n = &g->nodes[i];
+            if (n->dead) continue;
+            if (n->quant_type == TKM_QUANT_W4A16 || n->quant_type == TKM_QUANT_W8A16 || n->op == OP_MOE_FFN) {
+                fprintf(stderr, "[TKM GPU Error] BF16 runtime does not yet support W4A16/W8A16 or MoE_FFN (node %d).\n", i);
+                free(rt->h_exec_grp_scratch);
+                free(rt->bwd_funcs);
+                free(rt->fwd_funcs);
+                free(rt->nstate);
+                tkm_graph_free(&rt->graph);
+                free(rt);
+                return NULL;
+            }
+        }
+    }
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&rt->stream, cudaStreamNonBlocking));
     CUBLAS_CHECK(cublasCreate(&rt->cublas));
@@ -3443,9 +3497,9 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
     if (rt->fp8_act_ws_elems > 0) {
         CUDA_CHECK(cudaMalloc(&rt->d_fp8_act_ws, rt->fp8_act_ws_elems * sizeof(uint8_t)));
         CUDA_CHECK(cudaMemset(rt->d_fp8_act_ws, 0, rt->fp8_act_ws_elems * sizeof(uint8_t)));
-        CUDA_CHECK(cudaMalloc(&rt->d_fp8_act_scale, sizeof(float)));
-        float one_sc = 1.0f;
-        CUDA_CHECK(cudaMemcpy(rt->d_fp8_act_scale, &one_sc, sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&rt->d_fp8_act_scale, 2 * sizeof(float)));
+        float init_sc[2] = { 1.0f, 0.0f };
+        CUDA_CHECK(cudaMemcpy(rt->d_fp8_act_scale, init_sc, 2 * sizeof(float), cudaMemcpyHostToDevice));
     }
     if (max_lora_ws > 0) {
         rt->lora_tmp_ws_elems = max_lora_ws;
@@ -3612,7 +3666,6 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
            (rt->compute_dtype == TKM_DTYPE_BF16) ? "BF16" : "FP16",
            rt->device_id, rt->sm_arch,
            rt->h_sgd.count, (long long)rt->total_sgd_elems, g->total_arena_bytes / (1024.0 * 1024.0));
-    g_tkm_init_is_bf16 = 0;
     return rt;
 }
 
@@ -3757,8 +3810,8 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
     } else if (st->quant_type == TKM_QUANT_FP8_E4M3 || st->quant_type == TKM_QUANT_FP8_E5M2) {
         int is_e5m2 = (st->quant_type == TKM_QUANT_FP8_E5M2) ? 1 : 0;
         int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-        if (!tkm_gpu_fp8_cublaslt_gemm(rt, st->d_W_fp8, st->d_W_fp8_scale, is_e5m2,
-                                       in_ptr, out_ptr, rows, K, N_out)) {
+        if (!tkm_gpu_fp8_cublaslt_gemm(rt, st->d_W_fp8, st->d_W_fp8_scale, st->d_W_fp8_row_scales,
+                                       is_e5m2, in_ptr, out_ptr, rows, K, N_out)) {
             for (int n0 = 0; n0 < N_out; n0 += TKM_DEQUANT_N_TILE) {
                 int cur_n = (N_out - n0 < TKM_DEQUANT_N_TILE) ? (N_out - n0) : TKM_DEQUANT_N_TILE;
                 size_t tile_elems = (size_t)K * (size_t)cur_n;
@@ -4086,21 +4139,27 @@ void tkm_gpu_exec_cross_attn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
 
     int total_warps = q_rows * qh;
     float sc = 1.0f / sqrtf((float)hd);
-    if (hd <= 128) {
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+    if (hd <= 128 && !is_bf16) {
         k_cross_attn_fwd_h<<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
             save_for_bwd ? st->d_cross_lse : NULL,
             d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, sc);
+    } else if (hd <= 128) {
+        k_v12_spatial_attn_fwd_h<4><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
+            save_for_bwd ? st->d_cross_lse : NULL,
+            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, is_bf16);
     } else if (hd <= 192) {
         k_v12_spatial_attn_fwd_h<6><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
             save_for_bwd ? st->d_cross_lse : NULL,
-            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc);
+            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, is_bf16);
     } else {
         k_v12_spatial_attn_fwd_h<16><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
             save_for_bwd ? st->d_cross_lse : NULL,
-            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc);
+            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, is_bf16);
     }
 
     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -4159,27 +4218,35 @@ static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B
     float sc = 1.0f / sqrtf((float)hd);
     int q_warps  = q_rows * qh;
     int kv_warps = kv_rows * kvh;
-    if (hd <= 128) {
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+    if (hd <= 128 && !is_bf16) {
         k_cross_attn_bwd_dq_h<<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
             st->d_cross_dq, B_run, q_len, kv_len, qh, kvh, hd, sc);
         k_cross_attn_bwd_dkv_h<<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
             st->d_cross_dk, st->d_cross_dv, B_run, q_len, kv_len, qh, kvh, hd, sc);
+    } else if (hd <= 128) {
+        k_v12_spatial_attn_bwd_dq_h<4><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+        k_v12_spatial_attn_bwd_dkv_h<4><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
     } else if (hd <= 192) {
         k_v12_spatial_attn_bwd_dq_h<6><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0);
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
         k_v12_spatial_attn_bwd_dkv_h<6><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0);
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
     } else {
         k_v12_spatial_attn_bwd_dq_h<16><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0);
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
         k_v12_spatial_attn_bwd_dkv_h<16><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0);
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
     }
 
     if (st->d_dbias) {
@@ -5616,17 +5683,17 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                         k_v12_spatial_attn_fwd_h<4><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc);
+                            q_stride, kv_stride, out_stride, sc, is_bf16);
                     } else if (hd <= 192) {
                         k_v12_spatial_attn_fwd_h<6><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc);
+                            q_stride, kv_stride, out_stride, sc, is_bf16);
                     } else {
                         k_v12_spatial_attn_fwd_h<16><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc);
+                            q_stride, kv_stride, out_stride, sc, is_bf16);
                     }
                 }
                 break;
@@ -5708,7 +5775,8 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                     (!is_eval && rt->d_opt_state) ? &rt->d_opt_state->loss_scale : NULL,
                     (__half*)dout_ptr,
                     rt->d_loss_buf,
-                    total_el, valid_el, is_eval);
+                    total_el, valid_el, is_eval,
+                    (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
                 break;
             }
             default: break;
@@ -6139,29 +6207,29 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                         k_v12_spatial_attn_bwd_dq_h<4><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                         k_v12_spatial_attn_bwd_dkv_h<4><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                     } else if (hd <= 192) {
                         k_v12_spatial_attn_bwd_dq_h<6><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                         k_v12_spatial_attn_bwd_dkv_h<6><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                     } else {
                         k_v12_spatial_attn_bwd_dq_h<16><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                         k_v12_spatial_attn_bwd_dkv_h<16><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
                     }
                 }
                 break;
@@ -6635,7 +6703,7 @@ void tkm_perturb_tensor(TkmRuntime *rt, int node_id, int elem_idx, float delta) 
         return;
     }
     __half *ptr = (__half*)(rt->d_arena + n->out_offset);
-    k_perturb_f16<<<1, 1, 0, rt->stream>>>(ptr, elem_idx, delta);
+    k_perturb_f16<<<1, 1, 0, rt->stream>>>(ptr, elem_idx, delta, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
 }
 
@@ -6649,6 +6717,14 @@ float tkm_get_grad_sample(TkmRuntime *rt, int node_id, int elem_idx) {
     }
     __half val_h;
     CUDA_CHECK(cudaMemcpy(&val_h, (__half*)(rt->d_grad_arena + n->grad_offset) + elem_idx, sizeof(__half), cudaMemcpyDeviceToHost));
+    if (rt->compute_dtype == TKM_DTYPE_BF16) {
+        uint16_t b16 = 0;
+        memcpy(&b16, &val_h, 2);
+        uint32_t u = ((uint32_t)b16) << 16;
+        float f = 0.0f;
+        memcpy(&f, &u, 4);
+        return f;
+    }
     return __half2float(val_h);
 }
 
@@ -6674,7 +6750,8 @@ int tkm_runtime_eval(TkmRuntime *rt, const float *h_input, const uint8_t *h_labe
                                        batch_bytes - valid_bytes, rt->stream));
         }
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems);
+            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems,
+            (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
         CUDA_CHECK(cudaMemcpyAsync(rt->d_labels, h_labels + offset, (size_t)valid_examples * sizeof(uint8_t), cudaMemcpyHostToDevice, rt->stream));
         if (valid_examples < B) {
             CUDA_CHECK(cudaMemsetAsync(rt->d_labels + valid_examples, 0,
@@ -6762,7 +6839,8 @@ int tkm_save_weights_buffer(TkmRuntime *rt, void *buffer, size_t capacity, size_
         } else if (rt->h_sgd.fp16_w[i]) {
             float *d_tmp = NULL;
             CUDA_CHECK(cudaMalloc(&d_tmp, (size_t)n * sizeof(float)));
-            k_f16_to_f32<<<(n + 255) / 256, 256, 0, rt->stream>>>(rt->h_sgd.fp16_w[i], d_tmp, (int)n);
+            k_f16_to_f32<<<(n + 255) / 256, 256, 0, rt->stream>>>(rt->h_sgd.fp16_w[i], d_tmp, (int)n,
+                                                                   (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
             CUDA_CHECK(cudaMemcpyAsync(h, d_tmp, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
             CUDA_CHECK(cudaStreamSynchronize(rt->stream));
             CUDA_CHECK(cudaFree(d_tmp));
@@ -6795,16 +6873,17 @@ int tkm_load_weights_buffer(TkmRuntime *rt, const void *buffer, size_t size) {
         memcpy(h, src, (size_t)n * sizeof(float));
         src += (size_t)n * sizeof(float);
         size -= (size_t)n * sizeof(float);
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         if (rt->h_sgd.master[i]) {
             CUDA_CHECK(cudaMemcpy(rt->h_sgd.master[i], h, (size_t)n * sizeof(float), cudaMemcpyHostToDevice));
             if (rt->h_sgd.fp16_w[i]) {
-                k_f32_to_f16<<<(n + 255) / 256, 256>>>(rt->h_sgd.master[i], rt->h_sgd.fp16_w[i], n);
+                k_f32_to_f16<<<(n + 255) / 256, 256>>>(rt->h_sgd.master[i], rt->h_sgd.fp16_w[i], n, is_bf16);
             }
         } else if (rt->h_sgd.fp16_w[i]) {
             float *d_tmp = NULL;
             CUDA_CHECK(cudaMalloc(&d_tmp, (size_t)n * sizeof(float)));
             CUDA_CHECK(cudaMemcpy(d_tmp, h, (size_t)n * sizeof(float), cudaMemcpyHostToDevice));
-            k_f32_to_f16<<<(n + 255) / 256, 256>>>(d_tmp, rt->h_sgd.fp16_w[i], n);
+            k_f32_to_f16<<<(n + 255) / 256, 256>>>(d_tmp, rt->h_sgd.fp16_w[i], n, is_bf16);
             CUDA_CHECK(cudaStreamSynchronize(0));
             CUDA_CHECK(cudaFree(d_tmp));
         }
@@ -6967,7 +7046,8 @@ TkmDataset *tkm_dataset_create(TkmRuntime *rt, const float *h_images,
                            256, 0, rt->stream>>>(
                 rt->d_input_f32,
                 (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset),
-                (int)((size_t)rt->graph.batch_size * ds->sample_elems));
+                (int)((size_t)rt->graph.batch_size * ds->sample_elems),
+                (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
             tkm_gpu_record_full_step_stream(rt, 0);
             CUDA_CHECK(cudaStreamEndCapture(rt->stream, &ds->stream_graph[slot]));
             CUDA_CHECK(tkm_graph_instantiate(&ds->stream_exec[slot], ds->stream_graph[slot]));

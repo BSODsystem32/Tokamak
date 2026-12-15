@@ -302,7 +302,10 @@ static void parse_args(const char **p, TkmNode *n) {
                 } else if (!strcmp(qmode, "fp8_e5m2") || !strcmp(qmode, "e5m2") ||
                            !strcmp(qmode, "FP8_E5M2") || !strcmp(qmode, "F8_E5M2")) {
                     n->quant_type = TKM_QUANT_FP8_E5M2;
+                } else if (!strcmp(qmode, "none") || !strcmp(qmode, "NONE") || !strcmp(qmode, "fp16") || !strcmp(qmode, "FP16") || !strcmp(qmode, "bf16") || !strcmp(qmode, "BF16")) {
+                    n->quant_type = TKM_QUANT_NONE;
                 } else {
+                    fprintf(stderr, "[TKM Parser Warning] Unknown node quant='%s'; defaulting to NONE.\n", qmode);
                     n->quant_type = TKM_QUANT_NONE;
                 }
                 n->quant_explicit = 1;
@@ -695,7 +698,10 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             read_label_ident(p, dmode, sizeof(dmode));
             if (!strcmp(dmode, "bf16") || !strcmp(dmode, "BF16") || !strcmp(dmode, "bfloat16")) {
                 g->compute_dtype = TKM_DTYPE_BF16;
+            } else if (!strcmp(dmode, "fp16") || !strcmp(dmode, "FP16") || !strcmp(dmode, "half")) {
+                g->compute_dtype = TKM_DTYPE_FP16;
             } else {
+                fprintf(stderr, "[TKM Parser Warning] Unknown dtype '%s'; defaulting to FP16.\n", dmode);
                 g->compute_dtype = TKM_DTYPE_FP16;
             }
             continue;
@@ -716,7 +722,10 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             } else if (!strcmp(qmode, "fp8_e5m2") || !strcmp(qmode, "e5m2") ||
                        !strcmp(qmode, "FP8_E5M2") || !strcmp(qmode, "F8_E5M2")) {
                 g->default_quant = TKM_QUANT_FP8_E5M2;
+            } else if (!strcmp(qmode, "none") || !strcmp(qmode, "NONE") || !strcmp(qmode, "fp16") || !strcmp(qmode, "FP16") || !strcmp(qmode, "bf16") || !strcmp(qmode, "BF16")) {
+                g->default_quant = TKM_QUANT_NONE;
             } else {
+                fprintf(stderr, "[TKM Parser Warning] Unknown default quant '%s'; defaulting to NONE.\n", qmode);
                 g->default_quant = TKM_QUANT_NONE;
             }
             skip_ws(p);
