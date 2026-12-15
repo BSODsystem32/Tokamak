@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v12.2.0</b></p>
+  <p><b>Current release: v13.0.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v12.2.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.0.0`).
 
 ---
 
@@ -30,7 +30,8 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0
   Validates analytical CUDA gradients directly against numerical secant limits $\lim_{\epsilon \to 0} \frac{\mathcal{L}(x+\epsilon) - \mathcal{L}(x-\epsilon)}{2\epsilon}$ in hardware registers.
 * **Zero-Memory Register Micro-Replay**: Backpropagation reconstructs intermediate activations in hardware registers rather than saving multi-megabyte activation maps to VRAM.
 * **100% Deadlock-Free Sub-Warp Reduction**: Guaranteed convergence across arbitrary channel counts without intra-warp divergence.
-* **Hardware Tensor Core (WMMA 16x16x16) GQA FlashAttention-2**: Hardware `mma_sync` acceleration for both Forward and Backward attention matrices with bank-conflict-free shared memory.
+* **Hardware Tensor Core (WMMA 16x16x16) GQA FlashAttention-2**: Hardware `mma_sync` acceleration for both Forward and Backward attention matrices in native `FP16` and `BF16` (`sm_80+`) with bank-conflict-free shared memory.
+* **Native `BF16`, `FP8` (`E4M3FN`/`E5M2`) & Multi-GPU Parallelism (`v13.0.0`)**: Full `BF16` NVRTC/cuBLAS/WMMA training & inference pipeline, `FP8` weight storage with `sm_89+` `cublasLtMatmul` Tensor Core GEMMs (and `sm_80+` tiled dequant fallback), plus single-node multi-GPU Pipeline Parallelism (`TkmPipelineEngine` over NVLink/PCIe P2P or pinned host fallback) and Column/Row Tensor Parallelism collectives.
 * **Multi-Scheme PRNG Engine**: Built-in support for `pcg32`, `philox4x32_7`, `wang_xorshift32`, and `xorshift32`—selectable globally or per-operator.
 * **Math-Defined Custom Kernels (`src/tkm_registry.c`)**: Add supported pointwise research operators with scalar forward and derivative formulas; the engine emits the CUDA kernel, so no CUDA code or new enum is required. Reductions, standalone Softmax, and loss sinks remain runtime-specialized.
 
