@@ -657,6 +657,20 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   ```
   * `tkm_runtime_step_regression` / `tkm_runtime_step_diffusion`: Train graphs ending in `MSELoss` (`OP_MSE_LOSS`) inside the captured `step_exec` `cudaGraphExec_t` (including `W4A16`/`W8A16` LoRA/QLoRA); `step_diffusion` samples $\epsilon \sim \mathcal{N}(0, I)$ and $t_b$ via stateless Philox4x32 on GPU with zero extra H2D copies.
   * `tkm_runtime_sample_diffusion`: Captures the denoiser forward pass into `diff_fwd_exec` and steps all $N$ solver iterations (`Rectified-Flow`, `DDIM`, `Euler`, or `DPM-Solver++ 2M`, with optional 2-row Classifier-Free Guidance when `guidance_scale > 1.0` and `B >= 2`) completely in VRAM with a single final `cudaStreamSynchronize`. Companion `include/tkm_image.h` adds `tkm_image_save_png_memory` and `tkm_image_from_float_nhwc`.
+* **Persistent JIT Cache, Dynamic IR, Gradient Accumulation & In-VRAM LR Schedule (`v12.1.0`)**:
+  ```c
+  void  tkm_graph_init(TkmGraph *g);
+  void  tkm_graph_free(TkmGraph *g);
+  int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
+  void  tkm_nvrtc_cache_get_stats(size_t *out_hits, size_t *out_misses);
+  void  tkm_nvrtc_cache_reset_stats(void);
+  int   tkm_nvrtc_cache_clear(const char *cache_dir);
+  int   tkm_runtime_set_grad_accum_steps(TkmRuntime *rt, int accum_steps);
+  int   tkm_runtime_get_grad_accum_index(const TkmRuntime *rt);
+  int   tkm_runtime_set_lr_schedule(TkmRuntime *rt, TkmLrSchedType sched,
+                                    int warmup_steps, int total_steps, float min_lr_ratio);
+  float tkm_runtime_get_current_lr(TkmRuntime *rt);
+  ```
 
 ### 6.3 Runtime size queries
 

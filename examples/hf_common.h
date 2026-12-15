@@ -1302,6 +1302,7 @@ static TkmRuntime *hf_compile_and_load_runtime(
     char *cuda_src = tkm_codegen_cuda_string(g);
     TkmRuntime *rt = tkm_runtime_ignite_inference(g, cuda_src);
     free(cuda_src);
+    tkm_graph_free(g);
     free(g);
     free(dsl);
     if (!rt) return NULL;

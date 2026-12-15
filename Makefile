@@ -3,28 +3,50 @@ ARCH   ?= -arch=sm_86
 CFLAGS := -O3 -Iinclude
 LDFLAGS := -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs -lnvrtc -lcuda -lcublas -lm
 
-LIB_SRCS := src/tkm_registry.c \
+LIB_C_SRCS := src/tkm_registry.c \
         src/tkm_core.c \
         src/tkm_codegen.c \
         src/tkm_safetensors.c \
-        src/tkm_gguf.c \
-        src/tkm_gpu.cu
+        src/tkm_gguf.c
 
-SRCS := $(LIB_SRCS) src/main.c
+LIB_CU_SRCS := src/tkm_nvrtc.cu \
+        src/tkm_quant_moe_kernels.cu \
+        src/tkm_gpu.cu \
+        src/tkm_kv_infer.cu \
+        src/tkm_paged_kv.cu \
+        src/tkm_diffusion.cu \
+        src/tkm_lora_moe_audit.cu
+
+LIB_HDRS := include/tkm.h \
+        src/tkm_gpu_internal.cuh \
+        src/tkm_sampling_helpers.cuh \
+        src/tkm_v11_kernels.cuh \
+        src/tkm_v12_kernels.cuh
+
+LIB_OBJS := $(patsubst src/%.c,build/%.c.o,$(LIB_C_SRCS)) \
+        $(patsubst src/%.cu,build/%.cu.o,$(LIB_CU_SRCS))
 
 all: tkm libtkm.so libtkm.a tkm_audit
 
-tkm: $(SRCS) include/tkm.h
-	$(NVCC) $(CFLAGS) $(ARCH) $(SRCS) $(LDFLAGS) -o tkm
+build/%.c.o: src/%.c $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(NVCC) $(CFLAGS) -Xcompiler -fPIC $(ARCH) -c $< -o $@
 
-tkm_audit: $(LIB_SRCS) src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h tests/tkm_audit.h tests/tkm_cpu_ref.h
-	$(NVCC) $(CFLAGS) -Itests $(ARCH) $(LIB_SRCS) src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c $(LDFLAGS) -o tkm_audit
+build/%.cu.o: src/%.cu $(LIB_HDRS)
+	@mkdir -p $(dir $@)
+	$(NVCC) $(CFLAGS) -Xcompiler -fPIC $(ARCH) -c $< -o $@
 
-libtkm.so: $(LIB_SRCS) include/tkm.h
-	$(NVCC) $(CFLAGS) -Xcompiler -fPIC -shared $(ARCH) $(LIB_SRCS) $(LDFLAGS) -o libtkm.so
+libtkm.a: $(LIB_OBJS)
+	$(NVCC) $(ARCH) --lib $(LIB_OBJS) -o libtkm.a
 
-libtkm.a: $(LIB_SRCS) include/tkm.h
-	$(NVCC) $(CFLAGS) -Xcompiler -fPIC $(ARCH) --lib $(LIB_SRCS) -o libtkm.a
+libtkm.so: $(LIB_OBJS)
+	$(NVCC) $(CFLAGS) -Xcompiler -fPIC -shared $(ARCH) $(LIB_OBJS) $(LDFLAGS) -o libtkm.so
+
+tkm: src/main.c libtkm.a include/tkm.h
+	$(NVCC) $(CFLAGS) $(ARCH) src/main.c libtkm.a $(LDFLAGS) -o tkm
+
+tkm_audit: libtkm.a src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h tests/tkm_audit.h tests/tkm_cpu_ref.h
+	$(NVCC) $(CFLAGS) -Itests $(ARCH) src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c tests/tkm_cpu_ref.c tests/tkm_audit_engine.cu tests/tkm_audit_math.c tests/tkm_audit_grammar.c tests/tkm_audit_image.c tests/tkm_audit_audio.c tests/audit_main.c libtkm.a $(LDFLAGS) -o tkm_audit
 
 mnist_idx: examples/mnist_idx.c include/tkm.h libtkm.so
 	$(CC) -O2 -Iinclude examples/mnist_idx.c -L. -ltkm -Wl,-rpath,'$$ORIGIN' -o mnist_idx
@@ -93,6 +115,6 @@ hf_diffusion_static: examples/hf_diffusion.c examples/hf_common.h examples/hf_di
 	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_diffusion.c src/tkm_tokenizer.c src/tkm_image.c libtkm.a $(LDFLAGS) -o hf_diffusion_static
 
 clean:
-	rm -f tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static *.so *.a *.cu.out *.ptx
+	rm -rf build .tkm_cache tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static *.so *.a *.cu.out *.ptx
 
 .PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static

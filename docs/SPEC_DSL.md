@@ -33,10 +33,10 @@ Selects the in-graph multi-tensor optimizer, global L2 gradient clipping, and FP
 # Default Nesterov SGD (backward-compatible)
 optimizer: sgd(momentum=0.9, wd=1e-4, grad_clip=0.0)
 
-# Decoupled AdamW with Global L2 Grad Clipping & In-Graph Dynamic FP16 Loss Scaler
-optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)
+# Decoupled AdamW with Global L2 Grad Clipping, Dynamic Loss Scaler, Grad Accumulation & Cosine LR (v12.1.0+)
+optimizer: adamw(beta1=0.9, beta2=0.95, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic, accum_steps=4, sched=cosine, warmup=100, total_steps=2000, min_lr_ratio=0.1)
 ```
-`loss_scale` accepts either `dynamic` (starts at `1024.0`, halves on Inf/NaN while skipping the weight update inside the CUDA Graph, doubles every 2000 clean steps up to `65536.0`) or a fixed positive float (e.g., `loss_scale=128.0`). Decoupled weight decay (`wd`) is automatically applied only to 2D/4D weight matrices (`Embedding`, `FC`, `Conv`), never to 1D biases or normalization scales.
+`loss_scale` accepts either `dynamic` (starts at `1024.0`, halves on Inf/NaN while skipping the weight update inside the CUDA Graph, doubles every 2000 clean steps up to `65536.0`) or a fixed positive float (e.g., `loss_scale=128.0`). `accum_steps` (default `1`) accumulates gradients across $K$ micro-batches using captured CUDA Graphs before applying $1/K$ mean scaling, global L2 norm clipping, and weight updates; `sched` (`none` | `cosine` | `linear` | `warmup`) computes warmup and decay directly on the GPU per optimizer step without host synchronization. Decoupled weight decay (`wd`) is automatically applied only to 2D/4D weight matrices (`Embedding`, `FC`, `Conv`), never to 1D biases or normalization scales.
 
 ### 1.4 Weight & KV-Cache Quantization and LoRA / QLoRA Directives (`quant:`, `kv_quant:`, `lora:`) (`v7.0.0` / `v7.1.0`)
 Enables group-wise 4-bit (`W4A16`: 8 packed INT4 nibbles per `uint32_t`, per-group FP16 scales and zero-points) or 8-bit (`W8A16`: symmetric `int8_t` weights with per-group FP16 scales) weight quantization, quantized autoregressive KV-caches (`kv_quant:`), and low-rank LoRA fine-tuning across transformer trunk `FC` layers:

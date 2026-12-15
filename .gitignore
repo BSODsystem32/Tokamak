@@ -40,6 +40,8 @@ qlora_adapter*
 qlora_out/
 align_out/
 scratch/
+build/
+.tkm_cache/
 
 # JIT Codegen intermediate outputs
 generated*.cu

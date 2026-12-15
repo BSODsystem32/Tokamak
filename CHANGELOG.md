@@ -2,6 +2,19 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v12.1.0 highlights
+
+Tokamak 12.1.0 delivers **Modular CUDA Backend Architecture, Persistent SHA-256 NVRTC `CUBIN`/PTX Disk Caching, Dynamically-Scaled IR & 64-Bit Optimizer Tables, and Zero-Sync CUDA-Graph Gradient Accumulation + Device-Side LR Scheduling**:
+
+* **Modular Zero-RDC CUDA Execution Backend (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**:
+  * Splits the monolithic `tkm_gpu.cu` into **7** focused compilation units (`tkm_gpu.cu`, `tkm_nvrtc.cu`, `tkm_quant_moe_kernels.cu`, `tkm_kv_infer.cu`, `tkm_paged_kv.cu`, `tkm_diffusion.cu`, `tkm_lora_moe_audit.cu`) with object-level parallel `Makefile` rules (`build/*.o`) and zero Relocatable Device Code (`-rdc=false`) register overhead.
+* **Persistent SHA-256 NVRTC `CUBIN`/PTX Disk Cache (`src/tkm_nvrtc.cu`, `tkm cache-clear`)**:
+  * Compiles JIT modules directly to native SASS **`CUBIN`** (`--gpu-architecture=sm_XX` via `nvrtcGetCUBIN`, with automatic PTX forward-compatibility fallback) and caches verified binaries in `.tkm_cache/*.tkmjit` (keyed by SHA-256 over source, NVRTC/driver versions, `sm_XX`, and math flags, with payload SHA-256 verification and atomic temp-file rename). Controlled via `TKM_CACHE_DIR`, `TKM_NO_CACHE=1`, `tkm cache-clear`, and `tkm_nvrtc_cache_{get_stats,reset_stats,clear}`.
+* **Dynamic IR & 64-Bit Multi-Tensor Optimizer Capacity (`include/tkm.h`, `src/tkm_core.c`, `src/tkm_gpu.cu`)**:
+  * Replaces fixed `nodes[4096]`, `groups[1024]`, `nstate[4096]`, and `SgdTensorList[4096]` static arrays with heap-grown vectors (`tkm_graph_{init,free,clone,alloc_node,alloc_group}`) and 64-bit `int64_t` parameter offsets, shrinking `sizeof(TkmGraph)` from `~6.5 MB` to `~112 bytes` while lifting the 4,096-node and 2B-parameter limits.
+* **Zero-Sync CUDA-Graph Gradient Accumulation & In-VRAM LR Scheduler (`include/tkm.h`, `src/tkm_gpu.cu`)**:
+  * Extends `optimizer:` DSL (`accum_steps=K, sched=cosine|linear|warmup, warmup=W, total_steps=T, min_lr_ratio=R`) and C API (`tkm_runtime_set_grad_accum_steps`, `tkm_runtime_set_lr_schedule`, `tkm_runtime_get_current_lr`) with 3-phase captured `cudaGraphExec_t` micro-batch accumulation (`accum_first_exec`, `accum_mid_exec`, `step_exec`), register-level $1/K$ gradient scaling + exact averaged-gradient L2 clipping, and zero-sync GPU learning-rate updates.
+
 ## v12.0.0 highlights
 
 Tokamak 12.0.0 introduces a **Generative Diffusion & Rectified Flow-Matching Engine (`DiT` + `UNet2DConditionModel` + `AutoencoderKL` VAE Decoder)** with single-`cudaGraphExec_t` flow/diffusion training (`FP16` / `W8A16` / `W4A16` QLoRA), 4-solver zero-sync sampling (`Rectified-Flow`, `DDIM`, `Euler`, `DPM-Solver++ 2M` + `CFG`), pure-C HuggingFace Diffusers Text-to-Image CLI (`hf_diffusion`), and OpenAI `POST /v1/images/generations` in `tkm_serve`, expanding the verified operator registry to **79** operators:

@@ -2,13 +2,13 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v12.0.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v12.1.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE/2D-RoPE
- *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, Embedding, Weight Tying & Hybrid GatedDeltaNet SSM
+ *   4. In-Graph AdamW, GradNorm Clip, Dynamic Loss Scaler, GradAccum, LR Scheduler & Hybrid GatedDeltaNet SSM
  *   5. Stateful Quantized KV-Cache, Block-Table Paged KV-Cache (CoW Prefix Sharing) & Continuous Batching
- *   6. Two-Phase Liveness Arena Reuse, Chunked SoftmaxCE, Multi-Shard .safetensors & Single-File .gguf / mmproj I/O
+ *   6. Two-Phase Liveness Arena Reuse, Dynamic IR, Persistent CUBIN Cache, Multi-Shard .safetensors & .gguf I/O
  *   7. Grouped Sparse MoE (Shared Expert + LoRA + Host Offload), Conv1D, CrossGQA & Multimodal / Audio Engine
  *   8. Generative Diffusion & Rectified Flow-Matching Engine (DiT, UNet, AutoencoderKL VAE, Multi-Solver CFG)
  */
@@ -66,16 +66,28 @@ typedef enum {
     TKM_KV_INT4 = 2
 } TkmKvQuantType;
 
+typedef enum {
+    TKM_LR_NONE            = 0,
+    TKM_LR_COSINE          = 1,
+    TKM_LR_LINEAR          = 2,
+    TKM_LR_CONSTANT_WARMUP = 3
+} TkmLrSchedType;
+
 typedef struct {
-    TkmOptType type;
-    float      momentum;            /* SGD Nesterov momentum (default 0.9f) */
-    float      beta1;               /* AdamW beta1 (default 0.9f) */
-    float      beta2;               /* AdamW beta2 (default 0.999f) */
-    float      eps;                 /* AdamW eps (default 1e-8f) */
-    float      weight_decay;        /* SGD default 1e-4f; AdamW default 0.01f */
-    float      grad_clip;           /* Global L2 grad norm clip (0.0f = disabled) */
-    float      init_loss_scale;     /* Initial loss scale (1.0f unscaled; 1024.0f when dynamic) */
-    int        dynamic_loss_scale;  /* 1 = automatic in-graph backoff & growth */
+    TkmOptType     type;
+    float          momentum;            /* SGD Nesterov momentum (default 0.9f) */
+    float          beta1;               /* AdamW beta1 (default 0.9f) */
+    float          beta2;               /* AdamW beta2 (default 0.999f) */
+    float          eps;                 /* AdamW eps (default 1e-8f) */
+    float          weight_decay;        /* SGD default 1e-4f; AdamW default 0.01f */
+    float          grad_clip;           /* Global L2 grad norm clip (0.0f = disabled) */
+    float          init_loss_scale;     /* Initial loss scale (1.0f unscaled; 1024.0f when dynamic) */
+    int            dynamic_loss_scale;  /* 1 = automatic in-graph backoff & growth */
+    int            grad_accum_steps;    /* Micro-batches per optimizer update (default 1) */
+    TkmLrSchedType lr_sched;            /* In-VRAM LR schedule (default TKM_LR_NONE) */
+    int            warmup_steps;        /* Optimizer steps for linear warmup (default 0) */
+    int            total_steps;         /* Total optimizer steps for decay (default 0) */
+    float          min_lr_ratio;        /* Floor ratio min_lr / peak_lr (default 0.0f) */
 } TkmOptimizerCfg;
 
 typedef enum {
@@ -253,11 +265,16 @@ typedef struct {
     TkmKernelSig bwd_sig;
 } PlasmaGroup;
 
+#define TKM_GRAPH_INIT_MAGIC 0x544B4752u
+
 typedef struct TkmGraph {
-    TkmNode          nodes[TKM_MAX_NODES];
+    uint32_t         init_magic;
+    TkmNode         *nodes;
     int              num_nodes;
-    PlasmaGroup      groups[TKM_MAX_GROUPS];
+    int              nodes_cap;
+    PlasmaGroup     *groups;
     int              num_groups;
+    int              groups_cap;
     int              batch_size;
     TkmRngType       default_rng;
     TkmOptimizerCfg  opt;
@@ -293,6 +310,11 @@ const char          *tkm_rng_struct_name(TkmRngType r);
 TkmRngType           tkm_parse_rng_name(const char *s);
 
 TKM_API int   tkm_verify_registry(void);
+TKM_API void  tkm_graph_init(TkmGraph *g);
+TKM_API void  tkm_graph_free(TkmGraph *g);
+TKM_API int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
+TKM_API int   tkm_graph_alloc_node(TkmGraph *g);
+TKM_API int   tkm_graph_alloc_group(TkmGraph *g);
 TKM_API void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
 TKM_API void  tkm_infer_shapes(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind(TkmGraph *g);
@@ -726,6 +748,23 @@ TKM_API void        tkm_runtime_free(TkmRuntime *rt);
 TKM_API float       tkm_get_grad_sample(TkmRuntime *rt, int node_id, int elem_idx);
 TKM_API void        tkm_perturb_tensor(TkmRuntime *rt, int node_id, int elem_idx, float delta);
 TKM_API float       tkm_eval_current_loss(TkmRuntime *rt);
+
+/* =========================================================================
+   v12.1.0 Persistent NVRTC Cache, Gradient Accumulation & LR Scheduler API
+   ========================================================================= */
+TKM_API void        tkm_nvrtc_cache_get_stats(size_t *out_hits, size_t *out_misses);
+TKM_API void        tkm_nvrtc_cache_reset_stats(void);
+TKM_API int         tkm_nvrtc_cache_clear(const char *cache_dir);
+
+TKM_API int         tkm_runtime_set_grad_accum_steps(TkmRuntime *rt, int accum_steps);
+TKM_API int         tkm_runtime_get_grad_accum_index(const TkmRuntime *rt);
+TKM_API int         tkm_runtime_set_lr_schedule(
+    TkmRuntime    *rt,
+    TkmLrSchedType sched,
+    int            warmup_steps,
+    int            total_steps,
+    float          min_lr_ratio);
+TKM_API float       tkm_runtime_get_current_lr(TkmRuntime *rt);
 
 #ifdef __cplusplus
 }

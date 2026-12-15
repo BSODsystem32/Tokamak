@@ -222,6 +222,7 @@ static int run_standalone_demo(int steps, float lr, int lora_r, float lora_alpha
     char *icuda = tkm_codegen_cuda_string(ig);
     TkmRuntime *irt = tkm_runtime_ignite_inference(ig, icuda);
     free(icuda);
+    tkm_graph_free(ig);
     free(ig);
 
     int ok_load = irt &&
