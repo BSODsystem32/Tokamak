@@ -270,6 +270,55 @@ Inference-only forward pass (`B=1, Seq=128`, 3.19 MB Arena) and full AdamW CUDA-
 | **DiT Rectified-Flow (`4L + AdaLN-Zero + 2D-RoPE`, `B=32`)** | 193.82 MB | — | 18.414 ms | **1,737.8 samples/s** |
 | **Multi-Scale UNet + Spatial Attn (`32x32x4`, `B=32`)** | 163.11 MB | — | 24.391 ms | **1,312.0 samples/s** |
 
+#### Real-World HuggingFace Model Benchmarks (Zero-Python Pure-C)
+End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via `hf_llm_chat.exe`, `hf_whisper_asr.exe`, and `hf_diffusion.exe` (greedy `--temp 0`, `RTX 3060 Laptop 6 GB VRAM`, `CUDA 13.3`):
+
+**1. LLM Inference (`Qwen2.5` & `Qwen3`, `--max-tokens 128 --max-seq 2048`)**
+
+| Model | Configuration | Prefill (`tok/s`) | Decode (`tok/s`) | Decode (`ms/tok`) | Speedup vs FP16 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen2.5-0.5B-Instruct** (494M, 24L) | `FP16 + FP16 KV` | 1,429.5 | 198.9 tok/s | 5.03 ms | 1.00x |
+| **Qwen2.5-0.5B-Instruct** | `W8A16 + FP16 KV` | 1,281.4 | 252.5 tok/s | 3.96 ms | 1.27x |
+| **Qwen2.5-0.5B-Instruct** | `W4A16 + FP16 KV` | **2,668.6** | 247.4 tok/s | 4.04 ms | 1.24x |
+| **Qwen2.5-0.5B-Instruct** | `W4A16 + INT8 KV` | 2,573.4 | **262.4 tok/s** | **3.81 ms** | **1.32x** |
+| **Qwen2.5-1.5B-Instruct** (1.54B, 28L) | `FP16 + FP16 KV` | **2,463.2** | 68.6 tok/s | 14.58 ms | 1.00x |
+| **Qwen2.5-1.5B-Instruct** | `W8A16 + FP16 KV` | 536.1 | 112.6 tok/s | 8.88 ms | 1.64x |
+| **Qwen2.5-1.5B-Instruct** | `W4A16 + FP16 KV` | 1,070.3 | 125.8 tok/s | 7.95 ms | 1.83x |
+| **Qwen2.5-1.5B-Instruct** | `W4A16 + INT8 KV` | 1,048.1 | **127.4 tok/s** | **7.85 ms** | **1.86x** |
+| **Qwen3-0.6B** (596M, 28L, QK-Norm, `--no-think`) | `FP16 + FP16 KV` | **3,598.7** | 137.9 tok/s | 7.25 ms | 1.00x |
+| **Qwen3-0.6B** | `W4A16 + INT8 KV` | 2,128.1 | **199.5 tok/s** | **5.01 ms** | **1.45x** |
+| **Qwen3-1.7B** (1.72B, 28L, QK-Norm, `--no-think`) | `FP16 + FP16 KV` | **1,964.2** | 60.2 tok/s | 16.62 ms | 1.00x |
+| **Qwen3-1.7B** | `W4A16 + FP16 KV` | 1,018.8 | **106.9 tok/s** | **9.35 ms** | **1.78x** |
+| **Qwen3-1.7B** | `W4A16 + INT8 KV` | 996.3 | 106.0 tok/s | 9.43 ms | 1.76x |
+
+> Note: `W4A16 + INT8 KV` offers the best speed/quality trade-off across all tested checkpoints (output remains coherent and accurate). Aggressive `INT4 KV` (`--kv-quant int4`) achieves similar throughput (`126.5 tok/s` on 1.5B) but exhibits noticeable quality degradation on 1.5B models and is recommended only when long-context VRAM pressure requires it.
+
+**2. Speculative Decoding (`Qwen3-1.7B`, `W4A16 + INT8 KV`, `--no-think`)**
+
+| Mode | Workload | Decode (`tok/s`) | Speedup | Acceptance / Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| **Baseline** | C code refactoring (64 tok) | 111.9 tok/s | 1.00x | 572.2 ms |
+| **N-gram Prompt Lookup (`--spec-ngram 5`)** | C code refactoring (64 tok) | **165.4 tok/s** | **1.48x** | **0 extra VRAM**, `54.2%` accepted (`2.37 tok/step`), bit-exact output |
+| **Draft-Target (`Qwen3-0.6B` -> `1.7B`, `k=5`)** | Open-ended QA | 63.4 tok/s | 0.60x | `35.1%` accepted (`2.67 tok/step`); both models are 28L deep (`199` vs `106 tok/s` = 1.88x ratio), so Draft-Target is best suited to larger target/draft ratios (e.g., 7B+ target with 0.5B draft) |
+
+**3. Speech-to-Text ASR (`openai/whisper-tiny`, `jfk.wav` 11.00 s 16 kHz)**
+
+| Precision | Mel | Encoder | Decoder (`tok/s`) | Total | RTF | Real-Time Speed |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **FP16** | 49.42 ms | 15.44 ms | 116.67 ms (`197.1 tok/s`) | 181.54 ms | `0.0165x` | **60.6x** |
+| **W8A16** | 49.90 ms | 14.12 ms | 101.08 ms (`227.5 tok/s`) | 165.09 ms | `0.0150x` | **66.6x** |
+| **W4A16** | 49.05 ms | 13.03 ms | 85.51 ms (`257.3 tok/s`) | **147.60 ms** | **`0.0134x`** | **74.5x** |
+
+**4. Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)**
+
+| Resolution & Mode | UNet Arena | VAE Arena | End-to-End Total* | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **512x512 FP16** | 95.07 MB | 428.09 MB | 82.02 s | Cold first-run NVRTC compile (602 UNet + 132 VAE kernels) + staged load + 20 steps + decode |
+| **512x512 W4A16** | 95.07 MB | 428.09 MB | **54.57 s** | Warm NVRTC cache + W4A16 quantized UNet projections + staged load + 20 steps + decode |
+| **768x768 FP16 (`--tiled-vae --vae-tile 512`)** | 213.90 MB | **428.09 MB** | 152.75 s | Feathered Tiled VAE holds VAE Arena constant at 512x512 budget — zero OOM on 6 GB VRAM |
+
+*\*`hf_diffusion.exe --low-vram` timings include sequential CLIP (`123M`) -> UNet (`860M`) -> VAE (`49M`) staging and weight loading per invocation.*
+
 ### LLaMA 3 8B-Style Decoder
 `models/llama3_style.tkm` describes the Llama 3 8B decoder dimensions:
 32 layers, 4096 hidden width, 32 query heads / 8 KV heads with 128 dimensions
