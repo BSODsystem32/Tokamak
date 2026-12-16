@@ -57,9 +57,10 @@ if %ERRORLEVEL% neq 0 (
 echo [Tokamak] 2/4 Building standalone executable tkm.exe...
 nvcc %FLAGS% %ARCH% ^
     src\main.c ^
+    src\tkm_studio.c ^
     tkm_static.lib ^
     %RES_FILE% ^
-    -lnvrtc -lcuda -lcublas -lcublasLt ^
+    -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 ^
     -o tkm.exe
 
 if %ERRORLEVEL% neq 0 (
@@ -339,6 +340,7 @@ nvcc %FLAGS% -Itests %ARCH% ^
     src\tkm_grammar.c ^
     src\tkm_image.c ^
     src\tkm_audio.c ^
+    src\tkm_studio.c ^
     tests\tkm_cpu_ref.c ^
     tests\tkm_audit_engine.cu ^
     tests\tkm_audit_math.c ^
@@ -347,7 +349,7 @@ nvcc %FLAGS% -Itests %ARCH% ^
     tests\tkm_audit_audio.c ^
     tests\audit_main.c ^
     tkm_static.lib ^
-    -lnvrtc -lcuda -lcublas -lcublasLt ^
+    -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 ^
     -o tkm_audit.exe
 
 if %ERRORLEVEL% neq 0 (

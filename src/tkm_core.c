@@ -10,8 +10,59 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <setjmp.h>
+#include <stdarg.h>
 
 #define TKM_ROWS_PER_CTA 16
+
+/* File-local non-fatal error trap used by tkm_parse_dsl_safe / tkm_optimize_and_bind_safe */
+static int      g_core_trap_active = 0;
+static jmp_buf  g_core_trap_jmp;
+static char     g_core_trap_msg[512];
+static void   (*g_core_trap_cleanup)(void) = NULL;
+
+static int tkm_core_err_printf(FILE *stream, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (g_core_trap_active && stream == stderr) {
+        int n = vsnprintf(g_core_trap_msg, sizeof(g_core_trap_msg), fmt, ap);
+        va_end(ap);
+        return n;
+    }
+    int n = vfprintf(stream, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+static void tkm_core_exit(int code) {
+    if (g_core_trap_active) {
+        if (g_core_trap_cleanup) {
+            void (*fn)(void) = g_core_trap_cleanup;
+            g_core_trap_cleanup = NULL;
+            fn();
+        }
+        longjmp(g_core_trap_jmp, code ? code : 1);
+    }
+    exit(code);
+}
+
+/* Shared internal fatal hook so cross-TU fusion rules (e.g. tkm_registry.c)
+ * can also be intercepted safely by tkm_optimize_and_bind_safe(). */
+void tkm_core_fatal(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (g_core_trap_active) {
+        vsnprintf(g_core_trap_msg, sizeof(g_core_trap_msg), fmt, ap);
+        va_end(ap);
+        tkm_core_exit(1);
+    }
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    exit(1);
+}
+
+#define fprintf tkm_core_err_printf
+#define exit(c) tkm_core_exit(c)
 
 static void skip_ws(const char **p) {
     while (**p) {
@@ -979,6 +1030,16 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
     return cur_tail;
 }
 
+static TkmScopeTable *g_active_symtab = NULL;
+
+static void tkm_cleanup_active_symtab(void) {
+    if (g_active_symtab) {
+        free(g_active_symtab->entries);
+        g_active_symtab->entries = NULL;
+        g_active_symtab = NULL;
+    }
+}
+
 void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     tkm_graph_init(g);
     g->batch_size              = batch_size;
@@ -1006,8 +1067,12 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     g->opt.min_lr_ratio        = 0.0f;
 
     TkmScopeTable symtab = { NULL, 0, 0 };
+    g_active_symtab = &symtab;
+    g_core_trap_cleanup = tkm_cleanup_active_symtab;
     const char *p = dsl_text;
     parse_statement_block(g, &p, -1, 0, "", &symtab);
+    g_core_trap_cleanup = NULL;
+    g_active_symtab = NULL;
     free(symtab.entries);
 
     /* Identify terminal head FCs (no downstream compute trunk ops; only logits/unpatchify/loss ops) */
@@ -2435,6 +2500,61 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
                 n->id, disp, op_s, n->in0, n->in1, n->H, n->W, n->C, mem_s);
     }
     fprintf(out, "\n");
+}
+
+static void tkm_core_copy_trap_err(char *err_buf, size_t err_cap, const char *fallback) {
+    if (!err_buf || err_cap == 0) return;
+    const char *src = g_core_trap_msg[0] ? g_core_trap_msg : fallback;
+    size_t len = strlen(src);
+    while (len > 0 && (src[len - 1] == '\n' || src[len - 1] == '\r')) len--;
+    if (len >= err_cap) len = err_cap - 1;
+    memcpy(err_buf, src, len);
+    err_buf[len] = '\0';
+}
+
+int tkm_parse_dsl_safe(TkmGraph *g, const char *dsl_text, int batch_size,
+                       char *err_buf, size_t err_cap) {
+    if (!g || !dsl_text || !dsl_text[0] || batch_size <= 0) {
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "Invalid arguments to tkm_parse_dsl_safe (empty DSL or batch <= 0).");
+        return 0;
+    }
+    g_core_trap_msg[0] = '\0';
+    g_core_trap_active = 1;
+    if (setjmp(g_core_trap_jmp) != 0) {
+        g_core_trap_active = 0;
+        g_core_trap_cleanup = NULL;
+        tkm_graph_free(g);
+        tkm_core_copy_trap_err(err_buf, err_cap, "DSL parse error.");
+        return 0;
+    }
+    tkm_parse_dsl(g, dsl_text, batch_size);
+    g_core_trap_active = 0;
+    if (g->num_nodes <= 0) {
+        tkm_graph_free(g);
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "DSL produced an empty graph (missing 'input:' or 'flow:' block).");
+        return 0;
+    }
+    return 1;
+}
+
+int tkm_optimize_and_bind_safe(TkmGraph *g, char *err_buf, size_t err_cap) {
+    if (!g || g->num_nodes <= 0) {
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "Cannot optimize an empty graph.");
+        return 0;
+    }
+    g_core_trap_msg[0] = '\0';
+    g_core_trap_active = 1;
+    if (setjmp(g_core_trap_jmp) != 0) {
+        g_core_trap_active = 0;
+        tkm_core_copy_trap_err(err_buf, err_cap, "Graph shape inference or fusion error.");
+        return 0;
+    }
+    tkm_optimize_and_bind(g);
+    g_core_trap_active = 0;
+    return 1;
 }
 
 int tkm_verify_registry(void) {

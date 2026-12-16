@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <ctype.h>
 
+extern void tkm_core_fatal(const char *fmt, ...);
+
 const char *tkm_rng_name(TkmRngType r) {
     switch (r) {
         case RNG_XORSHIFT32:      return "xorshift32";
@@ -1217,12 +1219,10 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
                         q_rope_cfg->mrope_sections[1] != k_rope_cfg->mrope_sections[1] ||
                         q_rope_cfg->mrope_sections[2] != k_rope_cfg->mrope_sections[2] ||
                         q_rope_cfg->rope_2d != k_rope_cfg->rope_2d))) {
-        fprintf(stderr, "[TKM Shape Error] Fused GQA requires matching Q/K QKNorm and RoPE configurations.\n");
-        exit(1);
+        tkm_core_fatal("[TKM Shape Error] Fused GQA requires matching Q/K QKNorm and RoPE configurations.\n");
     }
     if (q_has_qkn && n->head_dim != 64 && n->head_dim != 128) {
-        fprintf(stderr, "[TKM Shape Error] QKNorm currently supports 64- or 128-dimensional GQA heads only.\n");
-        exit(1);
+        tkm_core_fatal("[TKM Shape Error] QKNorm currently supports 64- or 128-dimensional GQA heads only.\n");
     }
     int has_qkn = q_has_qkn, has_rp = q_rope_cfg != NULL;
     TkmNode rope_cfg_copy;

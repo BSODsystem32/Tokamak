@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v13.2.0</b></p>
+  <p><b>Current release: v13.3.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.2.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.3.0`).
 
 ---
 
@@ -35,6 +35,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0
 * **Multi-Scheme PRNG Engine**: Built-in support for `pcg32`, `philox4x32_7`, `wang_xorshift32`, and `xorshift32`—selectable globally or per-operator.
 * **Zero-Recompile Custom Operators (`defop` + Symbolic Auto-Diff + AST CSE, `v13.2.0`)**: Define custom pointwise or learnable-weight (`w`) research operators directly in `.tkm` headers (`defop MyAct(x, w) = x * tanh(log1p(exp(w * x)))`) or via the C API (`tkm_register_formula_op`). Tokamak automatically derives `df/dx` and `df/dw` via symbolic differentiation, eliminates duplicate transcendentals via DAG CSE + strength reduction (`pow(u,2)` $\to$ `u*u`, `1/sqrt(u)` $\to$ `rsqrtf(u)`), and fuses them into native `PlasmaGroup` kernels with zero performance penalty.
 * **Structural Kernel Deduplication, Infer-Only JIT & 128-bit Vectorization (`v13.2.0`)**: Deduplicates structurally identical `PlasmaGroup` kernels across repeated layers (e.g. 28-layer Transformer: `225 -> 6` unique kernels, **97.3% deduplicated**, **11.0 KB** infer-only CUDA source), skips backward kernel compilation under inference mode (`TKM_INFER_ONLY`), and accelerates pure pointwise chains with **128-bit `uint4` (8× FP16/BF16)** vectorized loads/stores using true PTX `ld.global.nc` (`__ldg` / `__ldg_u4`).
+* **Zero-Dependency Local Web Studio (`tkm studio`, `v13.3.0`)**: Pure-C WinSock2/POSIX local HTTP server embedded directly inside `tkm.exe` with a zero-CDN multilingual (**繁體中文 / English / 日本語**) HTML5/SVG/Canvas single-page UI (works offline and over SSH port-forwarding on headless GPU servers). Includes a **Bidirectional Visual Block Builder $\leftrightarrow$ `.tkm` Canvas** (drag-and-drop blocks, port-to-port residual/branch wiring, live GPU `PlasmaGroup` / `VEC4` / `DEDUP` fusion overlay, live GPU benchmarking), an interactive **Formula Lab** (live $f(x)$, $f'(x)$, $\partial f/\partial w$ curves, symbolic auto-diff, 4th-order Richardson gradcheck, DAG CSE CUDA preview, one-click addition into the Visual Block Palette), and a searchable **Operator Registry**.
 
 ---
 
@@ -148,6 +149,8 @@ tkm/
 │   ├── tkm_paged_kv.cu     # Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching
 │   ├── tkm_diffusion.cu    # Generative Diffusion, Flow-Matching Training & 4-Solver CFG Sampling
 │   ├── tkm_lora_moe_audit.cu # Safetensors Quant/LoRA/MoE Bridges, Host Offload & Audit Probes
+│   ├── tkm_studio.c        # Pure-C Local Web Studio HTTP Server & JSON APIs (v13.3.0)
+│   ├── tkm_studio_ui.h     # Embedded Zero-Dependency HTML5/JS/Canvas Studio UI
 │   └── main.c              # Standalone CLI Entry (tkm.exe / tkm)
 ├── tests/
 │   ├── tkm_audit.h         # Decoupled Layer-1 & Layer-2 verification interface
@@ -358,6 +361,14 @@ tkm.exe demo
 ### 5. Inspect Custom Architecture & Export CUDA Source (`inspect`)
 ```bash
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu
+```
+
+### 5b. Launch Local Web Studio (`studio`, `v13.3.0`)
+Start the embedded zero-dependency pure-C HTTP Web Studio (no Qt, no Electron, no Python/Node) to interactively plot custom `defop` formulas, run 4th-order Richardson gradchecks, inspect `PlasmaGroup` fusion / deduplication / generated CUDA, and benchmark models live on GPU:
+```bash
+tkm.exe studio --port 8080 --open
+# On a headless remote GPU server (access via ssh -L 8080:127.0.0.1:8080 user@gpu-box):
+./tkm studio --host 127.0.0.1 --port 8080
 ```
 
 ### 6. End-to-End Pure-C HuggingFace Chat & Tiny-Llama Pre-Training (`v6.1.0` / `v7.1.0`)

@@ -5,6 +5,7 @@
 //   CUDA Graph 0-ULP replay, GraphNode pointer bindings, and multi-runtime isolation.
 
 #include "tkm_audit.h"
+#include "../src/tkm_studio.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -6131,12 +6132,210 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
     return fails;
 }
 
+static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+
+    /* 1. Safe DSL parse & optimize wrappers (non-fatal error trapping) */
+    {
+        int ok = 1;
+        char err[256] = "";
+        TkmGraph g;
+        memset(&g, 0, sizeof(g));
+        const char *good_dsl =
+            "defop StudioSin(x) = x * sin(x)\n"
+            "input: 1x1x16\n"
+            "flow:\n"
+            "  a: FC(16) -> StudioSin\n"
+            "  b: FC(4) -> SoftmaxCE\n";
+        if (!tkm_parse_dsl_safe(&g, good_dsl, 4, err, sizeof(err))) {
+            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe rejected valid DSL: %s\n", err);
+            ok = 0;
+        } else if (!tkm_optimize_and_bind_safe(&g, err, sizeof(err))) {
+            fprintf(stderr, "  [FAIL] tkm_optimize_and_bind_safe rejected valid graph: %s\n", err);
+            ok = 0;
+        }
+        tkm_graph_free(&g);
+
+        /* Bad op name must return 0 with diagnostic instead of exiting process */
+        err[0] = '\0';
+        const char *bad_op_dsl = "input: 1x1x8\nflow:\n  a: FC(8) -> DefinitelyNotAnOp\n";
+        if (tkm_parse_dsl_safe(&g, bad_op_dsl, 4, err, sizeof(err)) != 0 || err[0] == '\0') {
+            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe did not catch unknown operator cleanly.\n");
+            ok = 0;
+        }
+        tkm_graph_free(&g);
+
+        /* Cross-TU fusion rule error (asymmetric Q/K RoPE in rule_3way_gqa_qkv) must be trapped cleanly */
+        err[0] = '\0';
+        const char *bad_gqa_dsl =
+            "input: 1x16x128\n"
+            "flow:\n"
+            "  attn: {\n"
+            "    q: FC(128, bias=false) -> RoPE\n"
+            "    k: FC(128, bias=false)\n"
+            "    v: FC(128, bias=false)\n"
+            "  } -> GQA(heads=2, kv_heads=2, causal=true)\n";
+        if (!tkm_parse_dsl_safe(&g, bad_gqa_dsl, 2, err, sizeof(err))) {
+            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe unexpectedly rejected bad_gqa_dsl: %s\n", err);
+            ok = 0;
+        } else if (tkm_optimize_and_bind_safe(&g, err, sizeof(err)) != 0 || err[0] == '\0') {
+            fprintf(stderr, "  [FAIL] tkm_optimize_and_bind_safe did not trap cross-TU GQA RoPE mismatch.\n");
+            ok = 0;
+        }
+        tkm_graph_free(&g);
+
+        /* Empty / invalid batch must fail cleanly */
+        err[0] = '\0';
+        if (tkm_parse_dsl_safe(&g, "", 4, err, sizeof(err)) != 0 ||
+            tkm_parse_dsl_safe(&g, good_dsl, 0, err, sizeof(err)) != 0) {
+            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe accepted empty DSL or batch<=0.\n");
+            ok = 0;
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) {
+            printf("  [L1.20 Safe DSL Parse & Optimize Error Trap] %s\n", ok ? "PASS" : "FAIL");
+        }
+    }
+
+    /* 2. Studio HTTP API dispatcher (HTML UI, /api/info, /api/ops, /api/formula/analyze, /api/graph/compile, /api/graph/bench) */
+    {
+        int ok = 1;
+        const char *ct = NULL;
+        char *body = NULL;
+        size_t len = 0;
+
+        /* GET / */
+        int st = tkm_studio_dispatch_api("GET", "/", NULL, 0, &ct, &body, &len);
+        if (st != 200 || !ct || !strstr(ct, "text/html") || !body ||
+            !strstr(body, "Tokamak Studio") || !strstr(body, "lang-sel") ||
+            !strstr(body, "visualToTkm") || !strstr(body, "</html>")) {
+            fprintf(stderr, "  [FAIL] GET / returned status=%d len=%zu\n", st, len);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* GET /api/info */
+        st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"13.3.0\"")) {
+            fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* GET /api/ops */
+        st = tkm_studio_dispatch_api("GET", "/api/ops", NULL, 0, &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"SiLU\"")) {
+            fprintf(stderr, "  [FAIL] GET /api/ops returned status=%d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/formula/analyze (parameterized Swish with w=1.0 -> valid C literal '1.0f', not '1f', uses w not fval) */
+        const char *f_req = "{\"name\":\"ParamSwish\",\"expr\":\"x * sigmoid(w * x)\",\"has_w\":true,\"w\":1.0,\"fval\":0.5,\"samples\":32}";
+        st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", f_req, strlen(f_req), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"bwd_x\"") ||
+            !strstr(body, "\"bwd_w\"") || !strstr(body, "\"passed\":true") || !strstr(body, "\"cuda_fwd\"") ||
+            !strstr(body, "1.0f") || strstr(body, ", 1f,")) {
+            fprintf(stderr, "  [FAIL] POST /api/formula/analyze (valid) failed: status=%d body=%s\n", st, body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/formula/analyze (invalid syntax) */
+        const char *f_bad = "{\"expr\":\"x * (\"}";
+        st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", f_bad, strlen(f_bad), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":false")) {
+            fprintf(stderr, "  [FAIL] POST /api/formula/analyze (invalid) did not return ok:false\n");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/compile (valid defop + dedup + raw_nodes/custom_ops for visual graph) */
+        const char *g_req = "{\"dsl\":\"defop MyAct(x) = x * tanh(x)\\ninput: 1x1x32\\nflow:\\n  block x 2: {\\n    h: FC(32) -> MyAct\\n  }\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"mode\":\"train\"}";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_req, strlen(g_req), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"dedup_groups\":1") ||
+            !strstr(body, "\"raw_nodes\"") || !strstr(body, "\"custom_ops\"") || !strstr(body, "\"cuda_src\"")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (valid) failed: status=%d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/compile (CNN preset with AvgPool + Flatten + LN) */
+        const char *g_cnn = "{\"dsl\":\"input: 16x16x32\\nflow:\\n  c1: Conv(32, k=3, pad=1) -> SiLU\\n  c2: Conv(32, k=3, pad=1) -> GELU\\n  out: AvgPool(2) -> Flatten -> FC(16) -> LN\\n\",\"batch\":4,\"mode\":\"infer\"}";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_cnn, strlen(g_cnn), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (CNN preset) failed: status=%d body=%s\n", st, body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/compile (invalid op must not crash server) */
+        const char *g_bad = "{\"dsl\":\"input: 1x1x8\\nflow:\\n  a: FC(8) -> BogusOp\\n\",\"batch\":4}";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_bad, strlen(g_bad), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":false")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (invalid) failed: status=%d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/compile (truncated JSON string without closing quote must fail with 400) */
+        const char *g_trunc = "{\"dsl\":\"input: 1x1x8\\nflow:\\n  a: FC(8)";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_trunc, strlen(g_trunc), &ct, &body, &len);
+        if (st != 400 || !body || !strstr(body, "\"ok\":false")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (truncated JSON) expected 400, got %d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/bench (live GPU execution + verify no global custom-op refcount leak) */
+        int dev_cnt = 0;
+        if (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
+            tkm_register_formula_op("StudioBenchLeakTestOp", "x * sigmoid(x)", NULL, NULL, 0, 1.0f, "Custom");
+            const char *b_req = "{\"dsl\":\"input: 1x1x16\\nflow:\\n  h: FC(16) -> StudioBenchLeakTestOp\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"steps\":3,\"warmup\":1,\"mode\":\"train\"}";
+            st = tkm_studio_dispatch_api("POST", "/api/graph/bench", b_req, strlen(b_req), &ct, &body, &len);
+            if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"ms_per_step\"")) {
+                fprintf(stderr, "  [FAIL] POST /api/graph/bench failed: status=%d body=%s\n", st, body ? body : "(null)");
+                ok = 0;
+            }
+            free(body); body = NULL;
+            tkm_reset_custom_ops();
+            if (tkm_find_spec_by_name("StudioBenchLeakTestOp") != NULL) {
+                fprintf(stderr, "  [FAIL] POST /api/graph/bench leaked global custom-op active owner refcount!\n");
+                ok = 0;
+            }
+        }
+
+        /* 404 / 405 / 413 status codes */
+        st = tkm_studio_dispatch_api("GET", "/no-such-route", NULL, 0, &ct, &body, &len);
+        if (st != 404) { fprintf(stderr, "  [FAIL] Expected 404, got %d\n", st); ok = 0; }
+        free(body); body = NULL;
+
+        st = tkm_studio_dispatch_api("DELETE", "/api/info", NULL, 0, &ct, &body, &len);
+        if (st != 405) { fprintf(stderr, "  [FAIL] Expected 405, got %d\n", st); ok = 0; }
+        free(body); body = NULL;
+
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", "{}", 300 * 1024, &ct, &body, &len);
+        if (st != 413) { fprintf(stderr, "  [FAIL] Expected 413, got %d\n", st); ok = 0; }
+        free(body); body = NULL;
+
+        if (!ok) fails++;
+        if (verbose || !ok) {
+            printf("  [L1.20 Tokamak Web Studio API (UI, Formula, Compile, Bench, Status)] %s\n", ok ? "PASS" : "FAIL");
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0–v13.2 BF16/FP8/MULTI-GPU + CUSTOM OPS & JIT OPTIMIZATION GATE  \n");
+    printf("  LAYER 1 (LATEST): v13.0–v13.3 BF16/FP8/MULTI-GPU, CUSTOM OPS & WEB STUDIO GATE        \n");
     printf("=========================================================================================\n");
     int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
+    fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -6169,6 +6368,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
     fails += test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
+    fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
