@@ -363,12 +363,15 @@ TKM_API int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
 TKM_API int   tkm_graph_alloc_node(TkmGraph *g);
 TKM_API int   tkm_graph_alloc_group(TkmGraph *g);
 TKM_API void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
+TKM_API int   tkm_parse_dsl_safe(TkmGraph *g, const char *dsl_text, int batch_size,
+                                 char *err_buf, size_t err_cap);
 TKM_API void  tkm_graph_set_dtype(TkmGraph *g, TkmDType dtype);
 TKM_API TkmDType tkm_graph_get_dtype(const TkmGraph *g);
 TKM_API void  tkm_graph_set_checkpointing(TkmGraph *g, int enabled);
 TKM_API int   tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid);
 TKM_API void  tkm_infer_shapes(TkmGraph *g);
 TKM_API void  tkm_optimize_and_bind(TkmGraph *g);
+TKM_API int   tkm_optimize_and_bind_safe(TkmGraph *g, char *err_buf, size_t err_cap);
 TKM_API void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion);
 TKM_API void  tkm_plan_memory(TkmGraph *g);
 TKM_API void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);

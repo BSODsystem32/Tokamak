@@ -1,0 +1,1324 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// Copyright (c) 2026 BSODsystem32
+
+/*
+ * src/tkm_studio.c -- Zero-Dependency Pure-C Local Web Studio Server & JSON API
+ *
+ * Serves an embedded single-page HTML5/JS/Canvas UI (tkm_studio_ui.h) and
+ * exposes JSON endpoints for:
+ *   - GET  /api/info            GPU/CUDA environment & engine metadata
+ *   - GET  /api/ops             Full operator registry with paper citations
+ *   - POST /api/formula/analyze Symbolic auto-diff, DAG CSE CUDA, curves & Richardson gradcheck
+ *   - POST /api/graph/compile   Safe DSL parse, fusion, liveness arena & CUDA codegen
+ *   - POST /api/graph/bench     Live GPU NVRTC compile + execution benchmark
+ */
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SOCKET tkm_sock_t;
+#define TKM_INVALID_SOCK INVALID_SOCKET
+#define TKM_CLOSE_SOCK(s) closesocket(s)
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+typedef int tkm_sock_t;
+#define TKM_INVALID_SOCK (-1)
+#define TKM_CLOSE_SOCK(s) close(s)
+#endif
+
+#include "tkm.h"
+#include "tkm_formula.h"
+#include "tkm_studio.h"
+#include "tkm_studio_ui.h"
+
+#include <cuda_runtime.h>
+#include <ctype.h>
+#include <math.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TKM_STUDIO_VERSION      "13.3.0"
+#define TKM_STUDIO_MAX_REQ_BODY (256 * 1024)
+#define TKM_STUDIO_MAX_HDR_LEN  (16 * 1024)
+
+/* =========================================================================
+   1. Monotonic Timer & Graceful Stop Signal
+   ========================================================================= */
+static volatile sig_atomic_t g_studio_stop = 0;
+
+static void studio_on_sigint(int sig) {
+    (void)sig;
+    g_studio_stop = 1;
+}
+
+static double studio_time_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
+/* =========================================================================
+   2. Dynamic String / JSON Builder
+   ========================================================================= */
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    int    oom;
+} StudioBuf;
+
+static void sb_init(StudioBuf *b, size_t init_cap) {
+    b->cap = init_cap > 64 ? init_cap : 64;
+    b->data = (char *)malloc(b->cap);
+    b->len = 0;
+    b->oom = (b->data == NULL);
+    if (b->data) b->data[0] = '\0';
+}
+
+static void sb_free(StudioBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+static int sb_reserve(StudioBuf *b, size_t extra) {
+    if (b->oom) return 0;
+    if (b->len + extra + 1 <= b->cap) return 1;
+    size_t ncap = b->cap ? b->cap * 2 : 256;
+    while (ncap < b->len + extra + 1) {
+        if (ncap > (size_t)128 * 1024 * 1024) { b->oom = 1; return 0; }
+        ncap *= 2;
+    }
+    char *nb = (char *)realloc(b->data, ncap);
+    if (!nb) { b->oom = 1; return 0; }
+    b->data = nb;
+    b->cap = ncap;
+    return 1;
+}
+
+static void sb_append_n(StudioBuf *b, const char *s, size_t n) {
+    if (!s || n == 0 || !sb_reserve(b, n)) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void sb_append(StudioBuf *b, const char *s) {
+    if (s) sb_append_n(b, s, strlen(s));
+}
+
+static void sb_append_char(StudioBuf *b, char c) {
+    if (!sb_reserve(b, 1)) return;
+    b->data[b->len++] = c;
+    b->data[b->len] = '\0';
+}
+
+static void sb_printf(StudioBuf *b, const char *fmt, ...) {
+    if (b->oom) return;
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need <= 0 || !sb_reserve(b, (size_t)need)) {
+        va_end(ap2);
+        return;
+    }
+    vsnprintf(b->data + b->len, (size_t)need + 1, fmt, ap2);
+    va_end(ap2);
+    b->len += (size_t)need;
+}
+
+static void sb_json_str(StudioBuf *b, const char *s) {
+    sb_append_char(b, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            switch (c) {
+                case '"':  sb_append_n(b, "\\\"", 2); break;
+                case '\\': sb_append_n(b, "\\\\", 2); break;
+                case '\b': sb_append_n(b, "\\b", 2);  break;
+                case '\f': sb_append_n(b, "\\f", 2);  break;
+                case '\n': sb_append_n(b, "\\n", 2);  break;
+                case '\r': sb_append_n(b, "\\r", 2);  break;
+                case '\t': sb_append_n(b, "\\t", 2);  break;
+                default:
+                    if (c < 0x20) sb_printf(b, "\\u%04x", (unsigned int)c);
+                    else          sb_append_char(b, (char)c);
+                    break;
+            }
+        }
+    }
+    sb_append_char(b, '"');
+}
+
+static void sb_json_num(StudioBuf *b, double v) {
+    if (!isfinite(v)) sb_append(b, "null");
+    else              sb_printf(b, "%.10g", v);
+}
+
+/* =========================================================================
+   3. Minimal Safe JSON Object Extractor (Zero External Dependencies)
+   ========================================================================= */
+static const char *json_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *json_skip_string(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        if (*p == '\\') { p += 2; continue; }
+        if (*p == '"')  return p + 1;
+        p++;
+    }
+    return NULL;
+}
+
+static const char *json_skip_value(const char *p, const char *end, int depth) {
+    if (depth > 32) return NULL;
+    p = json_skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') return json_skip_string(p, end);
+    if (*p == '{' || *p == '[') {
+        char close_ch = (*p == '{') ? '}' : ']';
+        p++;
+        p = json_skip_ws(p, end);
+        if (p < end && *p == close_ch) return p + 1;
+        while (p < end) {
+            if (close_ch == '}') {
+                p = json_skip_ws(p, end);
+                p = json_skip_string(p, end);
+                if (!p) return NULL;
+                p = json_skip_ws(p, end);
+                if (p >= end || *p != ':') return NULL;
+                p++;
+            }
+            p = json_skip_value(p, end, depth + 1);
+            if (!p) return NULL;
+            p = json_skip_ws(p, end);
+            if (p >= end) return NULL;
+            if (*p == ',') { p++; continue; }
+            if (*p == close_ch) return p + 1;
+            return NULL;
+        }
+        return NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+/* Locate the raw value pointer for a top-level key in a JSON object */
+static const char *json_find_key(const char *json, size_t len, const char *key) {
+    if (!json || !key) return NULL;
+    const char *p = json;
+    const char *end = json + len;
+    size_t klen = strlen(key);
+    p = json_skip_ws(p, end);
+    if (p >= end || *p != '{') return NULL;
+    p++;
+    while (p < end) {
+        p = json_skip_ws(p, end);
+        if (p >= end || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        const char *ks = p + 1;
+        const char *ke = json_skip_string(p, end);
+        if (!ke) return NULL;
+        size_t cur_klen = (size_t)((ke - 1) - ks);
+        p = json_skip_ws(ke, end);
+        if (p >= end || *p != ':') return NULL;
+        p = json_skip_ws(p + 1, end);
+        if (cur_klen == klen && memcmp(ks, key, klen) == 0) {
+            return p;
+        }
+        p = json_skip_value(p, end, 0);
+        if (!p) return NULL;
+        p = json_skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    return NULL;
+}
+
+static int json_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+/* Extract a heap-allocated unescaped string for top-level `key`, or NULL if absent/non-string. */
+static char *json_get_string_alloc(const char *json, size_t len, const char *key) {
+    const char *end = json + len;
+    const char *v = json_find_key(json, len, key);
+    if (!v || v >= end || *v != '"') return NULL;
+    v++;
+    StudioBuf sb;
+    sb_init(&sb, 128);
+    while (v < end && *v != '"') {
+        if (*v == '\\' && v + 1 < end) {
+            v++;
+            switch (*v) {
+                case '"':  sb_append_char(&sb, '"');  break;
+                case '\\': sb_append_char(&sb, '\\'); break;
+                case '/':  sb_append_char(&sb, '/');  break;
+                case 'b':  sb_append_char(&sb, '\b'); break;
+                case 'f':  sb_append_char(&sb, '\f'); break;
+                case 'n':  sb_append_char(&sb, '\n'); break;
+                case 'r':  sb_append_char(&sb, '\r'); break;
+                case 't':  sb_append_char(&sb, '\t'); break;
+                case 'u':
+                    if (v + 4 < end) {
+                        int h0 = json_hex_val(v[1]), h1 = json_hex_val(v[2]);
+                        int h2 = json_hex_val(v[3]), h3 = json_hex_val(v[4]);
+                        if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                            unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                            if (cp < 0x80) {
+                                sb_append_char(&sb, (char)cp);
+                            } else if (cp < 0x800) {
+                                sb_append_char(&sb, (char)(0xC0 | (cp >> 6)));
+                                sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                            } else {
+                                sb_append_char(&sb, (char)(0xE0 | (cp >> 12)));
+                                sb_append_char(&sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                                sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                            }
+                            v += 4;
+                        }
+                    }
+                    break;
+                default:
+                    sb_append_char(&sb, *v);
+                    break;
+            }
+            v++;
+        } else {
+            sb_append_char(&sb, *v++);
+        }
+    }
+    if (sb.oom) { sb_free(&sb); return NULL; }
+    return sb.data;
+}
+
+static int json_get_double(const char *json, size_t len, const char *key, double *out) {
+    const char *end = json + len;
+    const char *v = json_find_key(json, len, key);
+    if (!v || v >= end) return 0;
+    char tmp[64];
+    size_t i = 0;
+    while (v + i < end && i + 1 < sizeof(tmp) &&
+           (isdigit((unsigned char)v[i]) || v[i] == '-' || v[i] == '+' ||
+            v[i] == '.' || v[i] == 'e' || v[i] == 'E')) {
+        tmp[i] = v[i];
+        i++;
+    }
+    if (i == 0) return 0;
+    tmp[i] = '\0';
+    char *ep = NULL;
+    double val = strtod(tmp, &ep);
+    if (!ep || ep == tmp || !isfinite(val)) return 0;
+    *out = val;
+    return 1;
+}
+
+static int json_get_int(const char *json, size_t len, const char *key, int *out) {
+    double d = 0.0;
+    if (!json_get_double(json, len, key, &d)) return 0;
+    *out = (int)d;
+    return 1;
+}
+
+static int json_get_bool(const char *json, size_t len, const char *key, int *out) {
+    const char *end = json + len;
+    const char *v = json_find_key(json, len, key);
+    if (!v || v >= end) return 0;
+    if (end - v >= 4 && memcmp(v, "true", 4) == 0)  { *out = 1; return 1; }
+    if (end - v >= 5 && memcmp(v, "false", 5) == 0) { *out = 0; return 1; }
+    int iv = 0;
+    if (json_get_int(json, len, key, &iv)) { *out = (iv != 0); return 1; }
+    return 0;
+}
+
+/* =========================================================================
+   4. Helper Utilities
+   ========================================================================= */
+static const char *cat_name(TkmOpCat c) {
+    switch (c) {
+        case CAT_ANCHOR:  return "Anchor";
+        case CAT_NORM:    return "Norm";
+        case CAT_FLUID:   return "Fluid";
+        case CAT_SPATIAL: return "Spatial";
+        case CAT_COORD:   return "Coord";
+        default:          return "Other";
+    }
+}
+
+static int graph_has_loss_sink(const TkmGraph *g) {
+    for (int i = 0; i < g->num_nodes; i++) {
+        if (!g->nodes[i].dead &&
+            (g->nodes[i].op == OP_SOFTMAX_CE ||
+             g->nodes[i].op == OP_SOFTMAX_FOCAL ||
+             g->nodes[i].op == OP_SOFTMAX_MSE ||
+             g->nodes[i].op == OP_MSE_LOSS)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void sanitize_op_ident(const char *raw, char *out, size_t cap) {
+    size_t j = 0;
+    if (raw) {
+        for (size_t i = 0; raw[i] && j + 1 < cap; i++) {
+            unsigned char c = (unsigned char)raw[i];
+            if (j == 0) {
+                if (isalpha(c) || c == '_') out[j++] = (char)c;
+            } else {
+                if (isalnum(c) || c == '_') out[j++] = (char)c;
+            }
+        }
+    }
+    if (j == 0) snprintf(out, cap, "MyOp");
+    else        out[j] = '\0';
+}
+
+static int studio_return_json(StudioBuf *sb, int status,
+                              const char **out_ct, char **out_body, size_t *out_len) {
+    *out_ct = "application/json; charset=utf-8";
+    if (sb->oom || !sb->data) {
+        sb_free(sb);
+        const char *oom_msg = "{\"ok\":false,\"error\":\"Out of host memory.\"}";
+        *out_len = strlen(oom_msg);
+        *out_body = (char *)malloc(*out_len + 1);
+        if (*out_body) memcpy(*out_body, oom_msg, *out_len + 1);
+        return 500;
+    }
+    *out_body = sb->data;
+    *out_len = sb->len;
+    return status;
+}
+
+/* =========================================================================
+   5. API Handlers
+   ========================================================================= */
+static int handle_api_info(const char **out_ct, char **out_body, size_t *out_len) {
+    StudioBuf sb;
+    sb_init(&sb, 512);
+
+    int dev_count = 0;
+    cudaError_t ce = cudaGetDeviceCount(&dev_count);
+    int has_gpu = (ce == cudaSuccess && dev_count > 0);
+    char gpu_name[256] = "No CUDA GPU detected (CPU / Headless mode)";
+    int sm_major = 0, sm_minor = 0;
+    double vram_total_mb = 0.0, vram_free_mb = 0.0;
+    if (has_gpu) {
+        struct cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+            snprintf(gpu_name, sizeof(gpu_name), "%s", prop.name);
+            sm_major = prop.major;
+            sm_minor = prop.minor;
+            vram_total_mb = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+        }
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            vram_free_mb = (double)free_b / (1024.0 * 1024.0);
+            if (total_b > 0) vram_total_mb = (double)total_b / (1024.0 * 1024.0);
+        }
+    }
+
+    int fusion_rules = 0;
+    (void)tkm_get_fusion_rules(&fusion_rules);
+
+    sb_append(&sb, "{\"ok\":true,\"version\":");
+    sb_json_str(&sb, TKM_STUDIO_VERSION);
+    sb_printf(&sb, ",\"cuda_runtime_version\":%d", CUDART_VERSION);
+    sb_printf(&sb, ",\"has_gpu\":%s,\"gpu_count\":%d,\"gpu_name\":",
+              has_gpu ? "true" : "false", has_gpu ? dev_count : 0);
+    sb_json_str(&sb, gpu_name);
+    sb_printf(&sb, ",\"sm_major\":%d,\"sm_minor\":%d", sm_major, sm_minor);
+    sb_printf(&sb, ",\"vram_total_mb\":%.1f,\"vram_free_mb\":%.1f", vram_total_mb, vram_free_mb);
+    sb_printf(&sb, ",\"spec_count\":%d,\"fusion_rule_count\":%d}",
+              tkm_get_spec_count(), fusion_rules);
+
+    return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+}
+
+static int handle_api_ops(const char **out_ct, char **out_body, size_t *out_len) {
+    StudioBuf sb;
+    sb_init(&sb, 8192);
+    sb_append(&sb, "{\"ok\":true,\"ops\":[");
+
+    int total = tkm_get_spec_count();
+    int first = 1;
+    for (int i = 0; i < total; i++) {
+        const TkmOpSpec *s = tkm_find_spec_by_index(i);
+        if (!s || s->op == OP_NONE || s->op == OP_INPUT) continue;
+        if (!first) sb_append_char(&sb, ',');
+        first = 0;
+
+        sb_append(&sb, "{\"name\":");
+        sb_json_str(&sb, s->dsl_name);
+        sb_append(&sb, ",\"category\":");
+        sb_json_str(&sb, (s->op == OP_USER_FLUID) ? "Formula" : cat_name(s->cat));
+        sb_printf(&sb, ",\"has_weight\":%s,\"default_fval\":",
+                  (s->res_flags & RES_PARAM_WEIGHT) ? "true" : "false");
+        sb_json_num(&sb, (double)s->default_fval);
+        sb_printf(&sb, ",\"is_formula\":%s,\"fwd_expr\":",
+                  s->fwd_expr ? "true" : "false");
+        if (s->fwd_expr) sb_json_str(&sb, s->fwd_expr);
+        else             sb_append(&sb, "null");
+        sb_append(&sb, ",\"citation\":");
+        if (s->citation) sb_json_str(&sb, s->citation);
+        else             sb_append(&sb, "null");
+        sb_append_char(&sb, '}');
+    }
+    sb_append(&sb, "]}");
+    return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+}
+
+static int handle_api_formula_analyze(const char *body, size_t len,
+                                      const char **out_ct, char **out_body, size_t *out_len) {
+    StudioBuf sb;
+    sb_init(&sb, 8192);
+
+    char *expr = json_get_string_alloc(body, len, "expr");
+    if (!expr || !expr[0]) {
+        free(expr);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Missing 'expr' formula string.\"}");
+        return studio_return_json(&sb, 400, out_ct, out_body, out_len);
+    }
+
+    char *raw_name = json_get_string_alloc(body, len, "name");
+    char op_name[64];
+    sanitize_op_ident(raw_name, op_name, sizeof(op_name));
+    free(raw_name);
+
+    double w_val = 1.0, fval = 1.0, xmin = -4.0, xmax = 4.0;
+    int has_w = 0, samples = 201;
+    json_get_double(body, len, "w", &w_val);
+    json_get_double(body, len, "fval", &fval);
+    json_get_double(body, len, "xmin", &xmin);
+    json_get_double(body, len, "xmax", &xmax);
+    json_get_bool(body, len, "has_w", &has_w);
+    json_get_int(body, len, "samples", &samples);
+
+    if (samples < 16) samples = 16;
+    if (samples > 512) samples = 512;
+    if (xmax <= xmin) { xmin = -4.0; xmax = 4.0; }
+
+    /* Validate syntax */
+    char err_buf[256] = "";
+    if (!tkm_formula_validate(expr, err_buf, sizeof(err_buf))) {
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf[0] ? err_buf : "Invalid formula syntax.");
+        sb_append_char(&sb, '}');
+        free(expr);
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    /* Symbolic differentiation */
+    char *bwd_x = tkm_formula_diff_string(expr, "x", err_buf, sizeof(err_buf));
+    if (!bwd_x) {
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf[0] ? err_buf : "Symbolic differentiation w.r.t. x failed.");
+        sb_append_char(&sb, '}');
+        free(expr);
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    char *bwd_w = NULL;
+    if (has_w) {
+        bwd_w = tkm_formula_diff_string(expr, "w", err_buf, sizeof(err_buf));
+        if (!bwd_w) {
+            sb_append(&sb, "{\"ok\":false,\"error\":");
+            sb_json_str(&sb, err_buf[0] ? err_buf : "Symbolic differentiation w.r.t. w failed.");
+            sb_append_char(&sb, '}');
+            free(bwd_x);
+            free(expr);
+            return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+        }
+    }
+
+    /* DAG CSE CUDA previews */
+    char *cuda_fwd = tkm_formula_emit_cuda_cse(expr, "val", "=", "x", "w", "    ");
+    char *cuda_bwd = has_w
+        ? tkm_formula_emit_cuda_joint_cse(bwd_x, "grad", "*=", bwd_w, "dw", "+= grad *", "x", "w", "    ")
+        : tkm_formula_emit_cuda_cse(bwd_x, "grad", "*=", "x", "w", "    ");
+
+    /* Build JSON response */
+    sb_append(&sb, "{\"ok\":true,\"name\":");
+    sb_json_str(&sb, op_name);
+    sb_append(&sb, ",\"expr\":");
+    sb_json_str(&sb, expr);
+    sb_append(&sb, ",\"bwd_x\":");
+    sb_json_str(&sb, bwd_x);
+    sb_append(&sb, ",\"bwd_w\":");
+    if (bwd_w) sb_json_str(&sb, bwd_w);
+    else       sb_append(&sb, "null");
+    sb_append(&sb, ",\"cuda_fwd\":");
+    sb_json_str(&sb, cuda_fwd ? cuda_fwd : "");
+    sb_append(&sb, ",\"cuda_bwd\":");
+    sb_json_str(&sb, cuda_bwd ? cuda_bwd : "");
+
+    /* Ready-to-copy DSL & C API snippets */
+    StudioBuf dsl_snip, c_snip;
+    sb_init(&dsl_snip, 256);
+    sb_init(&c_snip, 256);
+    if (has_w) {
+        sb_printf(&dsl_snip, "defop %s(x, w=%.4g) = %s", op_name, w_val, expr);
+        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 1, %.4gf, \"Custom\");",
+                  op_name, expr, fval);
+    } else {
+        sb_printf(&dsl_snip, "defop %s(x) = %s", op_name, expr);
+        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 0, %.4gf, \"Custom\");",
+                  op_name, expr, fval);
+    }
+    sb_append(&sb, ",\"dsl_snippet\":");
+    sb_json_str(&sb, dsl_snip.data);
+    sb_append(&sb, ",\"c_api_snippet\":");
+    sb_json_str(&sb, c_snip.data);
+    sb_free(&dsl_snip);
+    sb_free(&c_snip);
+
+    /* Sample curve arrays */
+    sb_append(&sb, ",\"curve\":{\"x\":[");
+    for (int i = 0; i < samples; i++) {
+        double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+        if (i > 0) sb_append_char(&sb, ',');
+        sb_json_num(&sb, x);
+    }
+    sb_append(&sb, "],\"y\":[");
+    for (int i = 0; i < samples; i++) {
+        double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+        double y = 0.0;
+        if (i > 0) sb_append_char(&sb, ',');
+        if (tkm_formula_eval_f64(expr, x, w_val, fval, &y) && isfinite(y)) sb_json_num(&sb, y);
+        else sb_append(&sb, "null");
+    }
+    sb_append(&sb, "],\"dy\":[");
+    for (int i = 0; i < samples; i++) {
+        double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+        double dy = 0.0;
+        if (i > 0) sb_append_char(&sb, ',');
+        if (tkm_formula_eval_f64(bwd_x, x, w_val, fval, &dy) && isfinite(dy)) sb_json_num(&sb, dy);
+        else sb_append(&sb, "null");
+    }
+    sb_append(&sb, "]");
+    if (bwd_w) {
+        sb_append(&sb, ",\"dw\":[");
+        for (int i = 0; i < samples; i++) {
+            double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+            double dw = 0.0;
+            if (i > 0) sb_append_char(&sb, ',');
+            if (tkm_formula_eval_f64(bwd_w, x, w_val, fval, &dw) && isfinite(dw)) sb_json_num(&sb, dw);
+            else sb_append(&sb, "null");
+        }
+        sb_append_char(&sb, ']');
+    }
+    sb_append_char(&sb, '}');
+
+    /* 4th-order central finite-difference (Richardson) verification across 5 probes */
+    static const double probes[5] = { -1.73, -0.61, 0.37, 1.19, 2.41 };
+    const double h = 1e-4;
+    int tested = 0, passed = 1;
+    double max_err = 0.0;
+
+    StudioBuf pbuf;
+    sb_init(&pbuf, 512);
+    sb_append_char(&pbuf, '[');
+    int pfirst = 1;
+    for (int i = 0; i < 5; i++) {
+        double xp = probes[i];
+        double fp = 0.0, fm = 0.0, fp2 = 0.0, fm2 = 0.0, anal = 0.0;
+        int ok = tkm_formula_eval_f64(expr, xp + h,       w_val, fval, &fp)  &&
+                 tkm_formula_eval_f64(expr, xp - h,       w_val, fval, &fm)  &&
+                 tkm_formula_eval_f64(expr, xp + 2.0 * h, w_val, fval, &fp2) &&
+                 tkm_formula_eval_f64(expr, xp - 2.0 * h, w_val, fval, &fm2) &&
+                 tkm_formula_eval_f64(bwd_x, xp,          w_val, fval, &anal);
+        if (!ok || !isfinite(fp) || !isfinite(fm) || !isfinite(fp2) || !isfinite(fm2) || !isfinite(anal)) {
+            continue;
+        }
+        double num = (-fp2 + 8.0 * fp - 8.0 * fm + fm2) / (12.0 * h);
+        double err = fabs(anal - num);
+        double tol = 1e-4 * (1.0 + fabs(num));
+        if (err > max_err) max_err = err;
+        if (err > tol) passed = 0;
+        tested++;
+
+        if (!pfirst) sb_append_char(&pbuf, ',');
+        pfirst = 0;
+        sb_append(&pbuf, "{\"x\":");
+        sb_json_num(&pbuf, xp);
+        sb_append(&pbuf, ",\"analytical\":");
+        sb_json_num(&pbuf, anal);
+        sb_append(&pbuf, ",\"numerical\":");
+        sb_json_num(&pbuf, num);
+        sb_append(&pbuf, ",\"abs_err\":");
+        sb_json_num(&pbuf, err);
+        sb_printf(&pbuf, ",\"pass\":%s}", (err <= tol) ? "true" : "false");
+    }
+    sb_append_char(&pbuf, ']');
+    if (tested == 0) passed = 0;
+
+    sb_printf(&sb, ",\"gradcheck\":{\"passed\":%s,\"tested\":%d,\"max_abs_err\":",
+              passed ? "true" : "false", tested);
+    sb_json_num(&sb, max_err);
+    sb_append(&sb, ",\"probes\":");
+    sb_append(&sb, pbuf.data);
+    sb_append(&sb, "}}");
+
+    sb_free(&pbuf);
+    free(cuda_fwd);
+    free(cuda_bwd);
+    free(bwd_w);
+    free(bwd_x);
+    free(expr);
+    return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+}
+
+static int handle_api_graph_compile(const char *body, size_t len,
+                                    const char **out_ct, char **out_body, size_t *out_len) {
+    StudioBuf sb;
+    sb_init(&sb, 16384);
+
+    char *dsl = json_get_string_alloc(body, len, "dsl");
+    if (!dsl || !dsl[0]) {
+        free(dsl);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Missing 'dsl' source text.\"}");
+        return studio_return_json(&sb, 400, out_ct, out_body, out_len);
+    }
+
+    int batch = 16;
+    json_get_int(body, len, "batch", &batch);
+    if (batch < 1) batch = 1;
+    if (batch > 4096) batch = 4096;
+
+    int emit_cuda = 1;
+    json_get_bool(body, len, "emit_cuda", &emit_cuda);
+
+    char *mode_str = json_get_string_alloc(body, len, "mode");
+    int req_mode = -1; /* -1=auto, 0=train, 1=infer */
+    if (mode_str) {
+        if (strcmp(mode_str, "train") == 0) req_mode = 0;
+        else if (strcmp(mode_str, "infer") == 0 || strcmp(mode_str, "inference") == 0) req_mode = 1;
+        free(mode_str);
+    }
+
+    TkmGraph g;
+    memset(&g, 0, sizeof(g));
+    char err_buf[512] = "";
+    if (!tkm_parse_dsl_safe(&g, dsl, batch, err_buf, sizeof(err_buf))) {
+        free(dsl);
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf);
+        sb_append_char(&sb, '}');
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    free(dsl);
+
+    if (!tkm_optimize_and_bind_safe(&g, err_buf, sizeof(err_buf))) {
+        tkm_graph_free(&g);
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf);
+        sb_append_char(&sb, '}');
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    int has_loss = graph_has_loss_sink(&g);
+    int train_mode = (req_mode == 1) ? 0 : ((req_mode == 0) ? 1 : has_loss);
+    tkm_plan_memory_ex(&g, train_mode);
+
+    char *cuda_src = NULL;
+    if (emit_cuda) {
+        cuda_src = tkm_codegen_cuda_string_ex(&g, train_mode);
+    }
+
+    /* Map each node to its owning PlasmaGroup */
+    int *node_grp = (int *)malloc((size_t)(g.num_nodes > 0 ? g.num_nodes : 1) * sizeof(int));
+    if (node_grp) {
+        for (int i = 0; i < g.num_nodes; i++) node_grp[i] = -1;
+        for (int gi = 0; gi < g.num_groups; gi++) {
+            const PlasmaGroup *pg = &g.groups[gi];
+            for (int k = 0; k < pg->count; k++) {
+                int nid = pg->node_ids[k];
+                if (nid >= 0 && nid < g.num_nodes) node_grp[nid] = pg->id;
+            }
+        }
+    }
+
+    int live_nodes = 0, dead_nodes = 0;
+    for (int i = 0; i < g.num_nodes; i++) {
+        if (g.nodes[i].dead) dead_nodes++;
+        else                 live_nodes++;
+    }
+    int unique_kernels = 0, dedup_groups = 0, vec4_groups = 0;
+    for (int gi = 0; gi < g.num_groups; gi++) {
+        if (g.groups[gi].dup_of_group >= 0) dedup_groups++;
+        else                                unique_kernels++;
+        if (g.groups[gi].is_vec4_pointwise) vec4_groups++;
+    }
+
+    double arena_save_pct = 0.0;
+    if (g.naive_arena_bytes > 0 && g.total_arena_bytes <= g.naive_arena_bytes) {
+        arena_save_pct = 100.0 * (double)(g.naive_arena_bytes - g.total_arena_bytes) /
+                         (double)g.naive_arena_bytes;
+    }
+
+    sb_append(&sb, "{\"ok\":true,\"summary\":{");
+    sb_printf(&sb, "\"batch\":%d,\"total_nodes\":%d,\"live_nodes\":%d,\"dead_nodes\":%d",
+              g.batch_size, g.num_nodes, live_nodes, dead_nodes);
+    sb_printf(&sb, ",\"num_groups\":%d,\"unique_kernels\":%d,\"dedup_groups\":%d,\"vec4_groups\":%d",
+              g.num_groups, unique_kernels, dedup_groups, vec4_groups);
+    sb_printf(&sb, ",\"custom_ops\":%d,\"train_mode\":%s,\"has_loss_sink\":%s",
+              g.num_custom_ops, train_mode ? "true" : "false", has_loss ? "true" : "false");
+    sb_printf(&sb, ",\"arena_bytes\":%llu,\"grad_arena_bytes\":%llu,\"naive_arena_bytes\":%llu,\"arena_savings_pct\":%.1f",
+              (unsigned long long)g.total_arena_bytes,
+              (unsigned long long)g.grad_arena_bytes,
+              (unsigned long long)g.naive_arena_bytes,
+              arena_save_pct);
+    sb_append(&sb, ",\"compute_dtype\":");
+    sb_json_str(&sb, (g.compute_dtype == TKM_DTYPE_BF16) ? "bf16" : "fp16");
+    sb_append(&sb, "},\"nodes\":[");
+
+    for (int i = 0; i < g.num_nodes; i++) {
+        const TkmNode *n = &g.nodes[i];
+        const TkmOpSpec *sp = tkm_find_spec_for_node(&g, n);
+        if (i > 0) sb_append_char(&sb, ',');
+        sb_printf(&sb, "{\"id\":%d,\"name\":", n->id);
+        sb_json_str(&sb, n->scope_name[0] ? n->scope_name : (n->tag[0] ? n->tag : ""));
+        sb_append(&sb, ",\"op\":");
+        sb_json_str(&sb, sp ? sp->dsl_name : "Unknown");
+        sb_append(&sb, ",\"cat\":");
+        sb_json_str(&sb, (n->op == OP_USER_FLUID) ? "Formula" : cat_name(n->cat));
+        sb_printf(&sb, ",\"H\":%d,\"W\":%d,\"C\":%d,\"in0\":%d,\"in1\":%d,\"in2\":%d",
+                  n->H, n->W, n->C, n->in0, n->in1, n->in2);
+        sb_printf(&sb, ",\"group_id\":%d,\"dead\":%s,\"ckpt_id\":%d,\"out_bytes\":%llu,\"is_custom\":%s}",
+                  node_grp ? node_grp[i] : -1,
+                  n->dead ? "true" : "false",
+                  n->ckpt_id,
+                  (unsigned long long)n->out_bytes,
+                  (n->op == OP_USER_FLUID) ? "true" : "false");
+    }
+    sb_append(&sb, "],\"groups\":[");
+
+    for (int gi = 0; gi < g.num_groups; gi++) {
+        const PlasmaGroup *pg = &g.groups[gi];
+        if (gi > 0) sb_append_char(&sb, ',');
+        sb_printf(&sb, "{\"id\":%d,\"anchor_id\":%d,\"out_node_id\":%d,\"count\":%d,\"H\":%d,\"W\":%d,\"C\":%d",
+                  pg->id, pg->anchor_id, pg->out_node_id, pg->count, pg->H, pg->W, pg->C);
+        sb_printf(&sb, ",\"has_norm\":%s,\"is_twin_epilogue\":%s,\"is_vec4\":%s,\"dup_of\":%d,\"fwd_func\":",
+                  pg->has_norm ? "true" : "false",
+                  pg->is_twin_epilogue ? "true" : "false",
+                  pg->is_vec4_pointwise ? "true" : "false",
+                  pg->dup_of_group);
+        sb_json_str(&sb, pg->fwd_sig.func_name);
+        sb_append(&sb, ",\"node_ids\":[");
+        for (int k = 0; k < pg->count; k++) {
+            if (k > 0) sb_append_char(&sb, ',');
+            sb_printf(&sb, "%d", pg->node_ids[k]);
+        }
+        sb_append(&sb, "]}");
+    }
+
+    sb_append(&sb, "],\"cuda_src\":");
+    sb_json_str(&sb, cuda_src ? cuda_src : "");
+    sb_append_char(&sb, '}');
+
+    free(node_grp);
+    free(cuda_src);
+    tkm_graph_free(&g);
+    return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+}
+
+static int handle_api_graph_bench(const char *body, size_t len,
+                                  const char **out_ct, char **out_body, size_t *out_len) {
+    StudioBuf sb;
+    sb_init(&sb, 1024);
+
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        sb_append(&sb, "{\"ok\":false,\"error\":\"No CUDA GPU available for live benchmark.\"}");
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    char *dsl = json_get_string_alloc(body, len, "dsl");
+    if (!dsl || !dsl[0]) {
+        free(dsl);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Missing 'dsl' source text.\"}");
+        return studio_return_json(&sb, 400, out_ct, out_body, out_len);
+    }
+
+    int batch = 32, steps = 20, warmup = 3;
+    double lr = 1e-3;
+    json_get_int(body, len, "batch", &batch);
+    json_get_int(body, len, "steps", &steps);
+    json_get_int(body, len, "warmup", &warmup);
+    json_get_double(body, len, "lr", &lr);
+    if (batch < 1) batch = 1;
+    if (batch > 512) batch = 512;
+    if (steps < 1) steps = 1;
+    if (steps > 200) steps = 200;
+    if (warmup < 0) warmup = 0;
+    if (warmup > 20) warmup = 20;
+
+    char *mode_str = json_get_string_alloc(body, len, "mode");
+    int req_mode = -1;
+    if (mode_str) {
+        if (strcmp(mode_str, "train") == 0) req_mode = 0;
+        else if (strcmp(mode_str, "infer") == 0 || strcmp(mode_str, "inference") == 0) req_mode = 1;
+        free(mode_str);
+    }
+
+    TkmGraph g;
+    memset(&g, 0, sizeof(g));
+    char err_buf[512] = "";
+    if (!tkm_parse_dsl_safe(&g, dsl, batch, err_buf, sizeof(err_buf))) {
+        free(dsl);
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf);
+        sb_append_char(&sb, '}');
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    free(dsl);
+
+    if (!tkm_optimize_and_bind_safe(&g, err_buf, sizeof(err_buf))) {
+        tkm_graph_free(&g);
+        sb_append(&sb, "{\"ok\":false,\"error\":");
+        sb_json_str(&sb, err_buf);
+        sb_append_char(&sb, '}');
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    int has_loss = graph_has_loss_sink(&g);
+    int train_mode = (req_mode == 1) ? 0 : ((req_mode == 0) ? 1 : has_loss);
+    tkm_plan_memory_ex(&g, train_mode);
+
+    double t_c0 = studio_time_ms();
+    char *cuda_src = tkm_codegen_cuda_string_ex(&g, train_mode);
+    TkmRuntime *rt = train_mode
+        ? tkm_runtime_ignite(&g, cuda_src)
+        : tkm_runtime_ignite_inference(&g, cuda_src);
+    double compile_ms = studio_time_ms() - t_c0;
+    free(cuda_src);
+
+    if (!rt) {
+        tkm_graph_free(&g);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"NVRTC compilation or GPU runtime ignite failed (check server console).\"}");
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+
+    float last_loss = 0.0f;
+    double exec_ms = 0.0;
+    if (!train_mode) {
+        size_t in_n = tkm_runtime_input_elements(rt);
+        size_t out_n = tkm_runtime_output_elements(rt);
+        float *h_in = (float *)calloc(in_n > 0 ? in_n : 1, sizeof(float));
+        float *h_out = (float *)malloc((out_n > 0 ? out_n : 1) * sizeof(float));
+        if (!h_in || !h_out) {
+            free(h_in);
+            free(h_out);
+            tkm_runtime_free(rt);
+            tkm_graph_free(&g);
+            sb_append(&sb, "{\"ok\":false,\"error\":\"Host buffer allocation failed.\"}");
+            return studio_return_json(&sb, 500, out_ct, out_body, out_len);
+        }
+        for (int s = 0; s < warmup; s++) tkm_runtime_forward(rt, h_in, h_out, out_n);
+        cudaDeviceSynchronize();
+        double t0 = studio_time_ms();
+        for (int s = 0; s < steps; s++) tkm_runtime_forward(rt, h_in, h_out, out_n);
+        cudaDeviceSynchronize();
+        exec_ms = studio_time_ms() - t0;
+        free(h_in);
+        free(h_out);
+    } else {
+        for (int s = 0; s < (warmup > 0 ? warmup : 1); s++)
+            last_loss = tkm_runtime_step(rt, NULL, NULL, (float)lr);
+        cudaDeviceSynchronize();
+        double t0 = studio_time_ms();
+        for (int s = 0; s < steps; s++)
+            last_loss = tkm_runtime_step(rt, NULL, NULL, (float)lr);
+        cudaDeviceSynchronize();
+        exec_ms = studio_time_ms() - t0;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+
+    tkm_runtime_free(rt);
+    tkm_graph_free(&g);
+
+    double ms_per_step = exec_ms / (double)steps;
+    double samples_per_sec = (exec_ms > 0.0) ? ((double)steps * (double)batch / (exec_ms / 1000.0)) : 0.0;
+
+    sb_append(&sb, "{\"ok\":true,\"mode\":");
+    sb_json_str(&sb, train_mode ? "train" : "inference");
+    sb_printf(&sb, ",\"batch\":%d,\"steps\":%d,\"compile_ms\":%.2f,\"exec_ms\":%.2f",
+              batch, steps, compile_ms, exec_ms);
+    sb_printf(&sb, ",\"ms_per_step\":%.3f,\"samples_per_sec\":%.1f,\"last_loss\":",
+              ms_per_step, samples_per_sec);
+    if (train_mode && isfinite(last_loss)) sb_json_num(&sb, (double)last_loss);
+    else                                   sb_append(&sb, "null");
+    sb_printf(&sb, ",\"vram_free_mb\":%.1f}", (double)free_b / (1024.0 * 1024.0));
+
+    return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+}
+
+/* =========================================================================
+   6. Pure-Logic API Router
+   ========================================================================= */
+int tkm_studio_dispatch_api(const char *method, const char *path,
+                            const char *req_body, size_t req_len,
+                            const char **out_content_type,
+                            char **out_body, size_t *out_len) {
+    if (!method || !path || !out_content_type || !out_body || !out_len) return 500;
+    *out_content_type = "application/json; charset=utf-8";
+    *out_body = NULL;
+    *out_len = 0;
+
+    /* Strip query string if present */
+    char clean_path[256];
+    const char *q = strchr(path, '?');
+    size_t plen = q ? (size_t)(q - path) : strlen(path);
+    if (plen >= sizeof(clean_path)) plen = sizeof(clean_path) - 1;
+    memcpy(clean_path, path, plen);
+    clean_path[plen] = '\0';
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        *out_body = (char *)malloc(1);
+        if (*out_body) (*out_body)[0] = '\0';
+        *out_len = 0;
+        return 204;
+    }
+
+    if (strcmp(method, "GET") == 0) {
+        if (strcmp(clean_path, "/") == 0 || strcmp(clean_path, "/index.html") == 0) {
+            *out_content_type = "text/html; charset=utf-8";
+            StudioBuf sb;
+            sb_init(&sb, 16384);
+            for (size_t i = 0; TKM_STUDIO_UI_CHUNKS[i] != NULL; i++) {
+                sb_append(&sb, TKM_STUDIO_UI_CHUNKS[i]);
+            }
+            if (sb.oom || !sb.data) { sb_free(&sb); return 500; }
+            *out_body = sb.data;
+            *out_len = sb.len;
+            return 200;
+        }
+        if (strcmp(clean_path, "/api/info") == 0) {
+            return handle_api_info(out_content_type, out_body, out_len);
+        }
+        if (strcmp(clean_path, "/api/ops") == 0) {
+            return handle_api_ops(out_content_type, out_body, out_len);
+        }
+        StudioBuf sb;
+        sb_init(&sb, 64);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Not found.\"}");
+        return studio_return_json(&sb, 404, out_content_type, out_body, out_len);
+    }
+
+    if (strcmp(method, "POST") == 0) {
+        if (req_len > TKM_STUDIO_MAX_REQ_BODY) {
+            StudioBuf sb;
+            sb_init(&sb, 96);
+            sb_append(&sb, "{\"ok\":false,\"error\":\"Request body exceeds 256 KB limit.\"}");
+            return studio_return_json(&sb, 413, out_content_type, out_body, out_len);
+        }
+        if (strcmp(clean_path, "/api/formula/analyze") == 0) {
+            return handle_api_formula_analyze(req_body ? req_body : "", req_len,
+                                              out_content_type, out_body, out_len);
+        }
+        if (strcmp(clean_path, "/api/graph/compile") == 0) {
+            return handle_api_graph_compile(req_body ? req_body : "", req_len,
+                                            out_content_type, out_body, out_len);
+        }
+        if (strcmp(clean_path, "/api/graph/bench") == 0) {
+            return handle_api_graph_bench(req_body ? req_body : "", req_len,
+                                          out_content_type, out_body, out_len);
+        }
+        StudioBuf sb;
+        sb_init(&sb, 64);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Not found.\"}");
+        return studio_return_json(&sb, 404, out_content_type, out_body, out_len);
+    }
+
+    StudioBuf sb;
+    sb_init(&sb, 64);
+    sb_append(&sb, "{\"ok\":false,\"error\":\"Method not allowed.\"}");
+    return studio_return_json(&sb, 405, out_content_type, out_body, out_len);
+}
+
+/* =========================================================================
+   7. Minimal HTTP/1.1 Socket Transport (WinSock2 + POSIX)
+   ========================================================================= */
+static int sock_send_all(tkm_sock_t s, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int chunk = (len - sent > 65536) ? 65536 : (int)(len - sent);
+        int n = (int)send(s, buf + sent, chunk, 0);
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static const char *http_status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        default:  return "Internal Server Error";
+    }
+}
+
+static void handle_client_socket(tkm_sock_t client) {
+#ifdef _WIN32
+    DWORD tv = 5000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+
+    const char *hdr_end = NULL;
+    size_t content_length = 0;
+
+    while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY) {
+        if (len + 1024 >= cap) {
+            size_t ncap = cap * 2;
+            if (ncap > TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 16)
+                ncap = TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 16;
+            if (ncap <= cap) break;
+            char *nb = (char *)realloc(buf, ncap);
+            if (!nb) { free(buf); return; }
+            buf = nb;
+            cap = ncap;
+        }
+        int r = (int)recv(client, buf + len, (int)(cap - len - 1), 0);
+        if (r <= 0) break;
+        len += (size_t)r;
+        buf[len] = '\0';
+
+        if (!hdr_end) {
+            hdr_end = strstr(buf, "\r\n\r\n");
+            if (hdr_end) {
+                /* Parse Content-Length case-insensitively */
+                const char *p = buf;
+                while (p < hdr_end) {
+                    const char *eol = strstr(p, "\r\n");
+                    if (!eol || eol > hdr_end) eol = hdr_end;
+                    if ((size_t)(eol - p) > 15) {
+                        char prefix[16];
+                        for (int k = 0; k < 15; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
+                        prefix[15] = '\0';
+                        if (strcmp(prefix, "content-length:") == 0) {
+                            content_length = (size_t)strtoull(p + 15, NULL, 10);
+                        }
+                    }
+                    p = eol + 2;
+                }
+                if (content_length > TKM_STUDIO_MAX_REQ_BODY) break;
+            } else if (len > TKM_STUDIO_MAX_HDR_LEN) {
+                break;
+            }
+        }
+        if (hdr_end) {
+            size_t body_have = len - (size_t)((hdr_end + 4) - buf);
+            if (body_have >= content_length) break;
+        }
+    }
+
+    if (!hdr_end) {
+        free(buf);
+        return;
+    }
+
+    char method[16] = "", path[256] = "";
+    if (sscanf(buf, "%15s %255s", method, path) != 2) {
+        free(buf);
+        return;
+    }
+
+    const char *req_body = hdr_end + 4;
+    size_t body_avail = len - (size_t)(req_body - buf);
+    size_t req_len = (content_length > 0 && content_length <= body_avail) ? content_length : body_avail;
+
+    const char *ct = "application/json; charset=utf-8";
+    char *resp_body = NULL;
+    size_t resp_len = 0;
+    int status = tkm_studio_dispatch_api(method, path, req_body, req_len, &ct, &resp_body, &resp_len);
+
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %llu\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        status, http_status_text(status), ct, (unsigned long long)resp_len);
+
+    if (hlen > 0) {
+        sock_send_all(client, hdr, (size_t)hlen);
+        if (resp_body && resp_len > 0) {
+            sock_send_all(client, resp_body, resp_len);
+        }
+    }
+
+    free(resp_body);
+    free(buf);
+}
+
+int tkm_studio_run(const TkmStudioConfig *cfg) {
+    const char *host = (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1";
+    int port = (cfg && cfg->port > 0 && cfg->port <= 65535) ? cfg->port : 8080;
+    int open_browser = (cfg && cfg->open_browser);
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "[Tokamak Studio] WSAStartup failed.\n");
+        return 1;
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
+    tkm_sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv == TKM_INVALID_SOCK) {
+        fprintf(stderr, "[Tokamak Studio] Failed to create TCP socket.\n");
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (strcmp(host, "0.0.0.0") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (strcmp(host, "localhost") == 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "[Tokamak Studio] Invalid bind host '%s' (use 127.0.0.1 or 0.0.0.0).\n", host);
+        TKM_CLOSE_SOCK(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "[Tokamak Studio] Failed to bind %s:%d (port may be in use).\n", host, port);
+        TKM_CLOSE_SOCK(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    if (listen(srv, 16) != 0) {
+        fprintf(stderr, "[Tokamak Studio] listen() failed.\n");
+        TKM_CLOSE_SOCK(srv);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 1;
+    }
+
+    g_studio_stop = 0;
+    signal(SIGINT, studio_on_sigint);
+#ifdef SIGTERM
+    signal(SIGTERM, studio_on_sigint);
+#endif
+
+    const char *disp_host = (strcmp(host, "0.0.0.0") == 0) ? "127.0.0.1" : host;
+    printf("===================================================================\n");
+    printf("  Tokamak Studio v%s  (Zero-Dependency Pure-C Local Web GUI)\n", TKM_STUDIO_VERSION);
+    printf("  Listening on: http://%s:%d/\n", disp_host, port);
+    if (strcmp(host, "0.0.0.0") == 0) {
+        printf("  Bound to 0.0.0.0 (remote / SSH tunnel access enabled)\n");
+    }
+    printf("  Press Ctrl+C to stop.\n");
+    printf("===================================================================\n");
+    fflush(stdout);
+
+    if (open_browser) {
+        char cmd[128];
+#ifdef _WIN32
+        snprintf(cmd, sizeof(cmd), "start \"\" \"http://127.0.0.1:%d/\"", port);
+#elif defined(__APPLE__)
+        snprintf(cmd, sizeof(cmd), "open \"http://127.0.0.1:%d/\"", port);
+#else
+        snprintf(cmd, sizeof(cmd), "xdg-open \"http://127.0.0.1:%d/\" >/dev/null 2>&1 &", port);
+#endif
+        (void)system(cmd);
+    }
+
+    while (!g_studio_stop) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(srv, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 250000; /* 250ms poll for responsive Ctrl+C */
+
+        int sel = select((int)srv + 1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) continue;
+
+        struct sockaddr_in caddr;
+        socklen_t clen = (socklen_t)sizeof(caddr);
+        tkm_sock_t client = accept(srv, (struct sockaddr *)&caddr, &clen);
+        if (client == TKM_INVALID_SOCK) continue;
+
+        handle_client_socket(client);
+        TKM_CLOSE_SOCK(client);
+    }
+
+    printf("\n[Tokamak Studio] Shutting down cleanly.\n");
+    TKM_CLOSE_SOCK(srv);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}

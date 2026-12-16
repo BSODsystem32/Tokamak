@@ -1077,8 +1077,11 @@ construct and inspect a `TkmGraph` directly instead of using `tkm_load_*`:
 ```c
 int   tkm_verify_registry(void);
 void  tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size);
+int   tkm_parse_dsl_safe(TkmGraph *g, const char *dsl_text, int batch_size,
+                         char *err_buf, size_t err_cap);
 void  tkm_infer_shapes(TkmGraph *g);
 void  tkm_optimize_and_bind(TkmGraph *g);
+int   tkm_optimize_and_bind_safe(TkmGraph *g, char *err_buf, size_t err_cap);
 void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole,
                                int enable_vertical_fusion);
 void  tkm_plan_memory(TkmGraph *g);
@@ -1103,8 +1106,8 @@ The expected order is:
 
 ```text
 zero-initialize TkmGraph
--> tkm_parse_dsl
--> tkm_infer_shapes / tkm_optimize_and_bind
+-> tkm_parse_dsl (or tkm_parse_dsl_safe for non-fatal error handling)
+-> tkm_infer_shapes / tkm_optimize_and_bind (or tkm_optimize_and_bind_safe)
 -> tkm_plan_memory
 -> tkm_codegen_cuda_string
 -> tkm_runtime_ignite or tkm_runtime_ignite_inference

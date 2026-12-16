@@ -2,6 +2,20 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.3.0 highlights
+
+Tokamak 13.3.0 introduces **Tokamak Studio (`tkm studio`)** — a zero-dependency pure-C Local Web GUI embedded directly inside `tkm.exe` — along with non-fatal DSL compilation APIs:
+
+* **Zero-Dependency Local Web Studio (`src/tkm_studio.h`, `src/tkm_studio.c`, `src/tkm_studio_ui.h`, `src/main.c`)**:
+  * Adds `tkm studio [--host 127.0.0.1|0.0.0.0] [--port 8080] [--open]`, built on raw WinSock2/POSIX sockets and an embedded HTML5/JS/Canvas single-page UI (zero Qt, zero Electron, zero npm/CDN; works offline and over SSH port-forwarding).
+  * **Formula Lab (`POST /api/formula/analyze`)**: Interactive $f(x)$, $f'(x)$, and $\partial f/\partial w$ canvas curve plotter with hover readout, symbolic auto-diff preview, live 4th-order Richardson finite-difference gradcheck, DAG CSE CUDA preview, and one-click `.tkm` `defop` / C API snippet export.
+  * **Graph & Fusion Inspector (`POST /api/graph/compile`, `POST /api/graph/bench`)**: Live `.tkm` DSL editor with non-fatal error reporting, `PlasmaGroup` fusion / kernel deduplication / `vec4` / liveness arena breakdown, generated NVRTC CUDA viewer, and live GPU compilation + throughput benchmarking.
+  * **Operator Registry (`GET /api/info`, `GET /api/ops`)**: Live GPU/VRAM telemetry and searchable catalog of all 98 registered operators with paper credits and one-click loading into Formula Lab.
+* **Non-Fatal Safe DSL Parse & Optimize C APIs (`include/tkm.h`, `src/tkm_core.c`)**:
+  * Adds `tkm_parse_dsl_safe(g, dsl_text, batch_size, err_buf, err_cap)` and `tkm_optimize_and_bind_safe(g, err_buf, err_cap)` backed by a file-local error trap that cleans up partial graph/symbol allocations and returns diagnostic strings instead of calling `exit(1)`—100% backward compatible with existing `tkm_parse_dsl` / `tkm_optimize_and_bind`.
+* **Verification (`tests/tkm_audit_engine.cu`)**:
+  * Adds `test_1_20_v13_3_web_studio_and_safe_dsl` covering non-fatal DSL/optimizer error trapping and all Studio HTTP API endpoints (`GET /`, `/api/info`, `/api/ops`, `/api/formula/analyze`, `/api/graph/compile`, `/api/graph/bench`, `404`/`405`/`413`), verified alongside live end-to-end TCP/HTTP testing.
+
 ## v13.2.0 highlights
 
 Tokamak 13.2.0 overhauls the **Custom Formula Operator Engine** and **NVRTC JIT Compilation / Execution Pipeline** for researcher ergonomics and cold-start / bandwidth efficiency:
