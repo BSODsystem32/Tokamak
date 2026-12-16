@@ -6069,10 +6069,62 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
             }
         }
 
+        /* 6e. dsl_name source injection & identifier validation */
+        {
+            char name64[65];
+            char name63[64];
+            memset(name64, 'A', 64); name64[64] = '\0';
+            memset(name63, 'A', 63); name63[63] = '\0';
+            if (tkm_register_formula_op("Bad\n__device__ int pwn;", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("Bad\r\nOp", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("Bad Space", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("1BadStart", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op(name64, "x", NULL, NULL, 0, 0.0f, NULL) >= 0) {
+                fprintf(stderr, "  [FAIL] dsl_name validator failed to reject injected/invalid operator names!\n");
+                cr_ok = 0;
+            }
+            if (tkm_register_formula_op(name63, "x * 0.5", NULL, NULL, 0, 0.0f, NULL) < 0) {
+                fprintf(stderr, "  [FAIL] dsl_name validator rejected valid 63-char identifier!\n");
+                cr_ok = 0;
+            }
+        }
+
+        /* 6f. Long chain expression must parse and differentiate without false-positive depth rejection */
+        {
+            char chain_expr[512];
+            size_t pos = 0;
+            for (int i = 0; i < 32; i++) {
+                pos += (size_t)snprintf(chain_expr + pos, sizeof(chain_expr) - pos,
+                                        "%s(0.5*x)", (i > 0) ? "*" : "");
+            }
+            int id_chain = tkm_register_formula_op("CRLongChain", chain_expr, NULL, NULL, 0, 0.0f, "CR chain");
+            if (id_chain < 0) {
+                fprintf(stderr, "  [FAIL] Long 32-factor product chain was falsely rejected!\n");
+                cr_ok = 0;
+            }
+        }
+
+        /* 6g. Active graph guard on tkm_reset_custom_ops() */
+        if (id_log >= 0) {
+            TkmGraph g_hold;
+            tkm_graph_init(&g_hold);
+            tkm_parse_dsl(&g_hold, "input: 1x4x16\nout: CRLog\n", 1);
+            tkm_reset_custom_ops(); /* Must refuse while g_hold is alive */
+            if (!tkm_find_spec_by_index(id_log)) {
+                fprintf(stderr, "  [FAIL] tkm_reset_custom_ops() freed specs while active graph held reference!\n");
+                cr_ok = 0;
+            }
+            tkm_graph_free(&g_hold);
+        }
+
         tkm_reset_custom_ops();
+        if (id_log >= 0 && tkm_find_spec_by_index(id_log) != NULL) {
+            fprintf(stderr, "  [FAIL] tkm_reset_custom_ops() did not reset after active graph was freed!\n");
+            cr_ok = 0;
+        }
         if (!cr_ok) fails++;
         if (verbose || !cr_ok) {
-            printf("  [L1.19 Formula Hardening (Domain, Depth, Literals, No-UAF)] %s\n", cr_ok ? "PASS" : "FAIL");
+            printf("  [L1.19 Formula Hardening (Domain, Depth, Literals, No-UAF, Injection)] %s\n", cr_ok ? "PASS" : "FAIL");
         }
     }
 

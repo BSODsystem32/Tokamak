@@ -115,6 +115,7 @@ static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope)
 void tkm_graph_init(TkmGraph *g) {
     if (!g) return;
     if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (g->uses_global_custom_ops) tkm_custom_ops_release();
         free(g->nodes);
         free(g->groups);
         tkm_graph_free_custom_ops(g);
@@ -126,6 +127,7 @@ void tkm_graph_init(TkmGraph *g) {
 void tkm_graph_free(TkmGraph *g) {
     if (!g) return;
     if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (g->uses_global_custom_ops) tkm_custom_ops_release();
         free(g->nodes);
         free(g->groups);
         tkm_graph_free_custom_ops(g);
@@ -170,6 +172,7 @@ int tkm_graph_clone(TkmGraph *dst, const TkmGraph *src) {
     }
 
     if (dst->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (dst->uses_global_custom_ops) tkm_custom_ops_release();
         free(dst->nodes);
         free(dst->groups);
         tkm_graph_free_custom_ops(dst);
@@ -183,6 +186,7 @@ int tkm_graph_clone(TkmGraph *dst, const TkmGraph *src) {
     dst->custom_ops     = NULL;
     dst->num_custom_ops = 0;
     dst->custom_ops_cap = 0;
+    if (dst->uses_global_custom_ops) tkm_custom_ops_retain();
     if (!tkm_graph_clone_custom_ops(dst, src)) {
         tkm_graph_free(dst);
         return 0;
@@ -620,15 +624,20 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
         return nid;
     }
 
-    char op_s[32];
+    char op_s[64];
     read_label_ident(p, op_s, sizeof(op_s));
     if (!op_s[0]) return cur_in;
     if (!strcmp(op_s, "Identity")) return cur_in;
 
-    const TkmOpSpec *spec = tkm_find_spec_in_graph(g, op_s, NULL);
+    int found_sid = -1;
+    const TkmOpSpec *spec = tkm_find_spec_in_graph(g, op_s, &found_sid);
     if (!spec) {
         fprintf(stderr, "[TKM Error] Unknown operator '%s' (Define via 'defop', register via C API, or add to tkm_registry.c)\n", op_s);
         exit(1);
+    }
+    if (tkm_is_global_custom_spec_id(found_sid) && !g->uses_global_custom_ops) {
+        g->uses_global_custom_ops = 1;
+        tkm_custom_ops_retain();
     }
 
     int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
@@ -672,8 +681,12 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
         if (match_kw(p, "defop")) {
             /* Syntax: defop Name(x[, w][, default=1.5]) = <math_expr> [;|\n] */
             skip_ws(p);
-            char op_name[48];
+            char op_name[64];
             read_label_ident(p, op_name, sizeof(op_name));
+            if (isalnum((unsigned char)**p) || **p == '_') {
+                fprintf(stderr, "[TKM Error] defop name exceeds 63-character limit.\n");
+                exit(1);
+            }
             skip_ws(p);
             int has_w = 0;
             float def_fval = 1.0f;
@@ -1484,11 +1497,20 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
     int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
 
-    /* Check eligibility for 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise path */
+    /* Check eligibility for 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise path.
+     * Preconditions guaranteed by Tokamak's memory planner & IR:
+     *   1. Anchor input and group output are dense, contiguous [rows, C] buffers with row stride == C
+     *      (no strided/offset tensor views exist in PlasmaGroup ABI; verify anchor->C == pg->C and out->C == pg->C).
+     *   2. C >= 8 and C % 8 == 0 (each row is a multiple of 16 bytes = sizeof(uint4)).
+     *   3. All arena slots are 256-byte aligned (tkm_plan_memory_ex), ensuring 16-byte uint4 alignment. */
     if (!pg->is_qkv_prep && !pg->is_twin_epilogue && !pg->has_norm && !subwarp_mode &&
         pg->C >= 8 && (pg->C % 8) == 0) {
-        int vec4_ok = 1;
-        for (int i = 0; i < pg->count; i++) {
+        const TkmNode *anc_n = (pg->anchor_id >= 0 && pg->anchor_id < g->num_nodes) ? &g->nodes[pg->anchor_id] : NULL;
+        const TkmNode *out_n = (pg->out_node_id >= 0 && pg->out_node_id < g->num_nodes) ? &g->nodes[pg->out_node_id] : NULL;
+        int vec4_ok = (anc_n && out_n && anc_n->C == pg->C && out_n->C == pg->C &&
+                       anc_n->H == pg->H && anc_n->W == pg->W &&
+                       out_n->H == pg->H && out_n->W == pg->W) ? 1 : 0;
+        for (int i = 0; vec4_ok && i < pg->count; i++) {
             const TkmNode *cn = &g->nodes[pg->node_ids[i]];
             const TkmOpSpec *sp = tkm_find_spec_for_node(g, cn);
             if (cn->op == OP_ROPE || (sp && (sp->res_flags & (RES_RNG_SEED | RES_SAVE_MASK)))) {
@@ -1529,6 +1551,14 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     for (int i = pg->count - 1; i >= 0; i--) bind_node_bwd_resources(g, bs, &g->nodes[pg->node_ids[i]], i);
 }
 
+/* MAINTENANCE GUARD: Keep in sync with TkmNode fields in include/tkm.h!
+ * Every TkmNode field that influences PlasmaGroup CUDA codegen MUST be compared here;
+ * if you add a new codegen-affecting field to TkmNode, update this function (and the
+ * layout guard below if TkmNode grows). */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(((TkmNode*)0)->mrope_sections) == 3 * sizeof(int),
+               "TkmNode.mrope_sections changed; review tkm_nodes_struct_equal()");
+#endif
 static int tkm_nodes_struct_equal(const TkmGraph *g, const TkmNode *a, const TkmNode *b) {
     if (a->op != b->op || a->spec_id != b->spec_id) return 0;
     if (a->no_bias != b->no_bias || a->head_dim != b->head_dim) return 0;

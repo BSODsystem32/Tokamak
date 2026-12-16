@@ -185,6 +185,8 @@ typedef struct {
     int          grid_x, block_x;
 } TkmKernelSig;
 
+/* MAINTENANCE NOTE: If you add any field to TkmNode that affects PlasmaGroup CUDA codegen,
+ * you MUST also update tkm_nodes_struct_equal() in src/tkm_core.c (kernel deduplication). */
 typedef struct {
     int        id;
     int        spec_id;
@@ -292,6 +294,7 @@ typedef struct TkmGraph {
     TkmOpSpec       *custom_ops;       /* Graph-scoped static defop specs (owned by TkmGraph) */
     int              num_custom_ops;
     int              custom_ops_cap;
+    int              uses_global_custom_ops; /* 1 if this graph references process-wide custom ops */
     int              batch_size;
     TkmRngType       default_rng;
     TkmOptimizerCfg  opt;
@@ -333,6 +336,10 @@ TKM_API int          tkm_register_formula_op(const char *dsl_name,
                                              float       default_fval,
                                              const char *citation);
 TKM_API void         tkm_reset_custom_ops(void);
+int                  tkm_is_global_custom_spec_id(int spec_id);
+void                 tkm_custom_ops_retain(void);
+void                 tkm_custom_ops_release(void);
+int                  tkm_custom_ops_active_owners(void);
 TKM_API int          tkm_graph_register_formula_op(TkmGraph   *g,
                                                    const char *dsl_name,
                                                    const char *fwd_expr,

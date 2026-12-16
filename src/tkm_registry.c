@@ -709,6 +709,42 @@ int tkm_graph_clone_custom_ops(struct TkmGraph *dst, const struct TkmGraph *src)
     return 1;
 }
 
+#define TKM_MAX_CUSTOM_OP_NAME_LEN 63
+
+static int g_custom_op_active_owners = 0;
+
+int tkm_is_global_custom_spec_id(int spec_id) {
+    return (spec_id >= (int)NUM_OP_SPECS);
+}
+
+void tkm_custom_ops_retain(void) {
+    g_custom_op_active_owners++;
+}
+
+void tkm_custom_ops_release(void) {
+    if (g_custom_op_active_owners > 0) g_custom_op_active_owners--;
+}
+
+int tkm_custom_ops_active_owners(void) {
+    return g_custom_op_active_owners;
+}
+
+static int tkm_is_valid_dsl_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    unsigned char c0 = (unsigned char)name[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) return 0;
+    size_t len = 0;
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_')) {
+            return 0;
+        }
+        if (++len > TKM_MAX_CUSTOM_OP_NAME_LEN) return 0;
+    }
+    return 1;
+}
+
 static int tkm_custom_spec_build(TkmOpSpec *out,
                                  const char *dsl_name,
                                  const char *fwd_expr,
@@ -719,6 +755,12 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
                                  const char *citation) {
     if (!out || !dsl_name || !dsl_name[0] || !fwd_expr || !fwd_expr[0]) {
         fprintf(stderr, "[TKM CustomOp Error] dsl_name and fwd_expr must be non-empty.\n");
+        return 0;
+    }
+    if (!tkm_is_valid_dsl_name(dsl_name)) {
+        fprintf(stderr,
+                "[TKM CustomOp Error] Invalid operator name (must match [A-Za-z_][A-Za-z0-9_]*, max %d chars).\n",
+                TKM_MAX_CUSTOM_OP_NAME_LEN);
         return 0;
     }
     char err[160];
@@ -875,6 +917,13 @@ int tkm_register_formula_op(const char *dsl_name,
 }
 
 void tkm_reset_custom_ops(void) {
+    if (g_custom_op_active_owners > 0) {
+        fprintf(stderr,
+                "[TKM CustomOp Error] Refusing tkm_reset_custom_ops() while %d active graph(s)/runtime(s) "
+                "reference global custom operators. Free them first to avoid dangling TkmOpSpec pointers.\n",
+                g_custom_op_active_owners);
+        return;
+    }
     for (int i = 0; i < g_num_custom_ops; i++) {
         tkm_custom_spec_free_fields(&g_custom_ops[i]);
     }

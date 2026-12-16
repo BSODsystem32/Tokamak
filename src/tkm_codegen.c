@@ -1093,7 +1093,9 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
     (void)seq_len;
 
     if (pg->is_vec4_pointwise) {
-        /* 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise forward path */
+        /* 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise forward path.
+         * Precondition (verified in build_group_abi): in_0 and out_0 are 256B-aligned dense
+         * [rows, C] arena buffers with contiguous row stride == C (C % 8 == 0, no view offset). */
         int C8 = C / 8;
         sb_printf(sb, "    const uint4* __restrict__ in_u4 = (const uint4*)in_0;\n");
         sb_printf(sb, "    uint4* __restrict__ out_u4 = (uint4*)out_0;\n");
