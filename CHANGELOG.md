@@ -2,6 +2,20 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.3.1 highlights
+
+Patch release refining **Tokamak Studio (`tkm studio`)** Visual DAG Builder usability:
+
+* **Intuitive Wiring, Disconnect & Live Preview (`src/tkm_studio_ui.h`)**:
+  * Supports both **drag-to-connect** and **click-to-connect** with a live dashed Bezier rubber-band preview wire and glowing target ports.
+  * Cancel active wiring by clicking blank canvas space, re-clicking the same green output port, clicking the status badge, or pressing `ESC`.
+  * Disconnect existing wires by clicking any wire directly (highlights red on hover), right-clicking an input port (`in0`/`in1`), or clicking `Unlink` in Node Properties; unlinked ports show a dashed red indicator and defer auto-compile until reconnected.
+* **Readable Default Zoom, Wheel Zoom, Panning, Undo/Redo & Shortcuts (`src/tkm_studio_ui.h`)**:
+  * Defaults canvas rendering, mode switching, and auto-layout to crisp `100%` scale with mouse-wheel cursor-anchored zoom (`0.55x`–`1.6x`), click-and-drag canvas panning, a live `100%` reset button, enlarged `440px` canvas height, and a `0.72` minimum floor for `Fit`.
+  * Adds 40-step **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y` + toolbar buttons), `Delete`/`Backspace` & hover `×` quick node deletion, selected-node wire flow highlighting, auto-scroll to newly added blocks, `Ctrl+Enter` compile in `.tkm` editor, and toast feedback.
+* **Complete Collapsible Dynamic Block Palette (`src/tkm_studio_ui.h`)**:
+  * Populates the left Block Palette dynamically from `GET /api/ops` (all 93 user-facing registered operators across 6 collapsible sections, with Paper Formula Ops collapsed by default and auto-expanded on search), single-line aligned buttons, and parameter inspector/DSL generation support for `Conv1D`, `Upsample2D`, `PixelShuffle`, `Unpatchify`, `GQA`/`CrossGQA`, `Embedding`, `MoE`, `AdaLN`, `SoftmaxFocal`, and `fval`-parameterized formula ops.
+
 ## v13.3.0 highlights
 
 Tokamak 13.3.0 introduces **Tokamak Studio (`tkm studio`)** — a zero-dependency pure-C Local Web GUI embedded directly inside `tkm.exe` — along with non-fatal DSL compilation APIs:
