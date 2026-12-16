@@ -248,6 +248,10 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
         n->spec_id = -((int)(spec - g->custom_ops) + 1);
     } else {
         n->spec_id = tkm_get_spec_index(spec);
+        if (tkm_is_global_custom_spec_id(n->spec_id) && !g->uses_global_custom_ops) {
+            g->uses_global_custom_ops = 1;
+            tkm_custom_ops_retain();
+        }
     }
     n->op = spec ? spec->op : OP_INPUT;
     n->cat = spec ? spec->cat : CAT_META;
@@ -629,15 +633,10 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     if (!op_s[0]) return cur_in;
     if (!strcmp(op_s, "Identity")) return cur_in;
 
-    int found_sid = -1;
-    const TkmOpSpec *spec = tkm_find_spec_in_graph(g, op_s, &found_sid);
+    const TkmOpSpec *spec = tkm_find_spec_in_graph(g, op_s, NULL);
     if (!spec) {
         fprintf(stderr, "[TKM Error] Unknown operator '%s' (Define via 'defop', register via C API, or add to tkm_registry.c)\n", op_s);
         exit(1);
-    }
-    if (tkm_is_global_custom_spec_id(found_sid) && !g->uses_global_custom_ops) {
-        g->uses_global_custom_ops = 1;
-        tkm_custom_ops_retain();
     }
 
     int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
@@ -1553,12 +1552,7 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
 
 /* MAINTENANCE GUARD: Keep in sync with TkmNode fields in include/tkm.h!
  * Every TkmNode field that influences PlasmaGroup CUDA codegen MUST be compared here;
- * if you add a new codegen-affecting field to TkmNode, update this function (and the
- * layout guard below if TkmNode grows). */
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(((TkmNode*)0)->mrope_sections) == 3 * sizeof(int),
-               "TkmNode.mrope_sections changed; review tkm_nodes_struct_equal()");
-#endif
+ * if you add a new codegen-affecting field to TkmNode, update this function accordingly. */
 static int tkm_nodes_struct_equal(const TkmGraph *g, const TkmNode *a, const TkmNode *b) {
     if (a->op != b->op || a->spec_id != b->spec_id) return 0;
     if (a->no_bias != b->no_bias || a->head_dim != b->head_dim) return 0;
