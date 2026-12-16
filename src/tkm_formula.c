@@ -12,8 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TKM_PI_F64        3.14159265358979323846
-#define TKM_2_SQRTPI_F64  1.12837916709551257390  /* 2 / sqrt(pi) */
+#define TKM_PI_F64                3.14159265358979323846
+#define TKM_2_SQRTPI_F64          1.12837916709551257390  /* 2 / sqrt(pi) */
+#define TKM_FORMULA_MAX_DEPTH     256
+#define TKM_FORMULA_MAX_AST_DEPTH 512
 
 typedef enum {
     FN_CONST = 0,
@@ -63,30 +65,39 @@ typedef struct {
     char  *buf;
     size_t len;
     size_t cap;
+    int    oom;
 } FStrBuf;
 
 static void fsb_init(FStrBuf *sb) {
     sb->cap = 512;
     sb->len = 0;
     sb->buf = (char*)malloc(sb->cap);
+    sb->oom = (sb->buf == NULL);
     if (sb->buf) sb->buf[0] = '\0';
 }
 
+static void fsb_fail(FStrBuf *sb) {
+    free(sb->buf);
+    sb->buf = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->oom = 1;
+}
+
 static void fsb_printf(FStrBuf *sb, const char *fmt, ...) {
-    if (!sb->buf) return;
+    if (sb->oom || !sb->buf) return;
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
     int need = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (need < 0) { va_end(ap2); return; }
+    if (need < 0) { fsb_fail(sb); va_end(ap2); return; }
     if (sb->len + (size_t)need + 1 > sb->cap) {
         size_t ncap = sb->cap;
         while (sb->len + (size_t)need + 1 > ncap) ncap *= 2;
         char *nb = (char*)realloc(sb->buf, ncap);
         if (!nb) {
-            free(sb->buf);
-            sb->buf = NULL;
+            fsb_fail(sb);
             va_end(ap2);
             return;
         }
@@ -258,10 +269,16 @@ static int f_mk(TkmFArena *ar, TkmFKind kind, int a, int b, int c) {
             if (f_is_const_eq(ar, b, -1.0)) return f_mk_unary(ar, FN_NEG, a);
             /* Fold nested constant factors: c1 * (c2 * u) -> (c1*c2) * u */
             if (ca && b >= 0 && ar->nodes[b].kind == FN_MUL && f_is_const(ar, ar->nodes[b].a, &vb)) {
-                return f_mk_binary(ar, FN_MUL, f_const(ar, va * vb), ar->nodes[b].b);
+                double prod = va * vb;
+                if (isfinite(prod)) {
+                    return f_mk_binary(ar, FN_MUL, f_const(ar, prod), ar->nodes[b].b);
+                }
             }
             if (cb && a >= 0 && ar->nodes[a].kind == FN_MUL && f_is_const(ar, ar->nodes[a].a, &va)) {
-                return f_mk_binary(ar, FN_MUL, f_const(ar, va * vb), ar->nodes[a].b);
+                double prod = va * vb;
+                if (isfinite(prod)) {
+                    return f_mk_binary(ar, FN_MUL, f_const(ar, prod), ar->nodes[a].b);
+                }
             }
             break;
         case FN_DIV:
@@ -306,6 +323,7 @@ typedef struct {
     TkmFArena  *ar;
     const char *src;
     const char *p;
+    int         depth;
     int         failed;
     char        err[160];
 } FParser;
@@ -329,8 +347,15 @@ static int fp_parse_primary(FParser *fp) {
     if (fp->failed) return -1;
 
     if (*fp->p == '(') {
+        if (fp->depth >= TKM_FORMULA_MAX_DEPTH) {
+            fp_err(fp, "expression nesting too deep");
+            return -1;
+        }
         fp->p++;
+        fp->depth++;
         int v = fp_parse_sum(fp);
+        fp->depth--;
+        if (fp->failed) return -1;
         fp_skip_ws(fp);
         if (*fp->p != ')') { fp_err(fp, "expected ')'"); return -1; }
         fp->p++;
@@ -338,9 +363,14 @@ static int fp_parse_primary(FParser *fp) {
     }
 
     if (isdigit((unsigned char)*fp->p) || (*fp->p == '.' && isdigit((unsigned char)fp->p[1]))) {
+        if (fp->p[0] == '0' && (fp->p[1] == 'x' || fp->p[1] == 'X')) {
+            fp_err(fp, "hexadecimal literals are not supported");
+            return -1;
+        }
         char *end = NULL;
         double v = strtod(fp->p, &end);
         if (end == fp->p) { fp_err(fp, "invalid numeric literal"); return -1; }
+        if (!isfinite(v)) { fp_err(fp, "numeric literal out of range"); return -1; }
         fp->p = end;
         if (*fp->p == 'f' || *fp->p == 'F') fp->p++;
         return f_const(fp->ar, v);
@@ -348,10 +378,16 @@ static int fp_parse_primary(FParser *fp) {
 
     if (isalpha((unsigned char)*fp->p) || *fp->p == '_') {
         char name[32];
-        int len = 0;
-        while ((isalnum((unsigned char)*fp->p) || *fp->p == '_') && len < (int)sizeof(name) - 1) {
-            name[len++] = *fp->p++;
+        const char *start = fp->p;
+        while (isalnum((unsigned char)*fp->p) || *fp->p == '_') {
+            fp->p++;
         }
+        size_t len = (size_t)(fp->p - start);
+        if (len >= sizeof(name)) {
+            fp_err(fp, "identifier too long");
+            return -1;
+        }
+        memcpy(name, start, len);
         name[len] = '\0';
         fp_skip_ws(fp);
 
@@ -366,19 +402,25 @@ static int fp_parse_primary(FParser *fp) {
             return -1;
         }
 
+        if (fp->depth >= TKM_FORMULA_MAX_DEPTH) {
+            fp_err(fp, "expression nesting too deep");
+            return -1;
+        }
         fp->p++; /* '(' */
+        fp->depth++;
         int args[3] = { -1, -1, -1 };
         int nargs = 0;
         fp_skip_ws(fp);
         if (*fp->p != ')') {
             while (nargs < 3) {
                 args[nargs++] = fp_parse_sum(fp);
-                if (fp->failed) return -1;
+                if (fp->failed) { fp->depth--; return -1; }
                 fp_skip_ws(fp);
                 if (*fp->p == ',') { fp->p++; continue; }
                 break;
             }
         }
+        fp->depth--;
         fp_skip_ws(fp);
         if (*fp->p != ')') { fp_err(fp, "expected ')' after function arguments"); return -1; }
         fp->p++;
@@ -417,8 +459,19 @@ static int fp_parse_primary(FParser *fp) {
 
 static int fp_parse_unary(FParser *fp) {
     fp_skip_ws(fp);
-    if (*fp->p == '+') { fp->p++; return fp_parse_unary(fp); }
-    if (*fp->p == '-') { fp->p++; return f_mk_unary(fp->ar, FN_NEG, fp_parse_unary(fp)); }
+    if (fp->failed) return -1;
+    if (*fp->p == '+' || *fp->p == '-') {
+        if (fp->depth >= TKM_FORMULA_MAX_DEPTH) {
+            fp_err(fp, "expression nesting too deep");
+            return -1;
+        }
+        char op = *fp->p++;
+        fp->depth++;
+        int v = fp_parse_unary(fp);
+        fp->depth--;
+        if (fp->failed) return -1;
+        return (op == '-') ? f_mk_unary(fp->ar, FN_NEG, v) : v;
+    }
     return fp_parse_primary(fp);
 }
 
@@ -459,6 +512,7 @@ static int farena_parse(TkmFArena *ar, const char *expr, char *err_buf, size_t e
     fp.ar     = ar;
     fp.src    = expr;
     fp.p      = expr;
+    fp.depth  = 0;
     fp.failed = 0;
     fp.err[0] = '\0';
     int root = fp_parse_sum(&fp);
@@ -546,8 +600,8 @@ int tkm_formula_validate(const char *expr, char *err_buf, size_t err_cap) {
 /* =========================================================================
    Symbolic Auto-Differentiation (Memoized over DAG)
    ========================================================================= */
-static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int memo_cap) {
-    if (id < 0 || ar->oom) return -1;
+static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int memo_cap, int depth) {
+    if (id < 0 || ar->oom || depth > TKM_FORMULA_MAX_AST_DEPTH) return -1;
     if (id < memo_cap && memo[id] >= 0) return memo[id];
 
     /* Copy node fields by value because ar->nodes may realloc during f_mk! */
@@ -564,33 +618,38 @@ static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int m
             res = f_const(ar, (n.kind == var_kind) ? 1.0 : 0.0);
             break;
         case FN_NEG: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_unary(ar, FN_NEG, da);
             break;
         }
         case FN_ADD: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             res = f_mk_binary(ar, FN_ADD, da, db);
             break;
         }
         case FN_SUB: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             res = f_mk_binary(ar, FN_SUB, da, db);
             break;
         }
         case FN_MUL: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             int t1 = f_mk_binary(ar, FN_MUL, da, n.b);
             int t2 = f_mk_binary(ar, FN_MUL, n.a, db);
             res = f_mk_binary(ar, FN_ADD, t1, t2);
             break;
         }
         case FN_DIV: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             if (f_is_const_eq(ar, db, 0.0)) {
                 res = f_mk_binary(ar, FN_DIV, da, n.b);
             } else {
@@ -603,8 +662,9 @@ static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int m
             break;
         }
         case FN_POW: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             double vc = 0.0;
             if (f_is_const(ar, n.b, &vc)) {
                 int c_node  = f_const(ar, vc);
@@ -622,64 +682,75 @@ static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int m
             break;
         }
         case FN_EXP: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_binary(ar, FN_MUL, id, da);
             break;
         }
         case FN_LOG: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_binary(ar, FN_DIV, da, n.a);
             break;
         }
         case FN_LOG1P: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_binary(ar, FN_DIV, da, f_mk_binary(ar, FN_ADD, f_const(ar, 1.0), n.a));
             break;
         }
         case FN_SQRT: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int rs = f_mk_unary(ar, FN_RSQRT, n.a);
             res = f_mk_binary(ar, FN_MUL, f_mk_binary(ar, FN_MUL, f_const(ar, 0.5), rs), da);
             break;
         }
         case FN_RSQRT: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int r3 = f_mk_binary(ar, FN_MUL, f_mk_binary(ar, FN_MUL, id, id), id);
             res = f_mk_binary(ar, FN_MUL, f_mk_binary(ar, FN_MUL, f_const(ar, -0.5), r3), da);
             break;
         }
         case FN_SIN: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_binary(ar, FN_MUL, f_mk_unary(ar, FN_COS, n.a), da);
             break;
         }
         case FN_COS: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             res = f_mk_binary(ar, FN_MUL, f_mk_unary(ar, FN_NEG, f_mk_unary(ar, FN_SIN, n.a)), da);
             break;
         }
         case FN_TANH: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int sq = f_mk_binary(ar, FN_MUL, id, id);
             int om = f_mk_binary(ar, FN_SUB, f_const(ar, 1.0), sq);
             res = f_mk_binary(ar, FN_MUL, om, da);
             break;
         }
         case FN_ERF: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int sq = f_mk_binary(ar, FN_MUL, n.a, n.a);
             int ex = f_mk_unary(ar, FN_EXP, f_mk_unary(ar, FN_NEG, sq));
             res = f_mk_binary(ar, FN_MUL, f_mk_binary(ar, FN_MUL, f_const(ar, TKM_2_SQRTPI_F64), ex), da);
             break;
         }
         case FN_ATAN: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int den = f_mk_binary(ar, FN_ADD, f_const(ar, 1.0), f_mk_binary(ar, FN_MUL, n.a, n.a));
             res = f_mk_binary(ar, FN_DIV, da, den);
             break;
         }
         case FN_ABS: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int sgn = f_mk(ar, FN_WHERE, n.a, f_const(ar, 1.0), f_const(ar, -1.0));
             res = f_mk_binary(ar, FN_MUL, sgn, da);
             break;
@@ -688,26 +759,30 @@ static int f_diff_rec(TkmFArena *ar, int id, TkmFKind var_kind, int *memo, int m
             res = f_const(ar, 0.0);
             break;
         case FN_SIGMOID: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0) return -1;
             int om = f_mk_binary(ar, FN_SUB, f_const(ar, 1.0), id);
             res = f_mk_binary(ar, FN_MUL, f_mk_binary(ar, FN_MUL, id, om), da);
             break;
         }
         case FN_MAX: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             res = f_mk(ar, FN_WHERE, f_mk_binary(ar, FN_SUB, n.a, n.b), da, db);
             break;
         }
         case FN_MIN: {
-            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap);
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
+            int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            if (da < 0 || db < 0) return -1;
             res = f_mk(ar, FN_WHERE, f_mk_binary(ar, FN_SUB, n.b, n.a), da, db);
             break;
         }
         case FN_WHERE: {
-            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap);
-            int dc = f_diff_rec(ar, n.c, var_kind, memo, memo_cap);
+            int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
+            int dc = f_diff_rec(ar, n.c, var_kind, memo, memo_cap, depth + 1);
+            if (db < 0 || dc < 0) return -1;
             res = f_mk(ar, FN_WHERE, n.a, db, dc);
             break;
         }
@@ -728,40 +803,41 @@ static void f_print_const_formula(FStrBuf *sb, double v) {
     }
 }
 
-static void f_serialize_rec(const TkmFArena *ar, int id, FStrBuf *sb) {
-    if (id < 0 || id >= ar->count) return;
+static void f_serialize_rec(const TkmFArena *ar, int id, FStrBuf *sb, int depth) {
+    if (sb->oom || id < 0 || id >= ar->count) return;
+    if (depth > TKM_FORMULA_MAX_AST_DEPTH) { fsb_fail(sb); return; }
     const TkmFNode *n = &ar->nodes[id];
     switch (n->kind) {
         case FN_CONST: f_print_const_formula(sb, n->val); break;
         case FN_X:     fsb_printf(sb, "x"); break;
         case FN_W:     fsb_printf(sb, "w"); break;
         case FN_FVAL:  fsb_printf(sb, "fval"); break;
-        case FN_NEG:   fsb_printf(sb, "(-"); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_ADD:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, " + "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_SUB:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, " - "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_MUL:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, " * "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_DIV:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, " / "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_POW:   fsb_printf(sb, "pow("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_MAX:   fsb_printf(sb, "max("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_MIN:   fsb_printf(sb, "min("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ")"); break;
-        case FN_EXP:     fsb_printf(sb, "exp(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_LOG:     fsb_printf(sb, "log(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_LOG1P:   fsb_printf(sb, "log1p(");   f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_SQRT:    fsb_printf(sb, "sqrt(");    f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_RSQRT:   fsb_printf(sb, "rsqrt(");   f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_SIN:     fsb_printf(sb, "sin(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_COS:     fsb_printf(sb, "cos(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_TANH:    fsb_printf(sb, "tanh(");    f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_ERF:     fsb_printf(sb, "erf(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_ATAN:    fsb_printf(sb, "atan(");    f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_ABS:     fsb_printf(sb, "abs(");     f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_STEP:    fsb_printf(sb, "step(");    f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
-        case FN_SIGMOID: fsb_printf(sb, "sigmoid("); f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ")"); break;
+        case FN_NEG:   fsb_printf(sb, "(-"); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_ADD:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, " + "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_SUB:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, " - "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_MUL:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, " * "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_DIV:   fsb_printf(sb, "("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, " / "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_POW:   fsb_printf(sb, "pow("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_MAX:   fsb_printf(sb, "max("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_MIN:   fsb_printf(sb, "min("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ", "); f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_EXP:     fsb_printf(sb, "exp(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_LOG:     fsb_printf(sb, "log(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_LOG1P:   fsb_printf(sb, "log1p(");   f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_SQRT:    fsb_printf(sb, "sqrt(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_RSQRT:   fsb_printf(sb, "rsqrt(");   f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_SIN:     fsb_printf(sb, "sin(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_COS:     fsb_printf(sb, "cos(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_TANH:    fsb_printf(sb, "tanh(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_ERF:     fsb_printf(sb, "erf(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_ATAN:    fsb_printf(sb, "atan(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_ABS:     fsb_printf(sb, "abs(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_STEP:    fsb_printf(sb, "step(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_SIGMOID: fsb_printf(sb, "sigmoid("); f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_WHERE:
             fsb_printf(sb, "where(");
-            f_serialize_rec(ar, n->a, sb); fsb_printf(sb, ", ");
-            f_serialize_rec(ar, n->b, sb); fsb_printf(sb, ", ");
-            f_serialize_rec(ar, n->c, sb);
+            f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ", ");
+            f_serialize_rec(ar, n->b, sb, depth + 1); fsb_printf(sb, ", ");
+            f_serialize_rec(ar, n->c, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
     }
@@ -790,16 +866,24 @@ char *tkm_formula_diff_string(const char *fwd_expr, const char *var_name,
         return NULL;
     }
     for (int i = 0; i < memo_cap; i++) memo[i] = -1;
-    int droot = f_diff_rec(&ar, root, vk, memo, memo_cap);
+    int droot = f_diff_rec(&ar, root, vk, memo, memo_cap, 0);
     free(memo);
     if (droot < 0 || ar.oom) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "%s", ar.oom ? "out of memory" : "differentiation depth exceeded");
+        }
         farena_free(&ar);
         return NULL;
     }
     FStrBuf sb;
     fsb_init(&sb);
-    f_serialize_rec(&ar, droot, &sb);
+    f_serialize_rec(&ar, droot, &sb, 0);
     farena_free(&ar);
+    if (sb.oom || !sb.buf) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "serialization failed (out of memory or depth exceeded)");
+        free(sb.buf);
+        return NULL;
+    }
     return sb.buf;
 }
 
@@ -821,29 +905,23 @@ static int f_is_expensive(TkmFKind k) {
     }
 }
 
-static void f_mark_reach(const TkmFArena *ar, int id, int *ref_cnt, uint8_t *vis) {
-    if (id < 0 || id >= ar->count) return;
+static void f_mark_reach(const TkmFArena *ar, int id, int *ref_cnt, uint8_t *vis, int depth) {
+    if (id < 0 || id >= ar->count || depth > TKM_FORMULA_MAX_AST_DEPTH) return;
     ref_cnt[id]++;
     if (vis[id]) return;
     vis[id] = 1;
     const TkmFNode *n = &ar->nodes[id];
-    if (n->a >= 0) f_mark_reach(ar, n->a, ref_cnt, vis);
-    if (n->b >= 0) f_mark_reach(ar, n->b, ref_cnt, vis);
-    if (n->c >= 0) f_mark_reach(ar, n->c, ref_cnt, vis);
-}
-
-static void f_emit_cuda_const(FStrBuf *sb, double v) {
-    if (v == (double)(long long)v && fabs(v) < 1e9) {
-        fsb_printf(sb, "%.1ff", v);
-    } else {
-        fsb_printf(sb, "%.9gf", v);
-        /* Ensure float literal has decimal or exponent before 'f' */
-        /* Note: if %.9g printed an integer like 1e+10f it's valid in C++/CUDA;
-         * if it printed e.g. "123456789f" without '.', check and fix. */
-    }
+    if (n->a >= 0) f_mark_reach(ar, n->a, ref_cnt, vis, depth + 1);
+    if (n->b >= 0) f_mark_reach(ar, n->b, ref_cnt, vis, depth + 1);
+    if (n->c >= 0) f_mark_reach(ar, n->c, ref_cnt, vis, depth + 1);
 }
 
 static void f_emit_cuda_const_safe(FStrBuf *sb, double v) {
+    if (!isfinite(v)) {
+        if (isnan(v)) fsb_printf(sb, "__int_as_float(0x7fc00000)");
+        else          fsb_printf(sb, "%s__int_as_float(0x7f800000)", (v < 0.0) ? "-" : "");
+        return;
+    }
     char tmp[48];
     snprintf(tmp, sizeof(tmp), "%.9g", v);
     int has_dot_or_e = 0;
@@ -852,13 +930,13 @@ static void f_emit_cuda_const_safe(FStrBuf *sb, double v) {
     }
     if (has_dot_or_e) fsb_printf(sb, "%sf", tmp);
     else              fsb_printf(sb, "%s.0f", tmp);
-    (void)f_emit_cuda_const;
 }
 
 static void f_emit_cuda_node(const TkmFArena *ar, int id, const int *tmp_id,
                              const char *x_name, const char *w_name,
-                             int allow_tmp_ref, FStrBuf *sb) {
-    if (id < 0 || id >= ar->count) return;
+                             int allow_tmp_ref, FStrBuf *sb, int depth) {
+    if (sb->oom || id < 0 || id >= ar->count) return;
+    if (depth > TKM_FORMULA_MAX_AST_DEPTH) { fsb_fail(sb); return; }
     if (allow_tmp_ref && tmp_id[id] >= 0) {
         fsb_printf(sb, "_t%d", tmp_id[id]);
         return;
@@ -871,97 +949,97 @@ static void f_emit_cuda_node(const TkmFArena *ar, int id, const int *tmp_id,
         case FN_FVAL:  fsb_printf(sb, "fval"); break;
         case FN_NEG:
             fsb_printf(sb, "(-");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_ADD:
             fsb_printf(sb, "(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " + ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_SUB:
             fsb_printf(sb, "(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " - ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_MUL:
             fsb_printf(sb, "(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " * ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_DIV:
             fsb_printf(sb, "(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " / ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_POW:
             fsb_printf(sb, "powf(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ", ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_MAX:
             fsb_printf(sb, "fmaxf(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ", ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_MIN:
             fsb_printf(sb, "fminf(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ", ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_EXP:
-            fsb_printf(sb, "expf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "expf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_LOG:
-            fsb_printf(sb, "logf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "logf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_LOG1P:
-            fsb_printf(sb, "log1pf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "log1pf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_SQRT:
-            fsb_printf(sb, "sqrtf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "sqrtf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_RSQRT:
-            fsb_printf(sb, "rsqrtf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "rsqrtf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_SIN:
-            fsb_printf(sb, "sinf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "sinf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_COS:
-            fsb_printf(sb, "cosf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "cosf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_TANH:
-            fsb_printf(sb, "tanhf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "tanhf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_ERF:
-            fsb_printf(sb, "erff("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "erff("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_ATAN:
-            fsb_printf(sb, "atanf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "atanf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_ABS:
-            fsb_printf(sb, "fabsf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb); fsb_printf(sb, ")"); break;
+            fsb_printf(sb, "fabsf("); f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_STEP:
             fsb_printf(sb, "((");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " > 0.0f) ? 1.0f : 0.0f)");
             break;
         case FN_SIGMOID:
             fsb_printf(sb, "tkm_sigmoidf(");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
         case FN_WHERE:
             fsb_printf(sb, "((");
-            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->a, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " > 0.0f) ? ");
-            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->b, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, " : ");
-            f_emit_cuda_node(ar, n->c, tmp_id, x_name, w_name, 1, sb);
+            f_emit_cuda_node(ar, n->c, tmp_id, x_name, w_name, 1, sb, depth + 1);
             fsb_printf(sb, ")");
             break;
     }
@@ -989,8 +1067,8 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
     }
     for (int i = 0; i < ar.count; i++) tmp_id[i] = -1;
 
-    if (r1 >= 0) f_mark_reach(&ar, r1, ref_cnt, vis);
-    if (r2 >= 0) f_mark_reach(&ar, r2, ref_cnt, vis);
+    if (r1 >= 0) f_mark_reach(&ar, r1, ref_cnt, vis, 0);
+    if (r2 >= 0) f_mark_reach(&ar, r2, ref_cnt, vis, 0);
 
     const char *ind = indent ? indent : "";
     FStrBuf sb;
@@ -1008,7 +1086,7 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
         if (ref_cnt[i] >= 2 || (f_is_expensive(ar.nodes[i].kind) && !is_root_only)) {
             int tid = next_tmp++;
             fsb_printf(&sb, "%s  const float _t%d = ", ind, tid);
-            f_emit_cuda_node(&ar, i, tmp_id, x_name, w_name, 0, &sb);
+            f_emit_cuda_node(&ar, i, tmp_id, x_name, w_name, 0, &sb, 0);
             fsb_printf(&sb, ";\n");
             tmp_id[i] = tid;
         }
@@ -1016,12 +1094,12 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
 
     if (r1 >= 0 && dst1 && assign1) {
         fsb_printf(&sb, "%s  %s %s ", ind, dst1, assign1);
-        f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb);
+        f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb, 0);
         fsb_printf(&sb, ";\n");
     }
     if (r2 >= 0 && dst2 && assign2) {
         fsb_printf(&sb, "%s  %s %s ", ind, dst2, assign2);
-        f_emit_cuda_node(&ar, r2, tmp_id, x_name, w_name, 1, &sb);
+        f_emit_cuda_node(&ar, r2, tmp_id, x_name, w_name, 1, &sb, 0);
         fsb_printf(&sb, ";\n");
     }
     fsb_printf(&sb, "%s}", ind);
@@ -1030,6 +1108,10 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
     free(vis);
     free(tmp_id);
     farena_free(&ar);
+    if (sb.oom || !sb.buf) {
+        free(sb.buf);
+        return NULL;
+    }
     return sb.buf;
 }
 

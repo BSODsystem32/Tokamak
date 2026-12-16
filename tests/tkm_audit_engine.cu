@@ -6015,6 +6015,67 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
         }
     }
 
+    /* Subtest 6: CR regression checks (domain-restricted ops, depth limit, literals, redefinition safety) */
+    {
+        int cr_ok = 1;
+        tkm_reset_custom_ops();
+
+        /* 6a. Domain-restricted ops must register cleanly; all-NaN op must fail */
+        int id_log   = tkm_register_formula_op("CRLog",     "log(x)",       NULL, NULL, 0, 0.0f, "CR domain");
+        int id_sqrt  = tkm_register_formula_op("CRSqrt",    "sqrt(x)",      NULL, NULL, 0, 0.0f, "CR domain");
+        int id_rsqrt = tkm_register_formula_op("CRRSqrt",   "rsqrt(x)",     NULL, NULL, 0, 0.0f, "CR domain");
+        int id_powh  = tkm_register_formula_op("CRPowHalf", "pow(x, 0.5)",  NULL, NULL, 0, 0.0f, "CR domain");
+        int id_nan   = tkm_register_formula_op("CRAllNaN",  "sqrt(-x*x-1)", NULL, NULL, 0, 0.0f, "CR domain");
+        if (id_log < 0 || id_sqrt < 0 || id_rsqrt < 0 || id_powh < 0 || id_nan >= 0) {
+            fprintf(stderr, "  [FAIL] Domain-restricted op check failed (log=%d sqrt=%d rsqrt=%d powh=%d nan=%d)\n",
+                    id_log, id_sqrt, id_rsqrt, id_powh, id_nan);
+            cr_ok = 0;
+        }
+
+        /* 6b. Recursion depth guard (300 nested parens and 300 unary minuses) */
+        char deep_paren[640];
+        char deep_neg[320];
+        for (int i = 0; i < 300; i++) deep_paren[i] = '(';
+        deep_paren[300] = 'x';
+        for (int i = 0; i < 300; i++) deep_paren[301 + i] = ')';
+        deep_paren[601] = '\0';
+        for (int i = 0; i < 300; i++) deep_neg[i] = '-';
+        deep_neg[300] = 'x';
+        deep_neg[301] = '\0';
+        if (tkm_register_formula_op("CRDeepP", deep_paren, NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRDeepN", deep_neg,   NULL, NULL, 0, 0.0f, NULL) >= 0) {
+            fprintf(stderr, "  [FAIL] Recursion depth guard failed to reject >256 nesting!\n");
+            cr_ok = 0;
+        }
+
+        /* 6c. Non-finite literal, hex literal, and overlong identifier must be rejected */
+        if (tkm_register_formula_op("CRInf",  "1e999 * x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRHex",  "0x1p3 * x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRLong", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa * x", NULL, NULL, 0, 0.0f, NULL) >= 0) {
+            fprintf(stderr, "  [FAIL] Parser failed to reject non-finite/hex literal or overlong identifier!\n");
+            cr_ok = 0;
+        }
+
+        /* 6d. Redefinition UAF protection: idempotent same-formula ok, different-formula rejected */
+        if (id_log >= 0) {
+            const TkmOpSpec *orig = tkm_find_spec_by_index(id_log);
+            const char *orig_fwd = orig ? orig->fwd_expr : NULL;
+            int id_same = tkm_register_formula_op("CRLog", "log(x)", NULL, NULL, 0, 0.0f, "CR domain");
+            int id_diff = tkm_register_formula_op("CRLog", "x * 2.0", NULL, NULL, 0, 0.0f, "CR domain");
+            if (id_same != id_log || id_diff >= 0 || !orig || orig->fwd_expr != orig_fwd) {
+                fprintf(stderr, "  [FAIL] Redefinition safety check failed (same=%d expected %d, diff=%d)\n",
+                        id_same, id_log, id_diff);
+                cr_ok = 0;
+            }
+        }
+
+        tkm_reset_custom_ops();
+        if (!cr_ok) fails++;
+        if (verbose || !cr_ok) {
+            printf("  [L1.19 Formula Hardening (Domain, Depth, Literals, No-UAF)] %s\n", cr_ok ? "PASS" : "FAIL");
+        }
+    }
+
     return fails;
 }
 

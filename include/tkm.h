@@ -323,6 +323,8 @@ const TkmOpSpec     *tkm_find_spec_for_node(const TkmGraph *g, const TkmNode *no
 const TkmOpSpec     *tkm_find_spec_in_graph(const TkmGraph *g, const char *dsl_name, int *out_spec_id);
 int                  tkm_get_spec_index(const TkmOpSpec *spec);
 int                  tkm_get_spec_count(void);
+/* Global custom op registration (single-threaded, call before graph build/compile;
+ * static cap TKM_MAX_CUSTOM_OPS=128; rejects conflicting redefinition to prevent UAF). */
 TKM_API int          tkm_register_formula_op(const char *dsl_name,
                                              const char *fwd_expr,
                                              const char *bwd_expr,

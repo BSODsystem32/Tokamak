@@ -762,6 +762,7 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
     const double probes[] = { -0.73, 0.37, 1.29 };
     double w_probe = (default_fval != 0.0f) ? (double)default_fval : 0.8;
     double fv_probe = (default_fval != 0.0f) ? (double)default_fval : 1.0;
+    int finite_probes = 0;
     for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
         double y = 0.0, dx = 0.0, dw = 0.0;
         if (!tkm_formula_eval_f64(fwd_expr, probes[i], w_probe, fv_probe, &y) ||
@@ -772,12 +773,21 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
             free(auto_bwd); free(auto_bwd_w);
             return 0;
         }
-        if (!isfinite(y) || !isfinite(dx) || (has_weight && !isfinite(dw))) {
-            fprintf(stderr, "[TKM CustomOp Error] Non-finite value for '%s' at x=%.3f.\n",
-                    dsl_name, probes[i]);
+        /* Allow domain-restricted ops (e.g. log(x), sqrt(x), rsqrt(x)) to skip out-of-domain probes */
+        if (!isfinite(y)) continue;
+        if (!isfinite(dx) || (has_weight && !isfinite(dw))) {
+            fprintf(stderr, "[TKM CustomOp Error] Non-finite derivative for '%s' at x=%.3f (where y=%.4g).\n",
+                    dsl_name, probes[i], y);
             free(auto_bwd); free(auto_bwd_w);
             return 0;
         }
+        finite_probes++;
+    }
+    if (finite_probes == 0) {
+        fprintf(stderr, "[TKM CustomOp Error] No finite probe values found for '%s' across test domain.\n",
+                dsl_name);
+        free(auto_bwd); free(auto_bwd_w);
+        return 0;
     }
 
     char *dup_name = tkm_reg_strdup(dsl_name);
@@ -803,6 +813,21 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
     return 1;
 }
 
+static int tkm_str_eq_opt(const char *a, const char *b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0;
+}
+
+static int tkm_custom_spec_equal(const TkmOpSpec *a, const TkmOpSpec *b) {
+    if (!a || !b) return 0;
+    return a->res_flags == b->res_flags &&
+           a->default_fval == b->default_fval &&
+           tkm_str_eq_opt(a->fwd_expr, b->fwd_expr) &&
+           tkm_str_eq_opt(a->bwd_expr, b->bwd_expr) &&
+           tkm_str_eq_opt(a->bwd_w_expr, b->bwd_w_expr);
+}
+
 int tkm_register_formula_op(const char *dsl_name,
                             const char *fwd_expr,
                             const char *bwd_expr,
@@ -810,6 +835,10 @@ int tkm_register_formula_op(const char *dsl_name,
                             int has_weight,
                             float default_fval,
                             const char *citation) {
+    if (!dsl_name || !dsl_name[0]) {
+        fprintf(stderr, "[TKM CustomOp Error] dsl_name must be non-empty.\n");
+        return -1;
+    }
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
         if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) {
             fprintf(stderr, "[TKM CustomOp Error] Cannot overwrite built-in operator '%s'.\n", dsl_name);
@@ -823,9 +852,16 @@ int tkm_register_formula_op(const char *dsl_name,
     }
     for (int i = 0; i < g_num_custom_ops; i++) {
         if (g_custom_ops[i].dsl_name && !strcmp(g_custom_ops[i].dsl_name, dsl_name)) {
-            tkm_custom_spec_free_fields(&g_custom_ops[i]);
-            g_custom_ops[i] = built;
-            return (int)NUM_OP_SPECS + i;
+            if (tkm_custom_spec_equal(&g_custom_ops[i], &built)) {
+                tkm_custom_spec_free_fields(&built);
+                return (int)NUM_OP_SPECS + i;
+            }
+            fprintf(stderr,
+                    "[TKM CustomOp Error] Operator '%s' is already registered with a different definition. "
+                    "Call tkm_reset_custom_ops() when no graphs/runtimes are active, or use graph-scoped defop.\n",
+                    dsl_name);
+            tkm_custom_spec_free_fields(&built);
+            return -1;
         }
     }
     if (g_num_custom_ops >= TKM_MAX_CUSTOM_OPS) {
@@ -861,9 +897,15 @@ int tkm_graph_register_formula_op(TkmGraph *g,
     }
     for (int i = 0; i < g->num_custom_ops; i++) {
         if (g->custom_ops[i].dsl_name && !strcmp(g->custom_ops[i].dsl_name, dsl_name)) {
-            tkm_custom_spec_free_fields(&g->custom_ops[i]);
-            g->custom_ops[i] = built;
-            return i;
+            if (tkm_custom_spec_equal(&g->custom_ops[i], &built)) {
+                tkm_custom_spec_free_fields(&built);
+                return i;
+            }
+            fprintf(stderr,
+                    "[TKM CustomOp Error] Graph-local operator '%s' is already defined with a different formula.\n",
+                    dsl_name);
+            tkm_custom_spec_free_fields(&built);
+            return -1;
         }
     }
     if (g->num_custom_ops >= g->custom_ops_cap) {
