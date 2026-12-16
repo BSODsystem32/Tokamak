@@ -19,6 +19,7 @@
 static int      g_core_trap_active = 0;
 static jmp_buf  g_core_trap_jmp;
 static char     g_core_trap_msg[512];
+static void   (*g_core_trap_cleanup)(void) = NULL;
 
 static int tkm_core_err_printf(FILE *stream, const char *fmt, ...) {
     va_list ap;
@@ -35,9 +36,29 @@ static int tkm_core_err_printf(FILE *stream, const char *fmt, ...) {
 
 static void tkm_core_exit(int code) {
     if (g_core_trap_active) {
+        if (g_core_trap_cleanup) {
+            void (*fn)(void) = g_core_trap_cleanup;
+            g_core_trap_cleanup = NULL;
+            fn();
+        }
         longjmp(g_core_trap_jmp, code ? code : 1);
     }
     exit(code);
+}
+
+/* Shared internal fatal hook so cross-TU fusion rules (e.g. tkm_registry.c)
+ * can also be intercepted safely by tkm_optimize_and_bind_safe(). */
+void tkm_core_fatal(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (g_core_trap_active) {
+        vsnprintf(g_core_trap_msg, sizeof(g_core_trap_msg), fmt, ap);
+        va_end(ap);
+        tkm_core_exit(1);
+    }
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    exit(1);
 }
 
 #define fprintf tkm_core_err_printf
@@ -1011,6 +1032,14 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
 
 static TkmScopeTable *g_active_symtab = NULL;
 
+static void tkm_cleanup_active_symtab(void) {
+    if (g_active_symtab) {
+        free(g_active_symtab->entries);
+        g_active_symtab->entries = NULL;
+        g_active_symtab = NULL;
+    }
+}
+
 void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
     tkm_graph_init(g);
     g->batch_size              = batch_size;
@@ -1039,8 +1068,10 @@ void tkm_parse_dsl(TkmGraph *g, const char *dsl_text, int batch_size) {
 
     TkmScopeTable symtab = { NULL, 0, 0 };
     g_active_symtab = &symtab;
+    g_core_trap_cleanup = tkm_cleanup_active_symtab;
     const char *p = dsl_text;
     parse_statement_block(g, &p, -1, 0, "", &symtab);
+    g_core_trap_cleanup = NULL;
     g_active_symtab = NULL;
     free(symtab.entries);
 
@@ -2492,11 +2523,7 @@ int tkm_parse_dsl_safe(TkmGraph *g, const char *dsl_text, int batch_size,
     g_core_trap_active = 1;
     if (setjmp(g_core_trap_jmp) != 0) {
         g_core_trap_active = 0;
-        if (g_active_symtab) {
-            free(g_active_symtab->entries);
-            g_active_symtab->entries = NULL;
-            g_active_symtab = NULL;
-        }
+        g_core_trap_cleanup = NULL;
         tkm_graph_free(g);
         tkm_core_copy_trap_err(err_buf, err_cap, "DSL parse error.");
         return 0;

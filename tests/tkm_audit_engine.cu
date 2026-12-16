@@ -6166,6 +6166,25 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         tkm_graph_free(&g);
 
+        /* Cross-TU fusion rule error (asymmetric Q/K RoPE in rule_3way_gqa_qkv) must be trapped cleanly */
+        err[0] = '\0';
+        const char *bad_gqa_dsl =
+            "input: 1x16x128\n"
+            "flow:\n"
+            "  attn: {\n"
+            "    q: FC(128, bias=false) -> RoPE\n"
+            "    k: FC(128, bias=false)\n"
+            "    v: FC(128, bias=false)\n"
+            "  } -> GQA(heads=2, kv_heads=2, causal=true)\n";
+        if (!tkm_parse_dsl_safe(&g, bad_gqa_dsl, 2, err, sizeof(err))) {
+            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe unexpectedly rejected bad_gqa_dsl: %s\n", err);
+            ok = 0;
+        } else if (tkm_optimize_and_bind_safe(&g, err, sizeof(err)) != 0 || err[0] == '\0') {
+            fprintf(stderr, "  [FAIL] tkm_optimize_and_bind_safe did not trap cross-TU GQA RoPE mismatch.\n");
+            ok = 0;
+        }
+        tkm_graph_free(&g);
+
         /* Empty / invalid batch must fail cleanly */
         err[0] = '\0';
         if (tkm_parse_dsl_safe(&g, "", 4, err, sizeof(err)) != 0 ||
@@ -6213,12 +6232,13 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
-        /* POST /api/formula/analyze (parameterized Swish with w) */
-        const char *f_req = "{\"name\":\"ParamSwish\",\"expr\":\"x * sigmoid(w * x)\",\"has_w\":true,\"w\":1.2,\"samples\":32}";
+        /* POST /api/formula/analyze (parameterized Swish with w=1.0 -> valid C literal '1.0f', not '1f', uses w not fval) */
+        const char *f_req = "{\"name\":\"ParamSwish\",\"expr\":\"x * sigmoid(w * x)\",\"has_w\":true,\"w\":1.0,\"fval\":0.5,\"samples\":32}";
         st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", f_req, strlen(f_req), &ct, &body, &len);
         if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"bwd_x\"") ||
-            !strstr(body, "\"bwd_w\"") || !strstr(body, "\"passed\":true") || !strstr(body, "\"cuda_fwd\"")) {
-            fprintf(stderr, "  [FAIL] POST /api/formula/analyze (valid) failed: status=%d\n", st);
+            !strstr(body, "\"bwd_w\"") || !strstr(body, "\"passed\":true") || !strstr(body, "\"cuda_fwd\"") ||
+            !strstr(body, "1.0f") || strstr(body, ", 1f,")) {
+            fprintf(stderr, "  [FAIL] POST /api/formula/analyze (valid) failed: status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
         free(body); body = NULL;
@@ -6260,16 +6280,31 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
-        /* POST /api/graph/bench (live GPU execution) */
+        /* POST /api/graph/compile (truncated JSON string without closing quote must fail with 400) */
+        const char *g_trunc = "{\"dsl\":\"input: 1x1x8\\nflow:\\n  a: FC(8)";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_trunc, strlen(g_trunc), &ct, &body, &len);
+        if (st != 400 || !body || !strstr(body, "\"ok\":false")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (truncated JSON) expected 400, got %d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* POST /api/graph/bench (live GPU execution + verify no global custom-op refcount leak) */
         int dev_cnt = 0;
         if (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
-            const char *b_req = "{\"dsl\":\"defop MyAct(x) = x * sigmoid(x)\\ninput: 1x1x16\\nflow:\\n  h: FC(16) -> MyAct\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"steps\":3,\"warmup\":1,\"mode\":\"train\"}";
+            tkm_register_formula_op("StudioBenchLeakTestOp", "x * sigmoid(x)", NULL, NULL, 0, 1.0f, "Custom");
+            const char *b_req = "{\"dsl\":\"input: 1x1x16\\nflow:\\n  h: FC(16) -> StudioBenchLeakTestOp\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"steps\":3,\"warmup\":1,\"mode\":\"train\"}";
             st = tkm_studio_dispatch_api("POST", "/api/graph/bench", b_req, strlen(b_req), &ct, &body, &len);
             if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"ms_per_step\"")) {
                 fprintf(stderr, "  [FAIL] POST /api/graph/bench failed: status=%d body=%s\n", st, body ? body : "(null)");
                 ok = 0;
             }
             free(body); body = NULL;
+            tkm_reset_custom_ops();
+            if (tkm_find_spec_by_name("StudioBenchLeakTestOp") != NULL) {
+                fprintf(stderr, "  [FAIL] POST /api/graph/bench leaked global custom-op active owner refcount!\n");
+                ok = 0;
+            }
         }
 
         /* 404 / 405 / 413 status codes */

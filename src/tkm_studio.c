@@ -179,6 +179,17 @@ static void sb_json_num(StudioBuf *b, double v) {
     else              sb_printf(b, "%.10g", v);
 }
 
+static void sb_append_c_float(StudioBuf *sb, double v) {
+    if (!isfinite(v)) v = 0.0;
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%.6g", v);
+    sb_append(sb, tmp);
+    if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
+        sb_append(sb, ".0");
+    }
+    sb_append_char(sb, 'f');
+}
+
 /* =========================================================================
    3. Minimal Safe JSON Object Extractor (Zero External Dependencies)
    ========================================================================= */
@@ -191,7 +202,11 @@ static const char *json_skip_string(const char *p, const char *end) {
     if (p >= end || *p != '"') return NULL;
     p++;
     while (p < end) {
-        if (*p == '\\') { p += 2; continue; }
+        if (*p == '\\') {
+            if (p + 1 >= end) return NULL;
+            p += 2;
+            continue;
+        }
         if (*p == '"')  return p + 1;
         p++;
     }
@@ -321,6 +336,7 @@ static char *json_get_string_alloc(const char *json, size_t len, const char *key
             sb_append_char(&sb, *v++);
         }
     }
+    if (v >= end || *v != '"') { sb_free(&sb); return NULL; }
     if (sb.oom) { sb_free(&sb); return NULL; }
     return sb.data;
 }
@@ -590,18 +606,21 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sb_init(&dsl_snip, 256);
     sb_init(&c_snip, 256);
     if (has_w) {
-        sb_printf(&dsl_snip, "defop %s(x, w=%.4g) = %s", op_name, w_val, expr);
-        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 1, %.4gf, \"Custom\");",
-                  op_name, expr, fval);
+        sb_printf(&dsl_snip, "defop %s(x, w=%.6g) = %s", op_name, w_val, expr);
+        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 1, ", op_name, expr);
+        sb_append_c_float(&c_snip, w_val);
+        sb_append(&c_snip, ", \"Custom\");");
     } else {
         sb_printf(&dsl_snip, "defop %s(x) = %s", op_name, expr);
-        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 0, %.4gf, \"Custom\");",
-                  op_name, expr, fval);
+        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 0, ", op_name, expr);
+        sb_append_c_float(&c_snip, fval);
+        sb_append(&c_snip, ", \"Custom\");");
     }
+    if (dsl_snip.oom || c_snip.oom) sb.oom = 1;
     sb_append(&sb, ",\"dsl_snippet\":");
-    sb_json_str(&sb, dsl_snip.data);
+    sb_json_str(&sb, dsl_snip.data ? dsl_snip.data : "");
     sb_append(&sb, ",\"c_api_snippet\":");
-    sb_json_str(&sb, c_snip.data);
+    sb_json_str(&sb, c_snip.data ? c_snip.data : "");
     sb_free(&dsl_snip);
     sb_free(&c_snip);
 
@@ -688,8 +707,9 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sb_printf(&sb, ",\"gradcheck\":{\"passed\":%s,\"tested\":%d,\"max_abs_err\":",
               passed ? "true" : "false", tested);
     sb_json_num(&sb, max_err);
+    if (pbuf.oom) sb.oom = 1;
     sb_append(&sb, ",\"probes\":");
-    sb_append(&sb, pbuf.data);
+    sb_append(&sb, pbuf.data ? pbuf.data : "[]");
     sb_append(&sb, "}}");
 
     sb_free(&pbuf);
@@ -939,9 +959,8 @@ static int handle_api_graph_bench(const char *body, size_t len,
         free(mode_str);
     }
 
-    TkmGraph g, g_raw;
+    TkmGraph g;
     memset(&g, 0, sizeof(g));
-    memset(&g_raw, 0, sizeof(g_raw));
     char err_buf[512] = "";
     if (!tkm_parse_dsl_safe(&g, dsl, batch, err_buf, sizeof(err_buf))) {
         free(dsl);
@@ -952,18 +971,12 @@ static int handle_api_graph_bench(const char *body, size_t len,
     }
     free(dsl);
 
-    int has_raw = tkm_graph_clone(&g_raw, &g);
-
     if (!tkm_optimize_and_bind_safe(&g, err_buf, sizeof(err_buf))) {
-        if (has_raw) tkm_graph_free(&g_raw);
         tkm_graph_free(&g);
         sb_append(&sb, "{\"ok\":false,\"error\":");
         sb_json_str(&sb, err_buf);
         sb_append_char(&sb, '}');
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
-    }
-    if (has_raw) {
-        tkm_infer_shapes(&g_raw);
     }
 
     int has_loss = graph_has_loss_sink(&g);
@@ -1145,8 +1158,21 @@ static const char *http_status_text(int code) {
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 431: return "Request Header Fields Too Large";
         default:  return "Internal Server Error";
     }
+}
+
+static int ascii_ci_contains(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay_len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
 }
 
 static void handle_client_socket(tkm_sock_t client) {
@@ -1168,8 +1194,13 @@ static void handle_client_socket(tkm_sock_t client) {
 
     const char *hdr_end = NULL;
     size_t content_length = 0;
+    int has_content_length = 0;
+    int payload_too_large = 0;
+    int hdr_too_large = 0;
+    int has_json_ct = 0;
+    int has_studio_hdr = 0;
 
-    while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY) {
+    while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 1) {
         if (len + 1024 >= cap) {
             size_t ncap = cap * 2;
             if (ncap > TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 16)
@@ -1188,51 +1219,92 @@ static void handle_client_socket(tkm_sock_t client) {
         if (!hdr_end) {
             hdr_end = strstr(buf, "\r\n\r\n");
             if (hdr_end) {
-                /* Parse Content-Length case-insensitively */
+                /* Parse Content-Length, Content-Type, and X-Tokamak-Studio case-insensitively */
                 const char *p = buf;
                 while (p < hdr_end) {
                     const char *eol = strstr(p, "\r\n");
                     if (!eol || eol > hdr_end) eol = hdr_end;
-                    if ((size_t)(eol - p) > 15) {
-                        char prefix[16];
-                        for (int k = 0; k < 15; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
-                        prefix[15] = '\0';
-                        if (strcmp(prefix, "content-length:") == 0) {
+                    size_t line_len = (size_t)(eol - p);
+                    if (line_len > 15) {
+                        char prefix[18];
+                        size_t plen = line_len < 17 ? line_len : 17;
+                        for (size_t k = 0; k < plen; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
+                        prefix[plen] = '\0';
+                        if (strncmp(prefix, "content-length:", 15) == 0) {
+                            has_content_length = 1;
                             content_length = (size_t)strtoull(p + 15, NULL, 10);
+                        } else if (strncmp(prefix, "content-type:", 13) == 0) {
+                            if (ascii_ci_contains(p + 13, line_len - 13, "application/json"))
+                                has_json_ct = 1;
+                        } else if (strncmp(prefix, "x-tokamak-studio:", 17) == 0) {
+                            has_studio_hdr = 1;
                         }
                     }
                     p = eol + 2;
                 }
-                if (content_length > TKM_STUDIO_MAX_REQ_BODY) break;
+                if (has_content_length && content_length > TKM_STUDIO_MAX_REQ_BODY) {
+                    payload_too_large = 1;
+                    break;
+                }
             } else if (len > TKM_STUDIO_MAX_HDR_LEN) {
+                hdr_too_large = 1;
                 break;
             }
         }
         if (hdr_end) {
             size_t body_have = len - (size_t)((hdr_end + 4) - buf);
-            if (body_have >= content_length) break;
+            if (body_have > TKM_STUDIO_MAX_REQ_BODY) {
+                payload_too_large = 1;
+                break;
+            }
+            if (has_content_length && body_have >= content_length) break;
+            if (!has_content_length) break;
         }
     }
-
-    if (!hdr_end) {
-        free(buf);
-        return;
-    }
-
-    char method[16] = "", path[256] = "";
-    if (sscanf(buf, "%15s %255s", method, path) != 2) {
-        free(buf);
-        return;
-    }
-
-    const char *req_body = hdr_end + 4;
-    size_t body_avail = len - (size_t)(req_body - buf);
-    size_t req_len = (content_length > 0 && content_length <= body_avail) ? content_length : body_avail;
 
     const char *ct = "application/json; charset=utf-8";
     char *resp_body = NULL;
     size_t resp_len = 0;
-    int status = tkm_studio_dispatch_api(method, path, req_body, req_len, &ct, &resp_body, &resp_len);
+    int status = 200;
+
+    if (!hdr_end) {
+        if (hdr_too_large) {
+            StudioBuf eb; sb_init(&eb, 96);
+            sb_append(&eb, "{\"ok\":false,\"error\":\"Request headers exceed limit.\"}");
+            status = studio_return_json(&eb, 431, &ct, &resp_body, &resp_len);
+        } else {
+            free(buf);
+            return;
+        }
+    } else {
+        char method[16] = "", path[256] = "";
+        if (sscanf(buf, "%15s %255s", method, path) != 2) {
+            free(buf);
+            return;
+        }
+
+        const char *req_body = hdr_end + 4;
+        size_t body_avail = len - (size_t)(req_body - buf);
+
+        if (payload_too_large || body_avail > TKM_STUDIO_MAX_REQ_BODY) {
+            StudioBuf eb; sb_init(&eb, 96);
+            sb_append(&eb, "{\"ok\":false,\"error\":\"Request body exceeds 256 KB limit.\"}");
+            status = studio_return_json(&eb, 413, &ct, &resp_body, &resp_len);
+        } else if (has_content_length && body_avail < content_length) {
+            StudioBuf eb; sb_init(&eb, 96);
+            sb_append(&eb, "{\"ok\":false,\"error\":\"Incomplete request body.\"}");
+            status = studio_return_json(&eb, 400, &ct, &resp_body, &resp_len);
+        } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/", 5) == 0 &&
+                   !has_json_ct && !has_studio_hdr) {
+            /* Block drive-by localhost CSRF via text/plain / no-cors simple POST */
+            StudioBuf eb; sb_init(&eb, 128);
+            sb_append(&eb, "{\"ok\":false,\"error\":\"POST /api/* requires Content-Type: application/json or X-Tokamak-Studio header.\"}");
+            status = studio_return_json(&eb, 415, &ct, &resp_body, &resp_len);
+        } else {
+            size_t req_len = has_content_length ? content_length : body_avail;
+            status = tkm_studio_dispatch_api(method, path, req_body, req_len, &ct, &resp_body, &resp_len);
+        }
+    }
 
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -1281,7 +1353,11 @@ int tkm_studio_run(const TkmStudioConfig *cfg) {
     }
 
     int opt = 1;
+#ifdef _WIN32
+    setsockopt(srv, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&opt, sizeof(opt));
+#else
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
