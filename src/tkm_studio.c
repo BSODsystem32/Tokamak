@@ -1192,7 +1192,8 @@ static void handle_client_socket(tkm_sock_t client) {
     char *buf = (char *)malloc(cap);
     if (!buf) return;
 
-    const char *hdr_end = NULL;
+    int has_hdr = 0;
+    size_t body_off = 0;
     size_t content_length = 0;
     int has_content_length = 0;
     int payload_too_large = 0;
@@ -1216,9 +1217,11 @@ static void handle_client_socket(tkm_sock_t client) {
         len += (size_t)r;
         buf[len] = '\0';
 
-        if (!hdr_end) {
-            hdr_end = strstr(buf, "\r\n\r\n");
+        if (!has_hdr) {
+            const char *hdr_end = strstr(buf, "\r\n\r\n");
             if (hdr_end) {
+                has_hdr = 1;
+                body_off = (size_t)((hdr_end + 4) - buf);
                 /* Parse Content-Length, Content-Type, and X-Tokamak-Studio case-insensitively */
                 const char *p = buf;
                 while (p < hdr_end) {
@@ -1232,7 +1235,10 @@ static void handle_client_socket(tkm_sock_t client) {
                         prefix[plen] = '\0';
                         if (strncmp(prefix, "content-length:", 15) == 0) {
                             has_content_length = 1;
-                            content_length = (size_t)strtoull(p + 15, NULL, 10);
+                            unsigned long long raw_cl = strtoull(p + 15, NULL, 10);
+                            if (raw_cl > (unsigned long long)TKM_STUDIO_MAX_REQ_BODY + 1ULL)
+                                raw_cl = (unsigned long long)TKM_STUDIO_MAX_REQ_BODY + 1ULL;
+                            content_length = (size_t)raw_cl;
                         } else if (strncmp(prefix, "content-type:", 13) == 0) {
                             if (ascii_ci_contains(p + 13, line_len - 13, "application/json"))
                                 has_json_ct = 1;
@@ -1251,8 +1257,8 @@ static void handle_client_socket(tkm_sock_t client) {
                 break;
             }
         }
-        if (hdr_end) {
-            size_t body_have = len - (size_t)((hdr_end + 4) - buf);
+        if (has_hdr) {
+            size_t body_have = len - body_off;
             if (body_have > TKM_STUDIO_MAX_REQ_BODY) {
                 payload_too_large = 1;
                 break;
@@ -1267,7 +1273,7 @@ static void handle_client_socket(tkm_sock_t client) {
     size_t resp_len = 0;
     int status = 200;
 
-    if (!hdr_end) {
+    if (!has_hdr) {
         if (hdr_too_large) {
             StudioBuf eb; sb_init(&eb, 96);
             sb_append(&eb, "{\"ok\":false,\"error\":\"Request headers exceed limit.\"}");
@@ -1283,8 +1289,8 @@ static void handle_client_socket(tkm_sock_t client) {
             return;
         }
 
-        const char *req_body = hdr_end + 4;
-        size_t body_avail = len - (size_t)(req_body - buf);
+        const char *req_body = buf + body_off;
+        size_t body_avail = len - body_off;
 
         if (payload_too_large || body_avail > TKM_STUDIO_MAX_REQ_BODY) {
             StudioBuf eb; sb_init(&eb, 96);
