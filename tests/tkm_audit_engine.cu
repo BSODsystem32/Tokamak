@@ -6242,6 +6242,15 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
+        /* POST /api/graph/compile (CNN preset with AvgPool + Flatten + LN) */
+        const char *g_cnn = "{\"dsl\":\"input: 16x16x32\\nflow:\\n  c1: Conv(32, k=3, pad=1) -> SiLU\\n  c2: Conv(32, k=3, pad=1) -> GELU\\n  out: AvgPool(2) -> Flatten -> FC(16) -> LN\\n\",\"batch\":4,\"mode\":\"infer\"}";
+        st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_cnn, strlen(g_cnn), &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true")) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile (CNN preset) failed: status=%d body=%s\n", st, body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
         /* POST /api/graph/compile (invalid op must not crash server) */
         const char *g_bad = "{\"dsl\":\"input: 1x1x8\\nflow:\\n  a: FC(8) -> BogusOp\\n\",\"batch\":4}";
         st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_bad, strlen(g_bad), &ct, &body, &len);
