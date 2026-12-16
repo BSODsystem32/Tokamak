@@ -6,6 +6,7 @@
  *                   Peephole Fuser, Shape Guards & Two-Phase Liveness Arena Planner
  */
 #include "tkm.h"
+#include "tkm_formula.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -60,18 +61,18 @@ static void join_scope(char *dst, size_t cap, const char *parent, const char *ch
     }
 }
 
-static int node_is_learnable(const TkmNode *n) {
+static int node_is_learnable(const TkmGraph *g, const TkmNode *n) {
     if (n->op == OP_CONV || n->op == OP_FC || n->op == OP_EMBEDDING ||
         n->op == OP_POS_EMBED_2D || n->op == OP_GROUPNORM ||
         n->op == OP_FC_TWIN_FUSED || n->op == OP_FC_QKV_FUSED) return 1;
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (!spec) return 0;
     return (spec->res_flags & (RES_PARAM_BIAS | RES_PARAM_WEIGHT | RES_PARAM_BETA)) != 0;
 }
 
 static int scope_taken_by_non_paired_node(const TkmGraph *g, int upto_id, const char *cand) {
     for (int i = 1; i < upto_id; i++) {
-        if (!node_is_learnable(&g->nodes[i])) continue;
+        if (!node_is_learnable(g, &g->nodes[i])) continue;
         if (!strcmp(g->nodes[i].scope_name, cand)) return 1;
     }
     return 0;
@@ -79,7 +80,7 @@ static int scope_taken_by_non_paired_node(const TkmGraph *g, int upto_id, const 
 
 static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope) {
     const char *base = (base_scope && base_scope[0]) ? base_scope : n->tag;
-    if (!node_is_learnable(n)) {
+    if (!node_is_learnable(g, n)) {
         snprintf(n->scope_name, sizeof(n->scope_name), "%s", base);
         return;
     }
@@ -87,7 +88,7 @@ static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope)
         snprintf(n->scope_name, sizeof(n->scope_name), "%s", base);
         return;
     }
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     char op_low[32] = "op";
     if (spec && spec->dsl_name) {
         int k = 0;
@@ -114,8 +115,10 @@ static void assign_unique_scope(TkmGraph *g, TkmNode *n, const char *base_scope)
 void tkm_graph_init(TkmGraph *g) {
     if (!g) return;
     if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (g->uses_global_custom_ops) tkm_custom_ops_release();
         free(g->nodes);
         free(g->groups);
+        tkm_graph_free_custom_ops(g);
     }
     memset(g, 0, sizeof(TkmGraph));
     g->init_magic = TKM_GRAPH_INIT_MAGIC;
@@ -124,8 +127,10 @@ void tkm_graph_init(TkmGraph *g) {
 void tkm_graph_free(TkmGraph *g) {
     if (!g) return;
     if (g->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (g->uses_global_custom_ops) tkm_custom_ops_release();
         free(g->nodes);
         free(g->groups);
+        tkm_graph_free_custom_ops(g);
     }
     memset(g, 0, sizeof(TkmGraph));
 }
@@ -167,15 +172,25 @@ int tkm_graph_clone(TkmGraph *dst, const TkmGraph *src) {
     }
 
     if (dst->init_magic == TKM_GRAPH_INIT_MAGIC) {
+        if (dst->uses_global_custom_ops) tkm_custom_ops_release();
         free(dst->nodes);
         free(dst->groups);
+        tkm_graph_free_custom_ops(dst);
     }
     *dst = *src;
-    dst->init_magic = TKM_GRAPH_INIT_MAGIC;
-    dst->nodes      = new_nodes;
-    dst->nodes_cap  = ncap;
-    dst->groups     = new_groups;
-    dst->groups_cap = gcap;
+    dst->init_magic     = TKM_GRAPH_INIT_MAGIC;
+    dst->nodes          = new_nodes;
+    dst->nodes_cap      = ncap;
+    dst->groups         = new_groups;
+    dst->groups_cap     = gcap;
+    dst->custom_ops     = NULL;
+    dst->num_custom_ops = 0;
+    dst->custom_ops_cap = 0;
+    if (dst->uses_global_custom_ops) tkm_custom_ops_retain();
+    if (!tkm_graph_clone_custom_ops(dst, src)) {
+        tkm_graph_free(dst);
+        return 0;
+    }
     return 1;
 }
 
@@ -229,7 +244,15 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
                     const char *tag, const char *scope_path) {
     int id = tkm_graph_alloc_node(g);
     TkmNode *n = &g->nodes[id];
-    n->spec_id = tkm_get_spec_index(spec);
+    if (spec && g->custom_ops && spec >= g->custom_ops && spec < g->custom_ops + g->num_custom_ops) {
+        n->spec_id = -((int)(spec - g->custom_ops) + 1);
+    } else {
+        n->spec_id = tkm_get_spec_index(spec);
+        if (tkm_is_global_custom_spec_id(n->spec_id) && !g->uses_global_custom_ops) {
+            g->uses_global_custom_ops = 1;
+            tkm_custom_ops_retain();
+        }
+    }
     n->op = spec ? spec->op : OP_INPUT;
     n->cat = spec ? spec->cat : CAT_META;
     n->in0 = in0; n->in1 = in1; n->in2 = in2;
@@ -605,14 +628,14 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
         return nid;
     }
 
-    char op_s[32];
+    char op_s[64];
     read_label_ident(p, op_s, sizeof(op_s));
     if (!op_s[0]) return cur_in;
     if (!strcmp(op_s, "Identity")) return cur_in;
 
-    const TkmOpSpec *spec = tkm_find_spec_by_name(op_s);
+    const TkmOpSpec *spec = tkm_find_spec_in_graph(g, op_s, NULL);
     if (!spec) {
-        fprintf(stderr, "[TKM Error] Unknown operator '%s' (Did you register it in tkm_registry.c?)\n", op_s);
+        fprintf(stderr, "[TKM Error] Unknown operator '%s' (Define via 'defop', register via C API, or add to tkm_registry.c)\n", op_s);
         exit(1);
     }
 
@@ -653,6 +676,61 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
         if (stop_at_brace && **p == '}') {
             (*p)++;
             break;
+        }
+        if (match_kw(p, "defop")) {
+            /* Syntax: defop Name(x[, w][, default=1.5]) = <math_expr> [;|\n] */
+            skip_ws(p);
+            char op_name[64];
+            read_label_ident(p, op_name, sizeof(op_name));
+            if (isalnum((unsigned char)**p) || **p == '_') {
+                fprintf(stderr, "[TKM Error] defop name exceeds 63-character limit.\n");
+                exit(1);
+            }
+            skip_ws(p);
+            int has_w = 0;
+            float def_fval = 1.0f;
+            if (**p == '(') {
+                (*p)++;
+                while (**p && **p != ')') {
+                    skip_ws(p);
+                    char param[32];
+                    read_label_ident(p, param, sizeof(param));
+                    skip_ws(p);
+                    if (!strcmp(param, "w")) {
+                        has_w = 1;
+                    } else if (!strcmp(param, "default") || !strcmp(param, "fval")) {
+                        if (**p == '=') { (*p)++; def_fval = (float)read_num(p); }
+                    }
+                    skip_ws(p);
+                    if (**p == ',') (*p)++;
+                    else if (**p != ')') break;
+                }
+                if (**p == ')') (*p)++;
+            }
+            skip_ws(p);
+            if (**p == '=') (*p)++;
+            while (**p == ' ' || **p == '\t') (*p)++;
+            const char *estart = *p;
+            while (**p && **p != '\n' && **p != '\r' && **p != ';' &&
+                   **p != '#' && !((*p)[0] == '/' && (*p)[1] == '/')) {
+                (*p)++;
+            }
+            const char *eend = *p;
+            while (eend > estart && (eend[-1] == ' ' || eend[-1] == '\t')) eend--;
+            if (**p == ';') (*p)++;
+            size_t elen = (size_t)(eend - estart);
+            char *expr_buf = (char*)malloc(elen + 1);
+            if (!expr_buf) { fprintf(stderr, "[TKM Error] OOM parsing defop '%s'.\n", op_name); exit(1); }
+            memcpy(expr_buf, estart, elen);
+            expr_buf[elen] = '\0';
+            if (tkm_graph_register_formula_op(g, op_name, expr_buf, NULL, NULL, has_w, def_fval,
+                                              "DSL defop (graph-scoped static auto-diff)") == -1) {
+                fprintf(stderr, "[TKM Error] Failed to compile defop '%s' = %s\n", op_name, expr_buf);
+                free(expr_buf);
+                exit(1);
+            }
+            free(expr_buf);
+            continue;
         }
         if (match_kw(p, "input")) {
             skip_ws(p); if (**p == ':') (*p)++;
@@ -1317,7 +1395,7 @@ void tkm_infer_shapes(TkmGraph *g) {
     }
 }
 
-static void add_karg(TkmKernelSig *sig, TkmArgKind kind, int nid, int append_nid, const char *ctype, const char *prefix) {
+static void add_karg(TkmKernelSig *sig, TkmArgKind kind, int nid, int name_slot, const char *ctype, const char *prefix) {
     if (sig->num_args >= TKM_MAX_KARGS) {
         fprintf(stderr, "[TKM Shape Error] Kernel '%s' exceeded TKM_MAX_KARGS (%d).\n", sig->func_name, TKM_MAX_KARGS);
         exit(1);
@@ -1325,64 +1403,64 @@ static void add_karg(TkmKernelSig *sig, TkmArgKind kind, int nid, int append_nid
     TkmKernelArg *a = &sig->args[sig->num_args++];
     a->kind = kind; a->node_id = nid;
     snprintf(a->c_type, sizeof(a->c_type), "%s", ctype);
-    if (append_nid) snprintf(a->c_name, sizeof(a->c_name), "%s_%d", prefix, nid);
-    else            snprintf(a->c_name, sizeof(a->c_name), "%s", prefix);
+    if (name_slot >= 0) snprintf(a->c_name, sizeof(a->c_name), "%s_s%d", prefix, name_slot);
+    else                snprintf(a->c_name, sizeof(a->c_name), "%s", prefix);
 }
 
-static void bind_node_fwd_resources(TkmKernelSig *fs, const TkmNode *n) {
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+static void bind_node_fwd_resources(const TkmGraph *g, TkmKernelSig *fs, const TkmNode *n, int slot) {
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
     if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0))
-        add_karg(fs, KARG_BIAS, n->id, 1, "const float2* __restrict__", "b_vec");
+        add_karg(fs, KARG_BIAS, n->id, slot, "const float2* __restrict__", "b_vec");
     if ((f & RES_PARAM_WEIGHT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
-        add_karg(fs, KARG_WEIGHT_VEC, n->id, 1, "const float2* __restrict__", "w_vec");
-    if (f & RES_PARAM_BETA)   add_karg(fs, KARG_BETA,        n->id,  1, "const float2* __restrict__", "beta_vec");
+        add_karg(fs, KARG_WEIGHT_VEC, n->id, slot, "const float2* __restrict__", "w_vec");
+    if (f & RES_PARAM_BETA)   add_karg(fs, KARG_BETA,        n->id,  slot, "const float2* __restrict__", "beta_vec");
     if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
-        add_karg(fs, KARG_SAVE_ISTD,  n->id,  1, "float* __restrict__",        "save_istd");
+        add_karg(fs, KARG_SAVE_ISTD,  n->id,  slot, "float* __restrict__",        "save_istd");
     if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
-        add_karg(fs, KARG_SAVE_XHAT,  n->id,  1, "__half2* __restrict__",      "save_xhat");
-    if (f & RES_SAVE_MASK)    add_karg(fs, KARG_SAVE_MASK,   n->id,  1, "uint16_t* __restrict__",     "save_mask");
-    if (f & RES_RNG_SEED)     add_karg(fs, KARG_STEP_SEED,   n->id,  1, "const uint32_t* __restrict__","d_seed");
+        add_karg(fs, KARG_SAVE_XHAT,  n->id,  slot, "__half2* __restrict__",      "save_xhat");
+    if (f & RES_SAVE_MASK)    add_karg(fs, KARG_SAVE_MASK,   n->id,  slot, "uint16_t* __restrict__",     "save_mask");
+    if (f & RES_RNG_SEED)     add_karg(fs, KARG_STEP_SEED,   n->id,  slot, "const uint32_t* __restrict__","d_seed");
     if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope)) {
-        add_karg(fs, KARG_POS_OFFSET, n->id,  1, "const int* __restrict__",    "pos_off");
+        add_karg(fs, KARG_POS_OFFSET, n->id,  slot, "const int* __restrict__",    "pos_off");
         if (n->mrope_sections[0] > 0) {
-            add_karg(fs, KARG_MROPE_POS, n->id, 1, "const int* __restrict__", "mrope_pos");
+            add_karg(fs, KARG_MROPE_POS, n->id, slot, "const int* __restrict__", "mrope_pos");
         }
     }
     if ((f & RES_BRANCH_IN) && n->in1 >= 0)
-        add_karg(fs, KARG_BRANCH_IN,  n->in1, 1, "const __half2* __restrict__", "branch_in");
+        add_karg(fs, KARG_BRANCH_IN,  n->in1, slot, "const __half2* __restrict__", "branch_in");
 }
 
-static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+static void bind_node_bwd_resources(const TkmGraph *g, TkmKernelSig *bs, const TkmNode *n, int slot) {
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
     if ((f & RES_BRANCH_IN) && n->in1 >= 0) {
-        add_karg(bs, KARG_BRANCH_IN,   n->in1, 1, "const __half2* __restrict__", "branch_in");
-        add_karg(bs, KARG_DBRANCH_OUT, n->in1, 1, "__half2* __restrict__",       "dbranch_out");
+        add_karg(bs, KARG_BRANCH_IN,   n->in1, slot, "const __half2* __restrict__", "branch_in");
+        add_karg(bs, KARG_DBRANCH_OUT, n->in1, slot, "__half2* __restrict__",       "dbranch_out");
     }
-    if (f & RES_SAVE_MASK)    add_karg(bs, KARG_SAVE_MASK,   n->id,  1, "const uint16_t* __restrict__", "save_mask");
+    if (f & RES_SAVE_MASK)    add_karg(bs, KARG_SAVE_MASK,   n->id,  slot, "const uint16_t* __restrict__", "save_mask");
     if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
-        add_karg(bs, KARG_SAVE_XHAT,   n->id,  1, "const __half2* __restrict__",  "save_xhat");
+        add_karg(bs, KARG_SAVE_XHAT,   n->id,  slot, "const __half2* __restrict__",  "save_xhat");
     if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
-        add_karg(bs, KARG_SAVE_ISTD,   n->id,  1, "const float* __restrict__",    "save_istd");
+        add_karg(bs, KARG_SAVE_ISTD,   n->id,  slot, "const float* __restrict__",    "save_istd");
     if ((f & RES_PARAM_WEIGHT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
-        add_karg(bs, KARG_WEIGHT_VEC,  n->id, 1, "const float2* __restrict__", "w_vec");
-        add_karg(bs, KARG_DWEIGHT_VEC, n->id, 1, "float* __restrict__",        "dw_vec");
+        add_karg(bs, KARG_WEIGHT_VEC,  n->id, slot, "const float2* __restrict__", "w_vec");
+        add_karg(bs, KARG_DWEIGHT_VEC, n->id, slot, "float* __restrict__",        "dw_vec");
     }
     if (f & RES_PARAM_BETA) {
-        add_karg(bs, KARG_BETA,  n->id, 1, "const float2* __restrict__", "beta_vec");
-        add_karg(bs, KARG_DBETA, n->id, 1, "float* __restrict__",        "dbeta_vec");
+        add_karg(bs, KARG_BETA,  n->id, slot, "const float2* __restrict__", "beta_vec");
+        add_karg(bs, KARG_DBETA, n->id, slot, "float* __restrict__",        "dbeta_vec");
     }
     if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0)) {
-        add_karg(bs, KARG_BIAS,  n->id, 1, "const float2* __restrict__", "b_vec");
-        add_karg(bs, KARG_DBIAS, n->id, 1, "float* __restrict__",        "db_vec");
+        add_karg(bs, KARG_BIAS,  n->id, slot, "const float2* __restrict__", "b_vec");
+        add_karg(bs, KARG_DBIAS, n->id, slot, "float* __restrict__",        "db_vec");
     }
     if (n->op == OP_ROPE || (n->op == OP_QKNORM && n->has_rope)) {
-        add_karg(bs, KARG_POS_OFFSET,  n->id, 1, "const int* __restrict__",    "pos_off");
+        add_karg(bs, KARG_POS_OFFSET,  n->id, slot, "const int* __restrict__",    "pos_off");
         if (n->mrope_sections[0] > 0) {
-            add_karg(bs, KARG_MROPE_POS, n->id, 1, "const int* __restrict__", "mrope_pos");
+            add_karg(bs, KARG_MROPE_POS, n->id, slot, "const int* __restrict__", "mrope_pos");
         }
     }
 }
@@ -1390,18 +1468,20 @@ static void bind_node_bwd_resources(TkmKernelSig *bs, const TkmNode *n) {
 static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     TkmKernelSig *fs = &pg->fwd_sig, *bs = &pg->bwd_sig;
     memset(fs, 0, sizeof(*fs)); memset(bs, 0, sizeof(*bs));
+    pg->dup_of_group = -1;
+    pg->is_vec4_pointwise = 0;
     snprintf(fs->func_name, sizeof(fs->func_name), "tkm_plasma_fwd_g%d", pg->id);
     snprintf(bs->func_name, sizeof(bs->func_name), "tkm_plasma_bwd_g%d", pg->id);
 
     if (pg->is_coord_group) {
         fs->grid_x  = bs->grid_x  = g->batch_size;
         fs->block_x = bs->block_x = 256;
-        add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   0, "const __half* __restrict__",   "in_img");
-        add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, 0, "__half* __restrict__",         "out_img");
-        add_karg(fs, KARG_STEP_SEED, pg->out_node_id, 0, "const uint32_t* __restrict__", "d_seed");
+        add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half* __restrict__",   "in_img");
+        add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, -1, "__half* __restrict__",         "out_img");
+        add_karg(fs, KARG_STEP_SEED, pg->out_node_id, -1, "const uint32_t* __restrict__", "d_seed");
 
-        add_karg(bs, KARG_DOUT_MAIN, pg->out_node_id, 0, "const __half* __restrict__",   "dout_img");
-        add_karg(bs, KARG_DIN_MAIN,  pg->anchor_id,   0, "__half* __restrict__",         "din_img");
+        add_karg(bs, KARG_DOUT_MAIN, pg->out_node_id, -1, "const __half* __restrict__",   "dout_img");
+        add_karg(bs, KARG_DIN_MAIN,  pg->anchor_id,   -1, "__half* __restrict__",         "din_img");
         return;
     }
 
@@ -1415,6 +1495,31 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     int C2 = pg->C / 2;
     int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
     int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
+
+    /* Check eligibility for 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise path.
+     * Preconditions guaranteed by Tokamak's memory planner & IR:
+     *   1. Anchor input and group output are dense, contiguous [rows, C] buffers with row stride == C
+     *      (no strided/offset tensor views exist in PlasmaGroup ABI; verify anchor->C == pg->C and out->C == pg->C).
+     *   2. C >= 8 and C % 8 == 0 (each row is a multiple of 16 bytes = sizeof(uint4)).
+     *   3. All arena slots are 256-byte aligned (tkm_plan_memory_ex), ensuring 16-byte uint4 alignment. */
+    if (!pg->is_qkv_prep && !pg->is_twin_epilogue && !pg->has_norm && !subwarp_mode &&
+        pg->C >= 8 && (pg->C % 8) == 0) {
+        const TkmNode *anc_n = (pg->anchor_id >= 0 && pg->anchor_id < g->num_nodes) ? &g->nodes[pg->anchor_id] : NULL;
+        const TkmNode *out_n = (pg->out_node_id >= 0 && pg->out_node_id < g->num_nodes) ? &g->nodes[pg->out_node_id] : NULL;
+        int vec4_ok = (anc_n && out_n && anc_n->C == pg->C && out_n->C == pg->C &&
+                       anc_n->H == pg->H && anc_n->W == pg->W &&
+                       out_n->H == pg->H && out_n->W == pg->W) ? 1 : 0;
+        for (int i = 0; vec4_ok && i < pg->count; i++) {
+            const TkmNode *cn = &g->nodes[pg->node_ids[i]];
+            const TkmOpSpec *sp = tkm_find_spec_for_node(g, cn);
+            if (cn->op == OP_ROPE || (sp && (sp->res_flags & (RES_RNG_SEED | RES_SAVE_MASK)))) {
+                vec4_ok = 0;
+                break;
+            }
+        }
+        pg->is_vec4_pointwise = vec4_ok;
+    }
+
     if (cta_norm_mode) {
         fs->grid_x = rows;
         bs->grid_x = (rows > 512) ? 512 : rows;
@@ -1427,22 +1532,93 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     }
     fs->block_x = bs->block_x = 256;
 
-    add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   0, "const __half2* __restrict__", "in_0");
-    add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, 0, "__half2* __restrict__",       "out_0");
+    add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half2* __restrict__", "in_0");
+    add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, -1, "__half2* __restrict__",       "out_0");
 
-    add_karg(bs, KARG_DOUT_MAIN, pg->out_node_id, 0, "const __half2* __restrict__", "dout_0");
-    add_karg(bs, KARG_IN_MAIN,   pg->anchor_id,   0, "const __half2* __restrict__", "replay_in_0");
-    add_karg(bs, KARG_DIN_MAIN,  pg->anchor_id,   0, "__half2* __restrict__",       "din_0");
+    add_karg(bs, KARG_DOUT_MAIN, pg->out_node_id, -1, "const __half2* __restrict__", "dout_0");
+    add_karg(bs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half2* __restrict__", "replay_in_0");
+    add_karg(bs, KARG_DIN_MAIN,  pg->anchor_id,   -1, "__half2* __restrict__",       "din_0");
 
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
-        for (int i = 0; i < mul_n->left_len; i++)  bind_node_fwd_resources(fs, &g->nodes[mul_n->left_nodes[i]]);
-        for (int i = 0; i < mul_n->right_len; i++) bind_node_fwd_resources(fs, &g->nodes[mul_n->right_nodes[i]]);
-        for (int i = 0; i < mul_n->left_len; i++)  bind_node_bwd_resources(bs, &g->nodes[mul_n->left_nodes[i]]);
-        for (int i = 0; i < mul_n->right_len; i++) bind_node_bwd_resources(bs, &g->nodes[mul_n->right_nodes[i]]);
+        for (int i = 0; i < mul_n->left_len; i++)  bind_node_fwd_resources(g, fs, &g->nodes[mul_n->left_nodes[i]],  100 + i);
+        for (int i = 0; i < mul_n->right_len; i++) bind_node_fwd_resources(g, fs, &g->nodes[mul_n->right_nodes[i]], 200 + i);
+        for (int i = 0; i < mul_n->left_len; i++)  bind_node_bwd_resources(g, bs, &g->nodes[mul_n->left_nodes[i]],  100 + i);
+        for (int i = 0; i < mul_n->right_len; i++) bind_node_bwd_resources(g, bs, &g->nodes[mul_n->right_nodes[i]], 200 + i);
     }
-    for (int i = 0; i < pg->count; i++) bind_node_fwd_resources(fs, &g->nodes[pg->node_ids[i]]);
-    for (int i = pg->count - 1; i >= 0; i--) bind_node_bwd_resources(bs, &g->nodes[pg->node_ids[i]]);
+    for (int i = 0; i < pg->count; i++) bind_node_fwd_resources(g, fs, &g->nodes[pg->node_ids[i]], i);
+    for (int i = pg->count - 1; i >= 0; i--) bind_node_bwd_resources(g, bs, &g->nodes[pg->node_ids[i]], i);
+}
+
+/* MAINTENANCE GUARD: Keep in sync with TkmNode fields in include/tkm.h!
+ * Every TkmNode field that influences PlasmaGroup CUDA codegen MUST be compared here;
+ * if you add a new codegen-affecting field to TkmNode, update this function accordingly. */
+static int tkm_nodes_struct_equal(const TkmGraph *g, const TkmNode *a, const TkmNode *b) {
+    if (a->op != b->op || a->spec_id != b->spec_id) return 0;
+    if (a->no_bias != b->no_bias || a->head_dim != b->head_dim) return 0;
+    if (a->q_c != b->q_c || a->k_c != b->k_c || a->v_c != b->v_c) return 0;
+    if (a->has_qknorm != b->has_qknorm || a->has_rope != b->has_rope) return 0;
+    if (a->pos2d_mode != b->pos2d_mode) return 0;
+    if ((a->in1 >= 0) != (b->in1 >= 0)) return 0;
+    if (memcmp(&a->fval, &b->fval, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->fval2, &b->fval2, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->rope_theta, &b->rope_theta, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->rope_scale, &b->rope_scale, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->rope_low_freq_factor, &b->rope_low_freq_factor, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->rope_high_freq_factor, &b->rope_high_freq_factor, sizeof(float)) != 0) return 0;
+    if (memcmp(&a->rope_original_context_length, &b->rope_original_context_length, sizeof(float)) != 0) return 0;
+    if (memcmp(a->mrope_sections, b->mrope_sections, sizeof(a->mrope_sections)) != 0) return 0;
+    const TkmOpSpec *sp = tkm_find_spec_for_node(g, a);
+    if (sp && (sp->res_flags & RES_RNG_SEED)) return 0;
+    return 1;
+}
+
+static int tkm_groups_struct_equal(const TkmGraph *g, const PlasmaGroup *a, const PlasmaGroup *b) {
+    if (a->is_coord_group || b->is_coord_group) return 0;
+    if (a->H != b->H || a->W != b->W || a->C != b->C) return 0;
+    if (a->count != b->count || a->has_norm != b->has_norm) return 0;
+    if (a->is_twin_epilogue != b->is_twin_epilogue || a->is_qkv_prep != b->is_qkv_prep) return 0;
+    if (a->is_vec4_pointwise != b->is_vec4_pointwise) return 0;
+    if (a->fwd_sig.num_args != b->fwd_sig.num_args || a->bwd_sig.num_args != b->bwd_sig.num_args) return 0;
+    for (int i = 0; i < a->fwd_sig.num_args; i++) {
+        if (a->fwd_sig.args[i].kind != b->fwd_sig.args[i].kind ||
+            strcmp(a->fwd_sig.args[i].c_name, b->fwd_sig.args[i].c_name) != 0) return 0;
+    }
+    for (int i = 0; i < a->bwd_sig.num_args; i++) {
+        if (a->bwd_sig.args[i].kind != b->bwd_sig.args[i].kind ||
+            strcmp(a->bwd_sig.args[i].c_name, b->bwd_sig.args[i].c_name) != 0) return 0;
+    }
+    if (a->is_twin_epilogue) {
+        const TkmNode *ma = &g->nodes[a->node_ids[0]];
+        const TkmNode *mb = &g->nodes[b->node_ids[0]];
+        if (ma->left_len != mb->left_len || ma->right_len != mb->right_len) return 0;
+        for (int i = 0; i < ma->left_len; i++) {
+            if (!tkm_nodes_struct_equal(g, &g->nodes[ma->left_nodes[i]], &g->nodes[mb->left_nodes[i]])) return 0;
+        }
+        for (int i = 0; i < ma->right_len; i++) {
+            if (!tkm_nodes_struct_equal(g, &g->nodes[ma->right_nodes[i]], &g->nodes[mb->right_nodes[i]])) return 0;
+        }
+    }
+    for (int i = 0; i < a->count; i++) {
+        if (!tkm_nodes_struct_equal(g, &g->nodes[a->node_ids[i]], &g->nodes[b->node_ids[i]])) return 0;
+    }
+    return 1;
+}
+
+static void tkm_dedup_plasma_groups(TkmGraph *g) {
+    for (int i = 0; i < g->num_groups; i++) {
+        PlasmaGroup *pg = &g->groups[i];
+        pg->dup_of_group = -1;
+        for (int j = 0; j < i; j++) {
+            if (g->groups[j].dup_of_group >= 0) continue;
+            if (tkm_groups_struct_equal(g, &g->groups[j], pg)) {
+                pg->dup_of_group = j;
+                snprintf(pg->fwd_sig.func_name, sizeof(pg->fwd_sig.func_name), "%s", g->groups[j].fwd_sig.func_name);
+                snprintf(pg->bwd_sig.func_name, sizeof(pg->bwd_sig.func_name), "%s", g->groups[j].bwd_sig.func_name);
+                break;
+            }
+        }
+    }
 }
 
 void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion) {
@@ -1691,7 +1867,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (!n->dead) {
-            const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+            const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
             if (spec && (spec->res_flags & RES_AUG_COLOR) && n->C != 3) {
                 fprintf(stderr, "[TKM Shape Error] Color augmentation node #%d (%s) requires exactly 3 channels, got %d.\n",
                         i, n->tag, n->C);
@@ -1739,7 +1915,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 TkmNode *cn = &g->nodes[cur];
                 if (cn->dead || cn->plasma_grp >= 0 || cn->cat != CAT_COORD) break;
                 if (cn->ckpt_id != n->ckpt_id) break;
-                const TkmOpSpec *spec = tkm_find_spec_by_node(cn);
+                const TkmOpSpec *spec = tkm_find_spec_for_node(g, cn);
                 int is_pix = spec && (spec->res_flags & (RES_AUG_PIXEL | RES_AUG_COLOR));
                 if (seen_pixel_op && !is_pix) break;
                 if (is_pix) seen_pixel_op = 1;
@@ -1812,6 +1988,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             build_group_abi(g, pg);
         }
     }
+    tkm_dedup_plasma_groups(g);
 }
 
 void tkm_optimize_and_bind(TkmGraph *g) {
@@ -2219,6 +2396,18 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
     for (int i = 1; i < g->num_nodes; i++) {
         if (!g->nodes[i].dead && g->nodes[i].ckpt_recompute) recomp_cnt++;
     }
+    int uniq_grps = 0, vec4_grps = 0;
+    for (int i = 0; i < g->num_groups; i++) {
+        if (g->groups[i].dup_of_group < 0) {
+            uniq_grps++;
+            if (g->groups[i].is_vec4_pointwise) vec4_grps++;
+        }
+    }
+    if (g->num_groups > 0) {
+        double dedup_pct = 100.0 * (1.0 - (double)uniq_grps / (double)g->num_groups);
+        fprintf(out, "  [JIT Kernels  ] %d PlasmaGroups -> %d Unique Kernels (%.1f%% deduplicated, %d 128-bit vec4)\n",
+                g->num_groups, uniq_grps, dedup_pct, vec4_grps);
+    }
     fprintf(out, "  [Arena Planner] Unfused Activation Memory: %.2f MB -> Liveness-Colored Arena: %.2f MB (Saved %.1f%%)%s\n",
             naive_mb, peak_mb, saved,
             g->num_ckpt_blocks > 0 ? "" : "\n");
@@ -2231,7 +2420,7 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
     for (int i = 0; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
-        const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+        const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
         const char *op_s = spec ? spec->dsl_name : "Input";
         char mem_s[96];
         if (n->out_buf_id < 0) {

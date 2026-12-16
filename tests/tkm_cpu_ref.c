@@ -507,7 +507,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
             }
         }
 
-        const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+        const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
         if (!spec) continue;
         uint32_t f = spec->res_flags;
         if (f & RES_PARAM_BIAS) {

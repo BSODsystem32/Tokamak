@@ -29,8 +29,37 @@ static const char *NVRTC_STANDALONE_PRELUDE =
 "typedef unsigned int   uint32_t;\n"
 "struct __align__(2) __half  { uint16_t x; };\n"
 "struct __align__(4) __half2 { uint16_t x, y; };\n"
-"__device__ __forceinline__ __half  __ldg(const __half  *p) { return *p; }\n"
-"__device__ __forceinline__ __half2 __ldg(const __half2 *p) { return *p; }\n"
+"__device__ __forceinline__ __half2 __u32_as_h2(uint32_t u) {\n"
+"    __half2 r; r.x = (uint16_t)(u & 0xFFFFu); r.y = (uint16_t)(u >> 16); return r;\n"
+"}\n"
+"__device__ __forceinline__ uint32_t __h2_as_u32(__half2 h) {\n"
+"    return ((uint32_t)h.x) | (((uint32_t)h.y) << 16);\n"
+"}\n"
+"__device__ __forceinline__ __half __ldg(const __half *p) {\n"
+"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)\n"
+"    uint16_t v; asm(\"ld.global.nc.u16 %0, [%1];\" : \"=h\"(v) : \"l\"(p)); __half r = {v}; return r;\n"
+"#else\n"
+"    return *p;\n"
+"#endif\n"
+"}\n"
+"__device__ __forceinline__ __half2 __ldg(const __half2 *p) {\n"
+"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)\n"
+"    uint32_t u; asm(\"ld.global.nc.u32 %0, [%1];\" : \"=r\"(u) : \"l\"(p)); return __u32_as_h2(u);\n"
+"#else\n"
+"    return *p;\n"
+"#endif\n"
+"}\n"
+"__device__ __forceinline__ uint4 __ldg_u4(const uint4 *p) {\n"
+"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)\n"
+"    uint4 r; asm(\"ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\" : \"=r\"(r.x), \"=r\"(r.y), \"=r\"(r.z), \"=r\"(r.w) : \"l\"(p)); return r;\n"
+"#else\n"
+"    return *p;\n"
+"#endif\n"
+"}\n"
+"__device__ __forceinline__ float tkm_sigmoidf(float u) {\n"
+"    if (u >= 0.0f) { float e = expf(-u); return 1.0f / (1.0f + e); }\n"
+"    float e = expf(u); return e / (1.0f + e);\n"
+"}\n"
 "#ifdef TKM_USE_BF16\n"
 "__device__ __forceinline__ float __half2float(__half h) {\n"
 "    return __uint_as_float(((uint32_t)h.x) << 16);\n"
@@ -428,7 +457,7 @@ static int is_nvrtc_cache_artifact_name(const char *name) {
     return 0;
 }
 
-static void nvrtc_dump_compile_log_and_abort(nvrtcProgram prog, const char *uname, char *full_src) {
+static void nvrtc_dump_compile_log(nvrtcProgram prog, const char *uname) {
     size_t lsz = 0;
     nvrtcGetProgramLogSize(prog, &lsz);
     char *log = (char*)malloc(lsz + 1);
@@ -438,27 +467,25 @@ static void nvrtc_dump_compile_log_and_abort(nvrtcProgram prog, const char *unam
         fprintf(stderr, "=== NVRTC Compile Log (%s) ===\n%s\n", uname, log);
         free(log);
     }
-    nvrtcDestroyProgram(&prog);
-    free(full_src);
-    exit(1);
 }
 
 } /* anonymous namespace */
 
-void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
-                                     const char *unit_name, CUmodule *out_mod) {
+int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
+                                     const char *cuda_src, const char *unit_name, CUmodule *out_mod) {
     if (!cuda_src || !out_mod) {
         fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
-        exit(1);
+        return 0;
     }
     const char *dtype_hdr = (dtype == TKM_DTYPE_BF16) ? "#define TKM_USE_BF16 1\n" : "";
-    size_t full_len = strlen(dtype_hdr) + strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
+    const char *infer_hdr = infer_only ? "#define TKM_INFER_ONLY 1\n" : "";
+    size_t full_len = strlen(dtype_hdr) + strlen(infer_hdr) + strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
     char *full_src = (char*)malloc(full_len);
     if (!full_src) {
         fprintf(stderr, "[NVRTC Error] Out of memory allocating JIT source buffer (%zu bytes).\n", full_len);
-        exit(1);
+        return 0;
     }
-    snprintf(full_src, full_len, "%s%s\n%s", dtype_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
+    snprintf(full_src, full_len, "%s%s%s\n%s", dtype_hdr, infer_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
     size_t src_bytes = strlen(full_src);
 
     int dev = 0;
@@ -498,7 +525,7 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
             if (nvrtc_try_load_cached_module(cache_file, out_mod)) {
                 g_nvrtc_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 free(full_src);
-                return;
+                return 1;
             }
         } else {
             use_cache = 0;
@@ -534,7 +561,10 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
                 }
             }
         } else if (res_sm != NVRTC_ERROR_INVALID_OPTION) {
-            nvrtc_dump_compile_log_and_abort(prog_sm, uname, full_src);
+            nvrtc_dump_compile_log(prog_sm, uname);
+            nvrtcDestroyProgram(&prog_sm);
+            free(full_src);
+            return 0;
         }
         NVRTC_CHECK(nvrtcDestroyProgram(&prog_sm));
     }
@@ -542,7 +572,10 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
 
     if (!bin_buf) {
         nvrtcProgram prog;
-        NVRTC_CHECK(nvrtcCreateProgram(&prog, full_src, uname, 0, NULL, NULL));
+        if (nvrtcCreateProgram(&prog, full_src, uname, 0, NULL, NULL) != NVRTC_SUCCESS) {
+            free(full_src);
+            return 0;
+        }
         char arch_opt[32];
         snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", major, minor);
         const char *opts_fast[]   = { arch_opt, "--use_fast_math", "-std=c++14" };
@@ -550,7 +583,10 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
         const char **opts = strict_ieee ? opts_strict : opts_fast;
         int num_opts = strict_ieee ? 2 : 3;
         if (nvrtcCompileProgram(prog, num_opts, opts) != NVRTC_SUCCESS) {
-            nvrtc_dump_compile_log_and_abort(prog, uname, full_src);
+            nvrtc_dump_compile_log(prog, uname);
+            nvrtcDestroyProgram(&prog);
+            free(full_src);
+            return 0;
         }
         size_t ptx_sz = 0;
         NVRTC_CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
@@ -559,7 +595,7 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
             fprintf(stderr, "[NVRTC Error] Out of memory allocating PTX buffer (%zu bytes).\n", ptx_sz + 1);
             nvrtcDestroyProgram(&prog);
             free(full_src);
-            exit(1);
+            return 0;
         }
         NVRTC_CHECK(nvrtcGetPTX(prog, bin_buf));
         bin_buf[ptx_sz] = '\0';
@@ -573,8 +609,22 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
         nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
     }
 
-    CU_CHECK(cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0));
+    CUresult cr = cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0);
     free(bin_buf);
+    if (cr != CUDA_SUCCESS) {
+        const char *es = NULL;
+        cuGetErrorString(cr, &es);
+        fprintf(stderr, "[NVRTC Error] cuModuleLoadDataEx failed: %s\n", es ? es : "unknown");
+        return 0;
+    }
+    return 1;
+}
+
+void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
+                                     const char *unit_name, CUmodule *out_mod) {
+    if (!tkm_gpu_compile_nvrtc_module_ex2(strict_ieee, dtype, 0, cuda_src, unit_name, out_mod)) {
+        exit(1);
+    }
 }
 
 void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,

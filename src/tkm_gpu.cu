@@ -2597,7 +2597,7 @@ static size_t compute_node_ckpt_save_bytes(const TkmGraph *g, int nid) {
         size_t ssz = 2u * (size_t)rows * sizeof(float);
         total += (ssz + 255u) & ~(size_t)255u;
     }
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (spec) {
         uint32_t f = spec->res_flags;
         if ((f & RES_SAVE_ISTD) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm)) {
@@ -3226,7 +3226,7 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         }
     }
 
-    const TkmOpSpec *spec = tkm_find_spec_by_node(n);
+    const TkmOpSpec *spec = tkm_find_spec_for_node(&rt->graph, n);
     if (!spec) return;
     uint32_t f = spec->res_flags;
     if ((f & RES_PARAM_BIAS) && !n->no_bias && (n->op != OP_QKNORM || n->q_c > 0)) {
@@ -3373,11 +3373,26 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
     CUDA_CHECK(cudaMemset(rt->d_cublas_ws, 0, 8 * 1024 * 1024));
     CUBLAS_CHECK(cublasSetWorkspace(rt->cublas, rt->d_cublas_ws, 8 * 1024 * 1024));
 
-    tkm_gpu_compile_nvrtc_module_ex(strict_ieee, rt->compute_dtype, cuda_src, "tkm_jit_kernels.cu", &rt->nvrtc_mod);
+    if (!tkm_gpu_compile_nvrtc_module_ex2(strict_ieee, rt->compute_dtype, !training_enabled,
+                                          cuda_src, "tkm_jit_kernels.cu", &rt->nvrtc_mod)) {
+        cudaFree(rt->d_cublas_ws);
+        if (rt->cublas_lt) cublasLtDestroy(rt->cublas_lt);
+        cublasDestroy(rt->cublas);
+        cudaStreamDestroy(rt->stream);
+        free(rt->h_exec_grp_scratch);
+        free(rt->bwd_funcs);
+        free(rt->fwd_funcs);
+        free(rt->nstate);
+        tkm_graph_free(&rt->graph);
+        free(rt);
+        return NULL;
+    }
 
     for (int i = 0; i < g->num_groups; i++) {
         CU_CHECK(cuModuleGetFunction(&rt->fwd_funcs[i], rt->nvrtc_mod, g->groups[i].fwd_sig.func_name));
-        CU_CHECK(cuModuleGetFunction(&rt->bwd_funcs[i], rt->nvrtc_mod, g->groups[i].bwd_sig.func_name));
+        if (training_enabled) {
+            CU_CHECK(cuModuleGetFunction(&rt->bwd_funcs[i], rt->nvrtc_mod, g->groups[i].bwd_sig.func_name));
+        }
     }
 
     CUDA_CHECK(cudaMalloc(&rt->d_arena, g->total_arena_bytes > 0 ? g->total_arena_bytes : 256));

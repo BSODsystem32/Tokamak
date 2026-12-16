@@ -580,6 +580,8 @@ void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
                                   const char *unit_name, CUmodule *out_mod);
 void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char *cuda_src,
                                      const char *unit_name, CUmodule *out_mod);
+int  tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
+                                      const char *cuda_src, const char *unit_name, CUmodule *out_mod);
 int  tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
                                const float *d_W_row_scales, int is_e5m2,
                                const void *d_in_act, void *d_out_act,

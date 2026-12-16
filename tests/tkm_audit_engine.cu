@@ -5770,11 +5770,373 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) {
+    int fails = 0;
+    (void)strict_ieee;
+
+    /* 1. Symbolic Auto-Diff verification across all built-in OP_USER_FLUID paper ops */
+    {
+        int ad_ok = 1;
+        int checked = 0;
+        tkm_reset_custom_ops();
+        int n_specs = tkm_get_spec_count();
+        for (int i = 0; i < n_specs; i++) {
+            const TkmOpSpec *s = tkm_find_spec_by_index(i);
+            if (!s || s->op != OP_USER_FLUID || !s->fwd_expr || !s->bwd_expr) continue;
+            char cname[64];
+            snprintf(cname, sizeof(cname), "AutoDiff_%s", s->dsl_name);
+            int has_w = (s->res_flags & RES_PARAM_WEIGHT) ? 1 : 0;
+            int sid = tkm_register_formula_op(cname, s->fwd_expr, NULL, NULL, has_w, s->default_fval, "autodiff test");
+            if (sid < 0) {
+                fprintf(stderr, "  [FAIL] Auto-diff registration failed for '%s'\n", s->dsl_name);
+                ad_ok = 0;
+                continue;
+            }
+            const TkmOpSpec *as = tkm_find_spec_by_index(sid);
+            const double xs[] = { -0.83, 0.41, 1.17 };
+            double w = (s->default_fval != 0.0f) ? (double)s->default_fval : 0.85;
+            double fv = (s->default_fval != 0.0f) ? (double)s->default_fval : 1.0;
+            for (int k = 0; k < 3; k++) {
+                double ref_dx = 0.0, ad_dx = 0.0;
+                tkm_eval_math_expr_w_f64(s->bwd_expr,  xs[k], w, fv, &ref_dx);
+                tkm_eval_math_expr_w_f64(as->bwd_expr, xs[k], w, fv, &ad_dx);
+                if (fabs(ref_dx - ad_dx) > 1e-6 * (1.0 + fabs(ref_dx))) {
+                    fprintf(stderr, "  [FAIL] Auto-diff df/dx mismatch for '%s' at x=%.2f: ref=%.8f vs ad=%.8f\n",
+                            s->dsl_name, xs[k], ref_dx, ad_dx);
+                    ad_ok = 0;
+                }
+                if (has_w && s->bwd_w_expr) {
+                    double ref_dw = 0.0, ad_dw = 0.0;
+                    tkm_eval_math_expr_w_f64(s->bwd_w_expr,  xs[k], w, fv, &ref_dw);
+                    tkm_eval_math_expr_w_f64(as->bwd_w_expr, xs[k], w, fv, &ad_dw);
+                    if (fabs(ref_dw - ad_dw) > 1e-6 * (1.0 + fabs(ref_dw))) {
+                        fprintf(stderr, "  [FAIL] Auto-diff df/dw mismatch for '%s' at x=%.2f: ref=%.8f vs ad=%.8f\n",
+                                s->dsl_name, xs[k], ref_dw, ad_dw);
+                        ad_ok = 0;
+                    }
+                }
+            }
+            checked++;
+        }
+        tkm_reset_custom_ops();
+        if (!ad_ok || checked < 19) fails++;
+        if (verbose || !ad_ok) {
+            printf("  [L1.19 Symbolic Auto-Diff (%d paper ops df/dx & df/dw)] %s\n", checked, ad_ok ? "PASS" : "FAIL");
+        }
+    }
+
+    /* 2. Graph-Scoped DSL defop isolation + GPU training + Twin-Branch fusion + where()/sigmoid() */
+    {
+        int defop_ok = 1;
+        const char *dsl_a =
+            "defop MyAct(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
+            "defop MyParamAct(x, w) = x * tanh(log1p(exp(w * x)))\n"
+            "input: 1x1x32\n"
+            "optimizer: adamw(lr=0.01)\n"
+            "h: FC(64) -> MyAct(1.5) -> MyParamAct -> FC(4) -> SoftmaxCE\n";
+        const char *dsl_b =
+            "defop MyAct(x) = x * x + 1.0\n"
+            "input: 1x1x32\n"
+            "h: MyAct\n";
+
+        TkmGraph ga, gb;
+        tkm_graph_init(&ga);
+        tkm_graph_init(&gb);
+        tkm_parse_dsl(&ga, dsl_a, 4);
+        tkm_parse_dsl(&gb, dsl_b, 4);
+
+        /* Verify graph-scoped isolation: MyAct in ga != MyAct in gb */
+        const TkmOpSpec *sa = tkm_find_spec_in_graph(&ga, "MyAct", NULL);
+        const TkmOpSpec *sb = tkm_find_spec_in_graph(&gb, "MyAct", NULL);
+        if (!sa || !sb || !strcmp(sa->fwd_expr, sb->fwd_expr)) {
+            fprintf(stderr, "  [FAIL] Graph-scoped defop isolation broken!\n");
+            defop_ok = 0;
+        }
+        tkm_graph_free(&gb);
+
+        tkm_infer_shapes(&ga);
+        tkm_optimize_and_bind(&ga);
+        tkm_plan_memory(&ga);
+        char *cu = tkm_codegen_cuda_string(&ga);
+        if (!cu || !strstr(cu, "_t0") || !strstr(cu, "tkm_sigmoidf")) {
+            fprintf(stderr, "  [FAIL] Expected CSE (_t0) and tkm_sigmoidf in generated CUDA!\n");
+            defop_ok = 0;
+        }
+        TkmRuntime *rt = tkm_runtime_ignite(&ga, cu);
+        free(cu);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] Failed to ignite graph with DSL defop!\n");
+            defop_ok = 0;
+        } else {
+            float x_in[4 * 32];
+            uint8_t lbl[4] = { 0, 1, 2, 3 };
+            for (int i = 0; i < 4 * 32; i++) x_in[i] = 0.25f * sinf((float)(i + 1));
+            float l0 = tkm_runtime_step(rt, x_in, lbl, 0.02f);
+            float l_last = l0;
+            for (int s = 0; s < 12; s++) l_last = tkm_runtime_step(rt, x_in, lbl, 0.02f);
+            if (!isfinite(l0) || !isfinite(l_last) || l_last >= l0) {
+                fprintf(stderr, "  [FAIL] defop training loss did not decrease: %.5f -> %.5f\n", l0, l_last);
+                defop_ok = 0;
+            }
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&ga);
+        if (!defop_ok) fails++;
+        if (verbose || !defop_ok) {
+            printf("  [L1.19 Graph-Scoped DSL defop + CSE + GPU Training] %s\n", defop_ok ? "PASS" : "FAIL");
+        }
+    }
+
+    /* 3. Structural Kernel Deduplication & Inference-Only Backward Skipping */
+    {
+        int dedup_ok = 1;
+        const char *dsl =
+            "input: 1x16x128\n"
+            "block x 8: {\n"
+            "  x: { Identity, RMSNorm -> FC(128) -> Smish } -> Add\n"
+            "}\n"
+            "out: FC(64)\n";
+        TkmGraph g;
+        tkm_graph_init(&g);
+        tkm_parse_dsl(&g, dsl, 2);
+        tkm_infer_shapes(&g);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory_ex(&g, 0);
+
+        int uniq = 0;
+        for (int i = 0; i < g.num_groups; i++) {
+            if (g.groups[i].dup_of_group < 0) uniq++;
+        }
+        if (g.num_groups < 16 || uniq > 4) {
+            fprintf(stderr, "  [FAIL] Kernel dedup ineffective: %d groups -> %d unique\n", g.num_groups, uniq);
+            dedup_ok = 0;
+        }
+        char *cu_inf = tkm_codegen_cuda_string_ex(&g, 0);
+        if (!cu_inf || strstr(cu_inf, "tkm_plasma_bwd_") != NULL) {
+            fprintf(stderr, "  [FAIL] Infer-only codegen unexpectedly emitted backward kernels!\n");
+            dedup_ok = 0;
+        }
+        /* Also check powf(..., 2.0f) was strength-reduced away in Smish */
+        if (cu_inf && strstr(cu_inf, "powf(") != NULL) {
+            fprintf(stderr, "  [FAIL] Smish still contains slow powf() after strength reduction!\n");
+            dedup_ok = 0;
+        }
+        free(cu_inf);
+
+        /* Test inference ignition with default codegen (relies on #define TKM_INFER_ONLY 1) */
+        char *cu_full = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = tkm_runtime_ignite_inference(&g, cu_full);
+        free(cu_full);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] Dedup + infer-only ignite failed!\n");
+            dedup_ok = 0;
+        } else {
+            float *xin = (float*)calloc(2 * 16 * 128, sizeof(float));
+            float *yout = (float*)calloc(2 * 16 * 64, sizeof(float));
+            for (int i = 0; i < 2 * 16 * 128; i++) xin[i] = 0.1f * cosf((float)i);
+            tkm_runtime_forward(rt, xin, yout, 2 * 16 * 64);
+            for (int i = 0; i < 2 * 16 * 64; i++) {
+                if (!isfinite(yout[i])) { dedup_ok = 0; break; }
+            }
+            free(xin); free(yout);
+            tkm_runtime_free(rt);
+        }
+        int total_grps = g.num_groups;
+        tkm_graph_free(&g);
+        if (!dedup_ok) fails++;
+        if (verbose || !dedup_ok) {
+            printf("  [L1.19 Kernel Deduplication (%d->%d) & Infer-Only JIT] %s\n",
+                   total_grps, uniq, dedup_ok ? "PASS" : "FAIL");
+        }
+    }
+
+    /* 4. 128-bit uint4 Vectorized Pointwise Path (FP16 & BF16) + True PTX __ldg_u4 */
+    {
+        int vec4_ok = 1;
+        const char *dsl =
+            "input: 1x8x256\n"
+            "out: Smish -> Scale(0.75)\n";
+        for (int pass = 0; pass < 2; pass++) {
+            int sm_maj = 0;
+            cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0);
+            if (pass == 1 && sm_maj < 8) continue;
+
+            TkmGraph g;
+            tkm_graph_init(&g);
+            tkm_parse_dsl(&g, dsl, 2);
+            if (pass == 1) tkm_graph_set_dtype(&g, TKM_DTYPE_BF16);
+            tkm_infer_shapes(&g);
+            tkm_optimize_and_bind(&g);
+            tkm_plan_memory_ex(&g, 0);
+
+            if (g.num_groups < 1 || !g.groups[0].is_vec4_pointwise) {
+                fprintf(stderr, "  [FAIL] Expected is_vec4_pointwise=1 for C=256 pointwise group!\n");
+                vec4_ok = 0;
+            }
+            char *cu = tkm_codegen_cuda_string_ex(&g, 0);
+            if (!cu || !strstr(cu, "__ldg_u4")) {
+                fprintf(stderr, "  [FAIL] Expected __ldg_u4 in 128-bit vectorized codegen!\n");
+                vec4_ok = 0;
+            }
+            TkmRuntime *rt = tkm_runtime_ignite_inference(&g, cu);
+            free(cu);
+            if (!rt) {
+                fprintf(stderr, "  [FAIL] Vec4 ignite failed (pass=%d)!\n", pass);
+                vec4_ok = 0;
+            } else {
+                const int N = 2 * 8 * 256;
+                float *xin = (float*)malloc((size_t)N * sizeof(float));
+                float *yout = (float*)malloc((size_t)N * sizeof(float));
+                for (int i = 0; i < N; i++) xin[i] = -2.0f + 4.0f * (float)i / (float)N;
+                tkm_runtime_forward(rt, xin, yout, N);
+                double max_err = 0.0;
+                const TkmOpSpec *sm = tkm_find_spec_by_name("Smish");
+                for (int i = 0; i < N; i++) {
+                    double ref = 0.0;
+                    tkm_eval_math_expr_w_f64(sm->fwd_expr, (double)xin[i], 1.0, 0.0, &ref);
+                    ref *= 0.75;
+                    double err = fabs((double)yout[i] - ref);
+                    if (err > max_err) max_err = err;
+                }
+                double tol = (pass == 1) ? 0.03 : 0.01;
+                if (max_err > tol) {
+                    fprintf(stderr, "  [FAIL] Vec4 %s max_err=%.5f > %.3f\n",
+                            pass == 1 ? "BF16" : "FP16", max_err, tol);
+                    vec4_ok = 0;
+                }
+                free(xin); free(yout);
+                tkm_runtime_free(rt);
+            }
+            tkm_graph_free(&g);
+        }
+        if (!vec4_ok) fails++;
+        if (verbose || !vec4_ok) {
+            printf("  [L1.19 128-bit uint4 Vec4 + True PTX __ldg (FP16/BF16)] %s\n", vec4_ok ? "PASS" : "FAIL");
+        }
+    }
+
+    /* Subtest 6: CR regression checks (domain-restricted ops, depth limit, literals, redefinition safety) */
+    {
+        int cr_ok = 1;
+        tkm_reset_custom_ops();
+
+        /* 6a. Domain-restricted ops must register cleanly; all-NaN op must fail */
+        int id_log   = tkm_register_formula_op("CRLog",     "log(x)",       NULL, NULL, 0, 0.0f, "CR domain");
+        int id_sqrt  = tkm_register_formula_op("CRSqrt",    "sqrt(x)",      NULL, NULL, 0, 0.0f, "CR domain");
+        int id_rsqrt = tkm_register_formula_op("CRRSqrt",   "rsqrt(x)",     NULL, NULL, 0, 0.0f, "CR domain");
+        int id_powh  = tkm_register_formula_op("CRPowHalf", "pow(x, 0.5)",  NULL, NULL, 0, 0.0f, "CR domain");
+        int id_nan   = tkm_register_formula_op("CRAllNaN",  "sqrt(-x*x-1)", NULL, NULL, 0, 0.0f, "CR domain");
+        if (id_log < 0 || id_sqrt < 0 || id_rsqrt < 0 || id_powh < 0 || id_nan >= 0) {
+            fprintf(stderr, "  [FAIL] Domain-restricted op check failed (log=%d sqrt=%d rsqrt=%d powh=%d nan=%d)\n",
+                    id_log, id_sqrt, id_rsqrt, id_powh, id_nan);
+            cr_ok = 0;
+        }
+
+        /* 6b. Recursion depth guard (300 nested parens and 300 unary minuses) */
+        char deep_paren[640];
+        char deep_neg[320];
+        for (int i = 0; i < 300; i++) deep_paren[i] = '(';
+        deep_paren[300] = 'x';
+        for (int i = 0; i < 300; i++) deep_paren[301 + i] = ')';
+        deep_paren[601] = '\0';
+        for (int i = 0; i < 300; i++) deep_neg[i] = '-';
+        deep_neg[300] = 'x';
+        deep_neg[301] = '\0';
+        if (tkm_register_formula_op("CRDeepP", deep_paren, NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRDeepN", deep_neg,   NULL, NULL, 0, 0.0f, NULL) >= 0) {
+            fprintf(stderr, "  [FAIL] Recursion depth guard failed to reject >256 nesting!\n");
+            cr_ok = 0;
+        }
+
+        /* 6c. Non-finite literal, hex literal, and overlong identifier must be rejected */
+        if (tkm_register_formula_op("CRInf",  "1e999 * x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRHex",  "0x1p3 * x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+            tkm_register_formula_op("CRLong", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa * x", NULL, NULL, 0, 0.0f, NULL) >= 0) {
+            fprintf(stderr, "  [FAIL] Parser failed to reject non-finite/hex literal or overlong identifier!\n");
+            cr_ok = 0;
+        }
+
+        /* 6d. Redefinition UAF protection: idempotent same-formula ok, different-formula rejected */
+        if (id_log >= 0) {
+            const TkmOpSpec *orig = tkm_find_spec_by_index(id_log);
+            const char *orig_fwd = orig ? orig->fwd_expr : NULL;
+            int id_same = tkm_register_formula_op("CRLog", "log(x)", NULL, NULL, 0, 0.0f, "CR domain");
+            int id_diff = tkm_register_formula_op("CRLog", "x * 2.0", NULL, NULL, 0, 0.0f, "CR domain");
+            if (id_same != id_log || id_diff >= 0 || !orig || orig->fwd_expr != orig_fwd) {
+                fprintf(stderr, "  [FAIL] Redefinition safety check failed (same=%d expected %d, diff=%d)\n",
+                        id_same, id_log, id_diff);
+                cr_ok = 0;
+            }
+        }
+
+        /* 6e. dsl_name source injection & identifier validation */
+        {
+            char name64[65];
+            char name63[64];
+            memset(name64, 'A', 64); name64[64] = '\0';
+            memset(name63, 'A', 63); name63[63] = '\0';
+            if (tkm_register_formula_op("Bad\n__device__ int pwn;", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("Bad\r\nOp", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("Bad Space", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op("1BadStart", "x", NULL, NULL, 0, 0.0f, NULL) >= 0 ||
+                tkm_register_formula_op(name64, "x", NULL, NULL, 0, 0.0f, NULL) >= 0) {
+                fprintf(stderr, "  [FAIL] dsl_name validator failed to reject injected/invalid operator names!\n");
+                cr_ok = 0;
+            }
+            if (tkm_register_formula_op(name63, "x * 0.5", NULL, NULL, 0, 0.0f, NULL) < 0) {
+                fprintf(stderr, "  [FAIL] dsl_name validator rejected valid 63-char identifier!\n");
+                cr_ok = 0;
+            }
+        }
+
+        /* 6f. Long chain expression must parse and differentiate without false-positive depth rejection */
+        {
+            char chain_expr[512];
+            size_t pos = 0;
+            for (int i = 0; i < 32; i++) {
+                pos += (size_t)snprintf(chain_expr + pos, sizeof(chain_expr) - pos,
+                                        "%s(0.5*x)", (i > 0) ? "*" : "");
+            }
+            int id_chain = tkm_register_formula_op("CRLongChain", chain_expr, NULL, NULL, 0, 0.0f, "CR chain");
+            if (id_chain < 0) {
+                fprintf(stderr, "  [FAIL] Long 32-factor product chain was falsely rejected!\n");
+                cr_ok = 0;
+            }
+        }
+
+        /* 6g. Active graph guard on tkm_reset_custom_ops() */
+        if (id_log >= 0) {
+            TkmGraph g_hold;
+            tkm_graph_init(&g_hold);
+            tkm_parse_dsl(&g_hold, "input: 1x4x16\nout: CRLog\n", 1);
+            tkm_reset_custom_ops(); /* Must refuse while g_hold is alive */
+            if (!tkm_find_spec_by_index(id_log)) {
+                fprintf(stderr, "  [FAIL] tkm_reset_custom_ops() freed specs while active graph held reference!\n");
+                cr_ok = 0;
+            }
+            tkm_graph_free(&g_hold);
+        }
+
+        tkm_reset_custom_ops();
+        if (id_log >= 0 && tkm_find_spec_by_index(id_log) != NULL) {
+            fprintf(stderr, "  [FAIL] tkm_reset_custom_ops() did not reset after active graph was freed!\n");
+            cr_ok = 0;
+        }
+        if (!cr_ok) fails++;
+        if (verbose || !cr_ok) {
+            printf("  [L1.19 Formula Hardening (Domain, Depth, Literals, No-UAF, Injection)] %s\n", cr_ok ? "PASS" : "FAIL");
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0 NATIVE BF16, FP8 TENSOR CORE & MULTI-GPU PARALLELISM GATE      \n");
+    printf("  LAYER 1 (LATEST): v13.0–v13.2 BF16/FP8/MULTI-GPU + CUSTOM OPS & JIT OPTIMIZATION GATE  \n");
     printf("=========================================================================================\n");
     int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
+    fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -5806,6 +6168,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(strict_ieee, verbose);
     fails += test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(strict_ieee, verbose);
     fails += test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
+    fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

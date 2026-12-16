@@ -1085,7 +1085,19 @@ void  tkm_plan_memory(TkmGraph *g);
 void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
+char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
+int   tkm_register_formula_op(const char *dsl_name, const char *fwd_expr,
+                              const char *bwd_expr, const char *bwd_w_expr,
+                              int has_weight, float default_fval,
+                              const char *citation);
+void  tkm_reset_custom_ops(void);
+int   tkm_graph_register_formula_op(TkmGraph *g, const char *dsl_name,
+                                    const char *fwd_expr, const char *bwd_expr,
+                                    const char *bwd_w_expr, int has_weight,
+                                    float default_fval, const char *citation);
 ```
+
+When `bwd_expr` (or `bwd_w_expr` when `has_weight != 0`) is `NULL`, Tokamak automatically derives the symbolic derivative from `fwd_expr` and optimizes both forward and backward kernels via DAG CSE and strength reduction. `dsl_name` must match `[A-Za-z_][A-Za-z0-9_]*` (max 63 characters). `tkm_graph_register_formula_op` registers a graph-scoped static operator owned by `g` (identical to `.tkm` `defop` declarations), whereas `tkm_register_formula_op` registers a process-wide operator reusable across graphs (up to a static cap of `TKM_MAX_CUSTOM_OPS = 128`). Global registration and `tkm_reset_custom_ops()` are not thread-safe and must be called from a single thread before building or compiling any graphs/runtimes; re-registering an existing name with an identical formula is idempotent, redefining it with a different formula is rejected, and `tkm_reset_custom_ops()` refuses to clear the registry while any active graph/runtime references global custom operators. For multi-threaded workloads or isolated per-model operators, prefer `.tkm` `defop` or `tkm_graph_register_formula_op`. `tkm_codegen_cuda_string_ex(g, 0)` omits backward kernels entirely; `tkm_codegen_cuda_string(g)` guards backward kernels with `#ifndef TKM_INFER_ONLY` so `tkm_runtime_ignite_inference` automatically skips compiling them.
 
 The expected order is:
 

@@ -2,6 +2,27 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.2.0 highlights
+
+Tokamak 13.2.0 overhauls the **Custom Formula Operator Engine** and **NVRTC JIT Compilation / Execution Pipeline** for researcher ergonomics and cold-start / bandwidth efficiency:
+
+* **Formula AST, Symbolic Auto-Diff & DAG CSE (`src/tkm_formula.h`, `src/tkm_formula.c`, `src/tkm_codegen.c`)**:
+  * Replaces raw string substitution with a hash-consed expression DAG supporting constant folding, algebraic simplification, strength reduction (`pow(u, 2)` $\to$ `u*u`, `pow(u, 3)` $\to$ `u*u*u`, `1/sqrt(u)` $\to$ `rsqrtf(u)`), and new primitives `where(cond, a, b)`, `step(x)`, `sigmoid(x)`, and `rsqrt(x)`.
+  * **Symbolic Auto-Differentiation**: Automatically derives `df/dx` and `df/dw` from a forward-only formula string (verified against all 22 built-in paper operators to $< 10^{-6}$ relative error).
+  * **Joint Forward/Backward DAG CSE**: Hoists shared transcendentals into local `const float _t0.._tN` registers and shares subexpressions jointly across `bwd_expr` and `bwd_w_expr` for parameterized operators (`MishW`, `PSerf`, `ErfAct`, etc.).
+* **Graph-Scoped DSL `defop` & Global Runtime C API (`include/tkm.h`, `src/tkm_registry.c`, `src/tkm_core.c`)**:
+  * Adds `.tkm` top-level `defop Name(x[, w][, default=1.0]) = <expr>` declarations stored inside `TkmGraph` (`g->custom_ops[]`)—parsed, auto-differentiated, and frozen at graph-compile time with zero global state mutation, full thread-safety, and 100% participation in horizontal twin-branch fusion, vertical `PlasmaGroup` fusion, kernel deduplication, 128-bit vectorization, and CUDA Graph capture.
+  * Adds `tkm_register_formula_op`, `tkm_reset_custom_ops`, and `tkm_graph_register_formula_op` C APIs.
+* **Structural Kernel Deduplication & Inference-Only Backward Skipping (`src/tkm_core.c`, `src/tkm_codegen.c`, `src/tkm_nvrtc.cu`, `src/tkm_gpu.cu`)**:
+  * Refactors `PlasmaGroup` kernel parameter naming from global `node_id` to group-local slot indices (`_s0`, `_s1`, ...), allowing structurally identical layers to share a single compiled `CUfunction` (on a 28-layer Qwen-like Transformer: **225 PlasmaGroups $\to$ 6 unique kernels, 97.3% deduplicated**, reducing generated CUDA source to **11.0 KB** infer-only / **29.2 KB** full).
+  * Adds `tkm_codegen_cuda_string_ex(g, include_backward)` and `#ifndef TKM_INFER_ONLY` guards so `tkm_runtime_ignite_inference` automatically skips backward kernel NVRTC compilation and `cuModuleGetFunction` loading.
+  * Upgrades `tkm_gpu_compile_nvrtc_module_ex2` to return an error status instead of calling `exit(1)` on NVRTC failure.
+* **True PTX `ld.global.nc` (`__ldg` / `__ldg_u4`) & 128-bit `uint4` Vectorized Pointwise Path (`src/tkm_nvrtc.cu`, `src/tkm_codegen.c`)**:
+  * Replaces placeholder `__ldg` with inline PTX `ld.global.nc.u16` / `ld.global.nc.u32` / `ld.global.nc.v4.u32` read-only cache loads.
+  * Emits a 128-bit `uint4` (4×`__half2` = 8×`FP16`/`BF16`) vectorized forward path for aligned pure pointwise `PlasmaGroup`s (`C % 8 == 0`), matching `SiLU` latency on complex paper/custom operators (`Smish`, `PSerf`, `MishW`, `defop`).
+* **Verification (`tests/tkm_audit_engine.cu`)**:
+  * Adds `test_1_19_v13_2_custom_ops_and_jit_opt` covering all 22 paper ops auto-diff, graph-scoped `defop` isolation & GPU training, kernel deduplication, infer-only JIT, and FP16/BF16 128-bit `uint4` vectorization—all passing full `tkm_audit.exe`, `tkm.exe numcheck`, and `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck` — 0 errors / 0 hazards).
+
 ## v13.1.0 highlights
 
 Tokamak 13.1.0 expands the **Formula-Defined Research Operator Registry (`src/tkm_registry.c`)** with 19 peer-reviewed activations and formal paper credits:

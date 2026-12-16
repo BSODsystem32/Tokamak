@@ -3,7 +3,7 @@
   <h1>⚡ Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler & Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C & NVRTC.</i></p>
-  <p><b>Current release: v13.1.0</b></p>
+  <p><b>Current release: v13.2.0</b></p>
 </div>
 
 ---
@@ -14,7 +14,7 @@
 
 You write your model architecture in a clean `.tkm` markup DSL. Tokamak parses the computational DAG, automatically infers all tensor shapes, applies a two-pass peephole fusion optimizer (horizontal GEMM merge + vertical register confinement), and compiles the entire forward, backward, and optimizer pipeline into **native CUDA C++ via in-memory NVRTC**—finally launching as a **single, zero-CPU-overhead `cudaGraphExec_t`**.
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.1.0`).
+See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0.0` – `v13.2.0`).
 
 ---
 
@@ -33,7 +33,8 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and version highlights (`v3.0
 * **Hardware Tensor Core (WMMA 16x16x16) GQA FlashAttention-2**: Hardware `mma_sync` acceleration for both Forward and Backward attention matrices in native `FP16` and `BF16` (`sm_80+`) with bank-conflict-free shared memory.
 * **Native `BF16`, `FP8` (`E4M3FN`/`E5M2`) & Multi-GPU Parallelism (`v13.0.0`)**: Full `BF16` NVRTC/cuBLAS/WMMA training & inference pipeline, `FP8` weight storage with `sm_89+` `cublasLtMatmul` Tensor Core GEMMs (and `sm_80+` tiled dequant fallback), plus single-node multi-GPU Pipeline Parallelism (`TkmPipelineEngine` over NVLink/PCIe P2P or pinned host fallback) and Column/Row Tensor Parallelism collectives.
 * **Multi-Scheme PRNG Engine**: Built-in support for `pcg32`, `philox4x32_7`, `wang_xorshift32`, and `xorshift32`—selectable globally or per-operator.
-* **Math-Defined Custom Kernels (`src/tkm_registry.c`)**: Add supported pointwise research operators with scalar forward and derivative formulas; the engine emits the CUDA kernel, so no CUDA code or new enum is required. Reductions, standalone Softmax, and loss sinks remain runtime-specialized.
+* **Zero-Recompile Custom Operators (`defop` + Symbolic Auto-Diff + AST CSE, `v13.2.0`)**: Define custom pointwise or learnable-weight (`w`) research operators directly in `.tkm` headers (`defop MyAct(x, w) = x * tanh(log1p(exp(w * x)))`) or via the C API (`tkm_register_formula_op`). Tokamak automatically derives `df/dx` and `df/dw` via symbolic differentiation, eliminates duplicate transcendentals via DAG CSE + strength reduction (`pow(u,2)` $\to$ `u*u`, `1/sqrt(u)` $\to$ `rsqrtf(u)`), and fuses them into native `PlasmaGroup` kernels with zero performance penalty.
+* **Structural Kernel Deduplication, Infer-Only JIT & 128-bit Vectorization (`v13.2.0`)**: Deduplicates structurally identical `PlasmaGroup` kernels across repeated layers (e.g. 28-layer Transformer: `225 -> 6` unique kernels, **97.3% deduplicated**, **11.0 KB** infer-only CUDA source), skips backward kernel compilation under inference mode (`TKM_INFER_ONLY`), and accelerates pure pointwise chains with **128-bit `uint4` (8× FP16/BF16)** vectorized loads/stores using true PTX `ld.global.nc` (`__ldg` / `__ldg_u4`).
 
 ---
 
