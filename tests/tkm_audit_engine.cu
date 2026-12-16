@@ -6190,7 +6190,8 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         /* GET / */
         int st = tkm_studio_dispatch_api("GET", "/", NULL, 0, &ct, &body, &len);
         if (st != 200 || !ct || !strstr(ct, "text/html") || !body ||
-            !strstr(body, "Tokamak Studio") || !strstr(body, "</html>")) {
+            !strstr(body, "Tokamak Studio") || !strstr(body, "lang-sel") ||
+            !strstr(body, "visualToTkm") || !strstr(body, "</html>")) {
             fprintf(stderr, "  [FAIL] GET / returned status=%d len=%zu\n", st, len);
             ok = 0;
         }
@@ -6231,11 +6232,11 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
-        /* POST /api/graph/compile (valid defop + dedup) */
+        /* POST /api/graph/compile (valid defop + dedup + raw_nodes/custom_ops for visual graph) */
         const char *g_req = "{\"dsl\":\"defop MyAct(x) = x * tanh(x)\\ninput: 1x1x32\\nflow:\\n  block x 2: {\\n    h: FC(32) -> MyAct\\n  }\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"mode\":\"train\"}";
         st = tkm_studio_dispatch_api("POST", "/api/graph/compile", g_req, strlen(g_req), &ct, &body, &len);
         if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"dedup_groups\":1") ||
-            !strstr(body, "\"cuda_src\"")) {
+            !strstr(body, "\"raw_nodes\"") || !strstr(body, "\"custom_ops\"") || !strstr(body, "\"cuda_src\"")) {
             fprintf(stderr, "  [FAIL] POST /api/graph/compile (valid) failed: status=%d\n", st);
             ok = 0;
         }

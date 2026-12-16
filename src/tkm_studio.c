@@ -729,8 +729,9 @@ static int handle_api_graph_compile(const char *body, size_t len,
         free(mode_str);
     }
 
-    TkmGraph g;
+    TkmGraph g, g_raw;
     memset(&g, 0, sizeof(g));
+    memset(&g_raw, 0, sizeof(g_raw));
     char err_buf[512] = "";
     if (!tkm_parse_dsl_safe(&g, dsl, batch, err_buf, sizeof(err_buf))) {
         free(dsl);
@@ -741,12 +742,18 @@ static int handle_api_graph_compile(const char *body, size_t len,
     }
     free(dsl);
 
+    int has_raw = tkm_graph_clone(&g_raw, &g);
+
     if (!tkm_optimize_and_bind_safe(&g, err_buf, sizeof(err_buf))) {
+        if (has_raw) tkm_graph_free(&g_raw);
         tkm_graph_free(&g);
         sb_append(&sb, "{\"ok\":false,\"error\":");
         sb_json_str(&sb, err_buf);
         sb_append_char(&sb, '}');
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    if (has_raw) {
+        tkm_infer_shapes(&g_raw);
     }
 
     int has_loss = graph_has_loss_sink(&g);
@@ -845,12 +852,50 @@ static int handle_api_graph_compile(const char *body, size_t len,
         sb_append(&sb, "]}");
     }
 
+    sb_append(&sb, "],\"raw_nodes\":[");
+    if (has_raw) {
+        for (int i = 0; i < g_raw.num_nodes; i++) {
+            const TkmNode *n = &g_raw.nodes[i];
+            const TkmOpSpec *sp = tkm_find_spec_for_node(&g_raw, n);
+            if (i > 0) sb_append_char(&sb, ',');
+            sb_printf(&sb, "{\"id\":%d,\"name\":", n->id);
+            sb_json_str(&sb, n->scope_name[0] ? n->scope_name : (n->tag[0] ? n->tag : ""));
+            sb_append(&sb, ",\"op\":");
+            sb_json_str(&sb, sp ? sp->dsl_name : "Unknown");
+            sb_append(&sb, ",\"cat\":");
+            sb_json_str(&sb, (n->op == OP_USER_FLUID) ? "Formula" : cat_name(n->cat));
+            sb_printf(&sb, ",\"H\":%d,\"W\":%d,\"C\":%d,\"in0\":%d,\"in1\":%d,\"in2\":%d",
+                      n->H, n->W, n->C, n->in0, n->in1, n->in2);
+            sb_printf(&sb, ",\"c_out\":%d,\"k\":%d,\"s\":%d,\"p\":%d,\"fval\":",
+                      n->c_out, n->k, n->s, n->p);
+            sb_json_num(&sb, (double)n->fval);
+            sb_printf(&sb, ",\"fval_explicit\":%s,\"q_heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"vocab_size\":%d,\"norm_groups\":%d,\"is_custom\":%s}",
+                      n->fval_explicit ? "true" : "false",
+                      n->q_heads, n->kv_heads, n->head_dim, n->vocab_size, n->norm_groups,
+                      (n->op == OP_USER_FLUID) ? "true" : "false");
+        }
+    }
+    sb_append(&sb, "],\"custom_ops\":[");
+    for (int i = 0; i < g.num_custom_ops; i++) {
+        const TkmOpSpec *cs = &g.custom_ops[i];
+        if (i > 0) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"name\":");
+        sb_json_str(&sb, cs->dsl_name);
+        sb_append(&sb, ",\"fwd_expr\":");
+        sb_json_str(&sb, cs->fwd_expr ? cs->fwd_expr : "");
+        sb_printf(&sb, ",\"has_weight\":%s,\"default_fval\":",
+                  (cs->res_flags & RES_PARAM_WEIGHT) ? "true" : "false");
+        sb_json_num(&sb, (double)cs->default_fval);
+        sb_append_char(&sb, '}');
+    }
+
     sb_append(&sb, "],\"cuda_src\":");
     sb_json_str(&sb, cuda_src ? cuda_src : "");
     sb_append_char(&sb, '}');
 
     free(node_grp);
     free(cuda_src);
+    if (has_raw) tkm_graph_free(&g_raw);
     tkm_graph_free(&g);
     return studio_return_json(&sb, 200, out_ct, out_body, out_len);
 }
@@ -894,8 +939,9 @@ static int handle_api_graph_bench(const char *body, size_t len,
         free(mode_str);
     }
 
-    TkmGraph g;
+    TkmGraph g, g_raw;
     memset(&g, 0, sizeof(g));
+    memset(&g_raw, 0, sizeof(g_raw));
     char err_buf[512] = "";
     if (!tkm_parse_dsl_safe(&g, dsl, batch, err_buf, sizeof(err_buf))) {
         free(dsl);
@@ -906,12 +952,18 @@ static int handle_api_graph_bench(const char *body, size_t len,
     }
     free(dsl);
 
+    int has_raw = tkm_graph_clone(&g_raw, &g);
+
     if (!tkm_optimize_and_bind_safe(&g, err_buf, sizeof(err_buf))) {
+        if (has_raw) tkm_graph_free(&g_raw);
         tkm_graph_free(&g);
         sb_append(&sb, "{\"ok\":false,\"error\":");
         sb_json_str(&sb, err_buf);
         sb_append_char(&sb, '}');
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    if (has_raw) {
+        tkm_infer_shapes(&g_raw);
     }
 
     int has_loss = graph_has_loss_sink(&g);
