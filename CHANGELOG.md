@@ -2,6 +2,19 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.3.1 highlights
+
+Patch release refining **Tokamak Studio (`tkm studio`)** Visual DAG Builder usability:
+
+* **Intuitive Wire Disconnect & Link-Cancel (`src/tkm_studio_ui.h`)**:
+  * Cancel active wiring by clicking blank canvas space, re-clicking the same green output port, clicking the status badge, or pressing `ESC`.
+  * Disconnect existing wires by clicking any wire directly (highlights red on hover), right-clicking an input port (`in0`/`in1`), or clicking the `Unlink` button in Node Properties; unlinked ports show a dashed red indicator and defer auto-compile until reconnected.
+* **Readable Default Zoom, Panning & Non-Ant `Fit` (`src/tkm_studio_ui.h`)**:
+  * Defaults canvas rendering, mode switching, and auto-layout to crisp `100%` scale with click-and-drag canvas panning and a live `100%` reset button.
+  * Raises `Fit` minimum zoom floor from `0.45` to `0.72` and enlarges canvas height (`440px`) so wide graphs remain readable instead of shrinking into tiny text.
+* **Complete Dynamic Block Palette (`src/tkm_studio_ui.h`)**:
+  * Populates the left Block Palette dynamically from `GET /api/ops` (all 93 user-facing registered operators across Core & Spatial, Normalization, Branch/Merge, Loss, Activations & Fluid, and Paper Formula Ops, excluding internal compiler-fused ops `Bias`/`FC_Twin2x`/`FC_QKV3x`), with live search filtering, section counts, single-line aligned buttons, and parameter inspector/DSL generation support for `Conv1D`, `Upsample2D`, `PixelShuffle`, `Unpatchify`, `GQA`/`CrossGQA`, `Embedding`, `MoE`, `AdaLN`, `SoftmaxFocal`, and `fval`-parameterized formula ops.
+
 ## v13.3.0 highlights
 
 Tokamak 13.3.0 introduces **Tokamak Studio (`tkm studio`)** — a zero-dependency pure-C Local Web GUI embedded directly inside `tkm.exe` — along with non-fatal DSL compilation APIs:
