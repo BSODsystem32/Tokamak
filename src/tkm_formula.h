@@ -38,7 +38,9 @@ char *tkm_formula_emit_cuda_cse(const char *expr,
 
 /* Emit jointly CSE-optimized CUDA C statements for two expressions sharing
  * common subexpressions (e.g. bwd_expr and bwd_w_expr):
- *   { const float _t0 = ...; <dst1> <assign1> ...; <dst2> <assign2> ...; }
+ *   { const float _t0 = ...; <dstA> <assignA> ...; <dstB> <assignB> ...; }
+ * Automatically schedules output statements by read/write dependency (WAR-safe),
+ * snapshotting `_orig_0` if both statements mutually read each other's destination.
  * Either expr1 or expr2 may be NULL. Returns a heap-allocated string, or NULL on error. */
 char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const char *assign1,
                                       const char *expr2, const char *dst2, const char *assign2,

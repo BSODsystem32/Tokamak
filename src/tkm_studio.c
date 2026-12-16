@@ -52,7 +52,7 @@ typedef int tkm_sock_t;
 #include <stdlib.h>
 #include <string.h>
 
-#define TKM_STUDIO_VERSION      "13.3.1"
+#define TKM_STUDIO_VERSION      "13.3.2"
 #define TKM_STUDIO_MAX_REQ_BODY (256 * 1024)
 #define TKM_STUDIO_MAX_HDR_LEN  (16 * 1024)
 
@@ -580,10 +580,10 @@ static int handle_api_formula_analyze(const char *body, size_t len,
         }
     }
 
-    /* DAG CSE CUDA previews */
+    /* DAG CSE CUDA previews (dw before grad to match compiler bwd order) */
     char *cuda_fwd = tkm_formula_emit_cuda_cse(expr, "val", "=", "x", "w", "    ");
     char *cuda_bwd = has_w
-        ? tkm_formula_emit_cuda_joint_cse(bwd_x, "grad", "*=", bwd_w, "dw", "+= grad *", "x", "w", "    ")
+        ? tkm_formula_emit_cuda_joint_cse(bwd_w, "dw", "+= grad *", bwd_x, "grad", "*=", "x", "w", "    ")
         : tkm_formula_emit_cuda_cse(bwd_x, "grad", "*=", "x", "w", "    ");
 
     /* Build JSON response */

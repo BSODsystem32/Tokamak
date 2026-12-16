@@ -6,6 +6,7 @@
 
 #include "tkm_audit.h"
 #include "../src/tkm_studio.h"
+#include "../src/tkm_formula.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -6218,7 +6219,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"13.3.1\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"13.3.2\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -6232,16 +6233,60 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
-        /* POST /api/formula/analyze (parameterized Swish with w=1.0 -> valid C literal '1.0f', not '1f', uses w not fval) */
+        /* POST /api/formula/analyze (parameterized Swish with w=1.0 -> valid C literal '1.0f', not '1f', uses w not fval,
+         * and cuda_bwd emits 'dw += grad *' BEFORE 'grad *=' to avoid WAR hazard) */
         const char *f_req = "{\"name\":\"ParamSwish\",\"expr\":\"x * sigmoid(w * x)\",\"has_w\":true,\"w\":1.0,\"fval\":0.5,\"samples\":32}";
         st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", f_req, strlen(f_req), &ct, &body, &len);
+        const char *p_dw = body ? strstr(body, "dw += grad *") : NULL;
+        const char *p_gr = body ? strstr(body, "grad *=") : NULL;
         if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"bwd_x\"") ||
             !strstr(body, "\"bwd_w\"") || !strstr(body, "\"passed\":true") || !strstr(body, "\"cuda_fwd\"") ||
-            !strstr(body, "1.0f") || strstr(body, ", 1f,")) {
+            !strstr(body, "1.0f") || strstr(body, ", 1f,") || !p_dw || !p_gr || !(p_dw < p_gr)) {
             fprintf(stderr, "  [FAIL] POST /api/formula/analyze (valid) failed: status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
         free(body); body = NULL;
+
+        /* Direct joint-CSE dependency scheduler unit tests:
+         * 1) Reversed WAR order (grad *= passed before dw += grad *) must auto-reorder dw first
+         * 2) Unhoisted input-alias WAR (dst1 == x_name while expr2 uses x) must emit stmt2 first
+         * 3) Mutual/cyclic dependency (a += b * ..., b += a * ...) must snapshot _orig_0 */
+        {
+            char *c1 = tkm_formula_emit_cuda_joint_cse(
+                "1 + sin(x * exp(w))", "grad", "*=",
+                "x * cos(x * exp(w))", "dw", "+= grad *",
+                "x", "w", "");
+            const char *q_dw = c1 ? strstr(c1, "dw += grad *") : NULL;
+            const char *q_gr = c1 ? strstr(c1, "grad *=") : NULL;
+            if (!c1 || !q_dw || !q_gr || !(q_dw < q_gr)) {
+                fprintf(stderr, "  [FAIL] joint CSE WAR auto-reorder failed: %s\n", c1 ? c1 : "(null)");
+                ok = 0;
+            }
+            free(c1);
+
+            char *c2 = tkm_formula_emit_cuda_joint_cse(
+                "x + 1", "x", "=",
+                "x + w", "y", "=",
+                "x", "w", "");
+            const char *q_y = c2 ? strstr(c2, "y =") : NULL;
+            const char *q_x = c2 ? strstr(c2, "x =") : NULL;
+            if (!c2 || !q_y || !q_x || !(q_y < q_x)) {
+                fprintf(stderr, "  [FAIL] joint CSE x-alias WAR reorder failed: %s\n", c2 ? c2 : "(null)");
+                ok = 0;
+            }
+            free(c2);
+
+            char *c3 = tkm_formula_emit_cuda_joint_cse(
+                "sin(x)", "a", "+= b *",
+                "cos(x)", "b", "+= a *",
+                "x", "w", "");
+            if (!c3 || !strstr(c3, "const float _orig_0 = a;") ||
+                !strstr(c3, "a += b *") || !strstr(c3, "b += _orig_0 *")) {
+                fprintf(stderr, "  [FAIL] joint CSE cyclic dependency snapshot failed: %s\n", c3 ? c3 : "(null)");
+                ok = 0;
+            }
+            free(c3);
+        }
 
         /* POST /api/formula/analyze (invalid syntax) */
         const char *f_bad = "{\"expr\":\"x * (\"}";
