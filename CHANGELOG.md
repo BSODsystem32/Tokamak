@@ -2,6 +2,17 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v13.3.2 highlights
+
+Patch release adding **dependency-aware statement scheduling** to the joint DAG CSE CUDA code generator and fixing Formula Lab backward preview ordering:
+
+* **WAR-Safe Joint CSE Statement Scheduler (`src/tkm_formula.c`, `src/tkm_formula.h`)**:
+  * `tkm_formula_emit_cuda_joint_cse` now performs whole-token identifier/member read-write dependency analysis across both output statements (covering both `assign` expressions and unhoisted `FN_X`/`FN_W` leaves).
+  * Automatically reorders statements on one-way WAR hazards (e.g., emitting `dw += grad * ...` before `grad *= ...` or reading an aliased `x` before overwriting it), and inserts a `_orig_0` pre-update snapshot when both statements mutually read each other's destination.
+* **Studio Formula Lab Backward Preview Fix & Audit Coverage (`src/tkm_studio.c`, `tests/tkm_audit_engine.cu`)**:
+  * Aligned `POST /api/formula/analyze` joint-CSE argument order with `src/tkm_codegen.c` so `dw` is always emitted before `grad *=`.
+  * Added unit tests verifying `POST /api/formula/analyze` backward ordering plus direct joint-CSE tests for WAR auto-reordering, input-alias WAR reordering, and cyclic dependency snapshotting.
+
 ## v13.3.1 highlights
 
 Patch release refining **Tokamak Studio (`tkm studio`)** Visual DAG Builder usability:

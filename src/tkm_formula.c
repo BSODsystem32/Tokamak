@@ -1045,6 +1045,88 @@ static void f_emit_cuda_node(const TkmFArena *ar, int id, const int *tmp_id,
     }
 }
 
+static int f_is_ident_char(unsigned char c) {
+    return isalnum(c) || c == '_';
+}
+
+/* Whole-token check whether `haystack` references scalar variable/member `var`
+ * (e.g. "grad" or "dy.x") without matching substrings like "grad2" or "dy.xy". */
+static int f_str_refs_var(const char *haystack, const char *var) {
+    if (!haystack || !var || !var[0]) return 0;
+    size_t vlen = strlen(var);
+    const char *p = haystack;
+    while ((p = strstr(p, var)) != NULL) {
+        int left_ok = (p == haystack) ||
+                      (!f_is_ident_char((unsigned char)p[-1]) && p[-1] != '.');
+        unsigned char rc = (unsigned char)p[vlen];
+        int right_ok = (rc == '\0') || (!f_is_ident_char(rc) && rc != '.');
+        if (left_ok && right_ok) return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* Append `src` to `sb`, replacing every whole-token occurrence of `var` with `repl`. */
+static void fsb_append_replace_var(FStrBuf *sb, const char *src, const char *var, const char *repl) {
+    if (!src) return;
+    if (!var || !var[0] || !repl) {
+        fsb_printf(sb, "%s", src);
+        return;
+    }
+    size_t vlen = strlen(var);
+    const char *p = src;
+    while (*p) {
+        const char *hit = strstr(p, var);
+        if (!hit) {
+            fsb_printf(sb, "%s", p);
+            break;
+        }
+        int left_ok = (hit == src) ||
+                      (!f_is_ident_char((unsigned char)hit[-1]) && hit[-1] != '.');
+        unsigned char rc = (unsigned char)hit[vlen];
+        int right_ok = (rc == '\0') || (!f_is_ident_char(rc) && rc != '.');
+        if (left_ok && right_ok) {
+            if (hit > p) fsb_printf(sb, "%.*s", (int)(hit - p), p);
+            fsb_printf(sb, "%s", repl);
+            p = hit + vlen;
+        } else {
+            fsb_printf(sb, "%.*s", (int)(hit - p) + 1, p);
+            p = hit + 1;
+        }
+    }
+}
+
+/* Check whether expression `id` directly references leaf `target_kind` (FN_X or FN_W)
+ * outside already-hoisted CSE temporaries (which are evaluated before output stores). */
+static int f_expr_uses_unhoisted_leaf(const TkmFArena *ar, int id, const int *tmp_id,
+                                      int target_kind, uint8_t *seen, int depth) {
+    if (id < 0 || id >= ar->count || depth > TKM_FORMULA_MAX_AST_DEPTH || seen[id]) return 0;
+    seen[id] = 1;
+    if (tmp_id && tmp_id[id] >= 0) return 0;
+    const TkmFNode *n = &ar->nodes[id];
+    if (n->kind == target_kind) return 1;
+    if (n->a >= 0 && f_expr_uses_unhoisted_leaf(ar, n->a, tmp_id, target_kind, seen, depth + 1)) return 1;
+    if (n->b >= 0 && f_expr_uses_unhoisted_leaf(ar, n->b, tmp_id, target_kind, seen, depth + 1)) return 1;
+    if (n->c >= 0 && f_expr_uses_unhoisted_leaf(ar, n->c, tmp_id, target_kind, seen, depth + 1)) return 1;
+    return 0;
+}
+
+static int f_stmt_reads_var(const TkmFArena *ar, int root, const int *tmp_id,
+                            const char *assign, const char *x_name, const char *w_name,
+                            const char *var, uint8_t *seen) {
+    if (!var || !var[0]) return 0;
+    if (f_str_refs_var(assign, var)) return 1;
+    if (root >= 0 && x_name && strcmp(var, x_name) == 0) {
+        memset(seen, 0, (size_t)ar->count);
+        if (f_expr_uses_unhoisted_leaf(ar, root, tmp_id, FN_X, seen, 0)) return 1;
+    }
+    if (root >= 0 && w_name && strcmp(var, w_name) == 0) {
+        memset(seen, 0, (size_t)ar->count);
+        if (f_expr_uses_unhoisted_leaf(ar, root, tmp_id, FN_W, seen, 0)) return 1;
+    }
+    return 0;
+}
+
 char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const char *assign1,
                                       const char *expr2, const char *dst2, const char *assign2,
                                       const char *x_name, const char *w_name,
@@ -1092,15 +1174,56 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
         }
     }
 
-    if (r1 >= 0 && dst1 && assign1) {
-        fsb_printf(&sb, "%s  %s %s ", ind, dst1, assign1);
-        f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb, 0);
-        fsb_printf(&sb, ";\n");
+    int has1 = (r1 >= 0 && dst1 && assign1);
+    int has2 = (r2 >= 0 && dst2 && assign2);
+
+    /* Dependency-aware scheduling of the two output statements:
+     * Prevent WAR (write-after-read) hazards where emitting stmt1 before stmt2
+     * clobbers a variable (e.g. `grad` or `x`) still read by stmt2. */
+    int emit_2_first = 0;
+    int snapshot_dst1 = 0;
+    if (has1 && has2 && strcmp(dst1, dst2) != 0) {
+        int s2_reads_dst1 = f_stmt_reads_var(&ar, r2, tmp_id, assign2, x_name, w_name, dst1, vis);
+        int s1_reads_dst2 = f_stmt_reads_var(&ar, r1, tmp_id, assign1, x_name, w_name, dst2, vis);
+        if (s2_reads_dst1 && !s1_reads_dst2) {
+            emit_2_first = 1;
+        } else if (s1_reads_dst2 && s2_reads_dst1) {
+            /* Mutual dependency: snapshot pre-update dst1 before stmt1 writes it */
+            snapshot_dst1 = 1;
+        }
     }
-    if (r2 >= 0 && dst2 && assign2) {
+
+    if (emit_2_first) {
         fsb_printf(&sb, "%s  %s %s ", ind, dst2, assign2);
         f_emit_cuda_node(&ar, r2, tmp_id, x_name, w_name, 1, &sb, 0);
         fsb_printf(&sb, ";\n");
+        fsb_printf(&sb, "%s  %s %s ", ind, dst1, assign1);
+        f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb, 0);
+        fsb_printf(&sb, ";\n");
+    } else if (snapshot_dst1) {
+        const char *orig_tmp = "_orig_0";
+        const char *x2 = (x_name && strcmp(dst1, x_name) == 0) ? orig_tmp : x_name;
+        const char *w2 = (w_name && strcmp(dst1, w_name) == 0) ? orig_tmp : w_name;
+        fsb_printf(&sb, "%s  const float %s = %s;\n", ind, orig_tmp, dst1);
+        fsb_printf(&sb, "%s  %s %s ", ind, dst1, assign1);
+        f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb, 0);
+        fsb_printf(&sb, ";\n");
+        fsb_printf(&sb, "%s  %s ", ind, dst2);
+        fsb_append_replace_var(&sb, assign2, dst1, orig_tmp);
+        fsb_printf(&sb, " ");
+        f_emit_cuda_node(&ar, r2, tmp_id, x2, w2, 1, &sb, 0);
+        fsb_printf(&sb, ";\n");
+    } else {
+        if (has1) {
+            fsb_printf(&sb, "%s  %s %s ", ind, dst1, assign1);
+            f_emit_cuda_node(&ar, r1, tmp_id, x_name, w_name, 1, &sb, 0);
+            fsb_printf(&sb, ";\n");
+        }
+        if (has2) {
+            fsb_printf(&sb, "%s  %s %s ", ind, dst2, assign2);
+            f_emit_cuda_node(&ar, r2, tmp_id, x_name, w_name, 1, &sb, 0);
+            fsb_printf(&sb, ";\n");
+        }
     }
     fsb_printf(&sb, "%s}", ind);
 
