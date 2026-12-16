@@ -6,6 +6,7 @@
  *   Operator Specs + 4 Structural/Algebraic Peephole Fusion Rules
  */
 #include "tkm.h"
+#include "tkm_formula.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -642,6 +643,243 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
 };
 
 #define NUM_OP_SPECS (sizeof(TKM_OP_REGISTRY) / sizeof(TKM_OP_REGISTRY[0]))
+#define TKM_MAX_CUSTOM_OPS 128
+
+static TkmOpSpec g_custom_ops[TKM_MAX_CUSTOM_OPS];
+static int       g_num_custom_ops = 0;
+
+static char *tkm_reg_strdup(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = (char*)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static void tkm_custom_spec_free_fields(TkmOpSpec *sp) {
+    if (!sp) return;
+    free((void*)sp->dsl_name);
+    free((void*)sp->fwd_expr);
+    free((void*)sp->bwd_expr);
+    free((void*)sp->bwd_w_expr);
+    free((void*)sp->citation);
+    memset(sp, 0, sizeof(*sp));
+}
+
+void tkm_graph_free_custom_ops(struct TkmGraph *g) {
+    if (!g || !g->custom_ops) return;
+    for (int i = 0; i < g->num_custom_ops; i++) {
+        tkm_custom_spec_free_fields(&g->custom_ops[i]);
+    }
+    free(g->custom_ops);
+    g->custom_ops     = NULL;
+    g->num_custom_ops = 0;
+    g->custom_ops_cap = 0;
+}
+
+int tkm_graph_clone_custom_ops(struct TkmGraph *dst, const struct TkmGraph *src) {
+    if (!dst || !src) return 0;
+    dst->custom_ops     = NULL;
+    dst->num_custom_ops = 0;
+    dst->custom_ops_cap = 0;
+    if (src->num_custom_ops <= 0 || !src->custom_ops) return 1;
+    int cap = (src->custom_ops_cap >= src->num_custom_ops) ? src->custom_ops_cap : src->num_custom_ops;
+    TkmOpSpec *arr = (TkmOpSpec*)calloc((size_t)cap, sizeof(TkmOpSpec));
+    if (!arr) return 0;
+    for (int i = 0; i < src->num_custom_ops; i++) {
+        arr[i] = src->custom_ops[i];
+        arr[i].dsl_name   = tkm_reg_strdup(src->custom_ops[i].dsl_name);
+        arr[i].fwd_expr   = tkm_reg_strdup(src->custom_ops[i].fwd_expr);
+        arr[i].bwd_expr   = tkm_reg_strdup(src->custom_ops[i].bwd_expr);
+        arr[i].bwd_w_expr = tkm_reg_strdup(src->custom_ops[i].bwd_w_expr);
+        arr[i].citation   = tkm_reg_strdup(src->custom_ops[i].citation);
+        if ((src->custom_ops[i].dsl_name && !arr[i].dsl_name) ||
+            (src->custom_ops[i].fwd_expr && !arr[i].fwd_expr) ||
+            (src->custom_ops[i].bwd_expr && !arr[i].bwd_expr) ||
+            (src->custom_ops[i].bwd_w_expr && !arr[i].bwd_w_expr) ||
+            (src->custom_ops[i].citation && !arr[i].citation)) {
+            for (int j = 0; j <= i; j++) tkm_custom_spec_free_fields(&arr[j]);
+            free(arr);
+            return 0;
+        }
+    }
+    dst->custom_ops     = arr;
+    dst->num_custom_ops = src->num_custom_ops;
+    dst->custom_ops_cap = cap;
+    return 1;
+}
+
+static int tkm_custom_spec_build(TkmOpSpec *out,
+                                 const char *dsl_name,
+                                 const char *fwd_expr,
+                                 const char *bwd_expr,
+                                 const char *bwd_w_expr,
+                                 int has_weight,
+                                 float default_fval,
+                                 const char *citation) {
+    if (!out || !dsl_name || !dsl_name[0] || !fwd_expr || !fwd_expr[0]) {
+        fprintf(stderr, "[TKM CustomOp Error] dsl_name and fwd_expr must be non-empty.\n");
+        return 0;
+    }
+    char err[160];
+    if (!tkm_formula_validate(fwd_expr, err, sizeof(err))) {
+        fprintf(stderr, "[TKM CustomOp Error] Invalid fwd_expr for '%s': %s\n", dsl_name, err);
+        return 0;
+    }
+    char *auto_bwd = NULL;
+    char *auto_bwd_w = NULL;
+    if (bwd_expr && bwd_expr[0]) {
+        if (!tkm_formula_validate(bwd_expr, err, sizeof(err))) {
+            fprintf(stderr, "[TKM CustomOp Error] Invalid bwd_expr for '%s': %s\n", dsl_name, err);
+            return 0;
+        }
+        auto_bwd = tkm_reg_strdup(bwd_expr);
+    } else {
+        auto_bwd = tkm_formula_diff_string(fwd_expr, "x", err, sizeof(err));
+        if (!auto_bwd) {
+            fprintf(stderr, "[TKM CustomOp Error] Auto-diff df/dx failed for '%s': %s\n", dsl_name, err);
+            return 0;
+        }
+    }
+    if (has_weight) {
+        if (bwd_w_expr && bwd_w_expr[0]) {
+            if (!tkm_formula_validate(bwd_w_expr, err, sizeof(err))) {
+                fprintf(stderr, "[TKM CustomOp Error] Invalid bwd_w_expr for '%s': %s\n", dsl_name, err);
+                free(auto_bwd);
+                return 0;
+            }
+            auto_bwd_w = tkm_reg_strdup(bwd_w_expr);
+        } else {
+            auto_bwd_w = tkm_formula_diff_string(fwd_expr, "w", err, sizeof(err));
+            if (!auto_bwd_w) {
+                fprintf(stderr, "[TKM CustomOp Error] Auto-diff df/dw failed for '%s': %s\n", dsl_name, err);
+                free(auto_bwd);
+                return 0;
+            }
+        }
+    }
+
+    const double probes[] = { -0.73, 0.37, 1.29 };
+    double w_probe = (default_fval != 0.0f) ? (double)default_fval : 0.8;
+    double fv_probe = (default_fval != 0.0f) ? (double)default_fval : 1.0;
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        double y = 0.0, dx = 0.0, dw = 0.0;
+        if (!tkm_formula_eval_f64(fwd_expr, probes[i], w_probe, fv_probe, &y) ||
+            !tkm_formula_eval_f64(auto_bwd, probes[i], w_probe, fv_probe, &dx) ||
+            (has_weight && !tkm_formula_eval_f64(auto_bwd_w, probes[i], w_probe, fv_probe, &dw))) {
+            fprintf(stderr, "[TKM CustomOp Error] Probe evaluation failed for '%s' at x=%.3f.\n",
+                    dsl_name, probes[i]);
+            free(auto_bwd); free(auto_bwd_w);
+            return 0;
+        }
+        if (!isfinite(y) || !isfinite(dx) || (has_weight && !isfinite(dw))) {
+            fprintf(stderr, "[TKM CustomOp Error] Non-finite value for '%s' at x=%.3f.\n",
+                    dsl_name, probes[i]);
+            free(auto_bwd); free(auto_bwd_w);
+            return 0;
+        }
+    }
+
+    char *dup_name = tkm_reg_strdup(dsl_name);
+    char *dup_fwd  = tkm_reg_strdup(fwd_expr);
+    char *dup_cit  = tkm_reg_strdup((citation && citation[0]) ? citation : "User-defined formula operator (auto-diff)");
+    if (!dup_name || !dup_fwd || !auto_bwd || (has_weight && !auto_bwd_w) || !dup_cit) {
+        free(dup_name); free(dup_fwd); free(auto_bwd); free(auto_bwd_w); free(dup_cit);
+        return 0;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->op           = OP_USER_FLUID;
+    out->dsl_name     = dup_name;
+    out->cat          = CAT_FLUID;
+    out->res_flags    = has_weight ? RES_PARAM_WEIGHT : RES_NONE;
+    out->default_fval = default_fval;
+    out->fwd_cuda     = NULL;
+    out->bwd_cuda     = NULL;
+    out->fwd_expr     = dup_fwd;
+    out->bwd_expr     = auto_bwd;
+    out->bwd_w_expr   = auto_bwd_w;
+    out->citation     = dup_cit;
+    return 1;
+}
+
+int tkm_register_formula_op(const char *dsl_name,
+                            const char *fwd_expr,
+                            const char *bwd_expr,
+                            const char *bwd_w_expr,
+                            int has_weight,
+                            float default_fval,
+                            const char *citation) {
+    for (size_t i = 0; i < NUM_OP_SPECS; i++) {
+        if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) {
+            fprintf(stderr, "[TKM CustomOp Error] Cannot overwrite built-in operator '%s'.\n", dsl_name);
+            return -1;
+        }
+    }
+    TkmOpSpec built;
+    if (!tkm_custom_spec_build(&built, dsl_name, fwd_expr, bwd_expr, bwd_w_expr,
+                               has_weight, default_fval, citation)) {
+        return -1;
+    }
+    for (int i = 0; i < g_num_custom_ops; i++) {
+        if (g_custom_ops[i].dsl_name && !strcmp(g_custom_ops[i].dsl_name, dsl_name)) {
+            tkm_custom_spec_free_fields(&g_custom_ops[i]);
+            g_custom_ops[i] = built;
+            return (int)NUM_OP_SPECS + i;
+        }
+    }
+    if (g_num_custom_ops >= TKM_MAX_CUSTOM_OPS) {
+        fprintf(stderr, "[TKM CustomOp Error] Exceeded max global custom ops (%d).\n", TKM_MAX_CUSTOM_OPS);
+        tkm_custom_spec_free_fields(&built);
+        return -1;
+    }
+    int slot = g_num_custom_ops++;
+    g_custom_ops[slot] = built;
+    return (int)NUM_OP_SPECS + slot;
+}
+
+void tkm_reset_custom_ops(void) {
+    for (int i = 0; i < g_num_custom_ops; i++) {
+        tkm_custom_spec_free_fields(&g_custom_ops[i]);
+    }
+    g_num_custom_ops = 0;
+}
+
+int tkm_graph_register_formula_op(TkmGraph *g,
+                                  const char *dsl_name,
+                                  const char *fwd_expr,
+                                  const char *bwd_expr,
+                                  const char *bwd_w_expr,
+                                  int has_weight,
+                                  float default_fval,
+                                  const char *citation) {
+    if (!g) return -1;
+    TkmOpSpec built;
+    if (!tkm_custom_spec_build(&built, dsl_name, fwd_expr, bwd_expr, bwd_w_expr,
+                               has_weight, default_fval, citation)) {
+        return -1;
+    }
+    for (int i = 0; i < g->num_custom_ops; i++) {
+        if (g->custom_ops[i].dsl_name && !strcmp(g->custom_ops[i].dsl_name, dsl_name)) {
+            tkm_custom_spec_free_fields(&g->custom_ops[i]);
+            g->custom_ops[i] = built;
+            return i;
+        }
+    }
+    if (g->num_custom_ops >= g->custom_ops_cap) {
+        int ncap = (g->custom_ops_cap > 0) ? (g->custom_ops_cap * 2) : 16;
+        TkmOpSpec *nc = (TkmOpSpec*)realloc(g->custom_ops, (size_t)ncap * sizeof(TkmOpSpec));
+        if (!nc) {
+            tkm_custom_spec_free_fields(&built);
+            return -1;
+        }
+        g->custom_ops = nc;
+        g->custom_ops_cap = ncap;
+    }
+    int slot = g->num_custom_ops++;
+    g->custom_ops[slot] = built;
+    return slot;
+}
 
 const TkmOpSpec *tkm_find_spec_by_op(TkmOpType op) {
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
@@ -651,8 +889,11 @@ const TkmOpSpec *tkm_find_spec_by_op(TkmOpType op) {
 }
 
 const TkmOpSpec *tkm_find_spec_by_index(int index) {
-    if (index < 0 || (size_t)index >= NUM_OP_SPECS) return NULL;
-    return &TKM_OP_REGISTRY[index];
+    if (index < 0) return NULL;
+    if ((size_t)index < NUM_OP_SPECS) return &TKM_OP_REGISTRY[index];
+    int ci = index - (int)NUM_OP_SPECS;
+    if (ci >= 0 && ci < g_num_custom_ops) return &g_custom_ops[ci];
+    return NULL;
 }
 
 const TkmOpSpec *tkm_find_spec_by_node(const TkmNode *node) {
@@ -661,149 +902,38 @@ const TkmOpSpec *tkm_find_spec_by_node(const TkmNode *node) {
     return tkm_find_spec_by_op(node->op);
 }
 
+const TkmOpSpec *tkm_find_spec_for_node(const TkmGraph *g, const TkmNode *node) {
+    if (!node) return NULL;
+    if (node->op == OP_USER_FLUID) {
+        if (node->spec_id < 0) {
+            int ci = -(node->spec_id + 1);
+            if (g && g->custom_ops && ci >= 0 && ci < g->num_custom_ops) {
+                return &g->custom_ops[ci];
+            }
+            return NULL;
+        }
+        return tkm_find_spec_by_index(node->spec_id);
+    }
+    return tkm_find_spec_by_op(node->op);
+}
+
 int tkm_get_spec_index(const TkmOpSpec *spec) {
     if (!spec) return -1;
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
         if (spec == &TKM_OP_REGISTRY[i]) return (int)i;
     }
+    for (int i = 0; i < g_num_custom_ops; i++) {
+        if (spec == &g_custom_ops[i]) return (int)NUM_OP_SPECS + i;
+    }
     return -1;
 }
 
 int tkm_get_spec_count(void) {
-    return (int)NUM_OP_SPECS;
-}
-
-typedef struct {
-    const char *p;
-    double x;
-    double w;
-    double fval;
-    int failed;
-} MathExprParser;
-
-static void math_expr_skip_ws(MathExprParser *parser) {
-    while (isspace((unsigned char)*parser->p)) parser->p++;
-}
-
-static double math_expr_parse_sum(MathExprParser *parser);
-
-static double math_expr_parse_primary(MathExprParser *parser) {
-    math_expr_skip_ws(parser);
-    if (*parser->p == '(') {
-        parser->p++;
-        double value = math_expr_parse_sum(parser);
-        math_expr_skip_ws(parser);
-        if (*parser->p != ')') parser->failed = 1;
-        else parser->p++;
-        return value;
-    }
-
-    if (isdigit((unsigned char)*parser->p) || *parser->p == '.') {
-        char *end = NULL;
-        double value = strtod(parser->p, &end);
-        if (end == parser->p) parser->failed = 1;
-        else parser->p = end;
-        return value;
-    }
-
-    if (isalpha((unsigned char)*parser->p) || *parser->p == '_') {
-        char name[32];
-        int len = 0;
-        while ((isalnum((unsigned char)*parser->p) || *parser->p == '_') && len < (int)sizeof(name) - 1) {
-            name[len++] = *parser->p++;
-        }
-        name[len] = '\0';
-        math_expr_skip_ws(parser);
-        if (*parser->p != '(') {
-            if (!strcmp(name, "x")) return parser->x;
-            if (!strcmp(name, "w")) return parser->w;
-            if (!strcmp(name, "fval")) return parser->fval;
-            if (!strcmp(name, "pi")) return 3.14159265358979323846;
-            parser->failed = 1;
-            return 0.0;
-        }
-
-        parser->p++;
-        double a = math_expr_parse_sum(parser);
-        math_expr_skip_ws(parser);
-        int has_b = (*parser->p == ',');
-        double b = 0.0;
-        if (has_b) {
-            parser->p++;
-            b = math_expr_parse_sum(parser);
-        }
-        math_expr_skip_ws(parser);
-        if (*parser->p != ')') parser->failed = 1;
-        else parser->p++;
-
-        if (!strcmp(name, "exp") && !has_b) return exp(a);
-        if ((!strcmp(name, "log") || !strcmp(name, "ln")) && !has_b) return log(a);
-        if (!strcmp(name, "log1p") && !has_b) return log1p(a);
-        if (!strcmp(name, "sqrt") && !has_b) return sqrt(a);
-        if (!strcmp(name, "sin") && !has_b) return sin(a);
-        if (!strcmp(name, "cos") && !has_b) return cos(a);
-        if (!strcmp(name, "tanh") && !has_b) return tanh(a);
-        if (!strcmp(name, "erf") && !has_b) return erf(a);
-        if (!strcmp(name, "atan") && !has_b) return atan(a);
-        if (!strcmp(name, "abs") && !has_b) return fabs(a);
-        if (!strcmp(name, "max") && has_b) return fmax(a, b);
-        if (!strcmp(name, "min") && has_b) return fmin(a, b);
-        if (!strcmp(name, "pow") && has_b) return pow(a, b);
-        parser->failed = 1;
-        return 0.0;
-    }
-
-    parser->failed = 1;
-    return 0.0;
-}
-
-static double math_expr_parse_unary(MathExprParser *parser) {
-    math_expr_skip_ws(parser);
-    if (*parser->p == '+') {
-        parser->p++;
-        return math_expr_parse_unary(parser);
-    }
-    if (*parser->p == '-') {
-        parser->p++;
-        return -math_expr_parse_unary(parser);
-    }
-    return math_expr_parse_primary(parser);
-}
-
-static double math_expr_parse_product(MathExprParser *parser) {
-    double value = math_expr_parse_unary(parser);
-    while (!parser->failed) {
-        math_expr_skip_ws(parser);
-        char op = *parser->p;
-        if (op != '*' && op != '/') break;
-        parser->p++;
-        double rhs = math_expr_parse_unary(parser);
-        value = op == '*' ? value * rhs : value / rhs;
-    }
-    return value;
-}
-
-static double math_expr_parse_sum(MathExprParser *parser) {
-    double value = math_expr_parse_product(parser);
-    while (!parser->failed) {
-        math_expr_skip_ws(parser);
-        char op = *parser->p;
-        if (op != '+' && op != '-') break;
-        parser->p++;
-        double rhs = math_expr_parse_product(parser);
-        value = op == '+' ? value + rhs : value - rhs;
-    }
-    return value;
+    return (int)NUM_OP_SPECS + g_num_custom_ops;
 }
 
 int tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value) {
-    if (!expr || !out_value) return 0;
-    MathExprParser parser = { expr, x, w, fval, 0 };
-    double value = math_expr_parse_sum(&parser);
-    math_expr_skip_ws(&parser);
-    if (parser.failed || *parser.p) return 0;
-    *out_value = value;
-    return 1;
+    return tkm_formula_eval_f64(expr, x, w, fval, out_value);
 }
 
 int tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value) {
@@ -842,10 +972,29 @@ const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
         return tkm_find_spec_by_op(OP_ADALN);
     if (!strcmp(dsl_name, "L2Loss") || !strcmp(dsl_name, "FlowLoss"))
         return tkm_find_spec_by_op(OP_MSE_LOSS);
+    for (int i = 0; i < g_num_custom_ops; i++) {
+        if (g_custom_ops[i].dsl_name && !strcmp(g_custom_ops[i].dsl_name, dsl_name))
+            return &g_custom_ops[i];
+    }
     for (size_t i = 0; i < NUM_OP_SPECS; i++) {
         if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) return &TKM_OP_REGISTRY[i];
     }
     return NULL;
+}
+
+const TkmOpSpec *tkm_find_spec_in_graph(const TkmGraph *g, const char *dsl_name, int *out_spec_id) {
+    if (!dsl_name) return NULL;
+    if (g && g->custom_ops) {
+        for (int i = 0; i < g->num_custom_ops; i++) {
+            if (g->custom_ops[i].dsl_name && !strcmp(g->custom_ops[i].dsl_name, dsl_name)) {
+                if (out_spec_id) *out_spec_id = -(i + 1);
+                return &g->custom_ops[i];
+            }
+        }
+    }
+    const TkmOpSpec *s = tkm_find_spec_by_name(dsl_name);
+    if (s && out_spec_id) *out_spec_id = tkm_get_spec_index(s);
+    return s;
 }
 
 /* =========================================================================

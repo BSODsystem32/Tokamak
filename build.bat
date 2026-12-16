@@ -44,7 +44,7 @@ if exist src\tkm.rc (
     set RES_FILE=
 )
 
-set "LIB_SRCS=src\tkm_registry.c src\tkm_core.c src\tkm_codegen.c src\tkm_safetensors.c src\tkm_gguf.c src\tkm_nvrtc.cu src\tkm_quant_moe_kernels.cu src\tkm_gpu.cu src\tkm_kv_infer.cu src\tkm_paged_kv.cu src\tkm_diffusion.cu src\tkm_lora_moe_audit.cu src\tkm_multigpu.cu"
+set "LIB_SRCS=src\tkm_formula.c src\tkm_registry.c src\tkm_core.c src\tkm_codegen.c src\tkm_safetensors.c src\tkm_gguf.c src\tkm_nvrtc.cu src\tkm_quant_moe_kernels.cu src\tkm_gpu.cu src\tkm_kv_infer.cu src\tkm_paged_kv.cu src\tkm_diffusion.cu src\tkm_lora_moe_audit.cu src\tkm_multigpu.cu"
 
 echo [Tokamak] 1/4 Building static library tkm_static.lib...
 nvcc --lib %STATIC_FLAGS% %ARCH% %LIB_SRCS% -o tkm_static.lib

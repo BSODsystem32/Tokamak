@@ -3,7 +3,8 @@ ARCH   ?= -arch=sm_86
 CFLAGS := -O3 -Iinclude
 LDFLAGS := -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs -lnvrtc -lcuda -lcublas -lcublasLt -lm
 
-LIB_C_SRCS := src/tkm_registry.c \
+LIB_C_SRCS := src/tkm_formula.c \
+              src/tkm_registry.c \
         src/tkm_core.c \
         src/tkm_codegen.c \
         src/tkm_safetensors.c \

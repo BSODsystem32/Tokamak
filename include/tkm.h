@@ -273,6 +273,8 @@ typedef struct {
     int          use_reflect_border;
     int          out_node_id;
     int          H, W, C;
+    int          dup_of_group;       /* -1 if canonical; >= 0 index of canonical group sharing kernel */
+    int          is_vec4_pointwise;  /* 1 if eligible for 128-bit uint4 (8x FP16/BF16) vectorization */
     TkmKernelSig fwd_sig;
     TkmKernelSig bwd_sig;
 } PlasmaGroup;
@@ -287,6 +289,9 @@ typedef struct TkmGraph {
     PlasmaGroup     *groups;
     int              num_groups;
     int              groups_cap;
+    TkmOpSpec       *custom_ops;       /* Graph-scoped static defop specs (owned by TkmGraph) */
+    int              num_custom_ops;
+    int              custom_ops_cap;
     int              batch_size;
     TkmRngType       default_rng;
     TkmOptimizerCfg  opt;
@@ -314,8 +319,26 @@ const TkmOpSpec     *tkm_find_spec_by_op(TkmOpType op);
 const TkmOpSpec     *tkm_find_spec_by_name(const char *dsl_name);
 const TkmOpSpec     *tkm_find_spec_by_index(int index);
 const TkmOpSpec     *tkm_find_spec_by_node(const TkmNode *node);
+const TkmOpSpec     *tkm_find_spec_for_node(const TkmGraph *g, const TkmNode *node);
+const TkmOpSpec     *tkm_find_spec_in_graph(const TkmGraph *g, const char *dsl_name, int *out_spec_id);
 int                  tkm_get_spec_index(const TkmOpSpec *spec);
 int                  tkm_get_spec_count(void);
+TKM_API int          tkm_register_formula_op(const char *dsl_name,
+                                             const char *fwd_expr,
+                                             const char *bwd_expr,
+                                             const char *bwd_w_expr,
+                                             int         has_weight,
+                                             float       default_fval,
+                                             const char *citation);
+TKM_API void         tkm_reset_custom_ops(void);
+TKM_API int          tkm_graph_register_formula_op(TkmGraph   *g,
+                                                   const char *dsl_name,
+                                                   const char *fwd_expr,
+                                                   const char *bwd_expr,
+                                                   const char *bwd_w_expr,
+                                                   int         has_weight,
+                                                   float       default_fval,
+                                                   const char *citation);
 int                  tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value);
 int                  tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value);
 int                  tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value);
@@ -342,6 +365,7 @@ TKM_API void  tkm_plan_memory(TkmGraph *g);
 TKM_API void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 TKM_API void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 TKM_API char *tkm_codegen_cuda_string(const TkmGraph *g);
+TKM_API char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
 
 /* =========================================================================
    Public High-Level Engine C API (For External C / C++ / Python / Rust Callers)

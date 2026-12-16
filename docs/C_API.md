@@ -1085,7 +1085,19 @@ void  tkm_plan_memory(TkmGraph *g);
 void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 void  tkm_dump_summary(const TkmGraph *g, FILE *out);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
+char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
+int   tkm_register_formula_op(const char *dsl_name, const char *fwd_expr,
+                              const char *bwd_expr, const char *bwd_w_expr,
+                              int has_weight, float default_fval,
+                              const char *citation);
+void  tkm_reset_custom_ops(void);
+int   tkm_graph_register_formula_op(TkmGraph *g, const char *dsl_name,
+                                    const char *fwd_expr, const char *bwd_expr,
+                                    const char *bwd_w_expr, int has_weight,
+                                    float default_fval, const char *citation);
 ```
+
+When `bwd_expr` (or `bwd_w_expr` when `has_weight != 0`) is `NULL`, Tokamak automatically derives the symbolic derivative from `fwd_expr` and optimizes both forward and backward kernels via DAG CSE and strength reduction. `tkm_graph_register_formula_op` registers a graph-scoped static operator owned by `g` (identical to `.tkm` `defop` declarations), whereas `tkm_register_formula_op` registers a process-wide operator reusable across graphs. `tkm_codegen_cuda_string_ex(g, 0)` omits backward kernels entirely; `tkm_codegen_cuda_string(g)` guards backward kernels with `#ifndef TKM_INFER_ONLY` so `tkm_runtime_ignite_inference` automatically skips compiling them.
 
 The expected order is:
 
