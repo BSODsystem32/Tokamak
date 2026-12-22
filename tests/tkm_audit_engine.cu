@@ -6222,7 +6222,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.0\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.1\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -6651,8 +6651,10 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
         tkm_optimize_and_bind(&g);
         tkm_plan_memory(&g);
         char *src = tkm_codegen_cuda_string(&g);
-        if (!src || !strstr(src, "tkm_jit_gdn_fwd_n") || !strstr(src, "tkm_jit_gdn_bwd_n")) {
-            fprintf(stderr, "  [FAIL] GatedDeltaNet Hook JIT kernels not emitted.\n");
+        if (!src || !strstr(src, "tkm_jit_gdn_fwd_n") || !strstr(src, "tkm_jit_gdn_bwd_n") ||
+            !strstr(src, "__launch_bounds__(32, 8)") || !strstr(src, "tkm_jit_gdn_warp_sum_32") ||
+            strstr(src, "s_dq[")) {
+            fprintf(stderr, "  [FAIL] GatedDeltaNet Hook JIT D=32 single-warp specialization missing.\n");
             ok = 0;
         }
         TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
@@ -6681,6 +6683,50 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
             tkm_runtime_free(rt);
         }
         tkm_graph_free(&g);
+        /* Also verify D=64 (NT=64, 2 warps) and D=96 (NT=128, 4 warps) hooked GDN specialization */
+        if (ok) {
+            const int dims[2] = {64, 96};
+            const char *expect_lb[2] = {"__launch_bounds__(64, 4)", "__launch_bounds__(128, 2)"};
+            const char *expect_fn[2] = {"tkm_jit_gdn_block_sum_64", "tkm_jit_gdn_block_sum_128"};
+            for (int di = 0; di < 2 && ok; di++) {
+                int D_t = dims[di];
+                char dsl_buf[512];
+                snprintf(dsl_buf, sizeof(dsl_buf),
+                    "defop MambaDecay(a) = exp(-softplus(a))\n"
+                    "input: 1x8x%d\n"
+                    "flow:\n"
+                    "  s: GatedDeltaNet(heads=1, d=%d, decay=MambaDecay) -> FC(4) -> SoftmaxCE\n", D_t, D_t);
+                TkmGraph g2 = {0};
+                tkm_parse_dsl(&g2, dsl_buf, 2);
+                tkm_optimize_and_bind(&g2);
+                tkm_plan_memory(&g2);
+                char *s2 = tkm_codegen_cuda_string(&g2);
+                if (!s2 || !strstr(s2, expect_lb[di]) || !strstr(s2, expect_fn[di])) {
+                    fprintf(stderr, "  [FAIL] GDN Hook JIT D=%d specialization missing (%s / %s).\n", D_t, expect_lb[di], expect_fn[di]);
+                    ok = 0;
+                }
+                TkmRuntime *rt2 = (ok && s2) ? tkm_runtime_ignite_ex(&g2, s2, 1, strict_ieee) : NULL;
+                tkm_free_string(s2);
+                if (!rt2) {
+                    fprintf(stderr, "  [FAIL] GDN Hook JIT D=%d ignite failed.\n", D_t);
+                    ok = 0;
+                } else {
+                    int n2 = 2 * 8 * D_t;
+                    float *hx2 = (float*)calloc((size_t)n2, sizeof(float));
+                    uint8_t *hy2 = (uint8_t*)calloc(16, sizeof(uint8_t));
+                    for (int i = 0; i < n2; i++) hx2[i] = 0.05f * sinf((float)i * 0.19f);
+                    for (int i = 0; i < 16; i++) hy2[i] = (uint8_t)(i % 4);
+                    float l2 = tkm_runtime_step(rt2, hx2, hy2, 1e-2f);
+                    if (!isfinite(l2)) {
+                        fprintf(stderr, "  [FAIL] GDN Hook JIT D=%d non-finite loss.\n", D_t);
+                        ok = 0;
+                    }
+                    free(hx2); free(hy2);
+                    tkm_runtime_free(rt2);
+                }
+                tkm_graph_free(&g2);
+            }
+        }
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.21d Programmable SSM / GatedDeltaNet (MambaDecay + TempBeta(w) + LinearGLA)] %s\n", ok ? "PASS" : "FAIL");
     }
