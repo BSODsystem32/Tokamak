@@ -45,9 +45,20 @@ link libraries. The SDK does not include an NVIDIA driver.
 
 ### Building this repository
 
-On Windows, run `build.bat` from an x64 Native Tools Command Prompt for
-Visual Studio. It builds the CLI, DLL/import library, static library, and C
-ABI examples.
+On Windows, run `build.bat` (auto-initializes MSVC x64 via `vswhere` if needed).
+It performs parallel incremental builds into `build/obj/` and shares compiled
+objects between `tkm_static.lib` and `tkm.dll` (via an auto-generated
+`build/tkm.def`):
+
+```cmd
+build.bat          # Full incremental build (CLI, DLL/import lib, static lib, 22 examples, audit)
+build.bat core     # Fast dev build (tkm_static.lib, tkm.exe, tkm_audit.exe)
+build.bat dll      # Build tkm_static.lib and tkm.dll (+ tkm.lib) only
+build.bat clean    # Remove build/ cache and generated binaries
+```
+
+Set `ARCH=-arch=sm_XX` or `JOBS=N` to override the target GPU architecture or
+parallelism.
 
 On Linux:
 

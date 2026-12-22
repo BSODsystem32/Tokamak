@@ -163,7 +163,7 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
   * Synthesizes `.tkm` graphs on the fly for CLIP Text Encoder + `UNet2DConditionModel` (`SD 1.5` / `Tiny-SD` / `SD 2.1`) or `DiT` + `AutoencoderKL` VAE Decoder directly from `.safetensors` (with 1D `.bias[r0:r1]` slicing, `4D [O,I,1,1] <-> 2D [O,I]` bridging, and `--low-vram` sequential staging), and serves in-memory Base64 PNGs (`tkm_image_save_png_memory`) via `POST /v1/images/generations`.
 
 ### 5.12 Modular GPU Backend, Persistent `CUBIN` Cache, Dynamic IR & Zero-Sync GradAccum (`v12.1.0`)
-* **7-Unit Zero-RDC CUDA Split (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**: Separates NVRTC compilation/caching (`tkm_nvrtc.cu`), quantized/MoE kernels (`tkm_quant_moe_kernels.cu`), core graph/optimizer runtime (`tkm_gpu.cu`), stateful KV/speculative/alignment (`tkm_kv_infer.cu`), Paged-KV continuous batching (`tkm_paged_kv.cu`), generative diffusion (`tkm_diffusion.cu`), and serialization/audit bridges (`tkm_lora_moe_audit.cu`).
+* **Modular Zero-RDC CUDA Split (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**: Separates NVRTC compilation/caching (`tkm_nvrtc.cu`), quantized/MoE kernels (`tkm_quant_moe_kernels.cu`), FlashAttention-2 WMMA Forward (`tkm_flash_attn_fwd.cu`), Backward `dQ` (`tkm_flash_attn_bwd_dq.cu`), Backward `dK/dV` (`tkm_flash_attn_bwd_dkv.cu`), Dense/Split-KV inference kernels (`tkm_kv_kernels.cu`), core graph/optimizer runtime (`tkm_gpu.cu`), stateful KV/speculative/alignment (`tkm_kv_infer.cu`), Paged-KV continuous batching (`tkm_paged_kv.cu`), generative diffusion (`tkm_diffusion.cu`), serialization/audit bridges (`tkm_lora_moe_audit.cu`), and multi-GPU collectives (`tkm_multigpu.cu`) into 12 parallel-compilable translation units.
 * **SHA-256 `CUBIN`/PTX Disk Cache & Dynamic IR**: Compiles NVRTC Plasma/decode/paged modules directly to `sm_XX` SASS `CUBIN` cached in `.tkm_cache/*.tkmjit` (with payload SHA-256 verification and atomic rename), while dynamically growing `TkmGraph` (`nodes`/`groups`) and 64-bit `SgdTensorList` (`int64_t` offsets) without static array caps.
 * **3-Graph Gradient Accumulation & Device-Side LR Schedule**: Captures `accum_first_exec`, `accum_mid_exec`, and `step_exec` for $K$-step micro-batch accumulation, folding $1/K$ mean scaling and `TKM_LR_{COSINE,LINEAR,CONSTANT_WARMUP}` updates directly into `k_opt_finalize_scale` with zero host sync.
 
@@ -223,6 +223,10 @@ tkm/
 │   ├── tkm_v12_kernels.cuh     # TimeEmbed, GroupNorm, AdaLN, Spatial Attn & MSELoss Kernels
 │   ├── tkm_nvrtc.cu            # NVRTC Compiler, Persistent SHA-256 CUBIN/PTX Disk Cache & PTX Audit
 │   ├── tkm_quant_moe_kernels.cu # WMMA W4A16/W8A16/FP8 Quantized GEMMs & Token-Grouped Sparse MoE
+│   ├── tkm_flash_attn_fwd.cu   # FlashAttention-2 Tensor Core (WMMA) Forward Kernels (FP16/BF16)
+│   ├── tkm_flash_attn_bwd_dq.cu # FlashAttention-2 Tensor Core (WMMA) Backward dQ Kernels (FP16/BF16)
+│   ├── tkm_flash_attn_bwd_dkv.cu # FlashAttention-2 Tensor Core (WMMA) Backward dK/dV Kernels (FP16/BF16)
+│   ├── tkm_kv_kernels.cu       # Dense KV-Cache & FlashDecoding Split-KV Kernels (FP16/Q8/Q4)
 │   ├── tkm_gpu.cu              # Core CUDA Graph Runtime, Dynamic Optimizer, GradAccum & LR Scheduler
 │   ├── tkm_kv_infer.cu         # Stateful KV-Cache, Speculative Decoding, VLM & DPO/SimPO/GRPO
 │   ├── tkm_paged_kv.cu         # Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching
@@ -268,8 +272,10 @@ tkm/
 │   ├── SPEC_DSL.md             # Complete .tkm language & operator specification
 │   └── TRADEMARK.md            # Branding and redistribution policy
 ├── assets/                     # Logo & Tokamak Studio screenshots
-├── build.bat                   # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
-├── Makefile                    # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.1.1)
+├── scripts/
+│   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
+├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, clean, rebuild)
+├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.1.2)
 └── README.md
 ```

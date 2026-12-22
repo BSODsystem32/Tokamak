@@ -4,7 +4,7 @@
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.1.1-blue" alt="Release v14.1.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.1.2-blue" alt="Release v14.1.2" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
@@ -104,9 +104,11 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture
 ## ⚡ 60-Second Quick Start
 
 ### 1. Build
-**Windows (MSVC x64 Native Tools Command Prompt + CUDA 11.6–13.x):**
+**Windows (MSVC x64 + CUDA 11.6–13.x — Parallel & Incremental):**
 ```cmd
-build.bat
+build.bat          # Full incremental build (tkm.exe, tkm.dll, tkm_static.lib, examples, tkm_audit.exe)
+build.bat core     # Fast dev loop (tkm_static.lib, tkm.exe, tkm_audit.exe only)
+build.bat rebuild  # Clean object cache and full rebuild
 ```
 **Linux (GCC + CUDA 11.6–13.x):**
 ```bash
@@ -158,7 +160,7 @@ int main(void) {
 | **[docs/C_API.md](docs/C_API.md)** | Public C/C++ ABI, static/shared SDK linking & deployment guide |
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |
 | **[docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md)** | Authoring & contributing formula-defined research operators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.1.1`) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.1.2`) |
 
 ---
 
