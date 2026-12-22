@@ -975,11 +975,16 @@ static int handle_api_graph_compile(const char *body, size_t len,
         sb_json_str(&sb, (n->op == OP_USER_FLUID) ? "Formula" : cat_name(n->cat));
         sb_printf(&sb, ",\"H\":%d,\"W\":%d,\"C\":%d,\"in0\":%d,\"in1\":%d,\"in2\":%d",
                   n->H, n->W, n->C, n->in0, n->in1, n->in2);
-        sb_printf(&sb, ",\"group_id\":%d,\"dead\":%s,\"ckpt_id\":%d,\"out_bytes\":%llu,\"is_custom\":%s}",
+        sb_printf(&sb, ",\"group_id\":%d,\"dead\":%s,\"ckpt_id\":%d,\"out_buf_id\":%d,\"out_offset\":%llu,\"grad_offset\":%llu,\"out_bytes\":%llu,\"live_birth\":%d,\"live_death\":%d,\"is_custom\":%s}",
                   node_grp ? node_grp[i] : -1,
                   n->dead ? "true" : "false",
                   n->ckpt_id,
+                  n->out_buf_id,
+                  (unsigned long long)n->out_offset,
+                  (unsigned long long)n->grad_offset,
                   (unsigned long long)n->out_bytes,
+                  n->live_birth,
+                  n->live_death,
                   (n->op == OP_USER_FLUID) ? "true" : "false");
     }
     sb_append(&sb, "],\"groups\":[");
