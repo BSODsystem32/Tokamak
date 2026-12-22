@@ -2,6 +2,16 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.1.1 highlights
+
+Patch release specializing **GatedDeltaNet SSM block size & warp reductions** across both NVRTC JIT hook kernels and built-in recurrent kernels:
+
+* **Dynamic Warp-Specialized GatedDeltaNet JIT & Built-In Kernels (`src/tkm_codegen.c`, `src/tkm_gpu.cu`, `src/tkm_v11_kernels.cuh`)**:
+  * Dynamically specializes CTA block size `NT = (D <= 32) ? 32 : ((D <= 64) ? 64 : 128)` with `__launch_bounds__(NT, 256 / NT)` for both programmable hooked `tkm_jit_gdn_fwd/bwd` and built-in `k_gdn_recur_fwd/bwd`.
+  * For `D <= 32` (`NT=32`, 1 warp per head): eliminates idle warps (4× resident heads per SM), replaces `__syncthreads()` with `__syncwarp()`, reduces via pure-register `__shfl_xor_sync` (`tkm_jit_gdn_warp_sum_32` / `TkmGdnWarpOps<32>`) without `s_red`, and stores backward `dq_hat`/`dk_hat` directly in registers (eliminating `s_dq`/`s_dk`, reducing `D=32` backward shared memory by 80.2% from 1,296 B to 256 B).
+  * For `32 < D <= 64` (`NT=64`, 2 warps per head): uses 2-warp reduction (`tkm_jit_gdn_block_sum_64` / `TkmGdnWarpOps<64>`) and halves `s_dq`/`s_dk` shared memory.
+  * Verified zero errors/hazards across `D=32/48/64/96` with `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
+
 ## v14.1.0 highlights
 
 Minor release adding **non-breaking Arena Memory Map JSON C ABI & headless CLI export** alongside the interactive Tokamak Studio Arena Memory Map visualizer:

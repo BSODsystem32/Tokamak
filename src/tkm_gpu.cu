@@ -4454,7 +4454,8 @@ void tkm_gpu_exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
             &hw_dec, &hw_bet,
             &B_run, &T_run, &T_cap, &H, &D, &ld_st
         };
-        CU_CHECK(cuLaunchKernel(st->jit_hook_fwd, (unsigned int)(B_run * H), 1, 1, 128, 1, 1,
+        unsigned int gdn_nt = (D <= 32) ? 32u : ((D <= 64) ? 64u : 128u);
+        CU_CHECK(cuLaunchKernel(st->jit_hook_fwd, (unsigned int)(B_run * H), 1, 1, gdn_nt, 1, 1,
                                 0, (CUstream)rt->stream, kargs, NULL));
     } else {
         launch_gdn_recur_fwd(
@@ -4572,7 +4573,8 @@ static void exec_gdn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
             &hw_dec, &hw_bet, &st->d_dhook_w, &st->d_dhook_w2,
             &B_run, &T, &H, &D
         };
-        CU_CHECK(cuLaunchKernel(st->jit_hook_bwd, (unsigned int)(B_run * H), 1, 1, 128, 1, 1,
+        unsigned int gdn_nt = (D <= 32) ? 32u : ((D <= 64) ? 64u : 128u);
+        CU_CHECK(cuLaunchKernel(st->jit_hook_bwd, (unsigned int)(B_run * H), 1, 1, gdn_nt, 1, 1,
                                 0, (CUstream)rt->stream, kargs, NULL));
     } else {
         launch_gdn_recur_bwd(

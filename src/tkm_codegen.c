@@ -2178,14 +2178,39 @@ static void emit_ssm_state_eval(StrBuf *sb, const TkmOpSpec *spec, const char *e
 }
 
 static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backward) {
-    int emitted_helper = 0;
+    unsigned int emitted_helpers = 0;
     for (int nid = 0; nid < g->num_nodes; nid++) {
         const TkmNode *n = &g->nodes[nid];
         if (n->dead || n->op != OP_GATED_DELTANET) continue;
         if (!TKM_HAS_HOOK(n->ssm_decay_spec_id) && !TKM_HAS_HOOK(n->ssm_beta_spec_id) && !TKM_HAS_HOOK(n->ssm_state_spec_id)) continue;
 
-        if (!emitted_helper) {
-            emitted_helper = 1;
+        int D = n->head_dim > 0 ? n->head_dim : 32;
+        int NT = (D <= 32) ? 32 : ((D <= 64) ? 64 : 128);
+        int NW = NT / 32;
+        int min_blks = 256 / NT;
+        const char *sync_stmt = (NW == 1) ? "__syncwarp();" : "__syncthreads();";
+
+        if (NW == 1 && !(emitted_helpers & 1u)) {
+            emitted_helpers |= 1u;
+            sb_printf(sb,
+                "__device__ __forceinline__ float tkm_jit_gdn_warp_sum_32(float v) {\n"
+                "    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);\n"
+                "    return v;\n"
+                "}\n\n");
+        } else if (NW == 2 && !(emitted_helpers & 2u)) {
+            emitted_helpers |= 2u;
+            sb_printf(sb,
+                "__device__ __forceinline__ float tkm_jit_gdn_block_sum_64(float v, float *s_red) {\n"
+                "    int lane = threadIdx.x & 31; int wid = threadIdx.x >> 5;\n"
+                "    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);\n"
+                "    if (lane == 0) s_red[wid] = v;\n"
+                "    __syncthreads();\n"
+                "    float tot = s_red[0] + s_red[1];\n"
+                "    __syncthreads();\n"
+                "    return tot;\n"
+                "}\n\n");
+        } else if (NW == 4 && !(emitted_helpers & 4u)) {
+            emitted_helpers |= 4u;
             sb_printf(sb,
                 "__device__ __forceinline__ float tkm_jit_gdn_block_sum_128(float v, float *s_red) {\n"
                 "    int lane = threadIdx.x & 31; int wid = threadIdx.x >> 5;\n"
@@ -2205,11 +2230,14 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "}\n\n");
         }
 
+        const char *red_fn  = (NW == 1) ? "tkm_jit_gdn_warp_sum_32" :
+                              (NW == 2) ? "tkm_jit_gdn_block_sum_64" : "tkm_jit_gdn_block_sum_128";
+        const char *red_arg = (NW == 1) ? "" : ", s_red";
+
         const TkmOpSpec *sp_decay = TKM_HAS_HOOK(n->ssm_decay_spec_id) ? tkm_find_spec_by_id(g, n->ssm_decay_spec_id) : NULL;
         const TkmOpSpec *sp_beta  = TKM_HAS_HOOK(n->ssm_beta_spec_id)  ? tkm_find_spec_by_id(g, n->ssm_beta_spec_id)  : NULL;
         const TkmOpSpec *sp_state = TKM_HAS_HOOK(n->ssm_state_spec_id) ? tkm_find_spec_by_id(g, n->ssm_state_spec_id) : NULL;
 
-        int D = n->head_dim > 0 ? n->head_dim : 32;
         int decay_has_w = (sp_decay && (sp_decay->res_flags & RES_PARAM_WEIGHT));
         int beta_has_w  = (sp_beta  && (sp_beta->res_flags  & RES_PARAM_WEIGHT));
 
@@ -2239,19 +2267,25 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
         char *dst_dg = sp_state ? diff_hook_spec_wrt(sp_state, "g") : NULL;
         char *dst_db = sp_state ? diff_hook_spec_wrt(sp_state, "b") : NULL;
 
-        sb_printf(sb, "// --- v14.0.0 Programmable GatedDeltaNet JIT (node #%d, D=%d) ---\n", nid, D);
+        sb_printf(sb, "// --- v14.0.0 Programmable GatedDeltaNet JIT (node #%d, D=%d, NT=%d) ---\n", nid, D, NT);
 
         /* ---- Forward Kernel ---- */
         sb_printf(sb,
-            "extern \"C\" __global__ __launch_bounds__(128, 2)\n"
+            "extern \"C\" __global__ __launch_bounds__(%d, %d)\n"
             "void tkm_jit_gdn_fwd_n%d(\n"
             "    const __half * __restrict__ QKV_h, const __half * __restrict__ BA_h, const float * __restrict__ b_ba,\n"
             "    __half * __restrict__ Out_h, float * __restrict__ state_inout, float * __restrict__ spec_states_out,\n"
             "    float * __restrict__ chk_states, const int * __restrict__ d_active_rows, const int * __restrict__ d_seq_slots,\n"
             "    const float * __restrict__ hook_w_decay, const float * __restrict__ hook_w_beta,\n"
             "    int B, int T_run, int T_cap, int H, int D_arg, int load_state) {\n"
-            "    const int D = %d; (void)D_arg;\n"
-            "    __shared__ float s_q[%d]; __shared__ float s_k[%d]; __shared__ float s_red[4];\n"
+            "    const int D = %d; (void)D_arg;\n",
+            NT, min_blks, nid, D);
+        if (NW == 1) {
+            sb_printf(sb, "    __shared__ float s_q[%d]; __shared__ float s_k[%d];\n", D, D);
+        } else {
+            sb_printf(sb, "    __shared__ float s_q[%d]; __shared__ float s_k[%d]; __shared__ float s_red[%d];\n", D, D, NW);
+        }
+        sb_printf(sb,
             "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H; int tid = threadIdx.x;\n"
             "    if (b >= B) return;\n"
             "    int act_t = T_run;\n"
@@ -2277,16 +2311,17 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             "        float qv = (tid < D) ? __half2float(__ldg(&qkv_r[h * D + tid])) : 0.0f;\n"
             "        float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
             "        float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
-            "        float q_sq = tkm_jit_gdn_block_sum_128(qv * qv, s_red);\n"
-            "        float k_sq = tkm_jit_gdn_block_sum_128(kv * kv, s_red);\n"
+            "        float q_sq = %s(qv * qv%s);\n"
+            "        float k_sq = %s(kv * kv%s);\n"
             "        float rq = rsqrtf(q_sq + 1e-6f); float rk = rsqrtf(k_sq + 1e-6f);\n"
             "        if (tid < D) { s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
-            "        __syncthreads();\n"
+            "        %s\n"
             "        float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
             "        float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
-            nid, D, D, D, D,
+            D,
             sp_decay ? sp_decay->default_fval : 1.0f,
-            sp_beta  ? sp_beta->default_fval  : 1.0f);
+            sp_beta  ? sp_beta->default_fval  : 1.0f,
+            red_fn, red_arg, red_fn, red_arg, sync_stmt);
 
         if (sp_beta) {
             sb_printf(sb, "        float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -2333,18 +2368,18 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             "                for (int i = 0; i < D; i++) sp[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];\n"
             "            }\n"
             "        }\n"
-            "        __syncthreads();\n"
+            "        %s\n"
             "    }\n"
             "    if (st_ptr && !spec_states_out && tid < D) {\n"
             "        for (int i = 0; i < D; i++) st_ptr[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];\n"
             "    }\n"
-            "}\n\n");
+            "}\n\n", sync_stmt);
 
         /* ---- Backward 16-Step Checkpointed Adjoint Kernel ---- */
         if (include_backward) {
             sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
             sb_printf(sb,
-                "extern \"C\" __global__ __launch_bounds__(128, 2)\n"
+                "extern \"C\" __global__ __launch_bounds__(%d, %d)\n"
                 "void tkm_jit_gdn_bwd_n%d(\n"
                 "    const __half * __restrict__ QKV_h, const __half * __restrict__ BA_h, const float * __restrict__ b_ba,\n"
                 "    const __half * __restrict__ dOut_h, const float * __restrict__ chk_states, float * __restrict__ chunk_ws,\n"
@@ -2352,11 +2387,22 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "    const float * __restrict__ hook_w_decay, const float * __restrict__ hook_w_beta,\n"
                 "    float * __restrict__ hook_dw_decay, float * __restrict__ hook_dw_beta,\n"
                 "    int B, int T, int H, int D_arg) {\n"
-                "    const int D = %d; (void)D_arg;\n"
-                "    __shared__ float s_q[%d]; __shared__ float s_k[%d]; __shared__ float s_red[4];\n"
-                "    __shared__ float s_dq[4][%d]; __shared__ float s_dk[4][%d];\n"
-                "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
-                "    int tid = threadIdx.x; int lane = tid & 31; int wid = tid >> 5;\n"
+                "    const int D = %d; (void)D_arg;\n",
+                NT, min_blks, nid, D);
+            if (NW == 1) {
+                sb_printf(sb,
+                    "    __shared__ float s_q[%d]; __shared__ float s_k[%d];\n"
+                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
+                    "    int tid = threadIdx.x;\n", D, D);
+            } else {
+                sb_printf(sb,
+                    "    __shared__ float s_q[%d]; __shared__ float s_k[%d]; __shared__ float s_red[%d];\n"
+                    "    __shared__ float s_dq[%d][%d]; __shared__ float s_dk[%d][%d];\n"
+                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
+                    "    int tid = threadIdx.x; int lane = tid & 31; int wid = tid >> 5;\n",
+                    D, D, NW, NW, D, NW, D);
+            }
+            sb_printf(sb,
                 "    if (b >= B) return;\n"
                 "    int inner = H * D; float inv_sqrt_d = rsqrtf((float)D);\n"
                 "    float bias_beta = b_ba ? b_ba[h] : -1.0f; float bias_alpha = b_ba ? b_ba[H + h] : 2.0f;\n"
@@ -2372,22 +2418,21 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "        {\n"
                 "            const float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk) * (size_t)H + (size_t)h) * head_state_elems;\n"
                 "            if (tid < D) for (int i = 0; i < D; i++) my_ws[(size_t)i * (size_t)D + (size_t)tid] = cp[(size_t)i * (size_t)D + (size_t)tid];\n"
-                "            __syncthreads();\n"
+                "            %s\n"
                 "            for (int tl = 0; tl < c_len - 1; tl++) {\n"
                 "                int t = t_start + tl; size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
                 "                const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n"
                 "                float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
                 "                float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
-                "                float k_sq = tkm_jit_gdn_block_sum_128(kv * kv, s_red);\n"
+                "                float k_sq = %s(kv * kv%s);\n"
                 "                float rk = rsqrtf(k_sq + 1e-6f);\n"
                 "                if (tid < D) s_k[tid] = kv * rk;\n"
-                "                __syncthreads();\n"
+                "                %s\n"
                 "                float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
                 "                float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
-                nid, D, D, D, D, D,
                 sp_decay ? sp_decay->default_fval : 1.0f,
                 sp_beta  ? sp_beta->default_fval  : 1.0f,
-                D);
+                D, sync_stmt, red_fn, red_arg, sync_stmt);
 
             if (sp_beta) {
                 sb_printf(sb, "                float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -2429,7 +2474,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             }
             sb_printf(sb,
                 "                }\n"
-                "                __syncthreads();\n"
+                "                %s\n"
                 "            }\n"
                 "        }\n"
                 "        for (int tl = c_len - 1; tl >= 0; tl--) {\n"
@@ -2439,13 +2484,14 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "            float kv  = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
                 "            float vv  = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
                 "            float doj = (tid < D) ? __half2float(__ldg(&dOut_h[row * (size_t)inner + (size_t)(h * D + tid)])) : 0.0f;\n"
-                "            float q_sq = tkm_jit_gdn_block_sum_128(qv * qv, s_red);\n"
-                "            float k_sq = tkm_jit_gdn_block_sum_128(kv * kv, s_red);\n"
+                "            float q_sq = %s(qv * qv%s);\n"
+                "            float k_sq = %s(kv * kv%s);\n"
                 "            float rq = rsqrtf(q_sq + 1e-6f); float rk = rsqrtf(k_sq + 1e-6f);\n"
                 "            if (tid < D) { s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
-                "            __syncthreads();\n"
+                "            %s\n"
                 "            float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
-                "            float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n");
+                "            float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
+                sync_stmt, red_fn, red_arg, red_fn, red_arg, sync_stmt);
 
             if (sp_beta) {
                 sb_printf(sb, "            float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -2463,6 +2509,9 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             }
 
             sb_printf(sb, "            const float *prev_s = my_ws + (size_t)tl * head_state_elems;\n");
+            if (NW == 1) {
+                sb_printf(sb, "            float dq_hat = 0.0f, dk_hat = 0.0f;\n");
+            }
 
             if (sp_state) {
                 sb_printf(sb,
@@ -2505,8 +2554,10 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     "                    dq_p += __shfl_xor_sync(0xffffffffu, dq_p, sh);\n"
                     "                    dk_p += __shfl_xor_sync(0xffffffffu, dk_p, sh);\n"
                     "                }\n"
-                    "                if (lane == 0) { s_dq[wid][i] = dq_p; s_dk[wid][i] = dk_p; }\n"
-                    "            } }\n");
+                    "                %s\n"
+                    "            } }\n",
+                    (NW == 1) ? "if (tid == i) { dq_hat = dq_p; dk_hat = dk_p; }"
+                              : "if (lane == 0) { s_dq[wid][i] = dq_p; s_dk[wid][i] = dk_p; }");
             } else {
                 sb_printf(sb,
                     "            float u_j = 0.0f, ddelta_j = 0.0f;\n"
@@ -2536,14 +2587,17 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     "                    dq_p += __shfl_xor_sync(0xffffffffu, dq_p, sh);\n"
                     "                    dk_p += __shfl_xor_sync(0xffffffffu, dk_p, sh);\n"
                     "                }\n"
-                    "                if (lane == 0) { s_dq[wid][i] = dq_p; s_dk[wid][i] = dk_p; }\n"
-                    "            }\n");
+                    "                %s\n"
+                    "            }\n",
+                    (NW == 1) ? "if (tid == i) { dq_hat = dq_p; dk_hat = dk_p; }"
+                              : "if (lane == 0) { s_dq[wid][i] = dq_p; s_dk[wid][i] = dk_p; }");
             }
 
+            if (NW > 1) sb_printf(sb, "            __syncthreads();\n");
             sb_printf(sb,
-                "            __syncthreads();\n"
-                "            float dbeta  = tkm_jit_gdn_block_sum_128(dbeta_part, s_red);\n"
-                "            float dgamma = tkm_jit_gdn_block_sum_128(dgamma_part, s_red);\n");
+                "            float dbeta  = %s(dbeta_part%s);\n"
+                "            float dgamma = %s(dgamma_part%s);\n",
+                red_fn, red_arg, red_fn, red_arg);
             if (sp_beta) {
                 sb_printf(sb, "            float draw_b = 0.0f; { const float fval = %.6ff; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
                 emit_ssm_scalar_hook(sb, sp_beta, d_beta_db, "db_dr", "=", "raw_b", "w_bet", "            ");
@@ -2571,12 +2625,19 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 sb_printf(sb, "            float draw_a = dgamma * gamma * (1.0f - gamma);\n");
             }
 
+            if (NW == 2) {
+                sb_printf(sb,
+                    "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid]) : 0.0f;\n"
+                    "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid]) : 0.0f;\n");
+            } else if (NW == 4) {
+                sb_printf(sb,
+                    "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid] + s_dq[2][tid] + s_dq[3][tid]) : 0.0f;\n"
+                    "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid] + s_dk[2][tid] + s_dk[3][tid]) : 0.0f;\n");
+            }
             sb_printf(sb,
-                "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid] + s_dq[2][tid] + s_dq[3][tid]) : 0.0f;\n"
-                "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid] + s_dk[2][tid] + s_dk[3][tid]) : 0.0f;\n"
                 "            float tdq = (rq * inv_sqrt_d) * dq_hat; float tdk = rk * dk_hat;\n"
-                "            float q_dot_tdq = tkm_jit_gdn_block_sum_128(qv * tdq, s_red);\n"
-                "            float k_dot_tdk = tkm_jit_gdn_block_sum_128(kv * tdk, s_red);\n"
+                "            float q_dot_tdq = %s(qv * tdq%s);\n"
+                "            float k_dot_tdk = %s(kv * tdk%s);\n"
                 "            if (tid < D) {\n"
                 "                float dq_final = tdq - (rq * rq) * q_dot_tdq * qv;\n"
                 "                float dk_final = tdk - (rk * rk) * k_dot_tdk * kv;\n"
@@ -2590,7 +2651,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "                dBA_h[row * (size_t)(2 * H) + (size_t)(H + h)] = __float2half(draw_a);\n"
                 "                db_beta_acc += draw_b; db_alpha_acc += draw_a;\n"
                 "            }\n"
-                "            __syncthreads();\n"
+                "            %s\n"
                 "        }\n"
                 "    }\n"
                 "    if (tid == 0) {\n"
@@ -2599,7 +2660,8 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "        if (hook_dw_beta)  atomicAdd(&hook_dw_beta[h],  dw_bet_acc);\n"
                 "    }\n"
                 "}\n"
-                "#endif\n\n");
+                "#endif\n\n",
+                red_fn, red_arg, red_fn, red_arg, sync_stmt);
         }
 
         free(d_decay_da); free(d_decay_dw); free(d_beta_db); free(d_beta_dw);
