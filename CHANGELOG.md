@@ -2,6 +2,23 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.1.0 highlights
+
+Minor release adding **non-breaking Arena Memory Map JSON C ABI & headless CLI export** alongside the interactive Tokamak Studio Arena Memory Map visualizer:
+
+* **Non-Breaking Arena JSON C ABI (`include/tkm.h`, `src/tkm_core.c`, `src/tkm_gpu.cu`)**:
+  * Added `tkm_graph_export_arena_json(const TkmGraph *g, int train_mode)` and `tkm_runtime_export_arena_json(const TkmRuntime *rt)` exporting canonical `schema_version: 1` JSON (`summary`, `groups[]` with `func`/`bwd_func`/`dup_of`/`is_vec4`, and live `nodes[]` with `slot`, 256-byte aligned `out_offset`/`grad_offset`, `out_bytes`, `live_birth`..`live_death`, and `slot == -1` for register-confined `REG-FUSED` ops).
+* **Headless CLI Export (`src/main.c`)**:
+  * Added `--emit-arena <map.json|->` to `tkm inspect` / `tkm run` so engineers and CI pipelines can emit both generated NVRTC CUDA (`--emit out.cu`) and exact Arena byte-offset JSON without launching the web UI.
+* **Tokamak Studio Arena Memory Map & Fusion Offsets (`src/tkm_studio.c`, `src/tkm_studio_ui.h`)**:
+  * Extended `POST /api/graph/compile` `nodes[]` payload with `out_buf_id`, `out_offset`, `grad_offset`, `live_birth`, and `live_death`.
+  * Added an interactive **2D Static Arena Memory Map** canvas (topological step lifetime X-axis vs. byte offset Y-axis) with hover inspection, bidirectional table highlighting, `All` / `Arena Slots` / `Reg-Fused` filters, and one-click `Copy JSON` export aligned with `schema_version: 1`.
+  * Upgraded **GPU Fusion View** node cards (`S#k @0x...` / `REG-FUSED (0B)`) and **GPU PlasmaGroups** table (fused op chain + output slot & hex offset) with full `en` / `zh` / `ja` i18n.
+* **Documentation & Audit (`docs/C_API.md`, `docs/CLI_GUIDE.md`, `README.MD`, `tests/tkm_audit_engine.cu`)**:
+  * Documented the canonical Arena Memory Map JSON Schema (`schema_version: 1`), C ABI usage, headless CLI export, and Studio HTTP `curl` usage in `docs/C_API.md` (§7.1).
+  * Updated `README.MD` with refreshed Studio & Arena Memory Map screenshots and split detailed documentation under `docs/`.
+  * Added unit tests in `tests/tkm_audit_engine.cu` verifying `tkm_graph_export_arena_json`, `tkm_runtime_export_arena_json`, NULL safety, and Studio `v14.1.0` API fields.
+
 ## v14.0.0 highlights
 
 Tokamak 14.0.0 upgrades `defop` into a **Universal Multi-Variable Programmable Hook System** spanning Attention, GEMM/FFN Epilogues, and SSM/Linear-Recurrent layers — zero Python, zero Triton, zero external CUDA headers:

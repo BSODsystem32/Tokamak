@@ -52,7 +52,7 @@ typedef int tkm_sock_t;
 #include <stdlib.h>
 #include <string.h>
 
-#define TKM_STUDIO_VERSION      "14.0.0"
+#define TKM_STUDIO_VERSION      "14.1.0"
 #define TKM_STUDIO_MAX_REQ_BODY (256 * 1024)
 #define TKM_STUDIO_MAX_HDR_LEN  (16 * 1024)
 

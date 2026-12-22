@@ -6222,7 +6222,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.0.0\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.0\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -6355,6 +6355,66 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
                 fprintf(stderr, "  [FAIL] POST /api/graph/bench leaked global custom-op active owner refcount!\n");
                 ok = 0;
             }
+        }
+
+        /* v14.1.0 C ABI: tkm_graph_export_arena_json & tkm_runtime_export_arena_json */
+        if (tkm_graph_export_arena_json(NULL, 1) != NULL || tkm_runtime_export_arena_json(NULL) != NULL) {
+            fprintf(stderr, "  [FAIL] Arena JSON export did not reject NULL input\n");
+            ok = 0;
+        }
+        {
+            TkmGraph ag;
+            tkm_graph_init(&ag);
+            char ebuf[256] = {0};
+            const char *adsl =
+                "input: 1x1x32\n"
+                "flow:\n"
+                "  h: FC(32) -> SiLU\n"
+                "  out: FC(4) -> SoftmaxCE\n";
+            if (!tkm_parse_dsl_safe(&ag, adsl, 8, ebuf, sizeof(ebuf)) ||
+                !tkm_optimize_and_bind_safe(&ag, ebuf, sizeof(ebuf))) {
+                fprintf(stderr, "  [FAIL] Arena JSON test graph build failed: %s\n", ebuf);
+                ok = 0;
+            } else {
+                tkm_plan_memory_ex(&ag, 1);
+                char *gj = tkm_graph_export_arena_json(&ag, 1);
+                if (!gj || !strstr(gj, "\"schema_version\": 1") || !strstr(gj, "\"train_mode\": true") ||
+                    !strstr(gj, "\"arena_bytes\":") || !strstr(gj, "\"grad_arena_bytes\":") ||
+                    !strstr(gj, "\"bwd_func\":\"tkm_plasma_bwd_") || !strstr(gj, "\"slot\":-1") ||
+                    !strstr(gj, "\"out_offset\":") || !strstr(gj, "\"live_birth\":")) {
+                    fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=1) missing expected fields\n");
+                    ok = 0;
+                }
+                free(gj);
+
+                char *gj_inf = tkm_graph_export_arena_json(&ag, 0);
+                if (!gj_inf || !strstr(gj_inf, "\"train_mode\": false") ||
+                    !strstr(gj_inf, "\"grad_arena_bytes\": 0")) {
+                    fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=0) failed\n");
+                    ok = 0;
+                }
+                free(gj_inf);
+
+                if (dev_cnt > 0) {
+                    char *csrc = tkm_codegen_cuda_string(&ag);
+                    TkmRuntime *art = csrc ? tkm_runtime_ignite(&ag, csrc) : NULL;
+                    if (!art) {
+                        fprintf(stderr, "  [FAIL] Arena JSON runtime ignite failed\n");
+                        ok = 0;
+                    } else {
+                        char *rj = tkm_runtime_export_arena_json(art);
+                        if (!rj || !strstr(rj, "\"schema_version\": 1") ||
+                            !strstr(rj, "\"train_mode\": true") || !strstr(rj, "\"slot\":-1")) {
+                            fprintf(stderr, "  [FAIL] tkm_runtime_export_arena_json failed\n");
+                            ok = 0;
+                        }
+                        free(rj);
+                        tkm_runtime_free(art);
+                    }
+                    free(csrc);
+                }
+            }
+            tkm_graph_free(&ag);
         }
 
         /* 404 / 405 / 413 status codes */
