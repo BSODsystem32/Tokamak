@@ -1002,6 +1002,9 @@ static size_t compute_node_ckpt_save_bytes(const TkmGraph *g, int nid) {
     } else if (n->op == OP_ADALN) {
         size_t ssz = 2u * (size_t)rows * sizeof(float);
         total += (ssz + 255u) & ~(size_t)255u;
+    } else if (n->op == OP_FC && n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS) {
+        size_t xsz = (size_t)rows * (size_t)C * sizeof(__half);
+        total += (xsz + 255u) & ~(size_t)255u;
     }
     const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (spec) {

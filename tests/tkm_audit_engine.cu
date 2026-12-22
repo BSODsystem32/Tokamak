@@ -7134,14 +7134,15 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     {
         int ok = 1;
         /* 1. Compare fused cuBLASLt Epilogue (enable_peephole=1) vs unfused (enable_peephole=0) on BIAS, RELU_BIAS, GELU_BIAS */
-        const char *epi_dsls[4] = {
+        const char *epi_dsls[5] = {
             "input: 1x4x64\nflow:\n  h1: FC(128) -> ReLU -> FC(64) -> GELU -> FC(32) -> SoftmaxCE",
             "dtype: bf16\ninput: 1x4x64\nflow:\n  h1: FC(128) -> ReLU -> FC(64) -> GELU -> FC(32) -> SoftmaxCE",
             "input: 1x4x64\nflow:\n  h1: FC(17) -> SoftmaxCE",
-            "input: 1x4x64\nflow:\n  h1: FC(64) -> ReLU -> FC(32)"
+            "input: 1x4x64\nflow:\n  h1: FC(64) -> ReLU -> FC(32)",
+            "input: 1x4x64\nflow:\n  b1 checkpoint: FC(128) -> GELU -> FC(64) -> GELU\n  out: FC(32) -> SoftmaxCE"
         };
-        const int epi_train[4] = { 1, 1, 1, 0 };
-        for (int c = 0; c < 4 && ok; c++) {
+        const int epi_train[5] = { 1, 1, 1, 0, 1 };
+        for (int c = 0; c < 5 && ok; c++) {
             TkmRuntime *rt_fused = tkm_audit_compile_dsl(epi_dsls[c], 4, 1, 1, epi_train[c], strict_ieee);
             TkmRuntime *rt_ref   = tkm_audit_compile_dsl(epi_dsls[c], 4, 0, 0, epi_train[c], strict_ieee);
             if (!rt_fused || !rt_ref) {
