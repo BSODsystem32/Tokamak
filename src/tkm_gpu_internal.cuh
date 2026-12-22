@@ -624,6 +624,38 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                                     const int32_t *d_dyn_clen,
                                     const __half *Q_p, const __half *K_p, const __half *V_p,
                                     __half *out_ptr);
+int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
+                                     const __half *Q_p, const __half *K_p, const __half *V_p,
+                                     __half *out_ptr, dim3 grid, int B, int Seq,
+                                     int q_stride, int kv_stride, float sc);
+int tkm_gpu_launch_flash_attn_tc_bwd_dq(TkmRuntime *rt, const TkmNode *n, int nid,
+                                        const __half *Q_p, const __half *K_p, const __half *V_p,
+                                        const __half *out_act, const __half *dout, __half *dQ_p,
+                                        dim3 grid_q, int B, int Seq,
+                                        int q_stride, int kv_stride, float sc);
+int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int nid,
+                                         const __half *Q_p, const __half *K_p, const __half *V_p,
+                                         const __half *out_act, const __half *dout,
+                                         __half *dK_p, __half *dV_p,
+                                         dim3 grid_kv, int B, int Seq,
+                                         int q_stride, int kv_stride, float sc);
+
+/* Shared WMMA activation trait for FP16/BF16 Tensor Core FlashAttention-2 kernels */
+template <typename T>
+struct TkmWmmaActTrait {
+    using type = __half;
+    static constexpr bool supported = true;
+};
+template <>
+struct TkmWmmaActTrait<__nv_bfloat16> {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    using type = __half;
+    static constexpr bool supported = false;
+#else
+    using type = __nv_bfloat16;
+    static constexpr bool supported = true;
+#endif
+};
 void tkm_gpu_exec_fc_or_quant_lora_bwd(TkmRuntime *rt, int nid, const TkmNode *n,
                                       int rows, const void *in_act, const void *dout,
                                       void *din, int accum_param);

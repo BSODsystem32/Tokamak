@@ -2,6 +2,19 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.1.2 highlights
+
+Patch release accelerating **full and incremental project builds** via parallel incremental build orchestration and semantic CUDA translation-unit splitting:
+
+* **Parallel Incremental Windows Build System (`build.bat`, `scripts/build.ps1`)**:
+  * Eliminates double compilation of all core `.c`/`.cu` files by auto-generating `build\tkm.def` (167 `TKM_API` exports from `include/tkm.h`) so `tkm_static.lib` and `tkm.dll` share a single set of `build\obj\lib\*.obj` objects.
+  * Adds timestamp + configuration-fingerprint (`ARCH`/flags) incremental caching, parallel `cl.exe`/`nvcc`/`link.exe` job pools, single-pass shared helper objects (`tkm_tokenizer.c`, `tkm_grammar.c`, `tkm_image.c`, `tkm_audio.c`), and target splitting (`build.bat core|tkm|dll|audit|examples|clean|rebuild`).
+  * Reduces Windows incremental single-C-file `build.bat core` to **~1.3 s**, no-op rebuilds to **~0.36 s**, and full 79-target cold rebuilds from 3+ min to **~41 s**.
+* **12-Unit Semantic Zero-RDC CUDA Split (`src/tkm_flash_attn_fwd.cu`, `src/tkm_flash_attn_bwd_dq.cu`, `src/tkm_flash_attn_bwd_dkv.cu`, `src/tkm_kv_kernels.cu`, `src/tkm_gpu.cu`, `src/tkm_gpu_internal.cuh`)**:
+  * Extracts FlashAttention-2 Tensor Core (WMMA) Forward, Backward `dQ`, Backward `dK/dV`, and Dense/Split-KV (`FP16`/`Q8`/`Q4`) inference kernels out of `src/tkm_gpu.cu` into dedicated semantic translation units (`tkm_gpu.cu` compile time drops from 65.4 s to 23.5 s).
+* **Makefile & Documentation Sync (`Makefile`, `README.MD`, `docs/ARCHITECTURE.md`, `docs/C_API.md`)**:
+  * Separates `.c` vs `.cu` header dependencies in `Makefile`, compiles pure-C sources directly with `$(CC)`, reuses `build/*.o` across `tkm`, `tkm_audit`, and examples, and documents the new build targets and 12-unit CUDA layout.
+
 ## v14.1.1 highlights
 
 Patch release specializing **GatedDeltaNet SSM block size & warp reductions** across both NVRTC JIT hook kernels and built-in recurrent kernels:
