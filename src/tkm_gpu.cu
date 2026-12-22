@@ -2380,7 +2380,10 @@ static int tkm_cublaslt_fc_fwd(TkmRuntime *rt, NodeGpuState *st, const TkmNode *
     if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) goto cleanup;
     {
         cublasOperation_t op_n = CUBLAS_OP_N;
-        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        /* v14.2.1: Use HOST pointer mode (alpha=1, beta=0) — CUDA 13.3 cuBLASLt on sm_86
+         * silently drops A*B under DEVICE pointer mode + EPILOGUE_BIAS for certain rows (e.g. 512, 1500).
+         * HOST scalar mode is 100% CUDA-Graph-capture safe and lets cuBLASLt skip reading C when beta==0. */
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_HOST;
         cudaDataType_t bias_dt = rt->act_cuda_type;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
@@ -2418,12 +2421,13 @@ static int tkm_cublaslt_fc_fwd(TkmRuntime *rt, NodeGpuState *st, const TkmNode *
             st->lt_fwd_ready = 1;
         }
 
+        const float alpha = 1.0f, beta = 0.0f;
         cublasStatus_t ms = cublasLtMatmul(
             rt->cublas_lt, desc,
-            rt->d_one,
+            &alpha,
             st->d_W_h, a_desc,
             in_ptr, b_desc,
-            rt->d_zero,
+            &beta,
             out_ptr, d_desc,
             out_ptr, d_desc,
             &st->lt_fwd_algo,
@@ -2461,7 +2465,7 @@ static int tkm_cublaslt_fc_bwd_dw_dbias(TkmRuntime *rt, NodeGpuState *st,
     {
         cublasOperation_t op_a = CUBLAS_OP_N;
         cublasOperation_t op_b = CUBLAS_OP_T;
-        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_HOST;
         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BGRADA;
         cudaDataType_t bgrad_dt = CUDA_R_32F;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
@@ -2495,12 +2499,13 @@ static int tkm_cublaslt_fc_bwd_dw_dbias(TkmRuntime *rt, NodeGpuState *st,
             st->lt_bwd_ready = 1;
         }
 
+        const float alpha = 1.0f, beta = 0.0f;
         cublasStatus_t ms = cublasLtMatmul(
             rt->cublas_lt, desc,
-            rt->d_one,
+            &alpha,
             dout, a_desc,
             in_act, b_desc,
-            rt->d_zero,
+            &beta,
             st->d_dW, d_desc,
             st->d_dW, d_desc,
             &st->lt_bwd_algo,

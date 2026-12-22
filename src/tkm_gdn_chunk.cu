@@ -990,11 +990,11 @@ static void k_gdn_chunk_grads_bwd(
     float inv_sqrt_d = rsqrtf((float)D);
 
     /* Static SMEM:
-     * s_dq[16][128] (8K) + s_dk[16][128] (8K) + s_tile_s[128][32] half (8K)
-     * + s_tile_a[16][32] half (1K) + s_tile_b[16][32] half (1K) + s_tile_c[16][32] half (1K)
+     * s_dq[16][128] (8K) + s_dk[16][128] (8K) + s_dkt[16][128] (8K) + s_S_tile[128][32] half (8K)
+     * + s_do_t[16][32] half (1K) + s_z_t[16][32] half (1K) + s_del_t[16][32] half (1K)
      * + s_ks[16][32] float (2K) + s_dA[16][16] (1K) + s_dM[16][16] (1K)
-     * + s_P[16][16] (1K) + s_dP[16][16] (1K) + s_G[16] + s_dG[16] + s_beta[16] + s_dbeta[16] + s_red[4]
-     * Total ~33.5 KB <= 48 KB! */
+     * + s_P[16][16] (1K) + s_dP[16][16] (1K) + s_G[16] + s_dG[16] + s_beta[16] + s_dbeta[16] + s_dG_next
+     * Total 42,244 B (~41.3 KB) <= 48 KB! */
     __shared__ alignas(16) float  s_dq[16][128];
     __shared__ alignas(16) float  s_dk[16][128];
     __shared__ alignas(16) float  s_dkt[16][128];
