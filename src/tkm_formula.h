@@ -11,12 +11,24 @@
 extern "C" {
 #endif
 
+#define TKM_FORMULA_MAX_VARS  8
+#define TKM_FORMULA_MAX_STMTS 8
+
 /* Evaluate a math expression string in FP64 using the AST evaluator.
- * Supports: x, w, fval, pi, +, -, *, /, unary +/-, (),
- * exp, log/ln, log1p, sqrt, rsqrt, sin, cos, tanh, erf, atan, abs,
- * step, sigmoid, max, min, pow, where(cond, a, b).
+ * Supports: x, w, fval, pi, +, -, *, /, unary +/-/!, (),
+ * comparisons (<, <=, >, >=, ==, !=, &&, ||),
+ * exp, log/ln, log1p, softplus, sqrt, rsqrt, sin, cos, tanh, erf, atan, abs,
+ * floor, mod, step, sigmoid, silu, relu, gelu, max, min, pow, clamp, where(cond, a, b).
  * Returns 1 on success, 0 on parse/domain error. */
 int tkm_formula_eval_f64(const char *expr, double x, double w, double fval, double *out_val);
+
+/* Multi-variable FP64 evaluator (up to TKM_FORMULA_MAX_VARS named variables; fval optional). */
+int tkm_formula_eval_vars_f64(const char *expr,
+                              const char *const *var_names,
+                              const double *var_vals,
+                              int num_vars,
+                              double fval,
+                              double *out_val);
 
 /* Symbolically differentiate `fwd_expr` with respect to `var_name` ("x" or "w"),
  * apply algebraic simplification & strength reduction, and return a newly
@@ -25,8 +37,21 @@ int tkm_formula_eval_f64(const char *expr, double x, double w, double fval, doub
 char *tkm_formula_diff_string(const char *fwd_expr, const char *var_name,
                               char *err_buf, size_t err_cap);
 
+/* Multi-variable symbolic differentiation with respect to `wrt_var`. */
+char *tkm_formula_diff_vars_string(const char *fwd_expr,
+                                   const char *const *var_names,
+                                   int num_vars,
+                                   const char *wrt_var,
+                                   char *err_buf, size_t err_cap);
+
 /* Validate `fwd_expr` syntax; returns 1 if valid, 0 if invalid (writing err_buf). */
 int tkm_formula_validate(const char *expr, char *err_buf, size_t err_cap);
+
+/* Validate `expr` syntax against an explicit variable allowlist. */
+int tkm_formula_validate_vars(const char *expr,
+                              const char *const *var_names,
+                              int num_vars,
+                              char *err_buf, size_t err_cap);
 
 /* Emit CSE-optimized CUDA C statements for a single expression:
  *   { const float _t0 = ...; <dst> <assign> ...; }
@@ -46,6 +71,17 @@ char *tkm_formula_emit_cuda_joint_cse(const char *expr1, const char *dst1, const
                                       const char *expr2, const char *dst2, const char *assign2,
                                       const char *x_name, const char *w_name,
                                       const char *indent);
+
+/* Emit jointly CSE-optimized CUDA C statements for up to TKM_FORMULA_MAX_STMTS
+ * multi-variable expressions with automatic WAR-safe topological scheduling. */
+char *tkm_formula_emit_cuda_vars_cse(const char *const *exprs,
+                                     const char *const *dsts,
+                                     const char *const *assigns,
+                                     int num_exprs,
+                                     const char *const *var_names,
+                                     const char *const *cuda_names,
+                                     int num_vars,
+                                     const char *indent);
 
 /* Internal helpers for TkmGraph custom_ops deep-copy & cleanup (defined in tkm_registry.c) */
 struct TkmGraph;

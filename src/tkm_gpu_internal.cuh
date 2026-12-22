@@ -255,6 +255,14 @@ struct NodeGpuState {
     __half   *d_save_xhat;
     uint16_t *d_save_mask;
     uint8_t   save_aliased;
+    /* v14.0.0: Programmable Attention & SSM JIT Hook functions + per-head learnable params */
+    CUfunction jit_hook_fwd;
+    CUfunction jit_hook_bwd;
+    CUfunction jit_hook_bwd2;
+    float    *d_hook_w,  *d_vhook_w,  *d_v2hook_w,  *d_dhook_w;
+    int       hook_w_len;
+    float    *d_hook_w2, *d_vhook_w2, *d_v2hook_w2, *d_dhook_w2;
+    int       hook_w2_len;
 };
 
 struct TkmDataset {

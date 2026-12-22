@@ -2559,7 +2559,7 @@ static int is_node_resource_active(const TkmGraph *g, int nid) {
     if (!n->dead) return 1;
     for (int i = 1; i < g->num_nodes; i++) {
         const TkmNode *m = &g->nodes[i];
-        if (m->dead || m->op != OP_MUL || (m->left_len == 0 && m->right_len == 0)) continue;
+        if (m->dead || (m->op != OP_MUL && m->op != OP_USER_FLUID) || (m->left_len == 0 && m->right_len == 0)) continue;
         for (int k = 0; k < m->left_len; k++)  if (m->left_nodes[k] == nid) return 1;
         for (int k = 0; k < m->right_len; k++) if (m->right_nodes[k] == nid) return 1;
     }
@@ -3137,6 +3137,33 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
                 free(hb);
             }
         }
+        /* v14.0.0: Optional per-head learnable weights for GatedDeltaNet decay/beta hooks */
+        if (TKM_HAS_HOOK(n->ssm_decay_spec_id)) {
+            const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->ssm_decay_spec_id);
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w_len = H;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w, NULL, &st->d_vhook_w, &st->d_v2hook_w, &st->d_dhook_w,
+                        H, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w, NULL, H, 0.0f, sp->default_fval);
+                }
+            }
+        }
+        if (TKM_HAS_HOOK(n->ssm_beta_spec_id)) {
+            const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->ssm_beta_spec_id);
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w2_len = H;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w2, NULL, &st->d_vhook_w2, &st->d_v2hook_w2, &st->d_dhook_w2,
+                        H, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w2, NULL, H, 0.0f, sp->default_fval);
+                }
+            }
+        }
         if (n->lora_r > 0) {
             st->lora_r = n->lora_r;
             st->lora_alpha = n->lora_alpha > 0.0f ? n->lora_alpha : (float)n->lora_r;
@@ -3204,6 +3231,34 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         } else {
             CUDA_CHECK(cudaMalloc(&st->d_save_istd, lsz));
             CUDA_CHECK(cudaMemset(st->d_save_istd, 0, lsz));
+        }
+        /* v14.0.0: Optional per-head learnable weights for GQA score (d_hook_w) and attn_norm (d_hook_w2) */
+        int qh = n->q_heads > 0 ? n->q_heads : 1;
+        if (TKM_HAS_HOOK(n->attn_score_spec_id)) {
+            const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->attn_score_spec_id);
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w_len = qh;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w, NULL, &st->d_vhook_w, &st->d_v2hook_w, &st->d_dhook_w,
+                        qh, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w, NULL, qh, 0.0f, sp->default_fval);
+                }
+            }
+        }
+        if (TKM_HAS_HOOK(n->attn_norm_spec_id)) {
+            const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->attn_norm_spec_id);
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w2_len = qh;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w2, NULL, &st->d_vhook_w2, &st->d_v2hook_w2, &st->d_dhook_w2,
+                        qh, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w2, NULL, qh, 0.0f, sp->default_fval);
+                }
+            }
         }
     } else if (n->op == OP_GROUPNORM) {
         int G = (n->norm_groups > 0) ? n->norm_groups : 32;
@@ -3392,6 +3447,32 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
         CU_CHECK(cuModuleGetFunction(&rt->fwd_funcs[i], rt->nvrtc_mod, g->groups[i].fwd_sig.func_name));
         if (training_enabled) {
             CU_CHECK(cuModuleGetFunction(&rt->bwd_funcs[i], rt->nvrtc_mod, g->groups[i].bwd_sig.func_name));
+        }
+    }
+    /* v14.0.0: Bind Programmable Attention & GatedDeltaNet JIT Hook kernels */
+    for (int i = 0; i < g->num_nodes; i++) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
+        if (n->op == OP_GQA_ATTN &&
+            (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id))) {
+            char fname[64];
+            snprintf(fname, sizeof(fname), "tkm_jit_attn_fwd_n%d", i);
+            CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_fwd, rt->nvrtc_mod, fname));
+            if (training_enabled) {
+                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dq_n%d", i);
+                CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd, rt->nvrtc_mod, fname));
+                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dkv_n%d", i);
+                CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd2, rt->nvrtc_mod, fname));
+            }
+        } else if (n->op == OP_GATED_DELTANET &&
+                   (TKM_HAS_HOOK(n->ssm_decay_spec_id) || TKM_HAS_HOOK(n->ssm_beta_spec_id) || TKM_HAS_HOOK(n->ssm_state_spec_id))) {
+            char fname[64];
+            snprintf(fname, sizeof(fname), "tkm_jit_gdn_fwd_n%d", i);
+            CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_fwd, rt->nvrtc_mod, fname));
+            if (training_enabled) {
+                snprintf(fname, sizeof(fname), "tkm_jit_gdn_bwd_n%d", i);
+                CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd, rt->nvrtc_mod, fname));
+            }
         }
     }
 
@@ -4355,13 +4436,30 @@ void tkm_gpu_exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    launch_gdn_recur_fwd(
-        st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_o,
-        stateful ? st->d_gdn_state : NULL,
-        spec_mode ? st->d_gdn_spec_states : NULL,
-        save_for_bwd ? st->d_gdn_chk_states : NULL,
-        d_active_rows, d_seq_slots,
-        B_run, T_run, T_cap, H, D, stateful ? 1 : 0, rt->stream);
+    if (st->jit_hook_fwd) {
+        float *st_io  = stateful ? st->d_gdn_state : NULL;
+        float *sp_out = spec_mode ? st->d_gdn_spec_states : NULL;
+        float *ck_st  = save_for_bwd ? st->d_gdn_chk_states : NULL;
+        int ld_st     = stateful ? 1 : 0;
+        const float *hw_dec = st->d_hook_w;
+        const float *hw_bet = st->d_hook_w2;
+        void *kargs[] = {
+            &st->d_gdn_qkv, &st->d_gdn_ba, &st->d_bias, &st->d_gdn_o,
+            &st_io, &sp_out, &ck_st, &d_active_rows, &d_seq_slots,
+            &hw_dec, &hw_bet,
+            &B_run, &T_run, &T_cap, &H, &D, &ld_st
+        };
+        CU_CHECK(cuLaunchKernel(st->jit_hook_fwd, (unsigned int)(B_run * H), 1, 1, 128, 1, 1,
+                                0, (CUstream)rt->stream, kargs, NULL));
+    } else {
+        launch_gdn_recur_fwd(
+            st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_o,
+            stateful ? st->d_gdn_state : NULL,
+            spec_mode ? st->d_gdn_spec_states : NULL,
+            save_for_bwd ? st->d_gdn_chk_states : NULL,
+            d_active_rows, d_seq_slots,
+            B_run, T_run, T_cap, H, D, stateful ? 1 : 0, rt->stream);
+    }
 
     if (st->quant_type == TKM_QUANT_W4A16 || st->quant_type == TKM_QUANT_W8A16) {
         exec_raw_quant_proj_fwd(rt, st->quant_type, st->quant_group_size,
@@ -4455,10 +4553,28 @@ static void exec_gdn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
     if (st->d_dbias && !accum_param) {
         CUDA_CHECK(cudaMemsetAsync(st->d_dbias, 0, (size_t)(2 * H) * sizeof(float), rt->stream));
     }
-    launch_gdn_recur_bwd(
-        st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_do,
-        st->d_gdn_chk_states, st->d_gdn_chunk_ws,
-        st->d_gdn_dqkv, st->d_gdn_dba, st->d_dbias, B_run, T, H, D, rt->stream);
+    if (st->jit_hook_bwd) {
+        if (st->d_dhook_w && !accum_param)
+            CUDA_CHECK(cudaMemsetAsync(st->d_dhook_w, 0, (size_t)st->hook_w_len * sizeof(float), rt->stream));
+        if (st->d_dhook_w2 && !accum_param)
+            CUDA_CHECK(cudaMemsetAsync(st->d_dhook_w2, 0, (size_t)st->hook_w2_len * sizeof(float), rt->stream));
+        const float *hw_dec = st->d_hook_w;
+        const float *hw_bet = st->d_hook_w2;
+        void *kargs[] = {
+            &st->d_gdn_qkv, &st->d_gdn_ba, &st->d_bias, &st->d_gdn_do,
+            &st->d_gdn_chk_states, &st->d_gdn_chunk_ws,
+            &st->d_gdn_dqkv, &st->d_gdn_dba, &st->d_dbias,
+            &hw_dec, &hw_bet, &st->d_dhook_w, &st->d_dhook_w2,
+            &B_run, &T, &H, &D
+        };
+        CU_CHECK(cuLaunchKernel(st->jit_hook_bwd, (unsigned int)(B_run * H), 1, 1, 128, 1, 1,
+                                0, (CUstream)rt->stream, kargs, NULL));
+    } else {
+        launch_gdn_recur_bwd(
+            st->d_gdn_qkv, st->d_gdn_ba, st->d_bias, st->d_gdn_do,
+            st->d_gdn_chk_states, st->d_gdn_chunk_ws,
+            st->d_gdn_dqkv, st->d_gdn_dba, st->d_dbias, B_run, T, H, D, rt->stream);
+    }
 
     if (st->d_dW && st->quant_type == TKM_QUANT_NONE) {
         float *dW_ba  = st->d_dW;
@@ -5645,6 +5761,23 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                 }
                 dim3 grid(B * n->q_heads, (Seq + 31) / 32);
                 float sc = 1.0f / sqrtf((float)hd);
+                if (rt->nstate[i].jit_hook_fwd) {
+                    __half *out_h = (__half*)out_ptr;
+                    float *lse_p = rt->nstate[i].d_save_istd;
+                    const float *hw_p  = rt->nstate[i].d_hook_w;
+                    const float *hw2_p = rt->nstate[i].d_hook_w2;
+                    int qh = n->q_heads, kvh = n->kv_heads, caus = n->causal;
+                    float scap = n->attn_softcap;
+                    int win = n->sliding_window, w2d = n->window_2d, gw = n->W;
+                    void *kargs[] = {
+                        &Q_p, &K_p, &V_p, &out_h, &lse_p, &hw_p, &hw2_p,
+                        &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
+                        &sc, &caus, &scap, &win, &w2d, &gw
+                    };
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_fwd, grid.x, grid.y, 1, 64, 1, 1,
+                                            0, (CUstream)rt->stream, kargs, NULL));
+                    break;
+                }
                 int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
                 if (hd == 64 && is_bf16) {
                     k_gqa_flash_attn_tc_fwd<64, __nv_bfloat16><<<grid, 64, 0, rt->stream>>>(
@@ -6117,6 +6250,41 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 dim3 grid_q(B * n->q_heads, (Seq + 31) / 32);
                 dim3 grid_kv(B * n->kv_heads, (Seq + 31) / 32);
                 float sc = 1.0f / sqrtf((float)hd);
+                if (rt->nstate[i].jit_hook_bwd && rt->nstate[i].jit_hook_bwd2) {
+                    if (rt->nstate[i].d_dhook_w && !accum_param) {
+                        CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dhook_w, 0,
+                                                   (size_t)rt->nstate[i].hook_w_len * sizeof(float), rt->stream));
+                    }
+                    if (rt->nstate[i].d_dhook_w2 && !accum_param) {
+                        CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dhook_w2, 0,
+                                                   (size_t)rt->nstate[i].hook_w2_len * sizeof(float), rt->stream));
+                    }
+                    const __half *O_p  = (const __half*)out_act;
+                    const __half *dO_p = (const __half*)dout;
+                    const float *lse_p = rt->nstate[i].d_save_istd;
+                    const float *hw_p  = rt->nstate[i].d_hook_w;
+                    const float *hw2_p = rt->nstate[i].d_hook_w2;
+                    float *hdw_p       = rt->nstate[i].d_dhook_w;
+                    float *hdw2_p      = rt->nstate[i].d_dhook_w2;
+                    int qh = n->q_heads, kvh = n->kv_heads, caus = n->causal;
+                    float scap = n->attn_softcap;
+                    int win = n->sliding_window, w2d = n->window_2d, gw = n->W;
+                    void *kargs_q[] = {
+                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dQ_p, &hdw_p, &hdw2_p,
+                        &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
+                        &sc, &caus, &scap, &win, &w2d, &gw
+                    };
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd, grid_q.x, grid_q.y, 1, 64, 1, 1,
+                                            0, (CUstream)rt->stream, kargs_q, NULL));
+                    void *kargs_kv[] = {
+                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dK_p, &dV_p,
+                        &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
+                        &sc, &caus, &scap, &win, &w2d, &gw
+                    };
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd2, grid_kv.x, grid_kv.y, 1, 64, 1, 1,
+                                            0, (CUstream)rt->stream, kargs_kv, NULL));
+                    break;
+                }
                 int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
                 if (hd == 64 && is_bf16) {
                     k_gqa_flash_attn_tc_bwd_dq<64, __nv_bfloat16><<<grid_q, 64, 0, rt->stream>>>(
@@ -7391,6 +7559,14 @@ void tkm_runtime_free(TkmRuntime *rt) {
         if (st->d_vbeta)    cudaFree(st->d_vbeta);
         if (st->d_v2beta)   cudaFree(st->d_v2beta);
         if (st->d_dbeta)    cudaFree(st->d_dbeta);
+        if (st->d_hook_w)   cudaFree(st->d_hook_w);
+        if (st->d_vhook_w)  cudaFree(st->d_vhook_w);
+        if (st->d_v2hook_w) cudaFree(st->d_v2hook_w);
+        if (st->d_dhook_w)  cudaFree(st->d_dhook_w);
+        if (st->d_hook_w2)  cudaFree(st->d_hook_w2);
+        if (st->d_vhook_w2) cudaFree(st->d_vhook_w2);
+        if (st->d_v2hook_w2) cudaFree(st->d_v2hook_w2);
+        if (st->d_dhook_w2) cudaFree(st->d_dhook_w2);
         if (!st->save_aliased) {
             if (st->d_save_istd) cudaFree(st->d_save_istd);
             if (st->d_save_xhat) cudaFree(st->d_save_xhat);

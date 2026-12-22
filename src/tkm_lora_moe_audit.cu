@@ -597,6 +597,42 @@ int tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
     return 1;
 }
 
+int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    const NodeGpuState *st = &rt->nstate[nid];
+    if (w1_len) *w1_len = (st->d_hook_w  && st->hook_w_len  > 0) ? st->hook_w_len  : 0;
+    if (w2_len) *w2_len = (st->d_hook_w2 && st->hook_w2_len > 0) ? st->hook_w2_len : 0;
+    return 1;
+}
+
+int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    CUDA_CHECK(cudaSetDevice(rt->device_id));
+    NodeGpuState *st = &rt->nstate[nid];
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (h_w1 && st->d_hook_w && st->hook_w_len > 0) {
+        CUDA_CHECK(cudaMemcpy(h_w1, st->d_hook_w, (size_t)st->hook_w_len * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    if (h_w2 && st->d_hook_w2 && st->hook_w2_len > 0) {
+        CUDA_CHECK(cudaMemcpy(h_w2, st->d_hook_w2, (size_t)st->hook_w2_len * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    return 1;
+}
+
+int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h_w1, const float *h_w2) {
+    if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    CUDA_CHECK(cudaSetDevice(rt->device_id));
+    NodeGpuState *st = &rt->nstate[nid];
+    if (h_w1 && st->d_hook_w && st->hook_w_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(st->d_hook_w, h_w1, (size_t)st->hook_w_len * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    }
+    if (h_w2 && st->d_hook_w2 && st->hook_w2_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(st->d_hook_w2, h_w2, (size_t)st->hook_w2_len * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    return 1;
+}
+
 static inline float st_half_bits_to_f32(uint16_t bits) {
     uint32_t s = ((uint32_t)(bits & 0x8000u)) << 16;
     uint32_t e = (bits >> 10) & 0x1Fu;

@@ -533,6 +533,10 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
             return 0;
         }
         if (n->op == OP_GQA_ATTN) {
+            if (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id)) {
+                fprintf(stderr, "[TKM KV-Cache Error] Node #%d (%s) uses programmable Attention hooks (score/mask/attn_norm), which are not yet supported in KV-Cache decode; use standard forward/train.\n", i, n->tag);
+                return 0;
+            }
             if (n->head_dim != 64 && n->head_dim != 128) {
                 fprintf(stderr, "[TKM KV-Cache Error] KV-Cache requires head_dim 64 or 128 (got %d).\n", n->head_dim);
                 return 0;

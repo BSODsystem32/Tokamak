@@ -25,6 +25,9 @@
 #include <cuda_fp16.h>
 
 extern "C" int tkm_audit_check_runtime_pointers(const TkmRuntime *rt);
+extern "C" int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
+extern "C" int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2);
+extern "C" int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h_w1, const float *h_w2);
 
 /* =========================================================================
    Shared Diff Statistics & Bridge Implementations
@@ -6219,7 +6222,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"13.3.2\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.0.0\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -6374,13 +6377,475 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
     return fails;
 }
 
+static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Multi-variable AST, comparison/logic ops, softplus/clamp & Richardson gradcheck */
+    {
+        int ok = 1;
+        const char *vars[] = { "s", "q", "k", "h", "nh", "w" };
+        double vals[] = { 1.35, 10.0, 4.0, 2.0, 8.0, 0.85 };
+        const char *expr = "50.0 * tanh((w * s - pow(2.0, -8.0 * (h + 1.0) / nh) * (q - k)) / 50.0) + where(q >= k && (q - k) < 16, 0.1 * softplus(s), 0.0)";
+        char *ds = tkm_formula_diff_vars_string(expr, vars, 6, "s", NULL, 0);
+        char *dw = tkm_formula_diff_vars_string(expr, vars, 6, "w", NULL, 0);
+        if (!ds || !dw) {
+            fprintf(stderr, "  [FAIL] Multi-var symbolic diff failed.\n");
+            ok = 0;
+        } else {
+            double h_step = 1e-4;
+            double anal_s = 0.0, anal_w = 0.0;
+            tkm_formula_eval_vars_f64(ds, vars, vals, 6, 1.0, &anal_s);
+            tkm_formula_eval_vars_f64(dw, vars, vals, 6, 1.0, &anal_w);
+
+            double fp = 0, fm = 0, fp2 = 0, fm2 = 0;
+            double vtmp[6]; memcpy(vtmp, vals, sizeof(vals));
+            vtmp[0] = vals[0] + h_step;       tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fp);
+            vtmp[0] = vals[0] - h_step;       tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fm);
+            vtmp[0] = vals[0] + 2.0 * h_step; tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fp2);
+            vtmp[0] = vals[0] - 2.0 * h_step; tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fm2);
+            double num_s = (-fp2 + 8.0 * fp - 8.0 * fm + fm2) / (12.0 * h_step);
+
+            memcpy(vtmp, vals, sizeof(vals));
+            vtmp[5] = vals[5] + h_step;       tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fp);
+            vtmp[5] = vals[5] - h_step;       tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fm);
+            vtmp[5] = vals[5] + 2.0 * h_step; tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fp2);
+            vtmp[5] = vals[5] - 2.0 * h_step; tkm_formula_eval_vars_f64(expr, vars, vtmp, 6, 1.0, &fm2);
+            double num_w = (-fp2 + 8.0 * fp - 8.0 * fm + fm2) / (12.0 * h_step);
+
+            if (fabs(anal_s - num_s) > 1e-5 || fabs(anal_w - num_w) > 1e-5) {
+                fprintf(stderr, "  [FAIL] Multi-var Richardson gradcheck mismatch: ds=%.6f vs %.6f, dw=%.6f vs %.6f\n",
+                        anal_s, num_s, anal_w, num_w);
+                ok = 0;
+            }
+        }
+        free(ds); free(dw);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21a Multi-Var AST + Comparisons + Softplus Richardson GradCheck] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 2. Programmable Attention Hooks (SoftCap+ALiBi+Mask+Learnable w, Non-Softmax SigmoidAttn, KV Guard) */
+    {
+        int ok = 1;
+        const char *dsl_score =
+            "defop AlibiW(s, q, k, h, nh, w=1.0) = 30.0 * tanh((w * s - pow(2.0, -8.0 * (h + 1.0) / nh) * (q - k)) / 30.0)\n"
+            "defop WinMask(q, k) = where(q >= k && (q - k) < 12, 1.0, 0.0)\n"
+            "input: 1x16x128\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.0)\n"
+            "flow:\n"
+            "  attn: { q: FC(128); k: FC(64); v: FC(64) } -> GQA(q=2, kv=1, d=64, score=AlibiW, mask=WinMask) -> FC(128)\n"
+            "  head: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl_score, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        if (!src || !strstr(src, "tkm_jit_attn_fwd_n") || !strstr(src, "tkm_jit_attn_bwd_dq_n")) {
+            fprintf(stderr, "  [FAIL] Attention Hook JIT kernels not emitted.\n");
+            ok = 0;
+        }
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] Failed to ignite Attention Hook runtime.\n");
+            ok = 0;
+        } else {
+            if (tkm_runtime_enable_kv_cache_ex(rt, 32, TKM_KV_FP16) != 0) {
+                fprintf(stderr, "  [FAIL] KV-cache should reject hooked GQA.\n");
+                ok = 0;
+            }
+            int in_n = 2 * 16 * 128;
+            float *hx = (float*)calloc((size_t)in_n, sizeof(float));
+            uint8_t *hy = (uint8_t*)calloc(2 * 16, sizeof(uint8_t));
+            for (int i = 0; i < in_n; i++) hx[i] = 0.05f * sinf((float)i * 0.37f);
+            for (int i = 0; i < 32; i++) hy[i] = (uint8_t)(i % 8);
+            float l0 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            float l_end = l0;
+            for (int s = 0; s < 15; s++) l_end = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l_end) || l_end >= l0) {
+                fprintf(stderr, "  [FAIL] Attention Hook training did not converge: l0=%.4f -> l_end=%.4f\n", l0, l_end);
+                ok = 0;
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+
+        const char *dsl_sig =
+            "defop SigmoidAttn(s, seq) = sigmoid(s - log(seq))\n"
+            "defop CausalM(q, k) = where(q >= k, 1.0, 0.0)\n"
+            "input: 1x16x96\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.0)\n"
+            "flow:\n"
+            "  attn: { q: FC(96); k: FC(96); v: FC(96) } -> GQA(q=2, kv=2, d=48, attn_norm=SigmoidAttn, mask=CausalM) -> FC(96)\n"
+            "  head: FC(8) -> SoftmaxCE\n";
+        TkmGraph gs = {0};
+        tkm_parse_dsl(&gs, dsl_sig, 2);
+        tkm_optimize_and_bind(&gs);
+        tkm_plan_memory(&gs);
+        char *srcs = tkm_codegen_cuda_string(&gs);
+        TkmRuntime *rts = srcs ? tkm_runtime_ignite_ex(&gs, srcs, 1, strict_ieee) : NULL;
+        free(srcs);
+        if (!rts) {
+            fprintf(stderr, "  [FAIL] Failed to ignite SigmoidAttn runtime.\n");
+            ok = 0;
+        } else {
+            int in_n = 2 * 16 * 96;
+            float *hx = (float*)calloc((size_t)in_n, sizeof(float));
+            uint8_t *hy = (uint8_t*)calloc(2 * 16, sizeof(uint8_t));
+            for (int i = 0; i < in_n; i++) hx[i] = 0.05f * cosf((float)i * 0.29f);
+            for (int i = 0; i < 32; i++) hy[i] = (uint8_t)((i * 3) % 8);
+            float l0 = tkm_runtime_step(rts, hx, hy, 1e-2f);
+            float l_end = l0;
+            for (int s = 0; s < 15; s++) l_end = tkm_runtime_step(rts, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l_end) || l_end >= l0) {
+                fprintf(stderr, "  [FAIL] SigmoidAttn training did not converge: l0=%.4f -> l_end=%.4f\n", l0, l_end);
+                ok = 0;
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rts);
+        }
+        tkm_graph_free(&gs);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21b Programmable Attention Hooks (PTX TC SoftCap+ALiBi+w, SigmoidAttn, KV Guard)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 3. Multi-Input GEMM / FFN Epilogue (2-input Twin-FC + 3-input Gated Residual with w) */
+    {
+        int ok = 1;
+        const char *dsl_epi =
+            "defop SwiGLUMod(g, u) = silu(g) * (u + 0.1 * tanh(u))\n"
+            "defop GatedResid(x, r, g, w=0.5) = r + sigmoid(w * g) * x\n"
+            "input: 1x1x64\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.0)\n"
+            "flow:\n"
+            "  stem: FC(64)\n"
+            "  ffn: {\n"
+            "    x: { gate: FC(128); up: FC(128) } -> SwiGLUMod -> FC(64)\n"
+            "    r: Identity\n"
+            "    g: FC(64)\n"
+            "  } -> GatedResid\n"
+            "  head: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl_epi, 8);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        int found_twin = 0;
+        for (int i = 0; i < g.num_nodes; i++) {
+            if (!g.nodes[i].dead && g.nodes[i].op == OP_FC_TWIN_FUSED) found_twin = 1;
+        }
+        if (!found_twin) {
+            fprintf(stderr, "  [FAIL] 2-input custom defop SwiGLUMod did not trigger OP_FC_TWIN_FUSED.\n");
+            ok = 0;
+        }
+        char *src = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] Failed to ignite Multi-Input Epilogue runtime.\n");
+            ok = 0;
+        } else {
+            float hx[8 * 64]; uint8_t hy[8];
+            for (int i = 0; i < 8 * 64; i++) hx[i] = 0.1f * sinf((float)i * 0.41f);
+            for (int i = 0; i < 8; i++) hy[i] = (uint8_t)i;
+            float l0 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            float l_end = l0;
+            for (int s = 0; s < 15; s++) l_end = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l_end) || l_end >= l0) {
+                fprintf(stderr, "  [FAIL] Multi-Input Epilogue training did not converge: l0=%.4f -> l_end=%.4f\n", l0, l_end);
+                ok = 0;
+            }
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21c Multi-Input GEMM/FFN Epilogue (Twin-FC SwiGLUMod + 3-Input GatedResid)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 4. Programmable SSM / GatedDeltaNet Hooks (MambaDecay + TempBeta(w) + LinearGLA state_update) */
+    {
+        int ok = 1;
+        const char *dsl_ssm =
+            "defop MambaDecay(a) = exp(-softplus(a))\n"
+            "defop TempBeta(b, w=1.2) = sigmoid(w * b)\n"
+            "defop LinearGLA(s, k, v, u, g, b) = g * s + b * k * v\n"
+            "input: 1x16x64\n"
+            "optimizer: AdamW(beta1=0.9, beta2=0.95, wd=0.0)\n"
+            "flow:\n"
+            "  ssm: RMSNorm -> GatedDeltaNet(heads=2, d=32, decay=MambaDecay, beta=TempBeta, state_update=LinearGLA)\n"
+            "  head: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl_ssm, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        if (!src || !strstr(src, "tkm_jit_gdn_fwd_n") || !strstr(src, "tkm_jit_gdn_bwd_n")) {
+            fprintf(stderr, "  [FAIL] GatedDeltaNet Hook JIT kernels not emitted.\n");
+            ok = 0;
+        }
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] Failed to ignite GatedDeltaNet Hook runtime.\n");
+            ok = 0;
+        } else {
+            int in_n = 2 * 16 * 64;
+            float *hx = (float*)calloc((size_t)in_n, sizeof(float));
+            uint8_t *hy = (uint8_t*)calloc(2 * 16, sizeof(uint8_t));
+            for (int i = 0; i < in_n; i++) hx[i] = 0.08f * sinf((float)i * 0.23f);
+            for (int i = 0; i < 32; i++) hy[i] = (uint8_t)(i % 8);
+            float l0 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            float l_end = l0;
+            for (int s = 0; s < 15; s++) l_end = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l_end) || l_end >= l0) {
+                fprintf(stderr, "  [FAIL] Programmable SSM training did not converge: l0=%.4f -> l_end=%.4f\n", l0, l_end);
+                ok = 0;
+            }
+            if (!tkm_runtime_enable_kv_cache_ex(rt, 32, TKM_KV_FP16)) {
+                fprintf(stderr, "  [FAIL] Hooked GatedDeltaNet should support stateful decode cache.\n");
+                ok = 0;
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21d Programmable SSM / GatedDeltaNet (MambaDecay + TempBeta(w) + LinearGLA)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 5. Tokamak Studio v14.0.0 Multi-Mode Formula Lab API */
+    {
+        int ok = 1;
+        const char *ct = NULL; char *body = NULL; size_t blen = 0;
+        const char *req_attn = "{\"name\":\"AlibiSoftCap\",\"mode\":\"attn_score\",\"expr\":\"50.0 * tanh((s - pow(2.0, -8.0 * (h + 1.0) / nh) * (q - k)) / 50.0)\",\"has_w\":false}";
+        int st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", req_attn, strlen(req_attn), &ct, &body, &blen);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"mode\":\"attn_score\"") || !strstr(body, "\"passed\":true")) {
+            fprintf(stderr, "  [FAIL] Studio v14 attn_score analyze failed: %s\n", body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        const char *req_ssm = "{\"name\":\"LinearGLA\",\"mode\":\"ssm_state\",\"expr\":\"g * s + b * k * v\",\"has_w\":false}";
+        st = tkm_studio_dispatch_api("POST", "/api/formula/analyze", req_ssm, strlen(req_ssm), &ct, &body, &blen);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"partials\":[") || !strstr(body, "\"passed\":true")) {
+            fprintf(stderr, "  [FAIL] Studio v14 ssm_state analyze failed: %s\n", body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21e Tokamak Studio v14.0.0 Multi-Mode Formula Lab API] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 6. HD=128 Multi-Hook Attention (separate score w + norm w2 + mask fval) & Safetensors Round-Trip */
+    {
+        int ok = 1;
+        const char *dsl =
+            "defop WinMask(q, k, default=8.0) = abs(q - k) < fval\n"
+            "defop ScoreBias(s, q, k, h, nh, w=0.25) = s - w * 0.01 * abs(q - k)\n"
+            "defop NormScale(s, w=0.5) = sigmoid(s * w)\n"
+            "input: 1x16x256\n"
+            "flow:\n"
+            "  attn: { q: FC(256, bias=false); k: FC(256, bias=false); v: FC(256, bias=false) } -> GQA(q=2, kv=2, d=128, mask=WinMask, score=ScoreBias, attn_norm=NormScale)\n"
+            "  out: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] L1.21f HD=128 multi-hook attention ignite failed (check 48KB shmem cap).\n");
+            ok = 0;
+        } else {
+            int n_el = 2 * 16 * 256;
+            float *hx = (float*)malloc((size_t)n_el * sizeof(float));
+            uint8_t *hy = (uint8_t*)malloc(2 * 16 * sizeof(uint8_t));
+            for (int i = 0; i < n_el; i++) hx[i] = 0.08f * sinf((float)(i + 1) * 0.13f);
+            for (int i = 0; i < 32; i++)   hy[i] = (uint8_t)(i % 8);
+            for (int st = 0; st < 3; st++) {
+                float loss = tkm_runtime_step(rt, hx, hy, 5e-2f);
+                if (!isfinite(loss)) { fprintf(stderr, "  [FAIL] L1.21f non-finite loss at step %d\n", st); ok = 0; break; }
+            }
+            int gqa_nid = -1;
+            for (int i = 0; i < g.num_nodes; i++) {
+                if (!g.nodes[i].dead && g.nodes[i].op == OP_GQA_ATTN) { gqa_nid = i; break; }
+            }
+            int hw1_len = 0, hw2_len = 0;
+            if (gqa_nid >= 0) tkm_st_node_hook_w_info(rt, gqa_nid, &hw1_len, &hw2_len);
+            float w1_before[2] = {0, 0}, w2_before[2] = {0, 0};
+            if (gqa_nid < 0 || hw1_len != 2 || hw2_len != 2) {
+                fprintf(stderr, "  [FAIL] L1.21f expected both d_hook_w(2) and d_hook_w2(2) on GQA node (got %d, %d).\n", hw1_len, hw2_len);
+                ok = 0;
+            } else {
+                tkm_st_read_hook_weights(rt, gqa_nid, w1_before, w2_before);
+                if (fabsf(w1_before[0] - 0.25f) < 1e-7f && fabsf(w2_before[0] - 0.5f) < 1e-7f) {
+                    fprintf(stderr, "  [FAIL] L1.21f expected hook_w/hook_w2 to update during training.\n");
+                    ok = 0;
+                }
+                const char *tmp_st = "_tkm_audit_v14_hook_rt.safetensors";
+                if (!tkm_save_safetensors(rt, tmp_st)) {
+                    fprintf(stderr, "  [FAIL] L1.21f tkm_save_safetensors failed.\n");
+                    ok = 0;
+                } else {
+                    float zero2[2] = { -9.0f, -9.0f };
+                    tkm_st_write_hook_weights(rt, gqa_nid, zero2, zero2);
+                    if (!tkm_load_safetensors(rt, tmp_st, NULL, 0)) {
+                        fprintf(stderr, "  [FAIL] L1.21f tkm_load_safetensors failed.\n");
+                        ok = 0;
+                    } else {
+                        float w1_after[2] = {0, 0}, w2_after[2] = {0, 0};
+                        tkm_st_read_hook_weights(rt, gqa_nid, w1_after, w2_after);
+                        for (int h = 0; h < 2; h++) {
+                            if (fabsf(w1_after[h] - w1_before[h]) > 1e-5f || fabsf(w2_after[h] - w2_before[h]) > 1e-5f) {
+                                fprintf(stderr, "  [FAIL] L1.21f hook_w round-trip mismatch head %d: w1(%g vs %g) w2(%g vs %g)\n",
+                                        h, w1_after[h], w1_before[h], w2_after[h], w2_before[h]);
+                                ok = 0;
+                            }
+                        }
+                    }
+                    remove(tmp_st);
+                }
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21f HD=128 Multi-Hook Attention (Dual w/w2 + Mask fval + Safetensors)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 7. CTA-Norm C=128 Twin-FC Custom Epilogue, mod(a,b) trunc diff, Reserved Names & Parser Guards */
+    {
+        int ok = 1;
+        /* 7a. CTA-Norm C=128 Twin-FC custom epilogue + RMSNorm */
+        const char *dsl_cta =
+            "defop SwiGLUMod128(g, u, w=1.0) = silu(g * w) * u\n"
+            "input: 1x4x128\n"
+            "flow:\n"
+            "  ffn: { g: FC(128); u: FC(128) } -> SwiGLUMod128 -> RMSNorm\n"
+            "  out: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl_cta, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] L1.21g CTA-Norm C=128 Twin-FC custom epilogue ignite failed.\n");
+            ok = 0;
+        } else {
+            int n_el = 2 * 4 * 128;
+            float *hx = (float*)malloc((size_t)n_el * sizeof(float));
+            uint8_t *hy = (uint8_t*)malloc(2 * 4 * sizeof(uint8_t));
+            for (int i = 0; i < n_el; i++) hx[i] = 0.1f * sinf((float)(i + 1) * 0.21f);
+            for (int i = 0; i < 8; i++)    hy[i] = (uint8_t)(i % 8);
+            float l0 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            float l1 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l1)) {
+                fprintf(stderr, "  [FAIL] L1.21g CTA-Norm C=128 non-finite loss (%g, %g).\n", l0, l1);
+                ok = 0;
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+
+        /* 7b. mod(a, b) partial derivative wrt b at opposite signs (a=-1.3, b=2.0 -> d/db = -trunc(-0.65) = 0.0) */
+        {
+            const char *vars[2] = { "a", "b" };
+            double vals[2] = { -1.3, 2.0 };
+            char *db_expr = tkm_formula_diff_vars_string("mod(a, b)", vars, 2, "b", NULL, 0);
+            double db_val = 999.0;
+            if (!db_expr || !tkm_formula_eval_vars_f64(db_expr, vars, vals, 2, 1.0, &db_val) || fabs(db_val) > 1e-9) {
+                fprintf(stderr, "  [FAIL] L1.21g mod(-1.3, 2.0) d/db expected 0.0, got %g (%s)\n",
+                        db_val, db_expr ? db_expr : "(null)");
+                ok = 0;
+            }
+            free(db_expr);
+        }
+
+        /* 7c. Reserved param names & parser/shape guards */
+        {
+            TkmGraph gt;
+            memset(&gt, 0, sizeof(gt));
+            const char *bad_p[1] = { "fval" };
+            if (tkm_graph_register_multivar_op(&gt, "BadRes", bad_p, 1, "fval + 1", 0, 1.0f, NULL) != -1) {
+                fprintf(stderr, "  [FAIL] L1.21g reserved parameter 'fval' should be rejected.\n");
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            char errbuf[256];
+            /* Weight-only defop (w=0.5) should parse cleanly and attach to GQA score hook */
+            const char *dsl_wonly =
+                "defop ConstShift(w=0.5) = softplus(w)\n"
+                "input: 1x8x64\n"
+                "flow:\n"
+                "  a: { q: FC(64); k: FC(64); v: FC(64) } -> GQA(q=2, kv=2, d=32, score=ConstShift)\n"
+                "  out: FC(64)\n";
+            if (!tkm_parse_dsl_safe(&gt, dsl_wonly, 1, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.21g weight-only defop failed: %s\n", errbuf);
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            /* 2-input defop used in 1-input chain must be rejected at parse time */
+            const char *dsl_bad_arity =
+                "defop PairOp(a, b) = a + b\n"
+                "input: 1x1x16\n"
+                "flow:\n"
+                "  x: FC(16) -> PairOp\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_arity, 1, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.21g 2-input defop in 1-input chain should be rejected.\n");
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            /* GatedDeltaNet head_dim > 128 must be rejected at shape inference */
+            const char *dsl_bad_gdn =
+                "input: 1x8x384\n"
+                "flow:\n"
+                "  s: GatedDeltaNet(heads=2, d=192)\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_gdn, 1, errbuf, sizeof(errbuf))) {
+                if (tkm_optimize_and_bind_safe(&gt, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.21g GatedDeltaNet d=192 should be rejected.\n");
+                    ok = 0;
+                }
+            }
+            tkm_graph_free(&gt);
+
+            /* Hooked non-causal GQA head_dim > 256 must be rejected at shape inference */
+            const char *dsl_bad_hgqa =
+                "defop Win288(q, k) = abs(q - k) <= 4\n"
+                "input: 1x8x288\n"
+                "flow:\n"
+                "  a: { q: FC(288); k: FC(288); v: FC(288) } -> GQA(q=1, kv=1, d=288, mask=Win288)\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_hgqa, 1, errbuf, sizeof(errbuf))) {
+                if (tkm_optimize_and_bind_safe(&gt, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.21g hooked GQA d=288 should be rejected.\n");
+                    ok = 0;
+                }
+            }
+            tkm_graph_free(&gt);
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21g CTA-Norm C=128 Twin-FC, mod() trunc Diff & Parser/Shape Guards] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0–v13.3 BF16/FP8/MULTI-GPU, CUSTOM OPS & WEB STUDIO GATE        \n");
+    printf("  LAYER 1 (LATEST): v13.0–v14.0 BF16/FP8, CUSTOM OPS, STUDIO & PROGRAMMABLE HOOKS GATE   \n");
     printf("=========================================================================================\n");
     int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
+    fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -6414,6 +6879,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
+    fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

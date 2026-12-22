@@ -662,7 +662,10 @@ static void tkm_custom_spec_free_fields(TkmOpSpec *sp) {
     if (!sp) return;
     free((void*)sp->dsl_name);
     free((void*)sp->fwd_expr);
-    free((void*)sp->bwd_expr);
+    if (sp->bwd_expr && sp->bwd_expr != sp->bwd_input_exprs[0]) {
+        free((void*)sp->bwd_expr);
+    }
+    for (int i = 0; i < 3; i++) free((void*)sp->bwd_input_exprs[i]);
     free((void*)sp->bwd_w_expr);
     free((void*)sp->citation);
     memset(sp, 0, sizeof(*sp));
@@ -692,14 +695,25 @@ int tkm_graph_clone_custom_ops(struct TkmGraph *dst, const struct TkmGraph *src)
         arr[i] = src->custom_ops[i];
         arr[i].dsl_name   = tkm_reg_strdup(src->custom_ops[i].dsl_name);
         arr[i].fwd_expr   = tkm_reg_strdup(src->custom_ops[i].fwd_expr);
-        arr[i].bwd_expr   = tkm_reg_strdup(src->custom_ops[i].bwd_expr);
         arr[i].bwd_w_expr = tkm_reg_strdup(src->custom_ops[i].bwd_w_expr);
         arr[i].citation   = tkm_reg_strdup(src->custom_ops[i].citation);
-        if ((src->custom_ops[i].dsl_name && !arr[i].dsl_name) ||
-            (src->custom_ops[i].fwd_expr && !arr[i].fwd_expr) ||
-            (src->custom_ops[i].bwd_expr && !arr[i].bwd_expr) ||
-            (src->custom_ops[i].bwd_w_expr && !arr[i].bwd_w_expr) ||
-            (src->custom_ops[i].citation && !arr[i].citation)) {
+        for (int k = 0; k < 3; k++) {
+            arr[i].bwd_input_exprs[k] = tkm_reg_strdup(src->custom_ops[i].bwd_input_exprs[k]);
+        }
+        if (src->custom_ops[i].bwd_expr == src->custom_ops[i].bwd_input_exprs[0]) {
+            arr[i].bwd_expr = arr[i].bwd_input_exprs[0];
+        } else {
+            arr[i].bwd_expr = tkm_reg_strdup(src->custom_ops[i].bwd_expr);
+        }
+        int clone_fail = (src->custom_ops[i].dsl_name && !arr[i].dsl_name) ||
+                         (src->custom_ops[i].fwd_expr && !arr[i].fwd_expr) ||
+                         (src->custom_ops[i].bwd_expr && !arr[i].bwd_expr) ||
+                         (src->custom_ops[i].bwd_w_expr && !arr[i].bwd_w_expr) ||
+                         (src->custom_ops[i].citation && !arr[i].citation);
+        for (int k = 0; k < 3; k++) {
+            if (src->custom_ops[i].bwd_input_exprs[k] && !arr[i].bwd_input_exprs[k]) clone_fail = 1;
+        }
+        if (clone_fail) {
             for (int j = 0; j <= i; j++) tkm_custom_spec_free_fields(&arr[j]);
             free(arr);
             return 0;
@@ -747,14 +761,16 @@ static int tkm_is_valid_dsl_name(const char *name) {
     return 1;
 }
 
-static int tkm_custom_spec_build(TkmOpSpec *out,
-                                 const char *dsl_name,
-                                 const char *fwd_expr,
-                                 const char *bwd_expr,
-                                 const char *bwd_w_expr,
-                                 int has_weight,
-                                 float default_fval,
-                                 const char *citation) {
+static int tkm_custom_spec_build_ex(TkmOpSpec *out,
+                                    const char *dsl_name,
+                                    const char *const *param_names,
+                                    int num_params,
+                                    const char *fwd_expr,
+                                    const char *bwd_expr,
+                                    const char *bwd_w_expr,
+                                    int has_weight,
+                                    float default_fval,
+                                    const char *citation) {
     if (!out || !dsl_name || !dsl_name[0] || !fwd_expr || !fwd_expr[0]) {
         fprintf(stderr, "[TKM CustomOp Error] dsl_name and fwd_expr must be non-empty.\n");
         return 0;
@@ -765,39 +781,108 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
                 TKM_MAX_CUSTOM_OP_NAME_LEN);
         return 0;
     }
+    if (num_params < 0 || num_params > TKM_FORMULA_MAX_VARS) {
+        fprintf(stderr, "[TKM CustomOp Error] Invalid parameter count %d for '%s' (max %d).\n",
+                num_params, dsl_name, TKM_FORMULA_MAX_VARS);
+        return 0;
+    }
+
+    const char *vars[TKM_FORMULA_MAX_VARS];
+    char norm_params[TKM_FORMULA_MAX_VARS][16];
+    int n_vars = 0;
+    int n_data_inputs = 0;
+    if (num_params == 0 || !param_names) {
+        snprintf(norm_params[0], sizeof(norm_params[0]), "x");
+        vars[0] = norm_params[0];
+        n_vars = 1;
+        n_data_inputs = 1;
+        if (has_weight) {
+            snprintf(norm_params[1], sizeof(norm_params[1]), "w");
+            vars[1] = norm_params[1];
+            n_vars = 2;
+        }
+    } else {
+        int seen_w = 0;
+        for (int i = 0; i < num_params; i++) {
+            if (!param_names[i] || !tkm_is_valid_dsl_name(param_names[i]) || strlen(param_names[i]) >= 16) {
+                fprintf(stderr, "[TKM CustomOp Error] Invalid parameter name in '%s'.\n", dsl_name);
+                return 0;
+            }
+            if (strcmp(param_names[i], "fval") == 0 ||
+                strcmp(param_names[i], "default") == 0 ||
+                strcmp(param_names[i], "pi") == 0) {
+                fprintf(stderr, "[TKM CustomOp Error] Reserved identifier '%s' cannot be used as a parameter in '%s'.\n",
+                        param_names[i], dsl_name);
+                return 0;
+            }
+            for (int j = 0; j < n_vars; j++) {
+                if (strcmp(norm_params[j], param_names[i]) == 0) {
+                    fprintf(stderr, "[TKM CustomOp Error] Duplicate parameter '%s' in '%s'.\n", param_names[i], dsl_name);
+                    return 0;
+                }
+            }
+            snprintf(norm_params[n_vars], sizeof(norm_params[n_vars]), "%s", param_names[i]);
+            vars[n_vars] = norm_params[n_vars];
+            if (strcmp(param_names[i], "w") == 0) seen_w = 1;
+            else n_data_inputs++;
+            n_vars++;
+        }
+        if (has_weight && !seen_w) {
+            if (n_vars >= TKM_FORMULA_MAX_VARS) {
+                fprintf(stderr, "[TKM CustomOp Error] Too many parameters (with 'w') in '%s'.\n", dsl_name);
+                return 0;
+            }
+            snprintf(norm_params[n_vars], sizeof(norm_params[n_vars]), "w");
+            vars[n_vars] = norm_params[n_vars];
+            n_vars++;
+        } else if (seen_w) {
+            has_weight = 1;
+        }
+    }
+
     char err[160];
-    if (!tkm_formula_validate(fwd_expr, err, sizeof(err))) {
+    if (!tkm_formula_validate_vars(fwd_expr, vars, n_vars, err, sizeof(err))) {
         fprintf(stderr, "[TKM CustomOp Error] Invalid fwd_expr for '%s': %s\n", dsl_name, err);
         return 0;
     }
-    char *auto_bwd = NULL;
+
+    /* Differentiate with respect to up to 3 data inputs (for pointwise / multi-input epilogue) */
+    char *bwd_in[3] = { NULL, NULL, NULL };
     char *auto_bwd_w = NULL;
-    if (bwd_expr && bwd_expr[0]) {
-        if (!tkm_formula_validate(bwd_expr, err, sizeof(err))) {
-            fprintf(stderr, "[TKM CustomOp Error] Invalid bwd_expr for '%s': %s\n", dsl_name, err);
-            return 0;
+    int diff_cnt = (n_data_inputs > 3) ? 3 : n_data_inputs;
+    int di_idx = 0;
+    for (int i = 0; i < n_vars && di_idx < diff_cnt; i++) {
+        if (strcmp(vars[i], "w") == 0) continue;
+        if (di_idx == 0 && bwd_expr && bwd_expr[0]) {
+            if (!tkm_formula_validate_vars(bwd_expr, vars, n_vars, err, sizeof(err))) {
+                fprintf(stderr, "[TKM CustomOp Error] Invalid bwd_expr for '%s': %s\n", dsl_name, err);
+                for (int k = 0; k < 3; k++) free(bwd_in[k]);
+                return 0;
+            }
+            bwd_in[0] = tkm_reg_strdup(bwd_expr);
+        } else {
+            bwd_in[di_idx] = tkm_formula_diff_vars_string(fwd_expr, vars, n_vars, vars[i], err, sizeof(err));
+            if (!bwd_in[di_idx]) {
+                fprintf(stderr, "[TKM CustomOp Error] Auto-diff df/d%s failed for '%s': %s\n", vars[i], dsl_name, err);
+                for (int k = 0; k < 3; k++) free(bwd_in[k]);
+                return 0;
+            }
         }
-        auto_bwd = tkm_reg_strdup(bwd_expr);
-    } else {
-        auto_bwd = tkm_formula_diff_string(fwd_expr, "x", err, sizeof(err));
-        if (!auto_bwd) {
-            fprintf(stderr, "[TKM CustomOp Error] Auto-diff df/dx failed for '%s': %s\n", dsl_name, err);
-            return 0;
-        }
+        di_idx++;
     }
     if (has_weight) {
         if (bwd_w_expr && bwd_w_expr[0]) {
-            if (!tkm_formula_validate(bwd_w_expr, err, sizeof(err))) {
+            if (!tkm_formula_validate_vars(bwd_w_expr, vars, n_vars, err, sizeof(err))) {
                 fprintf(stderr, "[TKM CustomOp Error] Invalid bwd_w_expr for '%s': %s\n", dsl_name, err);
-                free(auto_bwd);
+                for (int k = 0; k < 3; k++) free(bwd_in[k]);
                 return 0;
             }
             auto_bwd_w = tkm_reg_strdup(bwd_w_expr);
         } else {
-            auto_bwd_w = tkm_formula_diff_string(fwd_expr, "w", err, sizeof(err));
+            auto_bwd_w = tkm_formula_diff_vars_string(fwd_expr, vars, n_vars, "w", err, sizeof(err));
             if (!auto_bwd_w) {
                 fprintf(stderr, "[TKM CustomOp Error] Auto-diff df/dw failed for '%s': %s\n", dsl_name, err);
-                free(auto_bwd);
+                for (int k = 0; k < 3; k++) free(bwd_in[k]);
                 return 0;
             }
         }
@@ -808,37 +893,59 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
     double fv_probe = (default_fval != 0.0f) ? (double)default_fval : 1.0;
     int finite_probes = 0;
     for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
-        double y = 0.0, dx = 0.0, dw = 0.0;
-        if (!tkm_formula_eval_f64(fwd_expr, probes[i], w_probe, fv_probe, &y) ||
-            !tkm_formula_eval_f64(auto_bwd, probes[i], w_probe, fv_probe, &dx) ||
-            (has_weight && !tkm_formula_eval_f64(auto_bwd_w, probes[i], w_probe, fv_probe, &dw))) {
-            fprintf(stderr, "[TKM CustomOp Error] Probe evaluation failed for '%s' at x=%.3f.\n",
-                    dsl_name, probes[i]);
-            free(auto_bwd); free(auto_bwd_w);
+        double pvals[TKM_FORMULA_MAX_VARS];
+        for (int vi = 0; vi < n_vars; vi++) {
+            if (strcmp(vars[vi], "w") == 0)        pvals[vi] = w_probe;
+            else if (strcmp(vars[vi], "nh") == 0)  pvals[vi] = 8.0;
+            else if (strcmp(vars[vi], "seq") == 0) pvals[vi] = 16.0;
+            else if (strcmp(vars[vi], "q") == 0)   pvals[vi] = 4.0 + (double)i;
+            else if (strcmp(vars[vi], "k") == 0)   pvals[vi] = 2.0 + 0.5 * (double)i;
+            else if (strcmp(vars[vi], "h") == 0)   pvals[vi] = (double)i;
+            else                                   pvals[vi] = probes[i] + 0.13 * (double)vi;
+        }
+        double y = 0.0;
+        if (!tkm_formula_eval_vars_f64(fwd_expr, vars, pvals, n_vars, fv_probe, &y)) {
+            fprintf(stderr, "[TKM CustomOp Error] Probe evaluation failed for '%s'.\n", dsl_name);
+            for (int k = 0; k < 3; k++) free(bwd_in[k]);
+            free(auto_bwd_w);
             return 0;
         }
-        /* Allow domain-restricted ops (e.g. log(x), sqrt(x), rsqrt(x)) to skip out-of-domain probes */
         if (!isfinite(y)) continue;
-        if (!isfinite(dx) || (has_weight && !isfinite(dw))) {
-            fprintf(stderr, "[TKM CustomOp Error] Non-finite derivative for '%s' at x=%.3f (where y=%.4g).\n",
-                    dsl_name, probes[i], y);
-            free(auto_bwd); free(auto_bwd_w);
+        int deriv_ok = 1;
+        for (int k = 0; k < diff_cnt; k++) {
+            double dk = 0.0;
+            if (!tkm_formula_eval_vars_f64(bwd_in[k], vars, pvals, n_vars, fv_probe, &dk) || !isfinite(dk)) {
+                deriv_ok = 0;
+                break;
+            }
+        }
+        if (deriv_ok && has_weight) {
+            double dw = 0.0;
+            if (!tkm_formula_eval_vars_f64(auto_bwd_w, vars, pvals, n_vars, fv_probe, &dw) || !isfinite(dw)) {
+                deriv_ok = 0;
+            }
+        }
+        if (!deriv_ok) {
+            fprintf(stderr, "[TKM CustomOp Error] Non-finite derivative for '%s' (where y=%.4g).\n", dsl_name, y);
+            for (int k = 0; k < 3; k++) free(bwd_in[k]);
+            free(auto_bwd_w);
             return 0;
         }
         finite_probes++;
     }
     if (finite_probes == 0) {
-        fprintf(stderr, "[TKM CustomOp Error] No finite probe values found for '%s' across test domain.\n",
-                dsl_name);
-        free(auto_bwd); free(auto_bwd_w);
+        fprintf(stderr, "[TKM CustomOp Error] No finite probe values found for '%s' across test domain.\n", dsl_name);
+        for (int k = 0; k < 3; k++) free(bwd_in[k]);
+        free(auto_bwd_w);
         return 0;
     }
 
     char *dup_name = tkm_reg_strdup(dsl_name);
     char *dup_fwd  = tkm_reg_strdup(fwd_expr);
     char *dup_cit  = tkm_reg_strdup((citation && citation[0]) ? citation : "User-defined formula operator (auto-diff)");
-    if (!dup_name || !dup_fwd || !auto_bwd || (has_weight && !auto_bwd_w) || !dup_cit) {
-        free(dup_name); free(dup_fwd); free(auto_bwd); free(auto_bwd_w); free(dup_cit);
+    if (!dup_name || !dup_fwd || (diff_cnt > 0 && !bwd_in[0]) || (has_weight && !auto_bwd_w) || !dup_cit) {
+        free(dup_name); free(dup_fwd); free(dup_cit); free(auto_bwd_w);
+        for (int k = 0; k < 3; k++) free(bwd_in[k]);
         return 0;
     }
 
@@ -846,15 +953,34 @@ static int tkm_custom_spec_build(TkmOpSpec *out,
     out->op           = OP_USER_FLUID;
     out->dsl_name     = dup_name;
     out->cat          = CAT_FLUID;
-    out->res_flags    = has_weight ? RES_PARAM_WEIGHT : RES_NONE;
+    out->res_flags    = (has_weight ? RES_PARAM_WEIGHT : RES_NONE) |
+                        ((n_data_inputs >= 2 && n_data_inputs <= 3) ? RES_BRANCH_IN : RES_NONE);
     out->default_fval = default_fval;
     out->fwd_cuda     = NULL;
     out->bwd_cuda     = NULL;
     out->fwd_expr     = dup_fwd;
-    out->bwd_expr     = auto_bwd;
+    out->bwd_expr     = bwd_in[0];
     out->bwd_w_expr   = auto_bwd_w;
     out->citation     = dup_cit;
+    out->num_inputs   = n_data_inputs;
+    out->num_params   = n_vars;
+    for (int i = 0; i < n_vars; i++) {
+        snprintf(out->param_names[i], sizeof(out->param_names[i]), "%s", norm_params[i]);
+    }
+    for (int k = 0; k < 3; k++) out->bwd_input_exprs[k] = bwd_in[k];
     return 1;
+}
+
+static int tkm_custom_spec_build(TkmOpSpec *out,
+                                 const char *dsl_name,
+                                 const char *fwd_expr,
+                                 const char *bwd_expr,
+                                 const char *bwd_w_expr,
+                                 int has_weight,
+                                 float default_fval,
+                                 const char *citation) {
+    return tkm_custom_spec_build_ex(out, dsl_name, NULL, 0, fwd_expr, bwd_expr, bwd_w_expr,
+                                    has_weight, default_fval, citation);
 }
 
 static int tkm_str_eq_opt(const char *a, const char *b) {
@@ -865,11 +991,102 @@ static int tkm_str_eq_opt(const char *a, const char *b) {
 
 static int tkm_custom_spec_equal(const TkmOpSpec *a, const TkmOpSpec *b) {
     if (!a || !b) return 0;
-    return a->res_flags == b->res_flags &&
-           a->default_fval == b->default_fval &&
-           tkm_str_eq_opt(a->fwd_expr, b->fwd_expr) &&
+    if (a->res_flags != b->res_flags || a->default_fval != b->default_fval ||
+        a->num_inputs != b->num_inputs || a->num_params != b->num_params) return 0;
+    for (int i = 0; i < a->num_params; i++) {
+        if (strcmp(a->param_names[i], b->param_names[i]) != 0) return 0;
+    }
+    return tkm_str_eq_opt(a->fwd_expr, b->fwd_expr) &&
            tkm_str_eq_opt(a->bwd_expr, b->bwd_expr) &&
            tkm_str_eq_opt(a->bwd_w_expr, b->bwd_w_expr);
+}
+
+int tkm_register_multivar_op(const char *dsl_name,
+                             const char *const *param_names,
+                             int num_params,
+                             const char *fwd_expr,
+                             int has_weight,
+                             float default_fval,
+                             const char *citation) {
+    if (!dsl_name || !dsl_name[0]) {
+        fprintf(stderr, "[TKM CustomOp Error] dsl_name must be non-empty.\n");
+        return -1;
+    }
+    for (size_t i = 0; i < NUM_OP_SPECS; i++) {
+        if (!strcmp(TKM_OP_REGISTRY[i].dsl_name, dsl_name)) {
+            fprintf(stderr, "[TKM CustomOp Error] Cannot overwrite built-in operator '%s'.\n", dsl_name);
+            return -1;
+        }
+    }
+    TkmOpSpec built;
+    if (!tkm_custom_spec_build_ex(&built, dsl_name, param_names, num_params, fwd_expr,
+                                  NULL, NULL, has_weight, default_fval, citation)) {
+        return -1;
+    }
+    for (int i = 0; i < g_num_custom_ops; i++) {
+        if (g_custom_ops[i].dsl_name && !strcmp(g_custom_ops[i].dsl_name, dsl_name)) {
+            if (tkm_custom_spec_equal(&g_custom_ops[i], &built)) {
+                tkm_custom_spec_free_fields(&built);
+                return (int)NUM_OP_SPECS + i;
+            }
+            fprintf(stderr,
+                    "[TKM CustomOp Error] Operator '%s' is already registered with a different definition. "
+                    "Call tkm_reset_custom_ops() when no graphs/runtimes are active, or use graph-scoped defop.\n",
+                    dsl_name);
+            tkm_custom_spec_free_fields(&built);
+            return -1;
+        }
+    }
+    if (g_num_custom_ops >= TKM_MAX_CUSTOM_OPS) {
+        fprintf(stderr, "[TKM CustomOp Error] Exceeded max global custom ops (%d).\n", TKM_MAX_CUSTOM_OPS);
+        tkm_custom_spec_free_fields(&built);
+        return -1;
+    }
+    int slot = g_num_custom_ops++;
+    g_custom_ops[slot] = built;
+    return (int)NUM_OP_SPECS + slot;
+}
+
+int tkm_graph_register_multivar_op(TkmGraph *g,
+                                   const char *dsl_name,
+                                   const char *const *param_names,
+                                   int num_params,
+                                   const char *fwd_expr,
+                                   int has_weight,
+                                   float default_fval,
+                                   const char *citation) {
+    if (!g) return -1;
+    TkmOpSpec built;
+    if (!tkm_custom_spec_build_ex(&built, dsl_name, param_names, num_params, fwd_expr,
+                                  NULL, NULL, has_weight, default_fval, citation)) {
+        return -1;
+    }
+    for (int i = 0; i < g->num_custom_ops; i++) {
+        if (g->custom_ops[i].dsl_name && !strcmp(g->custom_ops[i].dsl_name, dsl_name)) {
+            if (tkm_custom_spec_equal(&g->custom_ops[i], &built)) {
+                tkm_custom_spec_free_fields(&built);
+                return i;
+            }
+            fprintf(stderr,
+                    "[TKM CustomOp Error] Graph-local operator '%s' is already defined with a different formula.\n",
+                    dsl_name);
+            tkm_custom_spec_free_fields(&built);
+            return -1;
+        }
+    }
+    if (g->num_custom_ops >= g->custom_ops_cap) {
+        int ncap = (g->custom_ops_cap > 0) ? (g->custom_ops_cap * 2) : 16;
+        TkmOpSpec *nc = (TkmOpSpec*)realloc(g->custom_ops, (size_t)ncap * sizeof(TkmOpSpec));
+        if (!nc) {
+            tkm_custom_spec_free_fields(&built);
+            return -1;
+        }
+        g->custom_ops = nc;
+        g->custom_ops_cap = ncap;
+    }
+    int slot = g->num_custom_ops++;
+    g->custom_ops[slot] = built;
+    return slot;
 }
 
 int tkm_register_formula_op(const char *dsl_name,
@@ -1075,6 +1292,17 @@ const TkmOpSpec *tkm_find_spec_by_name(const char *dsl_name) {
     return NULL;
 }
 
+const TkmOpSpec *tkm_find_spec_by_id(const TkmGraph *g, int spec_id) {
+    if (spec_id < 0) {
+        int idx = -(spec_id + 1);
+        if (g && g->custom_ops && idx >= 0 && idx < g->num_custom_ops) {
+            return &g->custom_ops[idx];
+        }
+        return NULL;
+    }
+    return tkm_find_spec_by_index(spec_id);
+}
+
 const TkmOpSpec *tkm_find_spec_in_graph(const TkmGraph *g, const char *dsl_name, int *out_spec_id) {
     if (!dsl_name) return NULL;
     if (g && g->custom_ops) {
@@ -1123,7 +1351,12 @@ static void kill_chain_exclude(TkmGraph *g, int end_id, int stop_id) {
 /* --- Rule 1: Generalized 2-Way Twin-Branch Horizontal GEMM + Dual-Register Fusion --- */
 static int match_twin_branch_rule(const TkmGraph *g, int nid) {
     const TkmNode *n = &g->nodes[nid];
-    if (n->op != OP_MUL || n->in0 < 0 || n->in1 < 0) return 0;
+    int is_twin_merge = (n->op == OP_MUL);
+    if (!is_twin_merge && n->op == OP_USER_FLUID) {
+        const TkmOpSpec *sp = tkm_find_spec_for_node(g, n);
+        if (sp && sp->num_inputs == 2 && n->in2 < 0) is_twin_merge = 1;
+    }
+    if (!is_twin_merge || n->in0 < 0 || n->in1 < 0) return 0;
     int l_fc = -1, r_fc = -1, l_c[TKM_MAX_CHAIN], r_c[TKM_MAX_CHAIN], ll = 0, rl = 0;
     if (trace_fc_chain(g, n->in0, &l_fc, l_c, &ll) &&
         trace_fc_chain(g, n->in1, &r_fc, r_c, &rl)) {

@@ -2,6 +2,26 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.0.0 highlights
+
+Tokamak 14.0.0 upgrades `defop` into a **Universal Multi-Variable Programmable Hook System** spanning Attention, GEMM/FFN Epilogues, and SSM/Linear-Recurrent layers — zero Python, zero Triton, zero external CUDA headers:
+
+* **Generalized Multi-Variable Formula & Auto-Diff Engine (`src/tkm_formula.h`, `src/tkm_formula.c`, `src/tkm_nvrtc.cu`)**:
+  * Upgrades the AST from fixed `x`/`w` to up to 8 named variables (`FN_VAR`), adding infix comparisons & logic (`<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `||`, `!`) plus `softplus`, `silu`, `relu`, `gelu`, `clamp`, `floor`, and `mod` with exact symbolic partial derivatives.
+  * Adds `tkm_formula_eval_vars_f64`, `tkm_formula_diff_vars_string`, `tkm_formula_validate_vars`, and `tkm_formula_emit_cuda_vars_cse` with multi-statement Kahn WAR-safe dependency scheduling and automatic `_orig_<k>` cycle snapshotting.
+* **Programmable Attention Hooks (`GQA(..., score=..., mask=..., attn_norm=...)`) (`src/tkm_core.c`, `src/tkm_codegen.c`, `src/tkm_nvrtc.cu`, `src/tkm_gpu.cu`)**:
+  * Inject custom formulas between $QK^T \cdot \text{scale}$ and Softmax (`score(s, q, k, h, nh, seq[, w])` for Gemma-2 SoftCap, ALiBi, relative biases, or learnable per-head `w`), dynamic masks (`mask(q, k, h, nh, seq)`), or replace Softmax entirely (`attn_norm(s, ...)` for Sigmoid/ReLU Attention).
+  * Dual-track standalone NVRTC JIT: **Inline PTX `mma.sync.aligned.m16n8k16` Tensor Core (`sm_80+`, FP16 & BF16)** + **Shared-Memory Tiled Warp Fallback (`sm < 80`)**, auto-generating Forward, Backward `dQ`/`dKV`, and per-head `dw[Q_H]` reduction kernels with zero external `<mma.h>` headers. Unhooked `GQA` keeps the precompiled fast path; KV-Cache / Paged-KV explicitly reject hooked `GQA` with clear diagnostics.
+* **Multi-Input GEMM / FFN Epilogue Fusion (`defop Name(a, b[, c][, w]) = <expr>`) (`src/tkm_registry.c`, `src/tkm_core.c`, `src/tkm_codegen.c`)**:
+  * Supports 2-input and 3-input custom `defop` merge operators in pure `.tkm` dataflow (`{ gate: FC(1024); up: FC(1024) } -> SwiGLUMod` or `{ x: ...; r: Identity; g: FC(...) } -> GatedResid`).
+  * Extends `OP_FC_TWIN_FUSED` horizontal fusion and `PlasmaGroup` ABI to fuse 2-input custom `defop` directly into Twin-FC epilogues with joint CSE backward gradients for all branches and optional `w`.
+* **Programmable SSM / GatedDeltaNet Hooks (`GatedDeltaNet(..., decay=..., beta=..., state_update=...)`) (`src/tkm_core.c`, `src/tkm_codegen.c`, `src/tkm_gpu.cu`)**:
+  * Inject custom `decay(a[, w])`, `beta(b[, w])` (e.g., Mamba `exp(-softplus(a))`), and optional scalar `state_update(s, k, v, u, g, b)` (e.g., Linear GLA `g * s + b * k * v`) compiled via NVRTC into both stateful Forward and 16-step Checkpointed Adjoint Backward kernels with full 6-partial symbolic differentiation.
+* **Tokamak Studio v14.0.0 Multi-Mode Formula Lab (`src/tkm_studio.c`, `src/tkm_studio_ui.h`)**:
+  * Adds 7 Hook modes (`pointwise`, `epilogue`, `attn_score`, `attn_mask`, `attn_norm`, `ssm_decay`, `ssm_state`) to `POST /api/formula/analyze` & Formula Lab UI with multi-partial previews, research presets (`AlibiSoftCap`, `CausalWin`, `SigmoidAttn`, `SwiGLUMod`, `MambaDecay`, `LinearGLA`), and v14 DSL templates.
+* **Verification (`tests/tkm_audit_engine.cu`)**:
+  * Adds `test_1_21_v14_programmable_hooks` verifying multi-variable auto-diff & Richardson gradcheck, PTX TC Attention hooks (SoftCap+ALiBi+Mask, learnable per-head `w`, Sigmoid/ReLU Attention, KV-Cache guard), 2/3-input Twin-FC/Residual Epilogues, GatedDeltaNet `decay`/`beta`/`state_update` hooks, Studio v14 API, and zero errors across all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
+
 ## v13.3.2 highlights
 
 Patch release adding **dependency-aware statement scheduling** to the joint DAG CSE CUDA code generator and fixing Formula Lab backward preview ordering:
