@@ -2,6 +2,18 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.0.1 highlights
+
+Patch release exposing **Static Arena Memory Map & Fusion Byte Offsets** in Tokamak Studio (`tkm studio`) and refreshing project documentation:
+
+* **Arena Memory Map & Fusion Offsets (`src/tkm_studio.c`, `src/tkm_studio_ui.h`)**:
+  * Extended `POST /api/graph/compile` `nodes[]` payload with `out_buf_id`, `out_offset`, `grad_offset`, `live_birth`, and `live_death`.
+  * Added an interactive **2D Static Arena Memory Map** canvas (topological step lifetime X-axis vs. byte offset Y-axis) with hover inspection, bidirectional table highlighting, `All` / `Arena Slots` / `Reg-Fused` filters, and one-click `Copy JSON` export.
+  * Upgraded **GPU Fusion View** node cards (`S#k @0x...` / `REG-FUSED (0B)`) and **GPU PlasmaGroups** table (fused op chain + output slot & hex offset) with full `en` / `zh` / `ja` i18n.
+* **Documentation & Audit (`README.MD`, `docs/`, `tests/tkm_audit_engine.cu`)**:
+  * Updated `README.MD` with refreshed Studio & Arena Memory Map screenshots and split detailed documentation under `docs/`.
+  * Added audit assertions in `test_1_20_tokamak_web_studio` verifying Arena slot/offset/lifetime fields and `v14.0.1` version reporting.
+
 ## v14.0.0 highlights
 
 Tokamak 14.0.0 upgrades `defop` into a **Universal Multi-Variable Programmable Hook System** spanning Attention, GEMM/FFN Epilogues, and SSM/Linear-Recurrent layers — zero Python, zero Triton, zero external CUDA headers:
