@@ -4,7 +4,7 @@
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.1.2-blue" alt="Release v14.1.2" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.1.3-blue" alt="Release v14.1.3" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
@@ -90,10 +90,11 @@ Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6
 | Workload | Configuration | Key Metric | VRAM / Notes |
 | :--- | :--- | :--- | :--- |
 | **1B-Scale LLaMA Decode** (787M) | `W4A16 + INT4 KV` (CUDA Graph) | **267.7 tok/s** (`2.21x` vs FP16) | **584 MB** VRAM (`-64%`), 4.16 MB Arena |
-| **Qwen2.5-0.5B-Instruct** (HF) | `W4A16 + INT8 KV` | **262.4 tok/s** decode | Prefill `2,573.4 tok/s` (`1.32x` vs FP16) |
+| **Qwen2.5-0.5B-Instruct** (HF, `v14.1.2`) | `W8A16 + FP16 KV` / `W4A16 + INT8 KV` | **275.7** / **270.9 tok/s** decode | Prefill `2,007.6 tok/s`, ~1.1 s cold NVRTC compile |
 | **Qwen3-1.7B** (HF, QK-Norm) | `W4A16 + INT8 KV` + `--spec-ngram 5` | **165.4 tok/s** (`1.48x` lossless) | **0 extra VRAM**, bit-exact output |
 | **SmolLM2-135M** (Paged KV) | `--paged-kv --max-batch 8` | **1,671.1 tok/s** (`5.62x` vs B=1) | CoW prefix sharing across 256 KV pages |
-| **Whisper-Tiny ASR** (`11s` WAV) | `W4A16` Pure-C Mel + Enc + Dec | **147.6 ms total (`74.5x` RT)** | `RTF 0.0134x`, zero Python / FFmpeg |
+| **Whisper-Tiny ASR** (`11s` WAV, `v14.1.2`) | `W8A16` Pure-C Mel + Enc + Dec | **152.0 ms total (`72.4x` RT)** | Decoder `257.5 tok/s`, zero Python / FFmpeg |
+| **Programmable Hooks (`v14.1.2`)** | `GQA` (`SigmoidAttn`) / `Twin-FC` (`SwiGLUMod`) / `GDN` (`NT=32`) | **`+7.0%`** / **`-1.9%`** / **`+8.6%`** vs built-in | Full symbolic autograd + FlashAttention-2 / 1-warp JIT |
 | **16L BF16 Transformer Train** | `checkpoint: true` (`B=16, S=256`) | **25,296 tok/s** (`AdamW` Graph) | **164.1 MB** Arena (**`-86.5%`** vs 1.22 GB) |
 | **Stable Diffusion 1.5** (1.03B) | `512x512` FP16 Resident (`20` steps) | **25.08 s** end-to-end | Fits in **6 GB VRAM**; `768x768` via Tiled VAE |
 
@@ -160,7 +161,7 @@ int main(void) {
 | **[docs/C_API.md](docs/C_API.md)** | Public C/C++ ABI, static/shared SDK linking & deployment guide |
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |
 | **[docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md)** | Authoring & contributing formula-defined research operators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.1.2`) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.1.3`) |
 
 ---
 
