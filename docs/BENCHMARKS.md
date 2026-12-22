@@ -206,3 +206,19 @@ All 8 layers deduplicate to **2 unique NVRTC kernels (`77.8%` dedup)** with **2�
 | **Single C File Edit** (`src/tkm_codegen.c`) | `build.bat core` | `4 built / 31 up-to-date` | **1.60 s** |
 | **Single CUDA Unit Edit** (`src/tkm_kv_kernels.cu`) | `build.bat core` | `4 built / 31 up-to-date` | **4.07 s** |
 | **Full Clean Parallel Build** (DLL + Static + CLI + Audit + 10 Examples) | `build.bat clean && build.bat all` | `80 built / 0 up-to-date` | **36.68 s** |
+
+### 7.5 v14.2.0 GatedDeltaNet Chunk-wise WY Parallel Tensor Core Training (`RTX 3060 Laptop sm_86`)
+
+End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cudaGraphExec_t`) comparing `v14.1.2` warp-specialized recurrence vs `v14.2.0` `CHUNK_SIZE=16` WY Tensor Core (`tkm_gdn_chunk.cu`):
+
+| Workload (`4L GatedDeltaNet`, `C=256`) | Batch / Seq | Head Config | `v14.1.2` Recurrence | `v14.2.0` Chunk-WY TC | Speedup |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| **Built-in `GatedDeltaNet`** | `B=16, T=64` | `H=8, D=32` | 6.521 ms/step | **3.940 ms/step** (`4,061 samp/s`) | **1.66x** |
+| **Built-in `GatedDeltaNet`** | `B=16, T=64` | `H=4, D=64` | 11.838 ms/step* | **4.037 ms/step** (`3,964 samp/s`) | **2.93x** |
+| **Built-in `GatedDeltaNet`** | `B=16, T=64` | `H=2, D=128` | 19.135 ms/step* | **4.341 ms/step** (`3,686 samp/s`) | **4.41x** |
+| **`decay=MambaDecay` Hook** (Pointwise Gate JIT + WY TC) | `B=16, T=64` | `H=4, D=64` | 11.838 ms/step | **4.298 ms/step** (`3,722 samp/s`) | **2.75x** |
+| **Built-in `GatedDeltaNet` (Long Seq)** | `B=8, T=256` | `H=4, D=64` | — | **6.154 ms/step** (`1,300 samp/s`) | — |
+| **`decay=MambaDecay` Hook (Long Seq)** | `B=8, T=256` | `H=4, D=64` | — | **5.911 ms/step** (`1,354 samp/s`) | — |
+| **Built-in `GatedDeltaNet` (Long Seq, `D=128`)** | `B=8, T=256` | `H=2, D=128` | — | **6.357 ms/step** (`1,258 samp/s`) | — |
+
+*\*Compared against v14.1.2 `NT=64` / `NT=128` recurrence baselines from Section 7.3.*

@@ -3136,6 +3136,134 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 red_fn, red_arg, red_fn, red_arg, sync_stmt);
         }
 
+        /* v14.2.0: Lightweight pointwise gate kernels for Chunk-wise WY path (decay=/beta= hooks without state_update=) */
+        if (!sp_state) {
+            sb_printf(sb,
+                "// --- v14.2.0 GatedDeltaNet Pointwise Gate Hooks for Chunk-wise WY (node #%d) ---\n"
+                "extern \"C\" __global__ __launch_bounds__(256, 4)\n"
+                "void tkm_jit_gdn_gate_fwd_n%d(\n"
+                "    const __half * __restrict__ BA_h, const float * __restrict__ b_ba,\n"
+                "    const float * __restrict__ hook_w_decay, const float * __restrict__ hook_w_beta,\n"
+                "    float * __restrict__ gamma_out, float * __restrict__ beta_out,\n"
+                "    int B, int T, int H) {\n"
+                "    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n"
+                "    int total = B * H * T;\n"
+                "    if (idx >= total) return;\n"
+                "    int t  = idx %% T;\n"
+                "    int bh = idx / T;\n"
+                "    int b  = bh / H;\n"
+                "    int h  = bh %% H;\n"
+                "    size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
+                "    float bias_beta  = b_ba ? b_ba[h]     : -1.0f;\n"
+                "    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;\n"
+                "    float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
+                "    float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n"
+                "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
+                "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n",
+                nid, nid,
+                sp_decay ? sp_decay->default_fval : 1.0f,
+                sp_beta  ? sp_beta->default_fval  : 1.0f);
+            if (sp_beta) {
+                sb_printf(sb, "    float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
+                emit_ssm_scalar_hook(sb, sp_beta, sp_beta->fwd_expr, "beta", "=", "raw_b", "w_bet", "    ");
+                sb_printf(sb, "    }\n");
+            } else {
+                sb_printf(sb, "    float beta = tkm_sigmoidf(raw_b);\n");
+            }
+            if (sp_decay) {
+                sb_printf(sb, "    float gamma = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_decay->default_fval);
+                emit_ssm_scalar_hook(sb, sp_decay, sp_decay->fwd_expr, "gamma", "=", "raw_a", "w_dec", "    ");
+                sb_printf(sb, "    }\n");
+            } else {
+                sb_printf(sb, "    float gamma = tkm_sigmoidf(raw_a);\n");
+            }
+            sb_printf(sb,
+                "    gamma_out[idx] = gamma;\n"
+                "    beta_out[idx]  = beta;\n"
+                "}\n\n");
+
+            if (include_backward) {
+                sb_printf(sb,
+                    "#ifndef TKM_INFER_ONLY\n"
+                    "extern \"C\" __global__ __launch_bounds__(256, 4)\n"
+                    "void tkm_jit_gdn_gate_bwd_n%d(\n"
+                    "    const __half * __restrict__ BA_h, const float * __restrict__ b_ba,\n"
+                    "    const float * __restrict__ dgamma_in, const float * __restrict__ dbeta_in,\n"
+                    "    const float * __restrict__ hook_w_decay, const float * __restrict__ hook_w_beta,\n"
+                    "    __half * __restrict__ dBA_h, float * __restrict__ db_ba,\n"
+                    "    float * __restrict__ hook_dw_decay, float * __restrict__ hook_dw_beta,\n"
+                    "    int B, int T, int H) {\n"
+                    "    int bh = blockIdx.x;\n"
+                    "    int b = bh / H; int h = bh %% H;\n"
+                    "    if (b >= B) return;\n"
+                    "    float bias_beta  = b_ba ? b_ba[h]     : -1.0f;\n"
+                    "    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;\n"
+                    "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
+                    "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
+                    "    float db_b_acc = 0.0f, db_a_acc = 0.0f, dw_dec_acc = 0.0f, dw_bet_acc = 0.0f;\n"
+                    "    for (int t = threadIdx.x; t < T; t += blockDim.x) {\n"
+                    "        size_t row  = (size_t)b * (size_t)T + (size_t)t;\n"
+                    "        size_t gidx = (size_t)bh * (size_t)T + (size_t)t;\n"
+                    "        float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
+                    "        float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n"
+                    "        float dgamma = dgamma_in[gidx];\n"
+                    "        float dbeta  = dbeta_in[gidx];\n",
+                    nid,
+                    sp_decay ? sp_decay->default_fval : 1.0f,
+                    sp_beta  ? sp_beta->default_fval  : 1.0f);
+                if (sp_beta) {
+                    sb_printf(sb, "        float draw_b = 0.0f; { const float fval = %.6ff; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
+                    emit_ssm_scalar_hook(sb, sp_beta, d_beta_db, "db_dr", "=", "raw_b", "w_bet", "        ");
+                    sb_printf(sb, "        draw_b = dbeta * db_dr;\n");
+                    if (beta_has_w && d_beta_dw) {
+                        sb_printf(sb, "        { float db_dw = 0.0f;\n");
+                        emit_ssm_scalar_hook(sb, sp_beta, d_beta_dw, "db_dw", "=", "raw_b", "w_bet", "        ");
+                        sb_printf(sb, "        dw_bet_acc += dbeta * db_dw; }\n");
+                    }
+                    sb_printf(sb, "        }\n");
+                } else {
+                    sb_printf(sb, "        float beta = tkm_sigmoidf(raw_b); float draw_b = dbeta * beta * (1.0f - beta);\n");
+                }
+                if (sp_decay) {
+                    sb_printf(sb, "        float draw_a = 0.0f; { const float fval = %.6ff; (void)fval; float dg_dr = 0.0f;\n", sp_decay->default_fval);
+                    emit_ssm_scalar_hook(sb, sp_decay, d_decay_da, "dg_dr", "=", "raw_a", "w_dec", "        ");
+                    sb_printf(sb, "        draw_a = dgamma * dg_dr;\n");
+                    if (decay_has_w && d_decay_dw) {
+                        sb_printf(sb, "        { float dg_dw = 0.0f;\n");
+                        emit_ssm_scalar_hook(sb, sp_decay, d_decay_dw, "dg_dw", "=", "raw_a", "w_dec", "        ");
+                        sb_printf(sb, "        dw_dec_acc += dgamma * dg_dw; }\n");
+                    }
+                    sb_printf(sb, "        }\n");
+                } else {
+                    sb_printf(sb, "        float gamma = tkm_sigmoidf(raw_a); float draw_a = dgamma * gamma * (1.0f - gamma);\n");
+                }
+                sb_printf(sb,
+                    "        dBA_h[row * (size_t)(2 * H) + (size_t)h]       = __float2half(draw_b);\n"
+                    "        dBA_h[row * (size_t)(2 * H) + (size_t)(H + h)] = __float2half(draw_a);\n"
+                    "        db_b_acc += draw_b; db_a_acc += draw_a;\n"
+                    "    }\n"
+                    "    __shared__ float s_b[8]; __shared__ float s_a[8]; __shared__ float s_wd[8]; __shared__ float s_wb[8];\n"
+                    "    int lane = threadIdx.x & 31; int wid = threadIdx.x >> 5;\n"
+                    "    for (int m = 16; m >= 1; m >>= 1) {\n"
+                    "        db_b_acc   += __shfl_xor_sync(0xffffffffu, db_b_acc, m);\n"
+                    "        db_a_acc   += __shfl_xor_sync(0xffffffffu, db_a_acc, m);\n"
+                    "        dw_dec_acc += __shfl_xor_sync(0xffffffffu, dw_dec_acc, m);\n"
+                    "        dw_bet_acc += __shfl_xor_sync(0xffffffffu, dw_bet_acc, m);\n"
+                    "    }\n"
+                    "    if (lane == 0) { s_b[wid] = db_b_acc; s_a[wid] = db_a_acc; s_wd[wid] = dw_dec_acc; s_wb[wid] = dw_bet_acc; }\n"
+                    "    __syncthreads();\n"
+                    "    if (threadIdx.x == 0) {\n"
+                    "        float tb = 0.0f, ta = 0.0f, twd = 0.0f, twb = 0.0f;\n"
+                    "        for (int w = 0; w < 8; w++) { tb += s_b[w]; ta += s_a[w]; twd += s_wd[w]; twb += s_wb[w]; }\n"
+                    "        if (db_ba) { atomicAdd(&db_ba[h], tb); atomicAdd(&db_ba[H + h], ta); }\n"
+                    "        if (hook_dw_decay) atomicAdd(&hook_dw_decay[h], twd);\n"
+                    "        if (hook_dw_beta)  atomicAdd(&hook_dw_beta[h],  twb);\n"
+                    "    }\n"
+                    "}\n"
+                    "#endif\n\n");
+            }
+        }
+
         free(d_decay_da); free(d_decay_dw); free(d_beta_db); free(d_beta_dw);
         free(dst_ds); free(dst_dk); free(dst_dv); free(dst_du); free(dst_dg); free(dst_db);
     }

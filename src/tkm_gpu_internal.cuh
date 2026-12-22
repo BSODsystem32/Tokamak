@@ -304,6 +304,7 @@ struct NodeGpuState {
     float    *d_gdn_spec_states;
     float    *d_gdn_chk_states;
     float    *d_gdn_chunk_ws;
+    float    *d_gdn_wy_ws;
 
     float    *d_bias,  *d_vbias,  *d_v2bias,  *d_dbias;
     __half   *d_bias_h;
@@ -324,6 +325,8 @@ struct NodeGpuState {
     CUfunction jit_hook_fwd;
     CUfunction jit_hook_bwd;
     CUfunction jit_hook_bwd2;
+    CUfunction jit_gdn_gate_fwd;
+    CUfunction jit_gdn_gate_bwd;
     float    *d_hook_w,  *d_vhook_w,  *d_v2hook_w,  *d_dhook_w;
     int       hook_w_len;
     float    *d_hook_w2, *d_vhook_w2, *d_v2hook_w2, *d_dhook_w2;
@@ -681,6 +684,20 @@ void tkm_gpu_exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
                          const int32_t *d_active_rows, const int32_t *d_seq_slots,
                          int stateful, int spec_mode, int save_for_bwd,
                          const void *in_ptr, void *out_ptr);
+/* v14.2.0: GatedDeltaNet Chunk-wise WY Parallel Tensor Core engine (src/tkm_gdn_chunk.cu) */
+size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
+float *tkm_gdn_wy_get_gamma_ptr(float *ws, int B, int T_cap, int H, int D, int training_enabled);
+float *tkm_gdn_wy_get_beta_ptr(float *ws, int B, int T_cap, int H, int D, int training_enabled);
+float *tkm_gdn_wy_get_dgamma_ptr(float *ws, int B, int T_cap, int H, int D);
+float *tkm_gdn_wy_get_dbeta_ptr(float *ws, int B, int T_cap, int H, int D);
+void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
+                          __half *Out_h, float *wy_ws,
+                          int use_ext_gates, int training_enabled,
+                          int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
+void tkm_gdn_chunk_wy_bwd(const __half *QKV_h, const __half *dOut_h,
+                          __half *dQKV_h, __half *dBA_h, float *db_ba,
+                          float *wy_ws, int use_ext_gates,
+                          int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
 void tkm_gpu_exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
                             int rows, const int32_t *d_active_rows,
                             int save_for_bwd, const void *in_ptr, void *out_ptr);
