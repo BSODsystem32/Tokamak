@@ -574,7 +574,7 @@ static void print_usage(const char *prog) {
     printf("  %s bench\n", prog);
     printf("  %s demo\n", prog);
     printf("  %s studio  [--host 127.0.0.1] [--port 8080] [--open]\n", prog);
-    printf("  %s inspect <model.tkm> [--batch N] [--emit out.cu]\n", prog);
+    printf("  %s inspect <model.tkm> [--batch N] [--train|--inference] [--emit out.cu] [--emit-arena map.json|-]\n", prog);
     printf("  %s run     <model.tkm> [--batch N] [--steps S] [--lr LR] [--train|--inference] [--save w.bin] [--load w.bin]\n", prog);
     printf("                 Default mode: auto (training when a loss sink exists, otherwise inference).\n\n");
 }
@@ -657,9 +657,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const char *mode     = argv[1];
-    const char *tkm_path = argv[2];
-    const char *emit_cu  = NULL;
+    const char *mode       = argv[1];
+    const char *tkm_path   = argv[2];
+    const char *emit_cu    = NULL;
+    const char *emit_arena = NULL;
     const char *save_bin = NULL;
     const char *load_bin = NULL;
     const char *save_st  = NULL;
@@ -676,6 +677,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--train")) requested_mode = 0;
         else if (!strcmp(argv[i], "--inference") || !strcmp(argv[i], "--infer")) requested_mode = 1;
         else if (!strcmp(argv[i], "--emit") && i + 1 < argc) emit_cu = argv[++i];
+        else if (!strcmp(argv[i], "--emit-arena") && i + 1 < argc) emit_arena = argv[++i];
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_bin = argv[++i];
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load_bin = argv[++i];
         else if (!strcmp(argv[i], "--save-st") && i + 1 < argc) save_st = argv[++i];
@@ -683,13 +685,15 @@ int main(int argc, char **argv) {
     }
 
     char *dsl_text = load_text_file(tkm_path);
+    int arena_to_stdout = (emit_arena && !strcmp(emit_arena, "-"));
+    FILE *log_out = arena_to_stdout ? stderr : stdout;
 
-    printf("=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
+    fprintf(log_out, "=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
     tkm_parse_dsl(&g_shared_graph, dsl_text, batch_sz);
     tkm_optimize_and_bind(&g_shared_graph);
     int train_plan = (requested_mode == 1) ? 0 : ((requested_mode == 0) ? 1 : graph_has_loss_sink(&g_shared_graph));
     tkm_plan_memory_ex(&g_shared_graph, train_plan);
-    tkm_dump_summary(&g_shared_graph, stdout);
+    tkm_dump_summary(&g_shared_graph, log_out);
 
     char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
     if (emit_cu) {
@@ -697,17 +701,38 @@ int main(int argc, char **argv) {
         if (f) {
             fputs(cuda_src, f);
             fclose(f);
-            printf("  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
+            fprintf(log_out, "  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
+        } else {
+            fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_cu);
         }
+    }
+    if (emit_arena) {
+        char *arena_json = tkm_graph_export_arena_json(&g_shared_graph, train_plan);
+        if (!arena_json) {
+            fprintf(stderr, "  [Error] Failed to serialize Arena memory map JSON.\n");
+        } else if (arena_to_stdout) {
+            fputs(arena_json, stdout);
+            fflush(stdout);
+        } else {
+            FILE *f = fopen(emit_arena, "w");
+            if (f) {
+                fputs(arena_json, f);
+                fclose(f);
+                fprintf(log_out, "  [Arena]   Emitted static Arena memory map JSON to '%s'\n", emit_arena);
+            } else {
+                fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_arena);
+            }
+        }
+        tkm_free_string(arena_json);
     }
 
     if (!strcmp(mode, "run")) {
         int inference_only = requested_mode >= 0
             ? requested_mode
             : !graph_has_loss_sink(&g_shared_graph);
-        printf("  [Runtime Mode] %s%s\n",
-               inference_only ? "inference" : "training",
-               requested_mode < 0 ? " (auto)" : " (user-selected)");
+        fprintf(log_out, "  [Runtime Mode] %s%s\n",
+                inference_only ? "inference" : "training",
+                requested_mode < 0 ? " (auto)" : " (user-selected)");
         TkmRuntime *rt = inference_only
             ? tkm_runtime_ignite_inference(&g_shared_graph, cuda_src)
             : tkm_runtime_ignite(&g_shared_graph, cuda_src);
@@ -727,17 +752,17 @@ int main(int argc, char **argv) {
                 free(input);
                 free(output);
                 tkm_runtime_free(rt);
-                free(cuda_src);
+                tkm_free_string(cuda_src);
                 return 1;
             }
-            printf("  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
+            fprintf(log_out, "  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
             for (int s = 0; s < steps; s++)
                 tkm_runtime_forward(rt, input, output, output_n);
             free(input);
             free(output);
         } else {
             tkm_runtime_step(rt, NULL, NULL, lr);
-            printf("  [Execution] Running %d Fwd+Bwd+SGD steps via CUDA Graph...\n", steps);
+            fprintf(log_out, "  [Execution] Running %d Fwd+Bwd+SGD steps via CUDA Graph...\n", steps);
             for (int s = 0; s < steps; s++)
                 tkm_runtime_step(rt, NULL, NULL, lr);
         }
@@ -749,11 +774,11 @@ int main(int argc, char **argv) {
         tkm_runtime_free(rt);
 
         double ms = tkm_time_ms() - t0;
-        printf("  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
-               steps, ms, ms / steps, (double)(steps * batch_sz) / (ms / 1000.0));
+        fprintf(log_out, "  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
+                steps, ms, ms / steps, (double)(steps * batch_sz) / (ms / 1000.0));
     }
 
-    free(cuda_src);
+    tkm_free_string(cuda_src);
     free(dsl_text);
     tkm_graph_free(&g_shared_graph);
     return 0;

@@ -52,7 +52,7 @@ typedef int tkm_sock_t;
 #include <stdlib.h>
 #include <string.h>
 
-#define TKM_STUDIO_VERSION      "14.0.1"
+#define TKM_STUDIO_VERSION      "14.1.0"
 #define TKM_STUDIO_MAX_REQ_BODY (256 * 1024)
 #define TKM_STUDIO_MAX_HDR_LEN  (16 * 1024)
 
@@ -1000,6 +1000,8 @@ static int handle_api_graph_compile(const char *body, size_t len,
                   pg->is_vec4_pointwise ? "true" : "false",
                   pg->dup_of_group);
         sb_json_str(&sb, pg->fwd_sig.func_name);
+        sb_append(&sb, ",\"bwd_func\":");
+        sb_json_str(&sb, train_mode ? pg->bwd_sig.func_name : "");
         sb_append(&sb, ",\"node_ids\":[");
         for (int k = 0; k < pg->count; k++) {
             if (k > 0) sb_append_char(&sb, ',');

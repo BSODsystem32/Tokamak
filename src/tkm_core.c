@@ -61,6 +61,14 @@ void tkm_core_fatal(const char *fmt, ...) {
     exit(1);
 }
 
+static int tkm_core_diag_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 #define fprintf tkm_core_err_printf
 #define exit(c) tkm_core_exit(c)
 
@@ -2161,8 +2169,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 }
                 cur = next_id;
             }
-            printf("  [Rule Hit: Fused 2D Coordinate+Pixel Pipeline] %d bricks -> PlasmaGroup #%d (PRNG=%s)\n",
-                   pg->count, gid, tkm_rng_name(n->rng_type));
+            tkm_core_diag_printf("  [Rule Hit: Fused 2D Coordinate+Pixel Pipeline] %d bricks -> PlasmaGroup #%d (PRNG=%s)\n",
+                                 pg->count, gid, tkm_rng_name(n->rng_type));
             build_group_abi(g, pg);
             continue;
         }
@@ -2603,6 +2611,7 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     g->total_arena_bytes = peak_bytes;
     g->grad_arena_bytes  = grad_peak;
     g->naive_arena_bytes = naive_bytes;
+    g->memory_planned    = training_enabled ? 2 : 1;
 }
 
 void tkm_plan_memory(TkmGraph *g) {
@@ -2665,6 +2674,210 @@ void tkm_dump_summary(const TkmGraph *g, FILE *out) {
                 n->id, disp, op_s, n->in0, n->in1, n->H, n->W, n->C, mem_s);
     }
     fprintf(out, "\n");
+}
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    int    oom;
+} TkmJsonBuf;
+
+static int tkm_jb_grow(TkmJsonBuf *jb, size_t extra) {
+    if (jb->oom) return 0;
+    if (jb->len + extra + 1 <= jb->cap) return 1;
+    size_t ncap = jb->cap ? jb->cap * 2 : 1024;
+    while (ncap < jb->len + extra + 1) {
+        if (ncap > ((size_t)1 << 28)) { jb->oom = 1; return 0; }
+        ncap *= 2;
+    }
+    char *p = (char *)realloc(jb->data, ncap);
+    if (!p) { jb->oom = 1; return 0; }
+    jb->data = p;
+    jb->cap  = ncap;
+    return 1;
+}
+
+static void tkm_jb_puts(TkmJsonBuf *jb, const char *s) {
+    if (!s || jb->oom) return;
+    size_t n = strlen(s);
+    if (!tkm_jb_grow(jb, n)) return;
+    memcpy(jb->data + jb->len, s, n);
+    jb->len += n;
+    jb->data[jb->len] = '\0';
+}
+
+static void tkm_jb_printf(TkmJsonBuf *jb, const char *fmt, ...) {
+    if (jb->oom) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) return;
+    if (!tkm_jb_grow(jb, (size_t)need)) return;
+    va_start(ap, fmt);
+    vsnprintf(jb->data + jb->len, jb->cap - jb->len, fmt, ap);
+    va_end(ap);
+    jb->len += (size_t)need;
+}
+
+static void tkm_jb_json_str(TkmJsonBuf *jb, const char *s) {
+    if (jb->oom) return;
+    tkm_jb_puts(jb, "\"");
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p && !jb->oom; p++) {
+            unsigned char c = *p;
+            if (c == '"')       tkm_jb_puts(jb, "\\\"");
+            else if (c == '\\') tkm_jb_puts(jb, "\\\\");
+            else if (c == '\b') tkm_jb_puts(jb, "\\b");
+            else if (c == '\f') tkm_jb_puts(jb, "\\f");
+            else if (c == '\n') tkm_jb_puts(jb, "\\n");
+            else if (c == '\r') tkm_jb_puts(jb, "\\r");
+            else if (c == '\t') tkm_jb_puts(jb, "\\t");
+            else if (c < 0x20)  tkm_jb_printf(jb, "\\u%04x", (unsigned int)c);
+            else {
+                if (tkm_jb_grow(jb, 1)) {
+                    jb->data[jb->len++] = (char)c;
+                    jb->data[jb->len]   = '\0';
+                }
+            }
+        }
+    }
+    tkm_jb_puts(jb, "\"");
+}
+
+static const char *tkm_arena_cat_name(TkmOpCat cat) {
+    switch (cat) {
+        case CAT_ANCHOR:  return "Anchor";
+        case CAT_FLUID:   return "Fluid";
+        case CAT_NORM:    return "Norm";
+        case CAT_SPATIAL: return "Spatial";
+        case CAT_COORD:   return "Coord";
+        default:          return "Other";
+    }
+}
+
+void tkm_free_string(char *s) {
+    free(s);
+}
+
+char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode) {
+    if (!g || g->num_nodes < 0 || (g->num_nodes > 0 && !g->nodes)) return NULL;
+    if (g->num_groups < 0 || (g->num_groups > 0 && !g->groups)) return NULL;
+
+    int tm;
+    if (g->memory_planned == 1 || g->memory_planned == 2) {
+        int planned_tm = (g->memory_planned == 2) ? 1 : 0;
+        if (train_mode < 0) {
+            tm = planned_tm;
+        } else {
+            tm = train_mode ? 1 : 0;
+            if (tm != planned_tm) return NULL;
+        }
+    } else {
+        tm = (train_mode < 0) ? 1 : (train_mode ? 1 : 0);
+    }
+
+    int uniq_grps = 0, vec4_grps = 0;
+    for (int i = 0; i < g->num_groups; i++) {
+        if (g->groups[i].dup_of_group < 0) uniq_grps++;
+        if (g->groups[i].is_vec4_pointwise) vec4_grps++;
+    }
+    double savings_pct = (g->naive_arena_bytes > 0 && g->total_arena_bytes <= g->naive_arena_bytes)
+        ? 100.0 * (double)(g->naive_arena_bytes - g->total_arena_bytes) / (double)g->naive_arena_bytes
+        : 0.0;
+    const char *dtype_s = (g->compute_dtype == TKM_DTYPE_BF16) ? "bf16" : "fp16";
+
+    TkmJsonBuf jb;
+    memset(&jb, 0, sizeof(jb));
+
+    tkm_jb_printf(&jb,
+        "{\n"
+        "  \"schema_version\": 1,\n"
+        "  \"batch_size\": %d,\n"
+        "  \"compute_dtype\": \"%s\",\n"
+        "  \"train_mode\": %s,\n"
+        "  \"summary\": {\n"
+        "    \"arena_bytes\": %llu,\n"
+        "    \"grad_arena_bytes\": %llu,\n"
+        "    \"naive_arena_bytes\": %llu,\n"
+        "    \"arena_savings_pct\": %.1f,\n"
+        "    \"num_groups\": %d,\n"
+        "    \"unique_kernels\": %d,\n"
+        "    \"vec4_groups\": %d\n"
+        "  },\n"
+        "  \"groups\": [",
+        g->batch_size,
+        dtype_s,
+        tm ? "true" : "false",
+        (unsigned long long)g->total_arena_bytes,
+        (unsigned long long)(tm ? g->grad_arena_bytes : 0),
+        (unsigned long long)g->naive_arena_bytes,
+        savings_pct,
+        g->num_groups,
+        uniq_grps,
+        vec4_grps);
+
+    for (int gi = 0; gi < g->num_groups; gi++) {
+        const PlasmaGroup *pg = &g->groups[gi];
+        tkm_jb_puts(&jb, gi > 0 ? ",\n    {" : "\n    {");
+        tkm_jb_printf(&jb, "\"id\":%d,\"func\":", pg->id);
+        tkm_jb_json_str(&jb, pg->fwd_sig.func_name);
+        tkm_jb_puts(&jb, ",\"bwd_func\":");
+        tkm_jb_json_str(&jb, tm ? pg->bwd_sig.func_name : "");
+        tkm_jb_printf(&jb, ",\"anchor_id\":%d,\"out_node_id\":%d,\"shape\":[%d,%d,%d]",
+                      pg->anchor_id, pg->out_node_id, pg->H, pg->W, pg->C);
+        tkm_jb_printf(&jb, ",\"dup_of\":%d,\"has_norm\":%s,\"is_twin_epilogue\":%s,\"is_vec4\":%s,\"node_ids\":[",
+                      pg->dup_of_group,
+                      pg->has_norm ? "true" : "false",
+                      pg->is_twin_epilogue ? "true" : "false",
+                      pg->is_vec4_pointwise ? "true" : "false");
+        for (int k = 0; k < pg->count; k++) {
+            tkm_jb_printf(&jb, "%s%d", k > 0 ? "," : "", pg->node_ids[k]);
+        }
+        tkm_jb_puts(&jb, "]}");
+    }
+    tkm_jb_puts(&jb, g->num_groups > 0 ? "\n  ],\n  \"nodes\": [" : "],\n  \"nodes\": [");
+
+    int emitted = 0;
+    for (int i = 0; i < g->num_nodes; i++) {
+        const TkmNode *n = &g->nodes[i];
+        if (n->dead) continue;
+        const TkmOpSpec *sp = tkm_find_spec_for_node(g, n);
+        const char *nm = n->scope_name[0] ? n->scope_name : (n->tag[0] ? n->tag : "");
+        const char *op_s = sp ? sp->dsl_name : "Unknown";
+        const char *cat_s = (n->op == OP_USER_FLUID) ? "Formula" : tkm_arena_cat_name(n->cat);
+        tkm_jb_puts(&jb, emitted > 0 ? ",\n    {" : "\n    {");
+        tkm_jb_printf(&jb, "\"id\":%d,\"name\":", n->id);
+        tkm_jb_json_str(&jb, nm);
+        tkm_jb_puts(&jb, ",\"op\":");
+        tkm_jb_json_str(&jb, op_s);
+        tkm_jb_puts(&jb, ",\"cat\":");
+        tkm_jb_json_str(&jb, cat_s);
+        tkm_jb_printf(&jb,
+            ",\"group_id\":%d,\"in\":[%d,%d,%d],\"shape\":[%d,%d,%d],"
+            "\"slot\":%d,\"out_offset\":%llu,\"out_bytes\":%llu,\"grad_offset\":%llu,"
+            "\"live_birth\":%d,\"live_death\":%d,\"ckpt_id\":%d,\"is_custom\":%s}",
+            n->plasma_grp,
+            n->in0, n->in1, n->in2,
+            n->H, n->W, n->C,
+            n->out_buf_id,
+            (unsigned long long)n->out_offset,
+            (unsigned long long)n->out_bytes,
+            (unsigned long long)(tm ? n->grad_offset : 0),
+            n->live_birth,
+            n->live_death,
+            n->ckpt_id,
+            (n->op == OP_USER_FLUID) ? "true" : "false");
+        emitted++;
+    }
+    tkm_jb_puts(&jb, emitted > 0 ? "\n  ]\n}\n" : "]\n}\n");
+
+    if (jb.oom) {
+        free(jb.data);
+        return NULL;
+    }
+    return jb.data;
 }
 
 static void tkm_core_copy_trap_err(char *err_buf, size_t err_cap, const char *fallback) {

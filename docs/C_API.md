@@ -1087,6 +1087,8 @@ void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole,
 void  tkm_plan_memory(TkmGraph *g);
 void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 void  tkm_dump_summary(const TkmGraph *g, FILE *out);
+char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode);
+char *tkm_runtime_export_arena_json(const TkmRuntime *rt);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
 char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
 int   tkm_register_formula_op(const char *dsl_name, const char *fwd_expr,
@@ -1137,6 +1139,82 @@ The registry inspection helpers (`tkm_find_spec_by_*`,
 `tkm_get_spec_*`, `tkm_eval_math_expr`, `tkm_get_fusion_rules`, and RNG name
 helpers) are intended for tooling and diagnostics. Their returned strings and
 specification pointers are library-owned and must not be freed.
+
+### 7.1 Arena Memory Map JSON Schema & Headless Export (`v14.1.0`)
+
+To let systems engineers directly consume or hand-tune CUDA kernels generated from
+a researcher's `.tkm` specification, Tokamak exports the static Liveness-Colored
+Arena layout and `PlasmaGroup` fusion table in a single canonical JSON format
+(`schema_version: 1`) across three entry points:
+
+1. **C ABI (Graph or Ignited Runtime — no internal struct coupling):**
+   ```c
+   /* From a compiled TkmGraph (after tkm_optimize_and_bind + tkm_plan_memory_ex) */
+   tkm_plan_memory_ex(&g, train_mode);
+   char *cuda_src   = tkm_codegen_cuda_string_ex(&g, train_mode);
+   char *arena_json = tkm_graph_export_arena_json(&g, train_mode); /* pass -1 to auto-match planned mode */
+   /* ... write to disk or parse in host tooling ... */
+   tkm_free_string(arena_json);
+   tkm_free_string(cuda_src);
+
+   /* Or directly from an already-ignited TkmRuntime */
+   char *rt_json = tkm_runtime_export_arena_json(rt);
+   /* ... */
+   tkm_free_string(rt_json);
+   ```
+   Both functions return a heap-allocated NUL-terminated JSON string (release with
+   `tkm_free_string()`, which is safe across Windows DLL CRT / FFI boundaries),
+   or `NULL` on invalid input, allocation failure, or if `train_mode` disagrees
+   with the mode last passed to `tkm_plan_memory_ex()`.
+
+2. **Headless CLI (`tkm inspect`):**
+   ```bash
+   tkm inspect model.tkm --batch 32 --train --emit kernels.cu --emit-arena arena_map.json
+   # Pass '-' to print JSON directly to stdout for piping (e.g. jq / Python scripts):
+   tkm inspect model.tkm --batch 1 --inference --emit-arena -
+   ```
+
+3. **Tokamak Studio HTTP API & `Copy JSON` button:**
+   - Clicking **Copy JSON** in the Arena Memory Map panel exports the same
+     `schema_version: 1` document.
+   - Programmatic HTTP request against a running `tkm studio` instance:
+     ```bash
+     curl -s -X POST http://127.0.0.1:8080/api/graph/compile \
+       -H "Content-Type: application/json" \
+       -H "X-Tokamak-Studio: 1" \
+       -d '{"dsl":"input: 1x1x64\nflow:\n  h: FC(64) -> SiLU\n  out: FC(10) -> SoftmaxCE\n","batch":32,"mode":"train"}'
+     ```
+
+#### Canonical JSON Schema (`schema_version: 1`)
+
+| Path | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | `int` | Format version (`1`). |
+| `batch_size` | `int` | Batch size used for Arena sizing. |
+| `compute_dtype` | `string` | `"fp16"` or `"bf16"`. |
+| `train_mode` | `bool` | `true` when gradient Arena and backward kernels are included. |
+| `summary.arena_bytes` | `uint64` | Total activation Arena VRAM in bytes (256-byte aligned slots). |
+| `summary.grad_arena_bytes` | `uint64` | Total gradient Arena VRAM in bytes (`0` when `train_mode == false`). |
+| `summary.naive_arena_bytes` | `uint64` | Unfused, non-reused baseline activation VRAM in bytes. |
+| `summary.arena_savings_pct` | `number` | Percentage VRAM saved vs. `naive_arena_bytes`. |
+| `summary.num_groups` / `unique_kernels` / `vec4_groups` | `int` | Total `PlasmaGroup` count, deduplicated unique kernels, and 128-bit `uint4` vectorized groups. |
+| `groups[].id` | `int` | `PlasmaGroup` index (`0..num_groups-1`). |
+| `groups[].func` / `bwd_func` | `string` | Exact CUDA kernel symbol names in `--emit out.cu` (`bwd_func` is `""` in inference mode). |
+| `groups[].anchor_id` / `out_node_id` | `int` | Feeding Anchor node ID and final output node ID of this fused group. |
+| `groups[].node_ids` | `int[]` | Ordered list of IR node IDs fused inside this kernel. |
+| `groups[].shape` | `[H,W,C]` | Output spatial/channel shape of the group. |
+| `groups[].dup_of` | `int` | `-1` if canonical; `>= 0` index of the canonical group whose kernel binary is reused. |
+| `groups[].has_norm` / `is_twin_epilogue` / `is_vec4` | `bool` | Fusion & codegen traits (CTA norm reduction, Twin-FC epilogue, 128-bit `uint4` path). |
+| `nodes[].id` / `name` / `op` / `cat` | `int`/`string` | Live IR node ID, scope/tag name, operator DSL name, and category (`Anchor`/`Fluid`/`Norm`/`Spatial`/`Coord`/`Formula`/`Other`). |
+| `nodes[].group_id` | `int` | Owning `PlasmaGroup` ID, or `-1` for standalone Anchor/Loss/Input nodes. |
+| `nodes[].in` | `[in0,in1,in2]` | Upstream input node IDs (`-1` if unused). |
+| `nodes[].shape` | `[H,W,C]` | Per-sample output tensor shape. |
+| `nodes[].slot` | `int` | Physical Arena slot index (`>= 0`), or **`-1` for register-confined (`REG-FUSED`, 0 B VRAM)**. |
+| `nodes[].out_offset` | `uint64` | Byte offset from `d_arena` base pointer (256-byte aligned; `0` when `slot == -1`). |
+| `nodes[].out_bytes` | `uint64` | Tensor byte size in `d_arena` (`0` when `slot == -1`). |
+| `nodes[].grad_offset` | `uint64` | Byte offset from `d_grad_arena` base pointer (`0` when `train_mode == false` or `slot == -1`). |
+| `nodes[].live_birth` / `live_death` | `int` | Inclusive topological step interval `[birth, death]` during which this slot is live. |
+| `nodes[].ckpt_id` / `is_custom` | `int`/`bool` | Activation checkpoint block ID (`0` if none; 1-based when checkpointing is enabled) and whether the op is a user `defop`. |
 
 ## 8. Numerical gradient probe APIs
 
