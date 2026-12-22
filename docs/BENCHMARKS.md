@@ -16,12 +16,13 @@ tkm.exe bench
 =========================================================================================
  Architecture                       | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s
 ------------------------------------+-------+--------+------------------+---------+----------
- ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  59.72 MB (67.5%) |   6.460 |   79257.6
- ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  69.29 MB (72.9%) |   8.672 |   29522.0
- SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   1.099 |  931936.8
- Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  61.288 |     522.1
+ ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  59.72 MB (67.5%) |   6.427 |   79663.4
+ ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  69.29 MB (72.9%) |   8.559 |   29911.7
+ SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   1.106 |  925781.1
+ Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  59.050 |     541.9
 =========================================================================================
 ```
+*(Re-verified on **v14.1.2**, CUDA 13.3, RTX 3060 Laptop GPU `sm_86`.)*
 
 ---
 
@@ -73,10 +74,10 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 
 | Model | Configuration | Prefill (`tok/s`) | Decode (`tok/s`) | Decode (`ms/tok`) | Speedup vs FP16 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **Qwen2.5-0.5B-Instruct** (494M, 24L) | `FP16 + FP16 KV` | 1,429.5 | 198.9 tok/s | 5.03 ms | 1.00x |
-| **Qwen2.5-0.5B-Instruct** | `W8A16 + FP16 KV` | 1,281.4 | 252.5 tok/s | 3.96 ms | 1.27x |
-| **Qwen2.5-0.5B-Instruct** | `W4A16 + FP16 KV` | **2,668.6** | 247.4 tok/s | 4.04 ms | 1.24x |
-| **Qwen2.5-0.5B-Instruct** | `W4A16 + INT8 KV` | 2,573.4 | **262.4 tok/s** | **3.81 ms** | **1.32x** |
+| **Qwen2.5-0.5B-Instruct** (494M, 24L, `v14.1.2`) | `FP16 + FP16 KV` | 1,786.6 | 185.5 tok/s | 5.39 ms | 1.00x |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W8A16 + FP16 KV` | 1,073.3 | **275.7 tok/s** | **3.63 ms** | **1.49x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + FP16 KV` | 1,785.4 | 249.1 tok/s | 4.01 ms | 1.34x |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + INT8 KV` | **2,007.6** | **270.9 tok/s** | **3.69 ms** | **1.46x** |
 | **Qwen2.5-1.5B-Instruct** (1.54B, 28L) | `FP16 + FP16 KV` | **2,463.2** | 68.6 tok/s | 14.58 ms | 1.00x |
 | **Qwen2.5-1.5B-Instruct** | `W8A16 + FP16 KV` | 536.1 | 112.6 tok/s | 8.88 ms | 1.64x |
 | **Qwen2.5-1.5B-Instruct** | `W4A16 + FP16 KV` | 1,070.3 | 125.8 tok/s | 7.95 ms | 1.83x |
@@ -101,9 +102,9 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 
 | Precision | Mel | Encoder | Decoder (`tok/s`) | Total | RTF | Real-Time Speed |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP16** | 49.42 ms | 15.44 ms | 116.67 ms (`197.1 tok/s`) | 181.54 ms | `0.0165x` | **60.6x** |
-| **W8A16** | 49.90 ms | 14.12 ms | 101.08 ms (`227.5 tok/s`) | 165.09 ms | `0.0150x` | **66.6x** |
-| **W4A16** | 49.05 ms | 13.03 ms | 85.51 ms (`257.3 tok/s`) | **147.60 ms** | **`0.0134x`** | **74.5x** |
+| **FP16** (`v14.1.2`) | 49.67 ms | 22.89 ms | 117.32 ms (`196.0 tok/s`) | 189.87 ms | `0.0173x` | **57.9x** |
+| **W8A16** (`v14.1.2`) | 48.76 ms | 13.90 ms | **89.30 ms (`257.5 tok/s`)** | **151.97 ms** | **`0.0138x`** | **72.4x** |
+| **W4A16** (`v14.1.2`) | 47.88 ms | 14.72 ms | 89.71 ms (`245.2 tok/s`) | 152.31 ms | `0.0138x` | **72.2x** |
 
 ### 5.4 Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)
 
@@ -157,3 +158,51 @@ Observed on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)** across A
 | **tiny_unet_diffusion.tkm** (`v12.0.0`) | `GroupNorm + @skip Concat + Upsample2D` U-Net (`B=16`) | `2.58 MB` Arena | — | **`20.079 ms/step`** | **`796.9 samples/s`** (`Fwd+MSELoss+Bwd+AdamW` in single `cudaGraphExec_t`) |
 | **tiny_diffusion_train** (`v12.0.0`) | Class-Conditioned Flow `DiT` / `UNet` + `CFG=2.5` (`25` steps) | `FP16` (`16x16x3` RGB) | `2.31` / `2.60 ms/step` | **`14.26`** / **`12.86 ms`** | Flow-MSE `5.13 -> 0.34` (`DiT`) & `1.98 -> 0.27` (`UNet`); zero-sync `diff_fwd_exec` PNG grid |
 | **stable-diffusion-v1-5** (`v12.0.0`) | Pure-C `CLIP + UNet + VAE` (`1.03B` `FP16`, `DPM++ 2M`, `20` steps) | `1.54 + 190.5 + 390.5 MB` Arena | `1054` `.safetensors` | **`25.08 s`** (`512x512`) | Resident in `6 GB` VRAM (`low_vram=OFF`); `hf_diffusion` & `tkm_serve` `/v1/images/generations` |
+
+---
+
+## 7. v13.2 – v14.1.2 Optimization & Programmability Benchmarks
+
+Collected on **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6 GB VRAM, CUDA 13.3, Windows 11, **v14.1.2**).
+
+### 7.1 Reference `.tkm` Training Speedup (`v14.1.2` vs `v11–v12`, `B=16`, `AdamW` CUDA Graph)
+
+| Model | Kernel Dedup (`vec4`) | `v11–v12` (`ms/step`) | `v14.1.2` (`ms/step`) | Throughput (`samples/s`) | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `models/tiny_moe_lm.tkm` | `10 -> 4` (`60.0%`, `0 vec4`) | 18.820 ms | **15.029 ms** | **1,064.6** | **+25.2%** |
+| `models/tiny_dit_flow.tkm` | `62 -> 9` (**`85.5%`**, `5 vec4`) | 16.990 ms | **13.967 ms** | **1,145.5** | **+21.6%** |
+| `models/tiny_unet_diffusion.tkm` | `44 -> 17` (`61.4%`, `7 vec4`) | 20.079 ms | **16.589 ms** | **964.5** | **+21.0%** |
+| `models/tiny_hybrid_ssm.tkm` | `10 -> 5` (`50.0%`, `1 vec4`) | 17.435 ms | **14.602 ms** | **1,095.8** | **+19.4%** |
+
+### 7.2 Custom `defop` + DAG CSE + 128-bit `vec4` + Kernel Dedup (8-Layer `1024-d` MLP, `B=256`)
+
+All 8 layers deduplicate to **2 unique NVRTC kernels (`77.8%` dedup)** with **2× 128-bit `vec4`** (`ld.global.nc.v4`) pointwise groups and identical `8.69 MB` Arena (`-31.5%` vs unfused):
+
+| Activation Variant | Learnable Tensors | Arena VRAM | Latency (`ms/step`) | Throughput (`samples/s`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Built-in `SiLU`** | 18 (8.53M) | 8.69 MB | 4.267 ms | 59,990.6 |
+| **Custom `defop CustomSiLU(x) = x * sigmoid(x)`** | 18 (8.53M) | 8.69 MB | **3.789 ms** | **67,565.4** |
+| **Custom `defop GatedSin(x, w=1.0) = x * sin(w*x) * sigmoid(x)`** | 26 (8.54M) | 8.69 MB | **3.847 ms** | **66,536.8** |
+
+### 7.3 v14.0 Programmable Compute Hooks & v14.1.1 GDN JIT Block-Size Specialization (`B=16`, 4-Layer `Fwd+Bwd+SGD`)
+
+| Workload / Hook Configuration | Shape / Heads | Arena VRAM | Latency (`ms/step`) | Throughput (`samples/s`) | Overhead vs Built-in |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`GQA` Built-in FlashAttention-2** (`causal=true`) | `1x128x512` (`8Q/2KV, d=64`) | 58.75 MB | **10.060 ms** | 1,590.4 | baseline |
+| **`GQA` + `attn_norm=SigmoidAttn(s, seq)`** | `1x128x512` (`8Q/2KV, d=64`) | 58.75 MB | **10.768 ms** | 1,485.9 | `+7.0%` |
+| **`GQA` + `score=AlibiSoftCap` + `mask=CausalWin`** | `1x128x512` (`8Q/2KV, d=64`) | 58.75 MB | **11.830 ms** | 1,352.4 | `+17.6%` |
+| **`Twin-FC` Built-in `SwiGLU`** | `1x128x512 -> 1024` | 74.75 MB | 9.657 ms | 1,656.9 | baseline |
+| **`Twin-FC` + `SwiGLUMod(g, u)`** (2-input epilogue) | `1x128x512 -> 1024` | 74.75 MB | **9.476 ms** | **1,688.5** | **`-1.9%` (zero overhead)** |
+| **`GatedDeltaNet` Built-in** (`H=8, D=32`) | `1x64x256` | 6.88 MB | **6.521 ms** | 2,453.5 | baseline |
+| **`GatedDeltaNet` Hook (`MambaDecay + LinearGLA`, `NT=32` 1-warp)** | `1x64x256` (`H=8, D=32`) | 6.88 MB | **7.079 ms** | 2,260.1 | `+8.6%` (zero `__syncthreads`) |
+| **`GatedDeltaNet` Hook (`MambaDecay + LinearGLA`, `NT=64`)** | `1x64x256` (`H=4, D=64`) | 6.88 MB | 11.838 ms | 1,351.6 | — |
+| **`GatedDeltaNet` Hook (`MambaDecay + LinearGLA`, `NT=128`)** | `1x64x256` (`H=2, D=128`) | 6.88 MB | 19.135 ms | 836.2 | — |
+
+### 7.4 v14.1.2 Parallel Incremental Build System (Windows MSVC x64 + CUDA 13.3, 12-Unit CUDA Split)
+
+| Build Scenario | Command | Units Built / Cached | Wall Time |
+| :--- | :--- | :--- | ---: |
+| **No-op Incremental Check** | `build.bat` | `0 built / 80 up-to-date` | **0.26 s** |
+| **Single C File Edit** (`src/tkm_codegen.c`) | `build.bat core` | `4 built / 31 up-to-date` | **1.60 s** |
+| **Single CUDA Unit Edit** (`src/tkm_kv_kernels.cu`) | `build.bat core` | `4 built / 31 up-to-date` | **4.07 s** |
+| **Full Clean Parallel Build** (DLL + Static + CLI + Audit + 10 Examples) | `build.bat clean && build.bat all` | `80 built / 0 up-to-date` | **36.68 s** |

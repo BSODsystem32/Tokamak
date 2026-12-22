@@ -6222,7 +6222,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.2\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.3\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -6948,6 +6948,53 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
                 }
             }
             tkm_graph_free(&gt);
+
+            /* v14.1.3: Bias-free Twin-FC (left_len==0 && right_len==0) into 2-input OP_USER_FLUID
+             * must still set pg->is_twin_epilogue (both standard and C>64 CTA-Norm paths). */
+            {
+                const char *dsl_twin_nobias =
+                    "defop SwiGLUModNB(g, u) = silu(g) * u * (1.0 + 0.1 * tanh(g))\n"
+                    "input: 1x4x32\n"
+                    "flow:\n"
+                    "  f1: { g: FC(128, bias=false); u: FC(128, bias=false) } -> SwiGLUModNB -> FC(32, bias=false)\n"
+                    "  f2: { g: FC(128, bias=false); u: FC(128, bias=false) } -> SwiGLUModNB -> RMSNorm -> FC(8) -> SoftmaxCE\n";
+                TkmGraph gnb;
+                tkm_graph_init(&gnb);
+                if (!tkm_parse_dsl_safe(&gnb, dsl_twin_nobias, 2, errbuf, sizeof(errbuf)) ||
+                    !tkm_optimize_and_bind_safe(&gnb, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.21g bias-free Twin-FC 2-input epilogue build failed: %s\n", errbuf);
+                    ok = 0;
+                } else {
+                    int twin_grps = 0;
+                    for (int gi = 0; gi < gnb.num_groups; gi++) {
+                        if (gnb.groups[gi].is_twin_epilogue) twin_grps++;
+                    }
+                    if (twin_grps < 2) {
+                        fprintf(stderr, "  [FAIL] L1.21g expected >=2 twin epilogue groups for bias-free Twin-FC, got %d\n", twin_grps);
+                        ok = 0;
+                    }
+                    tkm_plan_memory(&gnb);
+                    char *csrc = tkm_codegen_cuda_string(&gnb);
+                    TkmRuntime *rt_nb = csrc ? tkm_runtime_ignite(&gnb, csrc) : NULL;
+                    if (!rt_nb) {
+                        fprintf(stderr, "  [FAIL] L1.21g bias-free Twin-FC 2-input epilogue NVRTC ignite failed.\n");
+                        ok = 0;
+                    } else {
+                        float x_nb[2 * 4 * 32];
+                        uint8_t y_nb[2 * 4];
+                        for (int i = 0; i < 2 * 4 * 32; i++) x_nb[i] = 0.05f * (float)((i % 13) - 6);
+                        for (int i = 0; i < 2 * 4; i++) y_nb[i] = (uint8_t)(i % 8);
+                        float loss_nb = tkm_runtime_step(rt_nb, x_nb, y_nb, 1e-3f);
+                        if (!isfinite(loss_nb)) {
+                            fprintf(stderr, "  [FAIL] L1.21g bias-free Twin-FC 2-input epilogue non-finite loss: %g\n", loss_nb);
+                            ok = 0;
+                        }
+                        tkm_runtime_free(rt_nb);
+                    }
+                    tkm_free_string(csrc);
+                }
+                tkm_graph_free(&gnb);
+            }
         }
 
         if (!ok) fails++;

@@ -2198,7 +2198,10 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             PlasmaGroup *pg = &g->groups[gid];
             pg->anchor_id = n->in0;
             pg->H = n->H; pg->W = n->W; pg->C = n->C;
-            if ((n->op == OP_MUL || n->op == OP_USER_FLUID) && n->left_len > 0) pg->is_twin_epilogue = 1;
+            if ((n->op == OP_MUL || n->op == OP_USER_FLUID) &&
+                ((n->in0 >= 0 && g->nodes[n->in0].op == OP_FC_TWIN_FUSED) ||
+                 n->left_len > 0 || n->right_len > 0))
+                pg->is_twin_epilogue = 1;
 
             int cur = i;
             while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {

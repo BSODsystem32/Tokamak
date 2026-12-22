@@ -2,6 +2,16 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.1.3 highlights
+
+Patch release fixing **bias-free Twin-FC 2-input custom epilogue fusion** and refreshing the full **v14.1 hardware & build benchmark suite**:
+
+* **Bias-Free Twin-FC 2-Input `OP_USER_FLUID` Epilogue Fix (`src/tkm_core.c`)**:
+  * Fixed `pg->is_twin_epilogue` detection to check `g->nodes[n->in0].op == OP_FC_TWIN_FUSED` (in addition to `left_len > 0 || right_len > 0`), so `{ gate: FC(N, bias=false); up: FC(N, bias=false) } -> CustomEpilogue` with zero intermediate branch ops properly binds dual-track registers `(g, u)` in both standard and `C > 64` CTA-Norm plasma groups.
+  * Added end-to-end NVRTC ignite & training regression coverage in `tests/tkm_audit_engine.cu` (`L1.21g`).
+* **v14.1 Hardware & Build Benchmarks (`docs/BENCHMARKS.md`, `README.MD`)**:
+  * Re-measured `tkm bench`, reference `.tkm` models (`+19.4%` to `+25.2%` speedup with up to `85.5%` kernel dedup), custom `defop` + `vec4`, v14.0 programmable `GQA` / `Twin-FC` / `GatedDeltaNet` (`NT=32/64/128`) hooks, HuggingFace `Qwen2.5-0.5B` (`275.7 tok/s` W8A16) & `Whisper-tiny` (`152.0 ms`, `72.4x` RT), and v14.1.2 parallel incremental build timings (`0.26 s` no-op, `1.60 s` single-C, `4.07 s` single-CUDA, `36.68 s` clean 80-step build).
+
 ## v14.1.2 highlights
 
 Patch release accelerating **full and incremental project builds** via parallel incremental build orchestration and semantic CUDA translation-unit splitting:
