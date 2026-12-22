@@ -510,7 +510,7 @@ void tkm_cpu_ref_init(TkmCpuRef *ref, const TkmGraph *g) {
         const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
         if (!spec) continue;
         uint32_t f = spec->res_flags;
-        if (f & RES_PARAM_BIAS) {
+        if ((f & RES_PARAM_BIAS) || (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE)) {
             p->bias  = (double*)calloc((size_t)C, sizeof(double));
             p->dbias = (double*)calloc((size_t)C, sizeof(double));
         }
@@ -1428,6 +1428,24 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                         col_off += Ns;
                     }
                     free(xa);
+                }
+                if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE) {
+                    if (p->bias) {
+                        for (int r = 0; r < rows; r++) {
+                            double *yr = out + (size_t)r * N_out;
+                            for (int o = 0; o < N_out; o++) yr[o] += p->bias[o];
+                        }
+                    }
+                    if (n->cublaslt_epilogue == TKM_EPILOGUE_RELU_BIAS) {
+                        size_t tot = (size_t)rows * (size_t)N_out;
+                        for (size_t idx = 0; idx < tot; idx++) if (out[idx] < 0.0) out[idx] = 0.0;
+                    } else if (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS) {
+                        size_t tot = (size_t)rows * (size_t)N_out;
+                        for (size_t idx = 0; idx < tot; idx++) {
+                            double z = out[idx];
+                            out[idx] = 0.5 * z * (1.0 + tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)));
+                        }
+                    }
                 }
                 break;
             }
@@ -2547,12 +2565,43 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
             case OP_FC_TWIN_FUSED:
             case OP_FC_QKV_FUSED: {
                 int K = p->in_dim, N_out = p->out_dim;
+                double *dz_tmp = NULL;
+                const double *eff_dout = dout;
+                if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE) {
+                    size_t tot = (size_t)rows * (size_t)N_out;
+                    if (n->cublaslt_epilogue == TKM_EPILOGUE_RELU_BIAS) {
+                        const double *out_y = ref->acts[i];
+                        dz_tmp = (double*)malloc(tot * sizeof(double));
+                        for (size_t idx = 0; idx < tot; idx++) dz_tmp[idx] = (out_y[idx] > 0.0) ? dout[idx] : 0.0;
+                        eff_dout = dz_tmp;
+                    } else if (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS) {
+                        dz_tmp = (double*)malloc(tot * sizeof(double));
+                        for (int r = 0; r < rows; r++) {
+                            const double *xr = in0 + (size_t)r * K;
+                            for (int o = 0; o < N_out; o++) {
+                                double z = p->bias ? p->bias[o] : 0.0;
+                                for (int k = 0; k < K; k++) z += xr[k] * p->W[(size_t)k * N_out + o];
+                                double kk = 0.7978845608028654 * (z + 0.044715 * z * z * z);
+                                double tt = tanh(kk);
+                                double dg = 0.5 * (1.0 + tt) + 0.5 * z * (1.0 - tt * tt) * 0.7978845608028654 * (1.0 + 0.134145 * z * z);
+                                dz_tmp[(size_t)r * N_out + o] = dout[(size_t)r * N_out + o] * dg;
+                            }
+                        }
+                        eff_dout = dz_tmp;
+                    }
+                    if (p->dbias) {
+                        for (int r = 0; r < rows; r++) {
+                            const double *dy = eff_dout + (size_t)r * N_out;
+                            for (int o = 0; o < N_out; o++) p->dbias[o] += dy[o];
+                        }
+                    }
+                }
                 if (n->op == OP_FC && n->tie_nid >= 0) {
                     const double *E = ref->params[n->tie_nid].W;
                     double *dE = ref->params[n->tie_nid].dW;
                     for (int r = 0; r < rows; r++) {
                         const double *xr = in0  + (size_t)r * K;
-                        const double *dy = dout + (size_t)r * N_out;
+                        const double *dy = eff_dout + (size_t)r * N_out;
                         double       *dx = din0 + (size_t)r * K;
                         for (int o = 0; o < N_out; o++) {
                             double dyo = dy[o];
@@ -2567,7 +2616,7 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                 } else {
                     for (int r = 0; r < rows; r++) {
                         const double *xr = in0  + (size_t)r * K;
-                        const double *dy = dout + (size_t)r * N_out;
+                        const double *dy = eff_dout + (size_t)r * N_out;
                         double       *dx = din0 + (size_t)r * K;
                         for (int k = 0; k < K; k++) {
                             double xk = xr[k];
@@ -2582,6 +2631,7 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                         }
                     }
                 }
+                if (dz_tmp) free(dz_tmp);
                 if (p->lora_r > 0 && p->lora_slices > 0) {
                     int rank = p->lora_r;
                     double lscale = p->lora_alpha / (double)rank;

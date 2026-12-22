@@ -1002,6 +1002,9 @@ static size_t compute_node_ckpt_save_bytes(const TkmGraph *g, int nid) {
     } else if (n->op == OP_ADALN) {
         size_t ssz = 2u * (size_t)rows * sizeof(float);
         total += (ssz + 255u) & ~(size_t)255u;
+    } else if (n->op == OP_FC && n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS) {
+        size_t xsz = (size_t)rows * (size_t)C * sizeof(__half);
+        total += (xsz + 255u) & ~(size_t)255u;
     }
     const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
     if (spec) {
@@ -1156,6 +1159,31 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         } else {
             alloc_inference_param(rt, base_sgd, NULL, &st->d_W_h, in_c * C,
                                   sqrtf(2.0f / (float)in_c), 0.0f);
+        }
+
+        if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE) {
+            st->bias_elems = C;
+            if (train_base) {
+                alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                    &st->d_bias, &st->d_bias_h, &st->d_vbias, &st->d_v2bias, &st->d_dbias,
+                    C, 0.0f, 0.0f);
+            } else {
+                alloc_inference_param(rt, base_sgd, &st->d_bias, &st->d_bias_h, C, 0.0f, 0.0f);
+                if (rt->training_enabled) {
+                    CUDA_CHECK(cudaMalloc(&st->d_dbias, (size_t)C * sizeof(float)));
+                    CUDA_CHECK(cudaMemset(st->d_dbias, 0, (size_t)C * sizeof(float)));
+                }
+            }
+            if (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS && rt->training_enabled) {
+                size_t xsz = (size_t)rows * (size_t)C * sizeof(__half);
+                if (share_ckpt_save) {
+                    st->d_save_xhat = (__half*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
+                    *ckpt_cur_off += (xsz + 255u) & ~(size_t)255u;
+                } else {
+                    CUDA_CHECK(cudaMalloc(&st->d_save_xhat, xsz));
+                    CUDA_CHECK(cudaMemset(st->d_save_xhat, 0, xsz));
+                }
+            }
         }
 
         if (n->lora_r > 0) {
@@ -2246,11 +2274,247 @@ static void launch_plasma_sig(TkmRuntime *rt, CUfunction fn, const TkmKernelSig 
     CU_CHECK(cuLaunchKernel(fn, sig->grid_x, 1, 1, sig->block_x, 1, 1, 0, (CUstream)rt->stream, kargs, NULL));
 }
 
+static __global__ void k_fc_epilogue_fwd_h(
+    __half * __restrict__ Y,
+    const float * __restrict__ bias,
+    __half * __restrict__ aux_z,
+    int rows, int N_out, int epi_kind, int is_bf16
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * N_out;
+    if (idx >= total) return;
+    int col = idx % N_out;
+    float v = is_bf16 ? __bfloat162float(((const __nv_bfloat16*)Y)[idx]) : __half2float(Y[idx]);
+    if (bias) v += bias[col];
+    if (aux_z) {
+        if (is_bf16) ((__nv_bfloat16*)aux_z)[idx] = __float2bfloat16(v);
+        else         aux_z[idx] = __float2half(v);
+    }
+    if (epi_kind == TKM_EPILOGUE_RELU_BIAS) {
+        v = (v > 0.0f) ? v : 0.0f;
+    } else if (epi_kind == TKM_EPILOGUE_GELU_BIAS) {
+        v = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+    }
+    if (is_bf16) ((__nv_bfloat16*)Y)[idx] = __float2bfloat16(v);
+    else         Y[idx] = __float2half(v);
+}
+
+static __global__ void k_fc_drelu_inplace_h(
+    __half * __restrict__ dY,
+    const __half * __restrict__ Y,
+    int total, int is_bf16
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float yv = is_bf16 ? __bfloat162float(((const __nv_bfloat16*)Y)[idx]) : __half2float(Y[idx]);
+    if (yv <= 0.0f) {
+        if (is_bf16) ((__nv_bfloat16*)dY)[idx] = __float2bfloat16(0.0f);
+        else         dY[idx] = __float2half(0.0f);
+    }
+}
+
+static __global__ void k_fc_dgelu_inplace_h(
+    __half * __restrict__ dY,
+    const __half * __restrict__ Z,
+    int total, int is_bf16
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float z  = is_bf16 ? __bfloat162float(((const __nv_bfloat16*)Z)[idx])  : __half2float(Z[idx]);
+    float dy = is_bf16 ? __bfloat162float(((const __nv_bfloat16*)dY)[idx]) : __half2float(dY[idx]);
+    float k  = 0.7978845608f * (z + 0.044715f * z * z * z);
+    float t  = tanhf(k);
+    float dg = 0.5f * (1.0f + t) + 0.5f * z * (1.0f - t * t) * 0.7978845608f * (1.0f + 0.134145f * z * z);
+    float out = dy * dg;
+    if (is_bf16) ((__nv_bfloat16*)dY)[idx] = __float2bfloat16(out);
+    else         dY[idx] = __float2half(out);
+}
+
+static __global__ void k_fc_bgrad_bwd_h(
+    const __half * __restrict__ dY,
+    float * __restrict__ dbias,
+    int rows, int N_out, int accum, int is_bf16
+) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= N_out) return;
+    float s = 0.0f;
+    for (int r = 0; r < rows; r++) {
+        int idx = r * N_out + col;
+        s += is_bf16 ? __bfloat162float(((const __nv_bfloat16*)dY)[idx]) : __half2float(dY[idx]);
+    }
+    if (accum) dbias[col] += s;
+    else       dbias[col]  = s;
+}
+
+static int tkm_cublaslt_fc_fwd(TkmRuntime *rt, NodeGpuState *st, const TkmNode *n,
+                               int rows, int K, int N_out,
+                               const void *in_ptr, void *out_ptr) {
+    if (!rt || !rt->cublas_lt || !st->d_bias_h || !rt->d_cublas_ws) return 0;
+    if (st->lt_fwd_ready == -1 && st->lt_fwd_rows == rows) return 0;
+
+    int want_gelu_aux = (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS && rt->training_enabled && st->d_save_xhat) ? 1 : 0;
+    cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+    if (n->cublaslt_epilogue == TKM_EPILOGUE_RELU_BIAS) epi = CUBLASLT_EPILOGUE_RELU_BIAS;
+    else if (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS)
+        epi = want_gelu_aux ? CUBLASLT_EPILOGUE_GELU_AUX_BIAS : CUBLASLT_EPILOGUE_GELU_BIAS;
+
+    cublasLtMatmulDesc_t desc = NULL;
+    cublasLtMatrixLayout_t a_desc = NULL, b_desc = NULL, d_desc = NULL;
+    cublasLtMatmulPreference_t pref = NULL;
+    int ok = 0;
+
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    {
+        cublasOperation_t op_n = CUBLAS_OP_N;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        cudaDataType_t bias_dt = rt->act_cuda_type;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pmode, sizeof(pmode)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &st->d_bias_h, sizeof(st->d_bias_h)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_dt, sizeof(bias_dt)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (want_gelu_aux) {
+            int64_t aux_ld = (int64_t)N_out;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &st->d_save_xhat, sizeof(st->d_save_xhat)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &aux_ld, sizeof(aux_ld)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        }
+    }
+
+    if (cublasLtMatrixLayoutCreate(&a_desc, rt->act_cuda_type, (uint64_t)N_out, (uint64_t)K, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    if (cublasLtMatrixLayoutCreate(&b_desc, rt->act_cuda_type, (uint64_t)K, (uint64_t)rows, (int64_t)K) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    if (cublasLtMatrixLayoutCreate(&d_desc, rt->act_cuda_type, (uint64_t)N_out, (uint64_t)rows, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+
+    {
+        size_t ws_bytes = 8u * 1024u * 1024u;
+        if (st->lt_fwd_ready != 1 || st->lt_fwd_rows != rows) {
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+            (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            cublasLtMatmulHeuristicResult_t heur;
+            int returned = 0;
+            cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+                rt->cublas_lt, desc, a_desc, b_desc, d_desc, d_desc, pref, 1, &heur, &returned);
+            if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || heur.state != CUBLAS_STATUS_SUCCESS) {
+                st->lt_fwd_ready = -1;
+                st->lt_fwd_rows  = rows;
+                goto cleanup;
+            }
+            st->lt_fwd_algo  = heur.algo;
+            st->lt_fwd_rows  = rows;
+            st->lt_fwd_ready = 1;
+        }
+
+        cublasStatus_t ms = cublasLtMatmul(
+            rt->cublas_lt, desc,
+            rt->d_one,
+            st->d_W_h, a_desc,
+            in_ptr, b_desc,
+            rt->d_zero,
+            out_ptr, d_desc,
+            out_ptr, d_desc,
+            &st->lt_fwd_algo,
+            rt->d_cublas_ws, ws_bytes,
+            rt->stream);
+        if (ms == CUBLAS_STATUS_SUCCESS) {
+            ok = 1;
+        } else {
+            st->lt_fwd_ready = -1;
+            st->lt_fwd_rows  = rows;
+        }
+    }
+
+cleanup:
+    if (pref)   cublasLtMatmulPreferenceDestroy(pref);
+    if (d_desc) cublasLtMatrixLayoutDestroy(d_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (desc)   cublasLtMatmulDescDestroy(desc);
+    return ok;
+}
+
+static int tkm_cublaslt_fc_bwd_dw_dbias(TkmRuntime *rt, NodeGpuState *st,
+                                        int rows, int K, int N_out,
+                                        const void *in_act, const void *dout) {
+    if (!rt || !rt->cublas_lt || !st->d_dW || !st->d_dbias || !rt->d_cublas_ws) return 0;
+    if (st->lt_bwd_ready == -1 && st->lt_bwd_rows == rows) return 0;
+
+    cublasLtMatmulDesc_t desc = NULL;
+    cublasLtMatrixLayout_t a_desc = NULL, b_desc = NULL, d_desc = NULL;
+    cublasLtMatmulPreference_t pref = NULL;
+    int ok = 0;
+
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    {
+        cublasOperation_t op_a = CUBLAS_OP_N;
+        cublasOperation_t op_b = CUBLAS_OP_T;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BGRADA;
+        cudaDataType_t bgrad_dt = CUDA_R_32F;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pmode, sizeof(pmode)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &st->d_dbias, sizeof(st->d_dbias)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bgrad_dt, sizeof(bgrad_dt)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    }
+
+    if (cublasLtMatrixLayoutCreate(&a_desc, rt->act_cuda_type, (uint64_t)N_out, (uint64_t)rows, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    if (cublasLtMatrixLayoutCreate(&b_desc, rt->act_cuda_type, (uint64_t)K, (uint64_t)rows, (int64_t)K) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    if (cublasLtMatrixLayoutCreate(&d_desc, CUDA_R_32F, (uint64_t)N_out, (uint64_t)K, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+
+    {
+        size_t ws_bytes = 8u * 1024u * 1024u;
+        if (st->lt_bwd_ready != 1 || st->lt_bwd_rows != rows) {
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
+            (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            cublasLtMatmulHeuristicResult_t heur;
+            int returned = 0;
+            cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+                rt->cublas_lt, desc, a_desc, b_desc, d_desc, d_desc, pref, 1, &heur, &returned);
+            if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || heur.state != CUBLAS_STATUS_SUCCESS) {
+                st->lt_bwd_ready = -1;
+                st->lt_bwd_rows  = rows;
+                goto cleanup;
+            }
+            st->lt_bwd_algo  = heur.algo;
+            st->lt_bwd_rows  = rows;
+            st->lt_bwd_ready = 1;
+        }
+
+        cublasStatus_t ms = cublasLtMatmul(
+            rt->cublas_lt, desc,
+            rt->d_one,
+            dout, a_desc,
+            in_act, b_desc,
+            rt->d_zero,
+            st->d_dW, d_desc,
+            st->d_dW, d_desc,
+            &st->lt_bwd_algo,
+            rt->d_cublas_ws, ws_bytes,
+            rt->stream);
+        if (ms == CUBLAS_STATUS_SUCCESS) {
+            ok = 1;
+        } else {
+            st->lt_bwd_ready = -1;
+            st->lt_bwd_rows  = rows;
+        }
+    }
+
+cleanup:
+    if (pref)   cublasLtMatmulPreferenceDestroy(pref);
+    if (d_desc) cublasLtMatrixLayoutDestroy(d_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (desc)   cublasLtMatmulDescDestroy(desc);
+    return ok;
+}
+
 void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
                                          int rows, const int32_t *d_active_rows,
                                          const void *in_ptr, void *out_ptr) {
-    const NodeGpuState *st = &rt->nstate[nid];
+    NodeGpuState *st = &rt->nstate[nid];
     int K = st->in_dim, N_out = st->out_dim;
+    int epilogue_applied = 0;
     if (st->quant_type == TKM_QUANT_W4A16) {
         int gs = st->quant_group_size;
         int w4_hw_ok = ((K & 31) == 0 && K < 2048 && gs >= 32 && (gs & (gs - 1)) == 0);
@@ -2354,6 +2618,9 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
             in_ptr, rt->act_cuda_type, K,
             rt->d_zero, out_ptr, rt->act_cuda_type, N_out,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE &&
+               st->lora_r == 0 && tkm_cublaslt_fc_fwd(rt, st, n, rows, K, N_out, in_ptr, out_ptr)) {
+        epilogue_applied = 1;
     } else {
         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
             N_out, rows, K, rt->d_one,
@@ -2382,6 +2649,14 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             col_off += Ns;
         }
+    }
+
+    if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE && !epilogue_applied) {
+        int total = rows * N_out;
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+        __half *aux_z = (n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS && rt->training_enabled) ? st->d_save_xhat : NULL;
+        k_fc_epilogue_fwd_h<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+            (__half*)out_ptr, st->d_bias, aux_z, rows, N_out, n->cublaslt_epilogue, is_bf16);
     }
 }
 
@@ -3592,6 +3867,18 @@ void tkm_gpu_exec_fc_or_quant_lora_bwd(TkmRuntime *rt, int nid, const TkmNode *n
     NodeGpuState *st = &rt->nstate[nid];
     int K = st->in_dim, N_out = st->out_dim;
     const float *beta_p = accum_param ? rt->d_one : rt->d_zero;
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+    int dbias_done = 0;
+    if (n->op == OP_FC && n->cublaslt_epilogue == TKM_EPILOGUE_RELU_BIAS) {
+        int total = rows * N_out;
+        const __half *out_act = (const __half*)(rt->d_arena + n->out_offset);
+        k_fc_drelu_inplace_h<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+            (__half*)dout, out_act, total, is_bf16);
+    } else if (n->op == OP_FC && n->cublaslt_epilogue == TKM_EPILOGUE_GELU_BIAS && st->d_save_xhat) {
+        int total = rows * N_out;
+        k_fc_dgelu_inplace_h<<<(total + 255) / 256, 256, 0, rt->stream>>>(
+            (__half*)dout, st->d_save_xhat, total, is_bf16);
+    }
     if (st->quant_type == TKM_QUANT_W4A16) {
         int gs = st->quant_group_size;
         int K8 = K >> 3;
@@ -3661,17 +3948,28 @@ void tkm_gpu_exec_fc_or_quant_lora_bwd(TkmRuntime *rt, int nid, const TkmNode *n
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else {
         if (st->d_dW) {
-            CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                N_out, K, rows, rt->d_one,
-                dout, rt->act_cuda_type, N_out, in_act, rt->act_cuda_type, K,
-                beta_p, st->d_dW, CUDA_R_32F, N_out,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE &&
+                st->d_dbias && !accum_param &&
+                tkm_cublaslt_fc_bwd_dw_dbias(rt, st, rows, K, N_out, in_act, dout)) {
+                dbias_done = 1;
+            } else {
+                CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                    N_out, K, rows, rt->d_one,
+                    dout, rt->act_cuda_type, N_out, in_act, rt->act_cuda_type, K,
+                    beta_p, st->d_dW, CUDA_R_32F, N_out,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
         }
         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             K, rows, N_out, rt->d_one,
             st->d_W_h, rt->act_cuda_type, N_out, dout, rt->act_cuda_type, N_out,
             rt->d_one, din, rt->act_cuda_type, K,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
+    if (n->op == OP_FC && n->cublaslt_epilogue != TKM_EPILOGUE_NONE && st->d_dbias && !dbias_done) {
+        k_fc_bgrad_bwd_h<<<(N_out + 255) / 256, 256, 0, rt->stream>>>(
+            (const __half*)dout, st->d_dbias, rows, N_out, accum_param, is_bf16);
     }
 
     if (st->lora_r > 0 && st->lora_slices > 0 && rt->d_lora_tmp_ws && rt->d_lora_dtmp_ws) {
@@ -5648,6 +5946,7 @@ void tkm_runtime_free(TkmRuntime *rt) {
             if (st->d_lora_dB[s])       cudaFree(st->d_lora_dB[s]);
         }
         if (st->d_bias)     cudaFree(st->d_bias);
+        if (st->d_bias_h)   cudaFree(st->d_bias_h);
         if (st->d_vbias)    cudaFree(st->d_vbias);
         if (st->d_v2bias)   cudaFree(st->d_v2bias);
         if (st->d_dbias)    cudaFree(st->d_dbias);

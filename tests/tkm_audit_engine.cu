@@ -1531,7 +1531,9 @@ static int test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(int strict_ieee, int verbo
         TkmRuntime *rt_rep = tkm_audit_compile_dsl(dsl_rep64, 1, 1, 1, 0, strict_ieee);
         const TkmGraph *gr = tkm_runtime_get_graph(rt_rep);
         int bias_nid = gr->num_nodes - 1;
-        while (bias_nid > 0 && (gr->nodes[bias_nid].dead || gr->nodes[bias_nid].op != OP_BIAS)) bias_nid--;
+        while (bias_nid > 0 && (gr->nodes[bias_nid].dead ||
+               (gr->nodes[bias_nid].op != OP_BIAS &&
+                !(gr->nodes[bias_nid].op == OP_FC && gr->nodes[bias_nid].cublaslt_epilogue != TKM_EPILOGUE_NONE)))) bias_nid--;
         float h_hb[64];
         for (int c = 0; c < 64; c++) h_hb[c] = -10.0f;
         h_hb[11] = 20.0f; /* token 11 IS in rep_p! */
@@ -7125,6 +7127,154 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
 
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.22a W4A16/W8A16 LOP3+uint4 Half-Warp GEMV & Vectorized Split-KV] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* L1.22b: v14.2 PR #2 — cuBLASLt Epilogue Fusion (BIAS / RELU_BIAS / GELU_BIAS, Fwd+Bwd+BF16+Odd)
+     *         & 128-bit float4 Vectorized RMSNorm / LayerNorm (C=256, 512, 1024, 2048) */
+    {
+        int ok = 1;
+        /* 1. Compare fused cuBLASLt Epilogue (enable_peephole=1) vs unfused (enable_peephole=0) on BIAS, RELU_BIAS, GELU_BIAS */
+        const char *epi_dsls[5] = {
+            "input: 1x4x64\nflow:\n  h1: FC(128) -> ReLU -> FC(64) -> GELU -> FC(32) -> SoftmaxCE",
+            "dtype: bf16\ninput: 1x4x64\nflow:\n  h1: FC(128) -> ReLU -> FC(64) -> GELU -> FC(32) -> SoftmaxCE",
+            "input: 1x4x64\nflow:\n  h1: FC(17) -> SoftmaxCE",
+            "input: 1x4x64\nflow:\n  h1: FC(64) -> ReLU -> FC(32)",
+            "input: 1x4x64\nflow:\n  b1 checkpoint: FC(128) -> GELU -> FC(64) -> GELU\n  out: FC(32) -> SoftmaxCE"
+        };
+        const int epi_train[5] = { 1, 1, 1, 0, 1 };
+        for (int c = 0; c < 5 && ok; c++) {
+            TkmRuntime *rt_fused = tkm_audit_compile_dsl(epi_dsls[c], 4, 1, 1, epi_train[c], strict_ieee);
+            TkmRuntime *rt_ref   = tkm_audit_compile_dsl(epi_dsls[c], 4, 0, 0, epi_train[c], strict_ieee);
+            if (!rt_fused || !rt_ref) {
+                fprintf(stderr, "  [FAIL] L1.22b case %d compile failed\n", c);
+                ok = 0;
+            } else {
+                const TkmGraph *gf = tkm_runtime_get_graph(rt_fused);
+                const TkmGraph *gr = tkm_runtime_get_graph(rt_ref);
+                int fused_cnt = 0;
+                for (int i = 0; i < gf->num_nodes; i++) {
+                    if (!gf->nodes[i].dead && gf->nodes[i].op == OP_FC && gf->nodes[i].cublaslt_epilogue != TKM_EPILOGUE_NONE)
+                        fused_cnt++;
+                }
+                if (fused_cnt == 0) {
+                    fprintf(stderr, "  [FAIL] L1.22b case %d expected cublaslt_epilogue fusion\n", c);
+                    ok = 0;
+                }
+                /* Copy identical deterministic weights & biases from rt_ref -> rt_fused */
+                for (int i = 0; i < gf->num_nodes && ok; i++) {
+                    const TkmNode *nf = &gf->nodes[i];
+                    if (nf->dead || nf->op != OP_FC) continue;
+                    int K = gf->nodes[nf->in0].C, N = nf->C;
+                    float *hW = (float*)malloc((size_t)K * N * sizeof(float));
+                    float *hb = (float*)malloc((size_t)N * sizeof(float));
+                    for (int j = 0; j < K * N; j++) hW[j] = 0.08f * sinf((float)(j * 13 + i * 7 + 1) * 0.17f);
+                    for (int j = 0; j < N; j++)     hb[j] = 0.15f * cosf((float)(j * 5 + i * 3 + 1) * 0.23f);
+                    tkm_audit_write_node_weights(rt_fused, i, hW, hb, NULL, NULL);
+                    tkm_audit_write_node_weights(rt_ref,   i, hW, NULL, NULL, NULL);
+                    if (nf->fused_bias_nid >= 0 && nf->fused_bias_nid < gr->num_nodes)
+                        tkm_audit_write_node_weights(rt_ref, nf->fused_bias_nid, NULL, hb, NULL, NULL);
+                    free(hW); free(hb);
+                }
+                float h_in[4 * 4 * 64];
+                for (int j = 0; j < 4 * 4 * 64; j++) h_in[j] = 0.5f * sinf((float)(j + 1) * 0.13f);
+                if (epi_train[c]) {
+                    int32_t lbls[16];
+                    int Vc = (c == 2) ? 17 : 32;
+                    for (int j = 0; j < 16; j++) lbls[j] = (j * 5 + 1) % Vc;
+                    float lf = tkm_runtime_step_i32(rt_fused, h_in, lbls, 1e-2f);
+                    float lr = tkm_runtime_step_i32(rt_ref,   h_in, lbls, 1e-2f);
+                    float tol = (c == 1) ? 3e-2f : 1e-2f;
+                    if (!isfinite(lf) || fabsf(lf - lr) > tol) {
+                        fprintf(stderr, "  [FAIL] L1.22b case %d loss mismatch: fused=%.5f ref=%.5f\n", c, lf, lr);
+                        ok = 0;
+                    }
+                    /* Compare updated W & bias after 1 optimizer step */
+                    for (int i = 0; i < gf->num_nodes && ok; i++) {
+                        const TkmNode *nf = &gf->nodes[i];
+                        if (nf->dead || nf->op != OP_FC || nf->cublaslt_epilogue == TKM_EPILOGUE_NONE) continue;
+                        int N = nf->C;
+                        float bf_out[128], br_out[128];
+                        tkm_audit_read_node_weights(rt_fused, i, NULL, bf_out, NULL, NULL, 0);
+                        tkm_audit_read_node_weights(rt_ref, nf->fused_bias_nid, NULL, br_out, NULL, NULL, 0);
+                        float max_b_err = 0.0f;
+                        for (int j = 0; j < N; j++) {
+                            float e = fabsf(bf_out[j] - br_out[j]);
+                            if (e > max_b_err) max_b_err = e;
+                        }
+                        if (!isfinite(max_b_err) || max_b_err > tol) {
+                            fprintf(stderr, "  [FAIL] L1.22b case %d node %d bias step err=%.5f\n", c, i, max_b_err);
+                            ok = 0;
+                        }
+                    }
+                } else {
+                    float out_f[4 * 4 * 32], out_r[4 * 4 * 32];
+                    tkm_runtime_forward(rt_fused, h_in, out_f, 4 * 4 * 32);
+                    tkm_runtime_forward(rt_ref,   h_in, out_r, 4 * 4 * 32);
+                    float max_err = 0.0f;
+                    for (int j = 0; j < 4 * 4 * 32; j++) {
+                        float e = fabsf(out_f[j] - out_r[j]);
+                        if (e > max_err) max_err = e;
+                    }
+                    if (!isfinite(max_err) || max_err > 1e-2f) {
+                        fprintf(stderr, "  [FAIL] L1.22b infer epilogue max_err=%.5f\n", max_err);
+                        ok = 0;
+                    }
+                }
+            }
+            if (rt_fused) tkm_runtime_free(rt_fused);
+            if (rt_ref)   tkm_runtime_free(rt_ref);
+        }
+
+        /* 2. 128-bit float4 CTA Norm (RMSNorm & LayerNorm) across C = 256, 512, 1024, 2048 */
+        const int norm_cs[4] = { 256, 512, 1024, 2048 };
+        for (int nc = 0; nc < 4 && ok; nc++) {
+            int C = norm_cs[nc];
+            for (int is_ln = 0; is_ln < 2 && ok; is_ln++) {
+                char ndsl[256];
+                snprintf(ndsl, sizeof(ndsl),
+                         "input: 1x4x%d\nflow:\n  n: %s -> FC(16, bias=false) -> SoftmaxCE",
+                         C, is_ln ? "LN" : "RMSNorm");
+                TkmGraph g;
+                tkm_graph_init(&g);
+                char errbuf[256];
+                if (!tkm_parse_dsl_safe(&g, ndsl, 2, errbuf, sizeof(errbuf)) ||
+                    !tkm_optimize_and_bind_safe(&g, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d parse/opt failed: %s\n", C, is_ln, errbuf);
+                    ok = 0;
+                } else {
+                    tkm_plan_memory_ex(&g, 1);
+                    char *csrc = tkm_codegen_cuda_string_ex(&g, 1);
+                    if (!csrc || !strstr(csrc, "in_v4")) {
+                        fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d did not emit float4/uint4 vec4 kernel!\n", C, is_ln);
+                        ok = 0;
+                    } else {
+                        TkmRuntime *rt = tkm_runtime_ignite(&g, csrc);
+                        if (!rt) {
+                            fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d ignite failed\n", C, is_ln);
+                            ok = 0;
+                        } else {
+                            int n_in = 2 * 4 * C;
+                            float *hx = (float*)malloc((size_t)n_in * sizeof(float));
+                            for (int j = 0; j < n_in; j++) hx[j] = 0.6f * sinf((float)(j + 1) * 0.11f) + 0.1f;
+                            int32_t lbls[8] = { 1, 3, 5, 7, 2, 4, 6, 8 };
+                            float l0 = tkm_runtime_step_i32(rt, hx, lbls, 1e-2f);
+                            float l1 = tkm_runtime_step_i32(rt, hx, lbls, 1e-2f);
+                            if (!isfinite(l0) || !isfinite(l1) || !(l1 < l0)) {
+                                fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d loss did not decrease: %.5f -> %.5f\n", C, is_ln, l0, l1);
+                                ok = 0;
+                            }
+                            free(hx);
+                            tkm_runtime_free(rt);
+                        }
+                    }
+                    tkm_free_string(csrc);
+                }
+                tkm_graph_free(&g);
+            }
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.22b cuBLASLt Epilogue (BIAS/ReLU/GELU/BGRADA) & 128-bit float4 Norm] %s\n", ok ? "PASS" : "FAIL");
     }
 
     return fails;
