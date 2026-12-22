@@ -260,6 +260,9 @@ typedef struct {
     int        ssm_decay_spec_id;
     int        ssm_beta_spec_id;
     int        ssm_state_spec_id;
+    /* v14.2.0: cuBLASLt Epilogue Fusion (0=NONE, 1=BIAS, 2=RELU_BIAS, 3=GELU_BIAS) */
+    int        cublaslt_epilogue;
+    int        fused_bias_nid;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -296,6 +299,11 @@ typedef struct {
 #define TKM_GRAPH_INIT_MAGIC 0x544B4752u
 #define TKM_HOOK_NONE        (-1000000)
 #define TKM_HAS_HOOK(sid)    ((sid) != TKM_HOOK_NONE)
+
+#define TKM_EPILOGUE_NONE      0
+#define TKM_EPILOGUE_BIAS      1
+#define TKM_EPILOGUE_RELU_BIAS 2
+#define TKM_EPILOGUE_GELU_BIAS 3
 
 typedef struct TkmGraph {
     uint32_t         init_magic;

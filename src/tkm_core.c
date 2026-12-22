@@ -340,6 +340,8 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->ssm_decay_spec_id  = TKM_HOOK_NONE;
     n->ssm_beta_spec_id   = TKM_HOOK_NONE;
     n->ssm_state_spec_id  = TKM_HOOK_NONE;
+    n->cublaslt_epilogue  = TKM_EPILOGUE_NONE;
+    n->fused_bias_nid     = -1;
     snprintf(n->tag, sizeof(n->tag), "%s_%d", tag ? tag : (spec ? spec->dsl_name : "input"), id);
     assign_unique_scope(g, n, scope_path);
     return id;
@@ -2136,6 +2138,76 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         if (g->nodes[i].in2 >= 0) g->nodes[g->nodes[i].in2].users++;
     }
 
+    /* v14.2.0: cuBLASLt Epilogue Fusion — absorb standalone OP_BIAS (and OP_BIAS -> OP_RELU / OP_GELU)
+     * into OP_FC so Forward runs as a single Tensor Core GEMM+Epilogue and Backward fuses dBias via BGRADA. */
+    if (enable_peephole) {
+        int epilogue_hits = 0;
+        for (int i = 0; i < g->num_nodes; i++) {
+            TkmNode *fc = &g->nodes[i];
+            if (fc->dead || fc->op != OP_FC || fc->tie_nid >= 0 ||
+                fc->quant_type != TKM_QUANT_NONE || fc->lora_r > 0 || fc->users != 1)
+                continue;
+            int bid = -1;
+            for (int k = i + 1; k < g->num_nodes; k++) {
+                if (!g->nodes[k].dead && g->nodes[k].in0 == i) { bid = k; break; }
+            }
+            if (bid < 0) continue;
+            TkmNode *bn = &g->nodes[bid];
+            if (bn->op != OP_BIAS || bn->ckpt_id != fc->ckpt_id || bn->in1 >= 0 || bn->in2 >= 0)
+                continue;
+
+            int absorb_nid = -1;
+            int epi_kind = TKM_EPILOGUE_NONE;
+            if (bn->users == 1) {
+                int aid = -1;
+                for (int k = bid + 1; k < g->num_nodes; k++) {
+                    if (!g->nodes[k].dead && (g->nodes[k].in0 == bid || g->nodes[k].in1 == bid || g->nodes[k].in2 == bid)) {
+                        aid = k;
+                        break;
+                    }
+                }
+                if (aid >= 0 && g->nodes[aid].in0 == bid && g->nodes[aid].in1 < 0 && g->nodes[aid].in2 < 0 &&
+                    g->nodes[aid].ckpt_id == fc->ckpt_id &&
+                    (g->nodes[aid].op == OP_RELU || g->nodes[aid].op == OP_GELU)) {
+                    epi_kind = (g->nodes[aid].op == OP_RELU) ? TKM_EPILOGUE_RELU_BIAS : TKM_EPILOGUE_GELU_BIAS;
+                    absorb_nid = aid;
+                } else if (aid < 0 || (g->nodes[aid].cat != CAT_FLUID && g->nodes[aid].cat != CAT_NORM) ||
+                           g->nodes[aid].in0 != bid || g->nodes[aid].ckpt_id != fc->ckpt_id) {
+                    epi_kind = TKM_EPILOGUE_BIAS;
+                    absorb_nid = bid;
+                }
+            } else {
+                /* bn->users == 0 (graph output) or bn->users > 1 (residual skip): OP_BIAS would be a standalone group */
+                epi_kind = TKM_EPILOGUE_BIAS;
+                absorb_nid = bid;
+            }
+
+            if (epi_kind != TKM_EPILOGUE_NONE && absorb_nid >= 0) {
+                fc->cublaslt_epilogue = epi_kind;
+                fc->fused_bias_nid = bid;
+                bn->dead = 1;
+                if (absorb_nid != bid) g->nodes[absorb_nid].dead = 1;
+                for (int k = absorb_nid + 1; k < g->num_nodes; k++) {
+                    if (g->nodes[k].dead) continue;
+                    if (g->nodes[k].in0 == absorb_nid) g->nodes[k].in0 = i;
+                    if (g->nodes[k].in1 == absorb_nid) g->nodes[k].in1 = i;
+                    if (g->nodes[k].in2 == absorb_nid) g->nodes[k].in2 = i;
+                }
+                epilogue_hits++;
+            }
+        }
+        if (epilogue_hits > 0) {
+            for (int i = 0; i < g->num_nodes; i++) g->nodes[i].users = 0;
+            for (int i = 0; i < g->num_nodes; i++) {
+                if (g->nodes[i].dead) continue;
+                if (g->nodes[i].in0 >= 0) g->nodes[g->nodes[i].in0].users++;
+                if (g->nodes[i].in1 >= 0) g->nodes[g->nodes[i].in1].users++;
+                if (g->nodes[i].in2 >= 0) g->nodes[g->nodes[i].in2].users++;
+            }
+            tkm_core_diag_printf("  [Rule Hit: cuBLASLt Epilogue Fusion] Fused %d FC epilogue(s) (Bias/ReLU/GELU)\n", epilogue_hits);
+        }
+    }
+
     g->num_groups = 0;
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
@@ -2289,6 +2361,7 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         if ((ln->op == OP_SOFTMAX_CE || ln->op == OP_SOFTMAX_FOCAL || ln->op == OP_SOFTMAX_MSE) &&
             ln->in0 > 0 && !g->nodes[ln->in0].dead &&
             g->nodes[ln->in0].op == OP_FC && g->nodes[ln->in0].plasma_grp < 0 &&
+            g->nodes[ln->in0].cublaslt_epilogue <= TKM_EPILOGUE_BIAS &&
             g->nodes[ln->in0].users == 1) {
             TkmNode *hn = &g->nodes[ln->in0];
             int total_rows = g->batch_size * hn->H * hn->W;

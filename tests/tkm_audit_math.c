@@ -894,9 +894,10 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
         /* Read exact FP32 master weights & bias from GPU */
+        int b_nid = (g->nodes[1].cublaslt_epilogue != TKM_EPILOGUE_NONE) ? 1 : 2;
         float w0_f[Wn], b0_f[Cout];
         tkm_audit_read_node_weights(rt, 1, w0_f, NULL, NULL, NULL, 0);
-        tkm_audit_read_node_weights(rt, 2, NULL, b0_f, NULL, NULL, 0);
+        tkm_audit_read_node_weights(rt, b_nid, NULL, b0_f, NULL, NULL, 0);
         double w_m[Wn], w_v[Wn], b_m[Cout], b_v[Cout], w_ref[Wn], b_ref[Cout];
         memset(w_m, 0, sizeof(w_m)); memset(w_v, 0, sizeof(w_v));
         memset(b_m, 0, sizeof(b_m)); memset(b_v, 0, sizeof(b_v));
@@ -917,13 +918,13 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
 
             /* Simulate FP16 quantized forward weights just like GPU's master -> fp16_w mirror */
             for (int i = 0; i < Wn; i++)   ref.params[1].W[i]    = (double)round_to_fp16_as_f32((float)w_ref[i]);
-            for (int i = 0; i < Cout; i++) ref.params[2].bias[i] = b_ref[i];
+            for (int i = 0; i < Cout; i++) ref.params[b_nid].bias[i] = (b_nid == 1) ? (double)round_to_fp16_as_f32((float)b_ref[i]) : b_ref[i];
             tkm_cpu_ref_forward_i32(&ref, x_d, lbls, 0);
             tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
 
             double sq = 0.0;
             for (int i = 0; i < Wn; i++)   sq += ref.params[1].dW[i]    * ref.params[1].dW[i];
-            for (int i = 0; i < Cout; i++) sq += ref.params[2].dbias[i] * ref.params[2].dbias[i];
+            for (int i = 0; i < Cout; i++) sq += ref.params[b_nid].dbias[i] * ref.params[b_nid].dbias[i];
             double gnorm = sqrt(sq);
             double coef = 1.0;
             if (gnorm > gclip) { coef = gclip / (gnorm + 1e-12); clipped_steps++; }
@@ -938,7 +939,7 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
                 w_ref[i] -= lr * (w_m[i] / bc1) / (sqrt(w_v[i] / bc2) + eps);
             }
             for (int i = 0; i < Cout; i++) {
-                double gr = ref.params[2].dbias[i] * coef; /* apply_wd = 0 on 1D bias! */
+                double gr = ref.params[b_nid].dbias[i] * coef; /* apply_wd = 0 on 1D bias! */
                 b_m[i] = b1 * b_m[i] + (1.0 - b1) * gr;
                 b_v[i] = b2 * b_v[i] + (1.0 - b2) * gr * gr;
                 b_ref[i] -= lr * (b_m[i] / bc1) / (sqrt(b_v[i] / bc2) + eps);
@@ -947,7 +948,7 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
 
         float w5_f[Wn], b5_f[Cout];
         tkm_audit_read_node_weights(rt, 1, w5_f, NULL, NULL, NULL, 0);
-        tkm_audit_read_node_weights(rt, 2, NULL, b5_f, NULL, NULL, 0);
+        tkm_audit_read_node_weights(rt, b_nid, NULL, b5_f, NULL, NULL, 0);
         double w5_d[Wn + Cout], ref5_d[Wn + Cout];
         for (int i = 0; i < Wn; i++)   { w5_d[i] = w5_f[i];        ref5_d[i] = w_ref[i]; }
         for (int i = 0; i < Cout; i++) { w5_d[Wn + i] = b5_f[i];   ref5_d[Wn + i] = b_ref[i]; }

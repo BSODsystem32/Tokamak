@@ -913,7 +913,226 @@ static void emit_replay_step(const TkmGraph *g, StrBuf *sb, const TkmNode *n, in
     }
 }
 
+static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb, int include_backward) {
+    const TkmNode *n = &g->nodes[pg->node_ids[0]];
+    const TkmOpSpec *spec = tkm_find_spec_for_node(g, n);
+    uint32_t f = spec ? spec->res_flags : 0;
+    int rows = g->batch_size * pg->H * pg->W;
+    int C = pg->C, C8 = C / 8;
+    int k_v4 = (C8 + 255) / 256;
+    if (k_v4 < 1) k_v4 = 1;
+    int is_rms = (n->op == OP_RMSNORM || n->op == OP_L2NORM) ? 1 : 0;
+
+    /* --- Forward Kernel (128-bit uint4/float4 vectorized, 8x half/bf16 per thread per iter) --- */
+    emit_sig(sb, &pg->fwd_sig);
+    sb_printf(sb, "    __shared__ float s_red[8];\n");
+    sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
+    sb_printf(sb, "    int row = blockIdx.x;\n");
+    sb_printf(sb, "    if (row >= %d) return;\n", rows);
+    sb_printf(sb, "    const uint4* in_v4 = (const uint4*)in_0;\n");
+    sb_printf(sb, "    uint4* out_v4 = (uint4*)out_0;\n");
+    sb_printf(sb, "    uint4* xhat_v4 = (uint4*)save_xhat_s0;\n");
+    if (f & RES_PARAM_WEIGHT) sb_printf(sb, "    const float4* w_v4 = (const float4*)w_vec_s0;\n");
+    if (f & RES_PARAM_BETA)   sb_printf(sb, "    const float4* b_v4 = (const float4*)beta_vec_s0;\n");
+    sb_printf(sb, "    float2 v0[%d], v1[%d], v2[%d], v3[%d];\n", k_v4, k_v4, k_v4, k_v4);
+    sb_printf(sb, "    float loc_s = 0.0f, loc_sq = 0.0f; (void)loc_s; (void)loc_sq;\n");
+    sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                  "        int tid4 = k * 256 + threadIdx.x;\n"
+                  "        if (tid4 < %d) {\n"
+                  "            union { uint4 u; __half2 h[4]; } pk;\n"
+                  "            pk.u = __ldg(&in_v4[row * %d + tid4]);\n"
+                  "            v0[k] = __half22float2(pk.h[0]); v1[k] = __half22float2(pk.h[1]);\n"
+                  "            v2[k] = __half22float2(pk.h[2]); v3[k] = __half22float2(pk.h[3]);\n",
+              k_v4, C8, C8);
+    if (is_rms) {
+        sb_printf(sb, "            loc_sq += v0[k].x*v0[k].x + v0[k].y*v0[k].y + v1[k].x*v1[k].x + v1[k].y*v1[k].y\n"
+                      "                    + v2[k].x*v2[k].x + v2[k].y*v2[k].y + v3[k].x*v3[k].x + v3[k].y*v3[k].y;\n");
+    } else {
+        sb_printf(sb, "            loc_s  += v0[k].x + v0[k].y + v1[k].x + v1[k].y + v2[k].x + v2[k].y + v3[k].x + v3[k].y;\n");
+    }
+    sb_printf(sb, "        }\n    }\n");
+
+    if (is_rms) {
+        sb_printf(sb, "    float sq = block_reduce_sum_256(loc_sq, s_red);\n"
+                      "    float istd = rsqrtf(sq * inv_C + %.8ff);\n"
+                      "    if (threadIdx.x == 0) save_istd_s0[row] = istd;\n", n->fval);
+    } else {
+        sb_printf(sb, "    float m = block_reduce_sum_256(loc_s, s_red) * inv_C;\n"
+                      "    float loc_vr = 0.0f;\n"
+                      "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                      "        int tid4 = k * 256 + threadIdx.x;\n"
+                      "        if (tid4 < %d) {\n"
+                      "            v0[k].x -= m; v0[k].y -= m; v1[k].x -= m; v1[k].y -= m;\n"
+                      "            v2[k].x -= m; v2[k].y -= m; v3[k].x -= m; v3[k].y -= m;\n"
+                      "            loc_vr += v0[k].x*v0[k].x + v0[k].y*v0[k].y + v1[k].x*v1[k].x + v1[k].y*v1[k].y\n"
+                      "                    + v2[k].x*v2[k].x + v2[k].y*v2[k].y + v3[k].x*v3[k].x + v3[k].y*v3[k].y;\n"
+                      "        }\n    }\n"
+                      "    float vr = block_reduce_sum_256(loc_vr, s_red) * inv_C;\n"
+                      "    float istd = rsqrtf(vr + %.8ff);\n"
+                      "    if (threadIdx.x == 0) save_istd_s0[row] = istd;\n",
+                  k_v4, C8, n->fval);
+    }
+
+    sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                  "        int tid4 = k * 256 + threadIdx.x;\n"
+                  "        if (tid4 < %d) {\n"
+                  "            int idx4 = row * %d + tid4;\n"
+                  "            float2 xh0 = make_float2(v0[k].x * istd, v0[k].y * istd);\n"
+                  "            float2 xh1 = make_float2(v1[k].x * istd, v1[k].y * istd);\n"
+                  "            float2 xh2 = make_float2(v2[k].x * istd, v2[k].y * istd);\n"
+                  "            float2 xh3 = make_float2(v3[k].x * istd, v3[k].y * istd);\n"
+                  "            union { uint4 u; __half2 h[4]; } xpk, opk;\n"
+                  "            xpk.h[0] = __float22half2_rn(xh0); xpk.h[1] = __float22half2_rn(xh1);\n"
+                  "            xpk.h[2] = __float22half2_rn(xh2); xpk.h[3] = __float22half2_rn(xh3);\n"
+                  "            xhat_v4[idx4] = xpk.u;\n",
+              k_v4, C8, C8);
+    if ((f & RES_PARAM_WEIGHT) && (f & RES_PARAM_BETA)) {
+        sb_printf(sb, "            float4 g0 = __ldg(&w_v4[tid4 * 2 + 0]), g1 = __ldg(&w_v4[tid4 * 2 + 1]);\n"
+                      "            float4 b0 = __ldg(&b_v4[tid4 * 2 + 0]), b1 = __ldg(&b_v4[tid4 * 2 + 1]);\n"
+                      "            opk.h[0] = __floats2half2_rn(fmaf(g0.x, xh0.x, b0.x), fmaf(g0.y, xh0.y, b0.y));\n"
+                      "            opk.h[1] = __floats2half2_rn(fmaf(g0.z, xh1.x, b0.z), fmaf(g0.w, xh1.y, b0.w));\n"
+                      "            opk.h[2] = __floats2half2_rn(fmaf(g1.x, xh2.x, b1.x), fmaf(g1.y, xh2.y, b1.y));\n"
+                      "            opk.h[3] = __floats2half2_rn(fmaf(g1.z, xh3.x, b1.z), fmaf(g1.w, xh3.y, b1.w));\n"
+                      "            out_v4[idx4] = opk.u;\n");
+    } else if (f & RES_PARAM_WEIGHT) {
+        sb_printf(sb, "            float4 g0 = __ldg(&w_v4[tid4 * 2 + 0]), g1 = __ldg(&w_v4[tid4 * 2 + 1]);\n"
+                      "            opk.h[0] = __floats2half2_rn(xh0.x * g0.x, xh0.y * g0.y);\n"
+                      "            opk.h[1] = __floats2half2_rn(xh1.x * g0.z, xh1.y * g0.w);\n"
+                      "            opk.h[2] = __floats2half2_rn(xh2.x * g1.x, xh2.y * g1.y);\n"
+                      "            opk.h[3] = __floats2half2_rn(xh3.x * g1.z, xh3.y * g1.w);\n"
+                      "            out_v4[idx4] = opk.u;\n");
+    } else {
+        sb_printf(sb, "            out_v4[idx4] = xpk.u;\n");
+    }
+    sb_printf(sb, "        }\n    }\n}\n\n");
+
+    if (!include_backward) return;
+    sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
+    /* --- Backward Kernel (128-bit uint4/float4 vectorized, Grid-Stride Over Rows) --- */
+    emit_sig(sb, &pg->bwd_sig);
+    sb_printf(sb, "    __shared__ float s_red[8];\n");
+    sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const uint4* dout_v4 = (const uint4*)dout_0;\n");
+    sb_printf(sb, "    const uint4* xhat_v4 = (const uint4*)save_xhat_s0;\n");
+    sb_printf(sb, "    uint4* din_v4 = (uint4*)din_0;\n");
+    if (f & RES_PARAM_WEIGHT) {
+        sb_printf(sb, "    const float4* w_v4 = (const float4*)w_vec_s0;\n");
+        sb_printf(sb, "    float4 acc_dw0[%d], acc_dw1[%d];\n", k_v4, k_v4);
+        sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) { acc_dw0[k] = make_float4(0.f,0.f,0.f,0.f); acc_dw1[k] = make_float4(0.f,0.f,0.f,0.f); }\n", k_v4);
+    }
+    if (f & RES_PARAM_BETA) {
+        sb_printf(sb, "    float4 acc_db0[%d], acc_db1[%d];\n", k_v4, k_v4);
+        sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) { acc_db0[k] = make_float4(0.f,0.f,0.f,0.f); acc_db1[k] = make_float4(0.f,0.f,0.f,0.f); }\n", k_v4);
+    }
+
+    sb_printf(sb, "    for (int row = blockIdx.x; row < %d; row += gridDim.x) {\n", rows);
+    sb_printf(sb, "        float2 xh0[%d], xh1[%d], xh2[%d], xh3[%d];\n", k_v4, k_v4, k_v4, k_v4);
+    sb_printf(sb, "        float2 dxh0[%d], dxh1[%d], dxh2[%d], dxh3[%d];\n", k_v4, k_v4, k_v4, k_v4);
+    sb_printf(sb, "        float loc_m1 = 0.0f, loc_m2 = 0.0f; (void)loc_m1;\n");
+    sb_printf(sb, "        #pragma unroll\n        for (int k = 0; k < %d; k++) {\n"
+                  "            int tid4 = k * 256 + threadIdx.x;\n"
+                  "            if (tid4 < %d) {\n"
+                  "                int idx4 = row * %d + tid4;\n"
+                  "                union { uint4 u; __half2 h[4]; } dpk, xpk;\n"
+                  "                dpk.u = __ldg(&dout_v4[idx4]);\n"
+                  "                xpk.u = __ldg(&xhat_v4[idx4]);\n"
+                  "                float2 dy0 = __half22float2(dpk.h[0]), dy1 = __half22float2(dpk.h[1]);\n"
+                  "                float2 dy2 = __half22float2(dpk.h[2]), dy3 = __half22float2(dpk.h[3]);\n"
+                  "                xh0[k] = __half22float2(xpk.h[0]); xh1[k] = __half22float2(xpk.h[1]);\n"
+                  "                xh2[k] = __half22float2(xpk.h[2]); xh3[k] = __half22float2(xpk.h[3]);\n",
+              k_v4, C8, C8);
+    if (f & RES_PARAM_WEIGHT) {
+        sb_printf(sb, "                float4 g0 = __ldg(&w_v4[tid4 * 2 + 0]), g1 = __ldg(&w_v4[tid4 * 2 + 1]);\n"
+                      "                acc_dw0[k].x += dy0.x * xh0[k].x; acc_dw0[k].y += dy0.y * xh0[k].y;\n"
+                      "                acc_dw0[k].z += dy1.x * xh1[k].x; acc_dw0[k].w += dy1.y * xh1[k].y;\n"
+                      "                acc_dw1[k].x += dy2.x * xh2[k].x; acc_dw1[k].y += dy2.y * xh2[k].y;\n"
+                      "                acc_dw1[k].z += dy3.x * xh3[k].x; acc_dw1[k].w += dy3.y * xh3[k].y;\n"
+                      "                dxh0[k] = make_float2(dy0.x * g0.x, dy0.y * g0.y);\n"
+                      "                dxh1[k] = make_float2(dy1.x * g0.z, dy1.y * g0.w);\n"
+                      "                dxh2[k] = make_float2(dy2.x * g1.x, dy2.y * g1.y);\n"
+                      "                dxh3[k] = make_float2(dy3.x * g1.z, dy3.y * g1.w);\n");
+    } else {
+        sb_printf(sb, "                dxh0[k] = dy0; dxh1[k] = dy1; dxh2[k] = dy2; dxh3[k] = dy3;\n");
+    }
+    if (f & RES_PARAM_BETA) {
+        sb_printf(sb, "                acc_db0[k].x += dy0.x; acc_db0[k].y += dy0.y; acc_db0[k].z += dy1.x; acc_db0[k].w += dy1.y;\n"
+                      "                acc_db1[k].x += dy2.x; acc_db1[k].y += dy2.y; acc_db1[k].z += dy3.x; acc_db1[k].w += dy3.y;\n");
+    }
+    sb_printf(sb, "                loc_m1 += dxh0[k].x + dxh0[k].y + dxh1[k].x + dxh1[k].y + dxh2[k].x + dxh2[k].y + dxh3[k].x + dxh3[k].y;\n"
+                  "                loc_m2 += dxh0[k].x*xh0[k].x + dxh0[k].y*xh0[k].y + dxh1[k].x*xh1[k].x + dxh1[k].y*xh1[k].y\n"
+                  "                        + dxh2[k].x*xh2[k].x + dxh2[k].y*xh2[k].y + dxh3[k].x*xh3[k].x + dxh3[k].y*xh3[k].y;\n"
+                  "            }\n        }\n");
+    if (is_rms) {
+        sb_printf(sb, "        float m2 = block_reduce_sum_256(loc_m2, s_red) * inv_C;\n"
+                      "        float istd = save_istd_s0[row];\n"
+                      "        #pragma unroll\n        for (int k = 0; k < %d; k++) {\n"
+                      "            int tid4 = k * 256 + threadIdx.x;\n"
+                      "            if (tid4 < %d) {\n"
+                      "                int idx4 = row * %d + tid4;\n"
+                      "                union { uint4 u; __half2 h[4]; } prev, out;\n"
+                      "                prev.u = din_v4[idx4];\n"
+                      "                float2 p0 = __half22float2(prev.h[0]), p1 = __half22float2(prev.h[1]);\n"
+                      "                float2 p2 = __half22float2(prev.h[2]), p3 = __half22float2(prev.h[3]);\n"
+                      "                out.h[0] = __floats2half2_rn(p0.x + istd*(dxh0[k].x - xh0[k].x*m2), p0.y + istd*(dxh0[k].y - xh0[k].y*m2));\n"
+                      "                out.h[1] = __floats2half2_rn(p1.x + istd*(dxh1[k].x - xh1[k].x*m2), p1.y + istd*(dxh1[k].y - xh1[k].y*m2));\n"
+                      "                out.h[2] = __floats2half2_rn(p2.x + istd*(dxh2[k].x - xh2[k].x*m2), p2.y + istd*(dxh2[k].y - xh2[k].y*m2));\n"
+                      "                out.h[3] = __floats2half2_rn(p3.x + istd*(dxh3[k].x - xh3[k].x*m2), p3.y + istd*(dxh3[k].y - xh3[k].y*m2));\n"
+                      "                din_v4[idx4] = out.u;\n"
+                      "            }\n        }\n",
+                  k_v4, C8, C8);
+    } else {
+        sb_printf(sb, "        float m1 = block_reduce_sum_256(loc_m1, s_red) * inv_C;\n"
+                      "        float m2 = block_reduce_sum_256(loc_m2, s_red) * inv_C;\n"
+                      "        float istd = save_istd_s0[row];\n"
+                      "        #pragma unroll\n        for (int k = 0; k < %d; k++) {\n"
+                      "            int tid4 = k * 256 + threadIdx.x;\n"
+                      "            if (tid4 < %d) {\n"
+                      "                int idx4 = row * %d + tid4;\n"
+                      "                union { uint4 u; __half2 h[4]; } prev, out;\n"
+                      "                prev.u = din_v4[idx4];\n"
+                      "                float2 p0 = __half22float2(prev.h[0]), p1 = __half22float2(prev.h[1]);\n"
+                      "                float2 p2 = __half22float2(prev.h[2]), p3 = __half22float2(prev.h[3]);\n"
+                      "                out.h[0] = __floats2half2_rn(p0.x + istd*(dxh0[k].x - m1 - xh0[k].x*m2), p0.y + istd*(dxh0[k].y - m1 - xh0[k].y*m2));\n"
+                      "                out.h[1] = __floats2half2_rn(p1.x + istd*(dxh1[k].x - m1 - xh1[k].x*m2), p1.y + istd*(dxh1[k].y - m1 - xh1[k].y*m2));\n"
+                      "                out.h[2] = __floats2half2_rn(p2.x + istd*(dxh2[k].x - m1 - xh2[k].x*m2), p2.y + istd*(dxh2[k].y - m1 - xh2[k].y*m2));\n"
+                      "                out.h[3] = __floats2half2_rn(p3.x + istd*(dxh3[k].x - m1 - xh3[k].x*m2), p3.y + istd*(dxh3[k].y - m1 - xh3[k].y*m2));\n"
+                      "                din_v4[idx4] = out.u;\n"
+                      "            }\n        }\n",
+                  k_v4, C8, C8);
+    }
+    sb_printf(sb, "    }\n");
+
+    if (f & RES_PARAM_WEIGHT) {
+        sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                      "        int tid4 = k * 256 + threadIdx.x;\n"
+                      "        if (tid4 < %d) {\n"
+                      "            int base = tid4 * 8;\n"
+                      "            atomicAdd(&dw_vec_s0[base + 0], acc_dw0[k].x); atomicAdd(&dw_vec_s0[base + 1], acc_dw0[k].y);\n"
+                      "            atomicAdd(&dw_vec_s0[base + 2], acc_dw0[k].z); atomicAdd(&dw_vec_s0[base + 3], acc_dw0[k].w);\n"
+                      "            atomicAdd(&dw_vec_s0[base + 4], acc_dw1[k].x); atomicAdd(&dw_vec_s0[base + 5], acc_dw1[k].y);\n"
+                      "            atomicAdd(&dw_vec_s0[base + 6], acc_dw1[k].z); atomicAdd(&dw_vec_s0[base + 7], acc_dw1[k].w);\n"
+                      "        }\n    }\n", k_v4, C8);
+    }
+    if (f & RES_PARAM_BETA) {
+        sb_printf(sb, "    #pragma unroll\n    for (int k = 0; k < %d; k++) {\n"
+                      "        int tid4 = k * 256 + threadIdx.x;\n"
+                      "        if (tid4 < %d) {\n"
+                      "            int base = tid4 * 8;\n"
+                      "            atomicAdd(&dbeta_vec_s0[base + 0], acc_db0[k].x); atomicAdd(&dbeta_vec_s0[base + 1], acc_db0[k].y);\n"
+                      "            atomicAdd(&dbeta_vec_s0[base + 2], acc_db0[k].z); atomicAdd(&dbeta_vec_s0[base + 3], acc_db0[k].w);\n"
+                      "            atomicAdd(&dbeta_vec_s0[base + 4], acc_db1[k].x); atomicAdd(&dbeta_vec_s0[base + 5], acc_db1[k].y);\n"
+                      "            atomicAdd(&dbeta_vec_s0[base + 6], acc_db1[k].z); atomicAdd(&dbeta_vec_s0[base + 7], acc_db1[k].w);\n"
+                      "        }\n    }\n", k_v4, C8);
+    }
+    sb_printf(sb, "}\n#endif\n\n");
+}
+
 static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb, int include_backward) {
+    if (pg->count == 1 && !pg->is_twin_epilogue && pg->C >= 256 && (pg->C % 8) == 0 &&
+        g->nodes[pg->node_ids[0]].cat == CAT_NORM) {
+        emit_cta_norm_vec4_plasma_group(g, pg, sb, include_backward);
+        return;
+    }
     int rows = g->batch_size * pg->H * pg->W;
     int seq_len = pg->H * pg->W > 0 ? pg->H * pg->W : 1;
     int C = pg->C, C2 = C / 2;

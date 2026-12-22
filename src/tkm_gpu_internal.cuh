@@ -249,6 +249,14 @@ struct NodeGpuState {
     float    *d_gdn_chunk_ws;
 
     float    *d_bias,  *d_vbias,  *d_v2bias,  *d_dbias;
+    __half   *d_bias_h;
+    /* v14.2.0: Cached cuBLASLt epilogue heuristics (CUDA Graph safe) */
+    int                  lt_fwd_ready;
+    int                  lt_fwd_rows;
+    cublasLtMatmulAlgo_t lt_fwd_algo;
+    int                  lt_bwd_ready;
+    int                  lt_bwd_rows;
+    cublasLtMatmulAlgo_t lt_bwd_algo;
     float    *d_w_vec, *d_vw_vec, *d_v2w_vec, *d_dw_vec;
     float    *d_beta,  *d_vbeta,  *d_v2beta,  *d_dbeta;
     float    *d_save_istd;

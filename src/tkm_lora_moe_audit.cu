@@ -195,7 +195,13 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
             }
         }
     }
-    if (h_bias  && st->d_bias  && bn > 0) CUDA_CHECK(cudaMemcpyAsync(st->d_bias,  h_bias,  (size_t)bn * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+    if (h_bias  && st->d_bias  && bn > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(st->d_bias,  h_bias,  (size_t)bn * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
+        if (st->d_bias_h) {
+            int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+            k_f32_to_f16<<<(bn + 255) / 256, 256, 0, rt->stream>>>(st->d_bias, st->d_bias_h, bn, is_bf16);
+        }
+    }
     if (h_w_vec && st->d_w_vec && C > 0)  CUDA_CHECK(cudaMemcpyAsync(st->d_w_vec, h_w_vec, (size_t)C  * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     if (h_beta  && st->d_beta  && C > 0)  CUDA_CHECK(cudaMemcpyAsync(st->d_beta,  h_beta,  (size_t)C  * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
