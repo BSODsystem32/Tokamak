@@ -227,6 +227,7 @@ tkm/
 │   ├── tkm_flash_attn_bwd_dq.cu # FlashAttention-2 Tensor Core (WMMA) Backward dQ Kernels (FP16/BF16)
 │   ├── tkm_flash_attn_bwd_dkv.cu # FlashAttention-2 Tensor Core (WMMA) Backward dK/dV Kernels (FP16/BF16)
 │   ├── tkm_kv_kernels.cu       # Dense KV-Cache & FlashDecoding Split-KV Kernels (FP16/Q8/Q4)
+│   ├── tkm_gdn_chunk.cu        # GatedDeltaNet Chunk-wise WY Parallel Tensor Core Engine (FP16/BF16)
 │   ├── tkm_gpu.cu              # Core CUDA Graph Runtime, Dynamic Optimizer, GradAccum & LR Scheduler
 │   ├── tkm_kv_infer.cu         # Stateful KV-Cache, Speculative Decoding, VLM & DPO/SimPO/GRPO
 │   ├── tkm_paged_kv.cu         # Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching
@@ -276,6 +277,6 @@ tkm/
 │   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
 ├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, clean, rebuild)
 ├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.1.3)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.2.0)
 └── README.md
 ```

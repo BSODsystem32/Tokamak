@@ -28,6 +28,9 @@ extern "C" int tkm_audit_check_runtime_pointers(const TkmRuntime *rt);
 extern "C" int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
 extern "C" int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2);
 extern "C" int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h_w1, const float *h_w2);
+extern "C" int tkm_audit_gdn_wy_vs_recur(int B, int T, int H, int D,
+                                         float *max_out_err, float *max_dqkv_err,
+                                         float *max_dba_err, float *max_db_err);
 
 /* =========================================================================
    Shared Diff Statistics & Bridge Implementations
@@ -6224,7 +6227,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.1.3\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.2.0\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -7369,6 +7372,93 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
         }
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.22c FlashAttention-2 Ampere cp.async Double-Buffering (Built-in + JIT)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* L1.22d: v14.2 PR #4 — GatedDeltaNet Chunk-wise WY Parallel Tensor Core Training
+     *         (Exact Fwd+Bwd numerical equivalence vs recurrence across T=32/45/64, D=32/48/64/128,
+     *          BF16 support, decay=/beta= JIT gate hooks, and state_update= recurrence fallback) */
+    {
+        int ok = 1;
+        /* 1. Direct kernel-level equivalence: WY vs Recurrence (Fwd Out + Bwd dQKV/dBA/db_ba) */
+        const int cfgs[4][4] = {
+            { 2, 32, 2,  32 },
+            { 2, 45, 2,  64 }, /* non-multiple of 16 tail */
+            { 1, 64, 2, 128 }, /* max head_dim = 128 (4 V-tiles) */
+            { 1, 35, 2,  48 }  /* non-pow2 D=48 + tail T=35 */
+        };
+        for (int c = 0; c < 4 && ok; c++) {
+            float eo = 0.0f, eq = 0.0f, eb = 0.0f, ed = 0.0f;
+            tkm_audit_gdn_wy_vs_recur(cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3], &eo, &eq, &eb, &ed);
+            if (!isfinite(eo) || !isfinite(eq) || !isfinite(eb) || !isfinite(ed) ||
+                eo > 5e-3f || eq > 1e-2f || eb > 1e-2f || ed > 1e-2f) {
+                fprintf(stderr, "  [FAIL] L1.22d WY vs Recur cfg(%d,%d,%d,%d) err: out=%.4e dqkv=%.4e dba=%.4e db=%.4e\n",
+                        cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3], eo, eq, eb, ed);
+                ok = 0;
+            } else if (verbose) {
+                printf("    [L1.22d WY vs Recur B=%d T=%d H=%d D=%d] out=%.2e dqkv=%.2e dba=%.2e db=%.2e\n",
+                       cfgs[c][0], cfgs[c][1], cfgs[c][2], cfgs[c][3], eo, eq, eb, ed);
+            }
+        }
+
+        /* 2. End-to-end DSL training: Built-in FP16, BF16, decay=/beta= JIT gate hooks, & state_update= fallback */
+        const char *gdn_dsls[5] = {
+            "input: 1x45x64\nflow:\n  s: RMSNorm -> GatedDeltaNet(heads=2, d=32) -> FC(16) -> SoftmaxCE",
+            "dtype: bf16\ninput: 1x45x128\nflow:\n  s: RMSNorm -> GatedDeltaNet(heads=2, d=64) -> FC(16) -> SoftmaxCE",
+            "input: 1x32x256\nflow:\n  s: RMSNorm -> GatedDeltaNet(heads=2, d=128) -> FC(16) -> SoftmaxCE",
+            "defop MambaDecayW(a, w=0.8) = exp(-w * softplus(a))\n"
+            "defop ScaledBetaW(b, w=1.0) = sigmoid(w * b)\n"
+            "input: 1x45x128\nflow:\n  s: RMSNorm -> GatedDeltaNet(heads=2, d=64, decay=MambaDecayW, beta=ScaledBetaW) -> FC(16) -> SoftmaxCE",
+            "defop LinearGLA(s, k, v, u, g, b) = g * s + b * k * v\n"
+            "input: 1x37x64\nflow:\n  s: RMSNorm -> GatedDeltaNet(heads=2, d=32, state_update=LinearGLA) -> FC(16) -> SoftmaxCE"
+        };
+        const int gdn_t[5]    = { 45, 45, 32, 45, 37 };
+        const int gdn_c[5]    = { 64, 128, 256, 128, 64 };
+        const int expect_gate[5] = { 0, 0, 0, 1, 0 };
+
+        for (int c = 0; c < 5 && ok; c++) {
+            TkmGraph g; tkm_graph_init(&g); char errbuf[256] = {0};
+            if (!tkm_parse_dsl_safe(&g, gdn_dsls[c], 2, errbuf, sizeof(errbuf)) ||
+                !tkm_optimize_and_bind_safe(&g, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.22d GDN DSL case %d parse/opt failed: %s\n", c, errbuf);
+                ok = 0;
+            } else {
+                tkm_plan_memory_ex(&g, 1);
+                char *csrc = tkm_codegen_cuda_string_ex(&g, 1);
+                if (!csrc) { ok = 0; }
+                else {
+                    int has_gate = (strstr(csrc, "tkm_jit_gdn_gate_fwd_n") != NULL);
+                    if (has_gate != expect_gate[c]) {
+                        fprintf(stderr, "  [FAIL] L1.22d GDN DSL case %d expected gate_jit=%d, got %d\n", c, expect_gate[c], has_gate);
+                        ok = 0;
+                    }
+                    if (ok) {
+                        TkmRuntime *rt = tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee);
+                        if (!rt) {
+                            fprintf(stderr, "  [FAIL] L1.22d GDN DSL case %d ignite failed\n", c);
+                            ok = 0;
+                        } else {
+                            int n_in = 2 * gdn_t[c] * gdn_c[c];
+                            float *hx = (float*)malloc((size_t)n_in * sizeof(float));
+                            int32_t *lbl = (int32_t*)malloc((size_t)(2 * gdn_t[c]) * sizeof(int32_t));
+                            for (int j = 0; j < n_in; j++) hx[j] = 0.4f * sinf((float)(j + 2) * 0.08f);
+                            for (int j = 0; j < 2 * gdn_t[c]; j++) lbl[j] = (j * 5 + 3) % 16;
+                            float l0 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                            float l1 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                            if (!isfinite(l0) || !isfinite(l1) || !(l1 < l0)) {
+                                fprintf(stderr, "  [FAIL] L1.22d GDN DSL case %d loss did not decrease: %.5f -> %.5f\n", c, l0, l1);
+                                ok = 0;
+                            }
+                            free(hx); free(lbl);
+                            tkm_runtime_free(rt);
+                        }
+                    }
+                    tkm_free_string(csrc);
+                }
+                tkm_graph_free(&g);
+            }
+        }
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.22d GatedDeltaNet Chunk-wise WY Parallel Tensor Core (Built-in + BF16 + Hooks)] %s\n", ok ? "PASS" : "FAIL");
     }
 
     return fails;

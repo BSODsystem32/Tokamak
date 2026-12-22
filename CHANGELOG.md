@@ -2,6 +2,22 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.2.0 highlights
+
+Minor performance release delivering a **4-track bare-metal CUDA kernel & Tensor Core upgrade** across quantized LLM decode, cuBLASLt GEMM epilogue fusion, Ampere FlashAttention-2 `cp.async` double-buffering, and Chunk-wise WY Parallel Tensor Core GatedDeltaNet training:
+
+* **Track 1 — Vectorized `W4A16`/`W8A16` LOP3 Half-Warp GEMV & Split-KV (`src/tkm_quant_moe_kernels.cu`, `src/tkm_kv_kernels.cu`, `scripts/build.ps1`)**:
+  * Upgraded `W4A16`/`W8A16` thin-batch GEMV with 128-bit `uint4`/`int4` loads, PTX `lop3.b32` + `__byte_perm` branchless nibble-to-FP16 dequantization, and half-warp (`0x0000ffffu`/`0xffff0000u`) reductions; vectorized Split-KV (`FP16`/`Q8`/`Q4`) decode with `uint2` loads and hoisted scales; hardened `scripts/build.ps1` process-tree cleanup and `tkm.def` stamp tracking.
+* **Track 2 — `cuBLASLt` Epilogue Fusion & 128-bit `float4` CTA Norm (`src/tkm_core.c`, `src/tkm_codegen.c`, `src/tkm_gpu.cu`)**:
+  * Fuses `FC -> Bias`, `FC -> Bias -> ReLU`, and `FC -> Bias -> GELU` directly into `cublasLtMatmul` (`CUBLASLT_EPILOGUE_BIAS` / `RELU_BIAS` / `GELU_BIAS` + `BGRADA` backward bias gradient) with CUDA-Graph-safe cached heuristics and activation-checkpoint `d_save_xhat` sizing.
+  * Added 128-bit `uint4`/`float4` vectorized CTA-Norm plasma codegen for `C >= 256 && (C % 8) == 0`.
+* **Track 3 — FlashAttention-2 Ampere `cp.async` 2-Stage Double-Buffering (`src/tkm_flash_attn_fwd.cu`, `src/tkm_flash_attn_bwd_dq.cu`, `src/tkm_flash_attn_bwd_dkv.cu`, `src/tkm_codegen.c`, `src/tkm_nvrtc.cu`)**:
+  * Overlaps `sm_80+` 16-byte `cp.async.cg.shared.global` tile prefetches with `16x16x16` WMMA Tensor Core matmuls across both built-in FA2 and v14 Hook JIT Attention (`HD <= 128`), plus CTA-uniform causal early-stopping while keeping all kernels strictly `<= 48 KB` static shared memory (`HD=256` preserved on single-buffer).
+* **Track 4 — GatedDeltaNet Chunk-wise WY Parallel Tensor Core Training (`src/tkm_gdn_chunk.cu`, `src/tkm_codegen.c`, `src/tkm_gpu.cu`)**:
+  * New dedicated CUDA unit (`src/tkm_gdn_chunk.cu`, 13-unit CUDA split) implementing exact `CHUNK_SIZE = 16` WY representation forward & adjoint backward with column-tiled (`BV = 32`) `16x16x16` WMMA Tensor Core state propagation and division-free decay products (`P[i][j]`, `G[i]`) supporting `FP16`/`BF16`, arbitrary tail lengths `T >= 32`, and `D <= 128`.
+  * Supports programmable `decay=` / `beta=` hooks (including per-head learnable `w`) via lightweight pointwise NVRTC gate kernels (`tkm_jit_gdn_gate_fwd/bwd`) feeding the Tensor Core WY engine, achieving up to **4.41×** training speedup (`19.135 ms -> 4.341 ms/step` at `T=64, D=128`) while matching recurrence to `~1e-5` (1 ULP FP16); `T < 32`, stateful decode, and custom `state_update=` hooks seamlessly retain the v14.1.1 warp-specialized recurrence.
+  * Verified zero errors/hazards across `L1.22a`–`L1.22d` and full `tkm_audit --all` with all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
+
 ## v14.1.3 highlights
 
 Patch release fixing **bias-free Twin-FC 2-input custom epilogue fusion** and refreshing the full **v14.1 hardware & build benchmark suite**:
