@@ -34,8 +34,13 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     using WmmaT = typename TkmWmmaActTrait<ActT>::type;
     if (!TkmWmmaActTrait<ActT>::supported) return;
 
-    alignas(4) __shared__ WmmaT  s_q[16][HEAD_PAD];
-    alignas(4) __shared__ WmmaT  s_do[16][HEAD_PAD];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    alignas(16) __shared__ WmmaT  s_q[2][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_do[2][16][HEAD_PAD];
+#else
+    alignas(4) __shared__ WmmaT  s_q[1][16][HEAD_PAD];
+    alignas(4) __shared__ WmmaT  s_do[1][16][HEAD_PAD];
+#endif
     __shared__ float  s_s[2][16][SMEM_PAD_16];
     __shared__ float  s_dp[2][16][SMEM_PAD_16];
     alignas(4) __shared__ WmmaT  s_pt[2][16][SMEM_PAD_16];
@@ -55,7 +60,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
-        WmmaT *dst_k = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
+        WmmaT *dst_k = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
         if (g_r < Seq) {
             *reinterpret_cast<uint32_t*>(dst_k) = *reinterpret_cast<const uint32_t*>(&b_k[(size_t)g_r * kv_row_stride + c]);
         } else {
@@ -65,7 +70,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     __syncthreads();
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const WmmaT *src_k = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
+        const WmmaT *src_k = (warp_id == 0) ? &s_q[0][0][ks * 16] : &s_do[0][0][ks * 16];
         wmma::load_matrix_sync(frag_kt[ks], src_k, HEAD_PAD);
     }
     __syncthreads();
@@ -73,7 +78,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
-        WmmaT *dst_v = (warp_id == 0) ? &s_q[r][c] : &s_do[r][c];
+        WmmaT *dst_v = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
         if (g_r < Seq) {
             *reinterpret_cast<uint32_t*>(dst_v) = *reinterpret_cast<const uint32_t*>(&b_v[(size_t)g_r * kv_row_stride + c]);
         } else {
@@ -83,7 +88,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     __syncthreads();
     #pragma unroll
     for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const WmmaT *src_v = (warp_id == 0) ? &s_q[0][ks * 16] : &s_do[0][ks * 16];
+        const WmmaT *src_v = (warp_id == 0) ? &s_q[0][0][ks * 16] : &s_do[0][0][ks * 16];
         wmma::load_matrix_sync(frag_vt[ks], src_v, HEAD_PAD);
     }
     __syncthreads();
@@ -102,22 +107,31 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
         const ActT *b_out  = out   + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
         const ActT *b_dout = dout  + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
 
-        for (int q_tile = 0; q_tile < Seq; q_tile += 16) {
-            if (causal && (q_tile + 15) < (kv_blk * 32)) continue;
+        const int q_start = causal ? (kv_blk * 32) : 0;
+        if (q_start >= Seq) continue;
+        const int num_tiles = (Seq - q_start + 15) >> 4;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        const bool use_cp_async = ((((uintptr_t)b_q | (uintptr_t)b_dout) & 15u) == 0u) && ((q_row_stride & 7) == 0) && ((out_stride & 7) == 0);
+        if (use_cp_async) {
+            tkm_fa2_load_pair_16_async<HEAD_DIM, HEAD_PAD>(s_q[0], s_do[0], b_q, q_row_stride, b_dout, out_stride, q_start, Seq, tid);
+        } else {
+            tkm_fa2_load_pair_16_sync<HEAD_DIM, HEAD_PAD>(s_q[0], s_do[0], b_q, q_row_stride, b_dout, out_stride, q_start, Seq, tid);
+        }
+#endif
 
-            for (int i = tid * 2; i < 16 * HEAD_DIM; i += 128) {
-                int r = i / HEAD_DIM, c = i % HEAD_DIM;
-                int g_r = q_tile + r;
-                if (g_r < Seq) {
-                    *reinterpret_cast<uint32_t*>(&s_q[r][c]) =
-                        *reinterpret_cast<const uint32_t*>(&b_q[(size_t)g_r * q_row_stride + c]);
-                    *reinterpret_cast<uint32_t*>(&s_do[r][c]) =
-                        *reinterpret_cast<const uint32_t*>(&b_dout[(size_t)g_r * out_stride + c]);
-                } else {
-                    *reinterpret_cast<uint32_t*>(&s_q[r][c])  = 0u;
-                    *reinterpret_cast<uint32_t*>(&s_do[r][c]) = 0u;
-                }
+        for (int t = 0; t < num_tiles; t++) {
+            int q_tile = q_start + t * 16;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            int cur = t & 1;
+            if (use_cp_async && (t + 1 < num_tiles)) {
+                tkm_fa2_load_pair_16_async<HEAD_DIM, HEAD_PAD>(s_q[cur ^ 1], s_do[cur ^ 1], b_q, q_row_stride, b_dout, out_stride, q_tile + 16, Seq, tid);
+            } else if (!use_cp_async && t > 0) {
+                tkm_fa2_load_pair_16_sync<HEAD_DIM, HEAD_PAD>(s_q[cur], s_do[cur], b_q, q_row_stride, b_dout, out_stride, q_tile, Seq, tid);
             }
+#else
+            const int cur = 0;
+            tkm_fa2_load_pair_16_sync<HEAD_DIM, HEAD_PAD>(s_q[0], s_do[0], b_q, q_row_stride, b_dout, out_stride, q_tile, Seq, tid);
+#endif
             if (tid < 16) {
                 int g_r = q_tile + tid;
                 if (g_r < Seq) {
@@ -132,6 +146,12 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
                     s_D[tid]   = 0.0f;
                 }
             }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            if (use_cp_async) {
+                if (t + 1 < num_tiles) tkm_cp_async_wait<1>();
+                else tkm_cp_async_wait<0>();
+            }
+#endif
             __syncthreads();
 
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_s, frag_dp;
@@ -140,8 +160,8 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             #pragma unroll
             for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fq, fdo;
-                wmma::load_matrix_sync(fq,  &s_q[0][ks * 16],  HEAD_PAD);
-                wmma::load_matrix_sync(fdo, &s_do[0][ks * 16], HEAD_PAD);
+                wmma::load_matrix_sync(fq,  &s_q[cur][0][ks * 16],  HEAD_PAD);
+                wmma::load_matrix_sync(fdo, &s_do[cur][0][ks * 16], HEAD_PAD);
                 wmma::mma_sync(frag_s,  fq,  frag_kt[ks], frag_s);
                 wmma::mma_sync(frag_dp, fdo, frag_vt[ks], frag_dp);
             }
@@ -182,8 +202,8 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             #pragma unroll
             for (int d = 0; d < HEAD_DIM / 16; d++) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fq_row, fdo_row;
-                wmma::load_matrix_sync(fq_row,  &s_q[0][d * 16],  HEAD_PAD);
-                wmma::load_matrix_sync(fdo_row, &s_do[0][d * 16], HEAD_PAD);
+                wmma::load_matrix_sync(fq_row,  &s_q[cur][0][d * 16],  HEAD_PAD);
+                wmma::load_matrix_sync(fdo_row, &s_do[cur][0][d * 16], HEAD_PAD);
                 wmma::mma_sync(frag_dk[d], frag_dst, fq_row,  frag_dk[d]);
                 wmma::mma_sync(frag_dv[d], frag_pt,  fdo_row, frag_dv[d]);
             }

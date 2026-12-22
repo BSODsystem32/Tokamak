@@ -7277,6 +7277,100 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
         if (verbose || !ok) printf("  [L1.22b cuBLASLt Epilogue (BIAS/ReLU/GELU/BGRADA) & 128-bit float4 Norm] %s\n", ok ? "PASS" : "FAIL");
     }
 
+    /* L1.22c: v14.2 PR #3 — FlashAttention-2 Ampere cp.async Double-Buffering
+     *         (Built-in FA2 HD=64/80/96/128 FP16+BF16, causal/non-causal/softcap/window/tail-Seq
+     *          & v14 Hook JIT Attention HD=64/128 double-buf + HD=256 single-buf) */
+    {
+        int ok = 1;
+        /* 1. Built-in FA2 across HD={64,80,96,128}, FP16 & BF16, tail Seq=37 (non-multiple of 16) */
+        const char *fa2_dsls[6] = {
+            "input: 1x37x128\nflow:\n  a: { q: FC(128) -> RoPE; k: FC(64) -> RoPE; v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true, softcap=30.0) -> FC(16) -> SoftmaxCE",
+            "dtype: bf16\ninput: 1x37x128\nflow:\n  a: { q: FC(128) -> RoPE; k: FC(64) -> RoPE; v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true) -> FC(16) -> SoftmaxCE",
+            "input: 1x37x160\nflow:\n  a: { q: FC(160); k: FC(80); v: FC(80) } -> GQA(q=2, kv=1, d=80, causal=false, window=16) -> FC(16) -> SoftmaxCE",
+            "input: 1x37x192\nflow:\n  a: { q: FC(192); k: FC(96); v: FC(96) } -> GQA(q=2, kv=1, d=96, causal=true) -> FC(16) -> SoftmaxCE",
+            "input: 1x37x256\nflow:\n  a: { q: FC(256) -> RoPE; k: FC(128) -> RoPE; v: FC(128) } -> GQA(q=2, kv=1, d=128, causal=true, softcap=50.0) -> FC(16) -> SoftmaxCE",
+            "dtype: bf16\ninput: 1x37x256\nflow:\n  a: { q: FC(256) -> RoPE; k: FC(128) -> RoPE; v: FC(128) } -> GQA(q=2, kv=1, d=128, causal=false) -> FC(16) -> SoftmaxCE"
+        };
+        const int fa2_c[6] = { 128, 128, 160, 192, 256, 256 };
+        for (int c = 0; c < 6 && ok; c++) {
+            TkmRuntime *rt = tkm_audit_compile_dsl(fa2_dsls[c], 2, 1, 1, 1, strict_ieee);
+            if (!rt) {
+                fprintf(stderr, "  [FAIL] L1.22c built-in FA2 case %d compile failed\n", c);
+                ok = 0;
+            } else {
+                int n_in = 2 * 37 * fa2_c[c];
+                float *hx = (float*)malloc((size_t)n_in * sizeof(float));
+                int32_t *lbl = (int32_t*)malloc(2 * 37 * sizeof(int32_t));
+                for (int j = 0; j < n_in; j++) hx[j] = 0.45f * sinf((float)(j + 1) * 0.07f);
+                for (int j = 0; j < 2 * 37; j++) lbl[j] = (j * 5 + 1) % 16;
+                float l0 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                float l1 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                if (!isfinite(l0) || !isfinite(l1) || !(l1 < l0)) {
+                    fprintf(stderr, "  [FAIL] L1.22c built-in FA2 case %d loss did not decrease: %.5f -> %.5f\n", c, l0, l1);
+                    ok = 0;
+                }
+                free(hx); free(lbl);
+                tkm_runtime_free(rt);
+            }
+        }
+        /* 2. Hook JIT Attention: HD=64 (cp.async db), HD=128 (cp.async db), HD=256 (single-buf <48KB) */
+        const char *jit_dsls[3] = {
+            "defop AlibiBias(s, q, k, h, nh) = s - 0.1 * (h + 1.0) * abs(q - k)\n"
+            "input: 1x37x128\nflow:\n  a: { q: FC(128); k: FC(64); v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true, score=AlibiBias) -> FC(16) -> SoftmaxCE",
+            "defop SigNorm(s, w=0.5) = sigmoid(w * s)\n"
+            "input: 1x37x256\nflow:\n  a: { q: FC(256); k: FC(128); v: FC(128) } -> GQA(q=2, kv=1, d=128, causal=false, attn_norm=SigNorm) -> FC(16) -> SoftmaxCE",
+            "defop Cap256(s) = 30.0 * tanh(s / 30.0)\n"
+            "input: 1x20x256\nflow:\n  a: { q: FC(256); k: FC(256); v: FC(256) } -> GQA(q=1, kv=1, d=256, causal=false, score=Cap256) -> FC(16) -> SoftmaxCE"
+        };
+        const int jit_c[3] = { 128, 256, 256 };
+        const int jit_seq[3] = { 37, 37, 20 };
+        const int jit_expect_db[3] = { 1, 1, 0 };
+        for (int c = 0; c < 3 && ok; c++) {
+            TkmGraph g; tkm_graph_init(&g); char errbuf[256] = {0};
+            if (!tkm_parse_dsl_safe(&g, jit_dsls[c], 2, errbuf, sizeof(errbuf)) ||
+                !tkm_optimize_and_bind_safe(&g, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.22c JIT FA2 case %d parse/opt failed: %s\n", c, errbuf);
+                ok = 0;
+            } else {
+                tkm_plan_memory_ex(&g, 1);
+                char *csrc = tkm_codegen_cuda_string_ex(&g, 1);
+                if (!csrc) { ok = 0; }
+                else {
+                    int has_db = (strstr(csrc, "tkm_jit_load_pair_16_async") != NULL);
+                    if (has_db != jit_expect_db[c]) {
+                        fprintf(stderr, "  [FAIL] L1.22c JIT FA2 case %d expected cp.async db=%d, got %d\n", c, jit_expect_db[c], has_db);
+                        ok = 0;
+                    }
+                    if (ok) {
+                        TkmRuntime *rt = tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee);
+                        if (!rt) {
+                            fprintf(stderr, "  [FAIL] L1.22c JIT FA2 case %d ignite failed\n", c);
+                            ok = 0;
+                        } else {
+                            int n_in = 2 * jit_seq[c] * jit_c[c];
+                            float *hx = (float*)malloc((size_t)n_in * sizeof(float));
+                            int32_t *lbl = (int32_t*)malloc(2 * jit_seq[c] * sizeof(int32_t));
+                            for (int j = 0; j < n_in; j++) hx[j] = 0.4f * sinf((float)(j + 3) * 0.09f);
+                            for (int j = 0; j < 2 * jit_seq[c]; j++) lbl[j] = (j * 3 + 2) % 16;
+                            float l0 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                            float l1 = tkm_runtime_step_i32(rt, hx, lbl, 2e-2f);
+                            if (!isfinite(l0) || !isfinite(l1) || !(l1 < l0)) {
+                                fprintf(stderr, "  [FAIL] L1.22c JIT FA2 case %d loss did not decrease: %.5f -> %.5f\n", c, l0, l1);
+                                ok = 0;
+                            }
+                            free(hx); free(lbl);
+                            tkm_runtime_free(rt);
+                        }
+                    }
+                    tkm_free_string(csrc);
+                }
+                tkm_graph_free(&g);
+            }
+        }
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.22c FlashAttention-2 Ampere cp.async Double-Buffering (Built-in + JIT)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
     return fails;
 }
 

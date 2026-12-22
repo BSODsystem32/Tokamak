@@ -94,6 +94,63 @@ static __host__ __device__ __forceinline__ float tkm_fp8_to_f32(uint8_t v, int i
     return __half2float(__half(hr));
 }
 
+/* =========================================================================
+   v14.2.0 Ampere (sm_80+) 16-Byte Asynchronous Global->Shared Copy Helpers
+   ========================================================================= */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+static __device__ __forceinline__ void tkm_cp_async_cg_16(void *smem_ptr, const void *gmem_ptr) {
+    unsigned long long smem_addr64;
+    asm volatile("cvta.to.shared.u64 %0, %1;" : "=l"(smem_addr64) : "l"(smem_ptr));
+    unsigned int smem_addr = (unsigned int)smem_addr64;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+static __device__ __forceinline__ void tkm_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template<int N>
+static __device__ __forceinline__ void tkm_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+template<int HEAD_DIM, int HEAD_PAD, typename WmmaT, typename ActT>
+static __device__ __forceinline__ void tkm_fa2_load_pair_16_async(
+    WmmaT (*s_a)[HEAD_PAD], WmmaT (*s_b)[HEAD_PAD],
+    const ActT *b_a, int stride_a, const ActT *b_b, int stride_b,
+    int row_base, int Seq, int tid) {
+    #pragma unroll
+    for (int i = tid * 8; i < 16 * HEAD_DIM; i += 512) {
+        int r = i / HEAD_DIM, c = i % HEAD_DIM;
+        int g_r = row_base + r;
+        if (g_r < Seq) {
+            tkm_cp_async_cg_16(&s_a[r][c], &b_a[(size_t)g_r * stride_a + c]);
+            tkm_cp_async_cg_16(&s_b[r][c], &b_b[(size_t)g_r * stride_b + c]);
+        } else {
+            *reinterpret_cast<uint4*>(&s_a[r][c]) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_b[r][c]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    tkm_cp_async_commit();
+}
+#endif
+
+template<int HEAD_DIM, int HEAD_PAD, typename WmmaT, typename ActT>
+static __device__ __forceinline__ void tkm_fa2_load_pair_16_sync(
+    WmmaT (*s_a)[HEAD_PAD], WmmaT (*s_b)[HEAD_PAD],
+    const ActT *b_a, int stride_a, const ActT *b_b, int stride_b,
+    int row_base, int Seq, int tid) {
+    for (int i = tid * 2; i < 16 * HEAD_DIM; i += 128) {
+        int r = i / HEAD_DIM, c = i % HEAD_DIM;
+        int g_r = row_base + r;
+        if (g_r < Seq) {
+            *reinterpret_cast<uint32_t*>(&s_a[r][c]) = *reinterpret_cast<const uint32_t*>(&b_a[(size_t)g_r * stride_a + c]);
+            *reinterpret_cast<uint32_t*>(&s_b[r][c]) = *reinterpret_cast<const uint32_t*>(&b_b[(size_t)g_r * stride_b + c]);
+        } else {
+            *reinterpret_cast<uint32_t*>(&s_a[r][c]) = 0u;
+            *reinterpret_cast<uint32_t*>(&s_b[r][c]) = 0u;
+        }
+    }
+}
+
 #define CUDA_CHECK(call) do { \
     cudaError_t _e = (call); \
     if (_e != cudaSuccess) { \
