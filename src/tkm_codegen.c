@@ -937,11 +937,25 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "        int idx2 = row * %d + tid; (void)idx2;\n", C2);
     if (pg->is_twin_epilogue) {
         const TkmNode *mul_n = &g->nodes[pg->node_ids[0]];
+        const TkmOpSpec *mspec = tkm_find_spec_for_node(g, mul_n);
         sb_printf(sb, "        float2 vl = active ? __half22float2(__ldg(&in_0[row * %d + tid])) : make_float2(0.f, 0.f);\n", C);
         sb_printf(sb, "        float2 vr = active ? __half22float2(__ldg(&in_0[row * %d + %d + tid])) : make_float2(0.f, 0.f);\n", C, C2);
         for (int i = 0; i < mul_n->left_len; i++)  emit_node_fwd_pointwise_or_subwarp(g, sb, &g->nodes[mul_n->left_nodes[i]],  100 + i, C, "vl");
         for (int i = 0; i < mul_n->right_len; i++) emit_node_fwd_pointwise_or_subwarp(g, sb, &g->nodes[mul_n->right_nodes[i]], 200 + i, C, "vr");
-        sb_printf(sb, "        cur_v%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n", idx_suf);
+        if (mul_n->op == OP_USER_FLUID && mspec && mspec->fwd_expr) {
+            char cv_name[24];
+            snprintf(cv_name, sizeof(cv_name), "cur_v%s", idx_suf);
+            sb_printf(sb, "        cur_v%s = make_float2(0.f, 0.f);\n"
+                          "        if (active) {\n"
+                          "          const float fval = %.6ff; (void)fval;\n", idx_suf, mul_n->fval);
+            if (mspec->res_flags & RES_PARAM_WEIGHT)
+                sb_printf(sb, "          float2 w_m0 = w_vec_s0[tid];\n");
+            emit_multivar_pair_fwd(sb, mspec, cv_name, "vl", "vr", NULL,
+                                   (mspec->res_flags & RES_PARAM_WEIGHT) ? "w_m0" : NULL, "          ");
+            sb_printf(sb, "        }\n");
+        } else {
+            sb_printf(sb, "        cur_v%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n", idx_suf);
+        }
     } else {
         sb_printf(sb, "        cur_v%s = active ? __half22float2(__ldg(&in_0[idx2])) : make_float2(0.f, 0.f);\n", idx_suf);
     }
@@ -1070,9 +1084,24 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                   k_vec, C2, C2, C, C, C2);
         for (int i = 0; i < mul_n->left_len; i++)  emit_replay_step(g, sb, &g->nodes[mul_n->left_nodes[i]],  100 + i, C, "vl");
         for (int i = 0; i < mul_n->right_len; i++) emit_replay_step(g, sb, &g->nodes[mul_n->right_nodes[i]], 200 + i, C, "vr");
-        sb_printf(sb, "                vl_end%s = vl; vr_end%s = vr;\n"
-                      "                vp_0%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n            }\n",
-                  idx_suf, idx_suf, idx_suf);
+        sb_printf(sb, "                vl_end%s = vl; vr_end%s = vr;\n", idx_suf, idx_suf);
+        {
+            const TkmOpSpec *mspec = tkm_find_spec_for_node(g, mul_n);
+            if (mul_n->op == OP_USER_FLUID && mspec && mspec->fwd_expr) {
+                char vp_name[24];
+                snprintf(vp_name, sizeof(vp_name), "vp_0%s", idx_suf);
+                sb_printf(sb, "                vp_0%s = make_float2(0.f, 0.f);\n"
+                              "                if (active) {\n"
+                              "                  const float fval = %.6ff; (void)fval;\n", idx_suf, mul_n->fval);
+                if (mspec->res_flags & RES_PARAM_WEIGHT)
+                    sb_printf(sb, "                  float2 w_m0 = w_vec_s0[tid];\n");
+                emit_multivar_pair_fwd(sb, mspec, vp_name, "vl", "vr", NULL,
+                                       (mspec->res_flags & RES_PARAM_WEIGHT) ? "w_m0" : NULL, "                  ");
+                sb_printf(sb, "                }\n            }\n");
+            } else {
+                sb_printf(sb, "                vp_0%s = make_float2(vl.x * vr.x, vl.y * vr.y);\n            }\n", idx_suf);
+            }
+        }
 
         for (int i = 1; i < pg->count; i++) {
             if (k_vec > 1) {
@@ -1190,9 +1219,31 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
             char vn[16]; snprintf(vn, sizeof(vn), "vr_%d", i + 1);
             emit_replay_step(g, sb, &g->nodes[mul_n->right_nodes[i]], 200 + i, C, vn);
         }
-        sb_printf(sb, "                float2 dvl = make_float2(cur_dy%s.x * vr_end%s.x, cur_dy%s.y * vr_end%s.y);\n"
-                      "                float2 dvr = make_float2(cur_dy%s.x * vl_end%s.x, cur_dy%s.y * vl_end%s.y);\n",
-                  idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+        {
+            const TkmOpSpec *mspec = tkm_find_spec_for_node(g, mul_n);
+            if (mul_n->op == OP_USER_FLUID && mspec && mspec->fwd_expr) {
+                char cdy_name[24], vl_name[24], vr_name[24], dw_name[24];
+                snprintf(cdy_name, sizeof(cdy_name), "cur_dy%s", idx_suf);
+                snprintf(vl_name, sizeof(vl_name), "vl_end%s", idx_suf);
+                snprintf(vr_name, sizeof(vr_name), "vr_end%s", idx_suf);
+                snprintf(dw_name, sizeof(dw_name), "acc_dw_s0%s", idx_suf);
+                sb_printf(sb, "                float2 dvl = make_float2(0.f, 0.f), dvr = make_float2(0.f, 0.f);\n"
+                              "                if (active) {\n"
+                              "                  const float fval = %.6ff; (void)fval;\n", mul_n->fval);
+                if (mspec->res_flags & RES_PARAM_WEIGHT)
+                    sb_printf(sb, "                  float2 w_m0 = w_vec_s0[tid];\n");
+                emit_multivar_pair_bwd(sb, mspec, cdy_name, vl_name, vr_name, NULL,
+                                       "dvl", "dvr", NULL,
+                                       (mspec->res_flags & RES_PARAM_WEIGHT) ? "w_m0" : NULL,
+                                       (mspec->res_flags & RES_PARAM_WEIGHT) ? dw_name : NULL,
+                                       "                  ");
+                sb_printf(sb, "                }\n");
+            } else {
+                sb_printf(sb, "                float2 dvl = make_float2(cur_dy%s.x * vr_end%s.x, cur_dy%s.y * vr_end%s.y);\n"
+                              "                float2 dvr = make_float2(cur_dy%s.x * vl_end%s.x, cur_dy%s.y * vl_end%s.y);\n",
+                          idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf, idx_suf);
+            }
+        }
         for (int i = mul_n->left_len - 1; i >= 0; i--) {
             char pv[16]; snprintf(pv, sizeof(pv), "vl_%d", i);
             emit_node_bwd_pointwise_or_subwarp(g, sb, &g->nodes[mul_n->left_nodes[i]], 100 + i, C, "dvl", pv, idx_suf);
@@ -1496,7 +1547,8 @@ static void emit_attn_hook_eval(StrBuf *sb, const TkmOpSpec *spec,
     const char *asgns[1] = { assign };
     char *code = tkm_formula_emit_cuda_vars_cse(exprs, dsts, asgns, 1, vnames, cnames, nv, indent);
     if (code) {
-        sb_printf(sb, "%s\n", code);
+        sb_printf(sb, "%s{ const float fval = %.6ff; (void)fval;\n%s\n%s}\n",
+                  indent, spec->default_fval, code, indent);
         free(code);
     }
 }
@@ -1540,11 +1592,16 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
         int hd = n->head_dim;
         int hd_p16 = ((hd + 15) / 16) * 16;
         if (hd_p16 < 16) hd_p16 = 16;
-        int hd_pad = hd_p16 + 8;
+        int hd_pad = (hd_p16 > 128) ? hd_p16 : (hd_p16 + 8);
+        int s_pad  = (hd_p16 > 128) ? 16 : 24;
+        int min_cta = (hd_p16 > 128) ? 1 : 2;
+        int hd_tiles = hd_p16 / 16;
+        int acc_regs = hd_tiles * 8;
         int use_norm = (sp_norm != NULL);
         int score_has_w = (sp_score && (sp_score->res_flags & RES_PARAM_WEIGHT));
         int norm_has_w  = (sp_norm  && (sp_norm->res_flags  & RES_PARAM_WEIGHT));
-        float def_w = score_has_w ? sp_score->default_fval : (norm_has_w ? sp_norm->default_fval : 1.0f);
+        float def_w_score = sp_score ? sp_score->default_fval : 1.0f;
+        float def_w_norm  = sp_norm  ? sp_norm->default_fval  : 1.0f;
 
         char *dscore_ds = sp_score ? diff_hook_spec_wrt(sp_score, "s") : NULL;
         char *dscore_dw = score_has_w ? diff_hook_spec_wrt(sp_score, "w") : NULL;
@@ -1554,27 +1611,31 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
         sb_printf(sb, "// --- v14.0.0 Programmable Attention JIT (node #%d, hd=%d, pad16=%d, %s) ---\n",
                   nid, hd, hd_p16, use_norm ? "Non-Softmax attn_norm" : "Softmax + Hook");
 
-        /* ---- Forward Kernel ---- */
+        /* ---- Forward Kernel (Register-Tiled Accumulator, < 48 KB Static Shared Memory) ---- */
         sb_printf(sb,
-            "extern \"C\" __global__ __launch_bounds__(64, 2)\n"
+            "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
             "void tkm_jit_attn_fwd_n%d(\n"
             "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
-            "    __half * __restrict__ out, float * __restrict__ save_lse, const float * __restrict__ hook_w,\n"
+            "    __half * __restrict__ out, float * __restrict__ save_lse,\n"
+            "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
             "    int B, int Seq, int Q_H, int KV_H, int q_row_stride, int kv_row_stride,\n"
             "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
-            "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = 24;\n"
+            "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
             "    int q_h = blockIdx.x %% Q_H; int b = blockIdx.x / Q_H; int q_blk = blockIdx.y;\n"
             "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
+            "    int r_own = lane & 15; int c_half = lane >> 4;\n"
             "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
             "    int out_stride = Q_H * HD;\n"
-            "    float w_h = hook_w ? hook_w[q_h] : %.6ff; (void)w_h;\n"
-            "    const float fval = %.6ff; (void)fval;\n"
+            "    float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
+            "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
             "    __shared__ __half s_q[32][%d];\n"
             "    __shared__ __half s_k[16][%d];\n"
             "    __shared__ __half s_v[16][%d];\n"
-            "    __shared__ float  s_scores[2][16][24];\n"
-            "    __shared__ __half s_p[2][16][24];\n"
-            "    __shared__ float  s_out[2][16][%d];\n"
+            "    __shared__ float  s_scores[2][16][%d];\n"
+            "    __shared__ __half s_p[2][16][%d];\n"
+            "    float acc_out[%d];\n"
+            "    #pragma unroll\n"
+            "    for (int i = 0; i < %d; i++) acc_out[i] = 0.0f;\n"
             "    const __half *b_q = Q_ptr + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
             "    const __half *b_k = K_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
             "    const __half *b_v = V_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
@@ -1584,7 +1645,6 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "        int r = i / HD16, c = i %% HD16; int g_r = q_blk * 32 + r;\n"
             "        s_q[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
             "    }\n"
-            "    for (int i = lane; i < 16 * HD16; i += 32) s_out[warp_id][i / HD16][i %% HD16] = 0.0f;\n"
             "    __syncthreads();\n"
             "    float m_row = -1e30f, l_row = 0.0f;\n"
             "    for (int kv_base = 0; kv_base < Seq; kv_base += 16) {\n"
@@ -1598,6 +1658,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_k[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
             "        }\n"
             "        __syncwarp();\n"
+            "        float alpha_lane = 1.0f;\n"
             "        if (lane < 16) {\n"
             "            int q_pos = q_base + lane;\n"
             "            float row_max = m_row;\n"
@@ -1606,14 +1667,14 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "                int win_m = (window > 0) ? (causal ? ((q_pos - key_pos) >= window) : (abs(q_pos - key_pos) >= window)) : 0;\n"
             "                int w2d_m = (win_2d > 0 && grid_w > 0) ? (((q_pos / grid_w) / win_2d != (key_pos / grid_w) / win_2d) || ((q_pos %% grid_w) / win_2d != (key_pos %% grid_w) / win_2d)) : 0;\n"
             "                int masked = (q_pos >= Seq || key_pos >= Seq || (causal && key_pos > q_pos) || win_m || w2d_m);\n",
-            nid, hd, hd_p16, hd_pad, def_w, sp_score ? sp_score->default_fval : (sp_norm ? sp_norm->default_fval : 1.0f),
-            hd_pad, hd_pad, hd_pad, hd_pad);
+            min_cta, nid, hd, hd_p16, hd_pad, s_pad, def_w_score, def_w_norm,
+            hd_pad, hd_pad, hd_pad, s_pad, s_pad, acc_regs, acc_regs);
 
         if (sp_mask) {
             sb_printf(sb, "                if (!masked) {\n"
                           "                    float m_ok = 1.0f;\n");
             emit_attn_hook_eval(sb, sp_mask, sp_mask->fwd_expr, "m_ok", "=",
-                                "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
             sb_printf(sb, "                    if (m_ok <= 0.0f) masked = 1;\n"
                           "                }\n");
         }
@@ -1626,10 +1687,10 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                    if (softcap > 0.0f) u = tanhf(u / softcap) * softcap;\n");
             if (sp_score) {
                 emit_attn_hook_eval(sb, sp_score, sp_score->fwd_expr, "u", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
             }
             emit_attn_hook_eval(sb, sp_norm, sp_norm->fwd_expr, "p_val", "=",
-                                "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_norm", "                    ");
             sb_printf(sb,
                 "                }\n"
                 "                s_p[warp_id][lane][c] = __float2half(p_val);\n"
@@ -1644,14 +1705,14 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                    v = u;\n");
             if (sp_score) {
                 emit_attn_hook_eval(sb, sp_score, sp_score->fwd_expr, "v", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
             }
             sb_printf(sb,
                 "                }\n"
                 "                s_scores[warp_id][lane][c] = v;\n"
                 "                if (v > row_max) row_max = v;\n"
                 "            }\n"
-                "            float alpha = (m_row <= -1e29f && row_max <= -1e29f) ? 0.0f : expf(m_row - row_max);\n"
+                "            alpha_lane = (m_row <= -1e29f && row_max <= -1e29f) ? 0.0f : expf(m_row - row_max);\n"
                 "            float row_sum = 0.0f;\n"
                 "            for (int c = 0; c < 16; c++) {\n"
                 "                float sc = s_scores[warp_id][lane][c];\n"
@@ -1659,56 +1720,77 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                s_p[warp_id][lane][c] = __float2half(p);\n"
                 "                row_sum += p;\n"
                 "            }\n"
-                "            for (int d = 0; d < HD; d++) s_out[warp_id][lane][d] *= alpha;\n"
-                "            l_row = l_row * alpha + row_sum; m_row = row_max;\n"
-                "        }\n");
+                "            l_row = l_row * alpha_lane + row_sum; m_row = row_max;\n"
+                "        }\n"
+                "        float alpha_r = __shfl_sync(0xffffffffu, alpha_lane, r_own);\n"
+                "        #pragma unroll\n"
+                "        for (int i = 0; i < %d; i++) acc_out[i] *= alpha_r;\n", acc_regs);
         }
 
         sb_printf(sb,
             "        __syncwarp();\n"
-            "        for (int d = 0; d < HD16; d += 16) {\n"
-            "            tkm_tc_gemm_16x16x16_nn(&s_p[warp_id][0][0], SPAD, &s_v[0][d], HPAD, &s_out[warp_id][0][d], HPAD, 1);\n"
+            "        for (int t = 0; t < %d; t++) {\n"
+            "            tkm_tc_gemm_16x16x16_nn(&s_p[warp_id][0][0], SPAD, &s_v[0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n"
+            "            __syncwarp();\n"
+            "            #pragma unroll\n"
+            "            for (int j = 0; j < 8; j++) acc_out[t * 8 + j] += s_scores[warp_id][r_own][c_half * 8 + j];\n"
+            "            __syncwarp();\n"
             "        }\n"
             "        __syncthreads();\n"
             "    }\n"
-            "    if (lane < 16 && (q_base + lane) < Seq) {\n"
-            "        float inv_l = %s;\n"
-            "        if (save_lse) save_lse[(b * Q_H + q_h) * Seq + q_base + lane] = %s;\n"
-            "        __half *dst_row = b_out + (size_t)(q_base + lane) * out_stride + q_h * HD;\n"
-            "        for (int d = 0; d < HD; d++) dst_row[d] = __float2half(s_out[warp_id][lane][d] * inv_l);\n"
+            "    float inv_l_lane = %s;\n"
+            "    if (lane < 16 && (q_base + lane) < Seq && save_lse) {\n"
+            "        save_lse[(b * Q_H + q_h) * Seq + q_base + lane] = %s;\n"
+            "    }\n"
+            "    float inv_l = __shfl_sync(0xffffffffu, inv_l_lane, r_own);\n"
+            "    if ((q_base + r_own) < Seq) {\n"
+            "        __half *dst_row = b_out + (size_t)(q_base + r_own) * out_stride + q_h * HD;\n"
+            "        #pragma unroll\n"
+            "        for (int t = 0; t < %d; t++) {\n"
+            "            #pragma unroll\n"
+            "            for (int j = 0; j < 8; j++) {\n"
+            "                int col = t * 16 + c_half * 8 + j;\n"
+            "                if (col < HD) dst_row[col] = __float2half(acc_out[t * 8 + j] * inv_l);\n"
+            "            }\n"
+            "        }\n"
             "    }\n"
             "}\n\n",
+            hd_tiles,
             use_norm ? "1.0f" : "(1.0f / fmaxf(l_row, 1e-20f))",
-            use_norm ? "0.0f" : "(m_row + logf(fmaxf(l_row, 1e-20f)))");
+            use_norm ? "0.0f" : "(m_row + logf(fmaxf(l_row, 1e-20f)))",
+            hd_tiles);
 
         if (include_backward) {
             sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
 
-            /* ---- Backward dQ (+ optional hook_dw) Kernel ---- */
+            /* ---- Backward dQ (+ optional hook_dw / hook_dw2) Kernel (Register-Tiled, < 48 KB Static Shmem) ---- */
             sb_printf(sb,
-                "extern \"C\" __global__ __launch_bounds__(64, 2)\n"
+                "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
                 "void tkm_jit_attn_bwd_dq_n%d(\n"
                 "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
                 "    const __half * __restrict__ Out_ptr, const __half * __restrict__ dOut_ptr,\n"
-                "    const float * __restrict__ save_lse, const float * __restrict__ hook_w,\n"
-                "    __half * __restrict__ dQ_ptr, float * __restrict__ hook_dw,\n"
+                "    const float * __restrict__ save_lse,\n"
+                "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
+                "    __half * __restrict__ dQ_ptr, float * __restrict__ hook_dw, float * __restrict__ hook_dw2,\n"
                 "    int B, int Seq, int Q_H, int KV_H, int q_row_stride, int kv_row_stride,\n"
                 "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
-                "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = 24;\n"
+                "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
                 "    int q_h = blockIdx.x %% Q_H; int b = blockIdx.x / Q_H; int q_blk = blockIdx.y;\n"
                 "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
+                "    int r_own = lane & 15; int c_half = lane >> 4;\n"
                 "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
                 "    int out_stride = Q_H * HD;\n"
-                "    float w_h = hook_w ? hook_w[q_h] : %.6ff; (void)w_h;\n"
-                "    const float fval = %.6ff; (void)fval;\n"
+                "    float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
+                "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
                 "    __shared__ __half s_q[32][%d];\n"
                 "    __shared__ __half s_do[32][%d];\n"
-                "    __shared__ __half s_k[16][%d];\n"
-                "    __shared__ __half s_v[16][%d];\n"
-                "    __shared__ float  s_scores[2][16][24];\n"
-                "    __shared__ float  s_dp[2][16][24];\n"
-                "    __shared__ __half s_ds[2][16][24];\n"
-                "    __shared__ float  s_dq[2][16][%d];\n"
+                "    __shared__ __half s_kv[16][%d];\n"
+                "    __shared__ float  s_scores[2][16][%d];\n"
+                "    __shared__ float  s_dp[2][16][%d];\n"
+                "    __shared__ __half s_ds[2][16][%d];\n"
+                "    float acc_dq[%d];\n"
+                "    #pragma unroll\n"
+                "    for (int i = 0; i < %d; i++) acc_dq[i] = 0.0f;\n"
                 "    const __half *b_q  = Q_ptr    + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
                 "    const __half *b_k  = K_ptr    + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    const __half *b_v  = V_ptr    + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
@@ -1721,9 +1803,9 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        s_q[r][c]  = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                 "        s_do[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
                 "    }\n"
-                "    for (int i = lane; i < 16 * HD16; i += 32) s_dq[warp_id][i / HD16][i %% HD16] = 0.0f;\n"
                 "    __syncthreads();\n"
-                "    float D_row = 0.0f, lse_row = 0.0f, dw_acc = 0.0f;\n"
+                "    float D_row = 0.0f, lse_row = 0.0f, dw_score_acc = 0.0f, dw_norm_acc = 0.0f;\n"
+                "    (void)dw_score_acc; (void)dw_norm_acc;\n"
                 "    if (lane < 16 && (q_base + lane) < Seq) {\n"
                 "        int q_pos = q_base + lane;\n"
                 "        lse_row = save_lse ? save_lse[(b * Q_H + q_h) * Seq + q_pos] : 0.0f;\n"
@@ -1734,13 +1816,20 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    for (int kv_base = 0; kv_base < Seq; kv_base += 16) {\n"
                 "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
                 "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
-                "            s_k[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
-                "            s_v[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
+                "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "        }\n"
                 "        __syncthreads();\n"
                 "        for (int ks = 0; ks < HD16; ks += 16) {\n"
-                "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks],  HPAD, &s_k[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
-                "            tkm_tc_gemm_16x16x16_tn(&s_do[warp_id * 16][ks], HPAD, &s_v[0][ks], HPAD, &s_dp[warp_id][0][0],     SPAD, ks > 0);\n"
+                "            tkm_tc_gemm_16x16x16_tn(&s_do[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_dp[warp_id][0][0], SPAD, ks > 0);\n"
+                "        }\n"
+                "        __syncthreads();\n"
+                "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
+                "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
+                "        }\n"
+                "        __syncthreads();\n"
+                "        for (int ks = 0; ks < HD16; ks += 16) {\n"
+                "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
                 "        }\n"
                 "        __syncwarp();\n"
                 "        if (lane < 16) {\n"
@@ -1750,14 +1839,14 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                int win_m = (window > 0) ? (causal ? ((q_pos - key_pos) >= window) : (abs(q_pos - key_pos) >= window)) : 0;\n"
                 "                int w2d_m = (win_2d > 0 && grid_w > 0) ? (((q_pos / grid_w) / win_2d != (key_pos / grid_w) / win_2d) || ((q_pos %% grid_w) / win_2d != (key_pos %% grid_w) / win_2d)) : 0;\n"
                 "                int masked = (q_pos >= Seq || key_pos >= Seq || (causal && key_pos > q_pos) || win_m || w2d_m);\n",
-                nid, hd, hd_p16, hd_pad, def_w, sp_score ? sp_score->default_fval : (sp_norm ? sp_norm->default_fval : 1.0f),
-                hd_pad, hd_pad, hd_pad, hd_pad, hd_pad);
+                min_cta, nid, hd, hd_p16, hd_pad, s_pad, def_w_score, def_w_norm,
+                hd_pad, hd_pad, hd_pad, s_pad, s_pad, s_pad, acc_regs, acc_regs);
 
             if (sp_mask) {
                 sb_printf(sb, "                if (!masked) {\n"
                               "                    float m_ok = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_mask, sp_mask->fwd_expr, "m_ok", "=",
-                                    "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
                 sb_printf(sb, "                    if (m_ok <= 0.0f) masked = 1;\n"
                               "                }\n");
             }
@@ -1773,18 +1862,18 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                    float v = u;\n");
             if (sp_score) {
                 emit_attn_hook_eval(sb, sp_score, sp_score->fwd_expr, "v", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
             }
             if (use_norm) {
                 sb_printf(sb, "                    float dn_ds = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_norm, dnorm_ds, "dn_ds", "=",
-                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_norm", "                    ");
                 sb_printf(sb, "                    float dv_grad = dp * dn_ds;\n");
                 if (norm_has_w && dnorm_dw) {
                     sb_printf(sb, "                    float dn_dw = 0.0f;\n");
                     emit_attn_hook_eval(sb, sp_norm, dnorm_dw, "dn_dw", "=",
-                                        "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
-                    sb_printf(sb, "                    dw_acc += dp * dn_dw;\n");
+                                        "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_norm", "                    ");
+                    sb_printf(sb, "                    dw_norm_acc += dp * dn_dw;\n");
                 }
             } else {
                 sb_printf(sb,
@@ -1794,12 +1883,12 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             if (sp_score) {
                 sb_printf(sb, "                    float ds_du = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_score, dscore_ds, "ds_du", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
                 if (score_has_w && dscore_dw) {
                     sb_printf(sb, "                    float ds_dw = 0.0f;\n");
                     emit_attn_hook_eval(sb, sp_score, dscore_dw, "ds_dw", "=",
-                                        "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                    ");
-                    sb_printf(sb, "                    dw_acc += dv_grad * ds_dw;\n");
+                                        "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                    ");
+                    sb_printf(sb, "                    dw_score_acc += dv_grad * ds_dw;\n");
                 }
                 sb_printf(sb, "                    ds_val = dv_grad * ds_du * dsc_cap * scale;\n");
             } else {
@@ -1811,56 +1900,74 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "            }\n"
                 "        }\n"
                 "        __syncwarp();\n"
-                "        for (int d = 0; d < HD16; d += 16) {\n"
-                "            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_k[0][d], HPAD, &s_dq[warp_id][0][d], HPAD, 1);\n"
+                "        for (int t = 0; t < %d; t++) {\n"
+                "            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_kv[0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n"
+                "            __syncwarp();\n"
+                "            #pragma unroll\n"
+                "            for (int j = 0; j < 8; j++) acc_dq[t * 8 + j] += s_scores[warp_id][r_own][c_half * 8 + j];\n"
+                "            __syncwarp();\n"
                 "        }\n"
                 "        __syncthreads();\n"
                 "    }\n"
-                "    if (lane < 16 && (q_base + lane) < Seq) {\n"
-                "        __half *dst_row = b_dq + (size_t)(q_base + lane) * q_row_stride;\n"
-                "        for (int d = 0; d < HD; d++) {\n"
-                "            float prev = __half2float(dst_row[d]);\n"
-                "            dst_row[d] = __float2half(prev + s_dq[warp_id][lane][d]);\n"
+                "    if ((q_base + r_own) < Seq) {\n"
+                "        __half *dst_row = b_dq + (size_t)(q_base + r_own) * q_row_stride;\n"
+                "        #pragma unroll\n"
+                "        for (int t = 0; t < %d; t++) {\n"
+                "            #pragma unroll\n"
+                "            for (int j = 0; j < 8; j++) {\n"
+                "                int col = t * 16 + c_half * 8 + j;\n"
+                "                if (col < HD) dst_row[col] = __float2half(__half2float(dst_row[col]) + acc_dq[t * 8 + j]);\n"
+                "            }\n"
                 "        }\n"
-                "    }\n");
-            if (score_has_w || norm_has_w) {
+                "    }\n", hd_tiles, hd_tiles);
+            if (score_has_w) {
                 sb_printf(sb,
                     "    if (hook_dw) {\n"
-                    "        if (lane >= 16) dw_acc = 0.0f;\n"
-                    "        for (int sh = 16; sh >= 1; sh >>= 1) dw_acc += __shfl_xor_sync(0xffffffffu, dw_acc, sh);\n"
-                    "        if (lane == 0) atomicAdd(&hook_dw[q_h], dw_acc);\n"
+                    "        if (lane >= 16) dw_score_acc = 0.0f;\n"
+                    "        for (int sh = 16; sh >= 1; sh >>= 1) dw_score_acc += __shfl_xor_sync(0xffffffffu, dw_score_acc, sh);\n"
+                    "        if (lane == 0) atomicAdd(&hook_dw[q_h], dw_score_acc);\n"
+                    "    }\n");
+            }
+            if (norm_has_w) {
+                sb_printf(sb,
+                    "    if (hook_dw2) {\n"
+                    "        if (lane >= 16) dw_norm_acc = 0.0f;\n"
+                    "        for (int sh = 16; sh >= 1; sh >>= 1) dw_norm_acc += __shfl_xor_sync(0xffffffffu, dw_norm_acc, sh);\n"
+                    "        if (lane == 0) atomicAdd(&hook_dw2[q_h], dw_norm_acc);\n"
                     "    }\n");
             }
             sb_printf(sb, "}\n\n");
 
-            /* ---- Backward dKV Kernel ---- */
+            /* ---- Backward dKV Kernel (Register-Tiled, < 48 KB Static Shmem for HD <= 256) ---- */
             sb_printf(sb,
-                "extern \"C\" __global__ __launch_bounds__(64, 2)\n"
+                "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
                 "void tkm_jit_attn_bwd_dkv_n%d(\n"
                 "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
                 "    const __half * __restrict__ Out_ptr, const __half * __restrict__ dOut_ptr,\n"
-                "    const float * __restrict__ save_lse, const float * __restrict__ hook_w,\n"
+                "    const float * __restrict__ save_lse,\n"
+                "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
                 "    __half * __restrict__ dK_ptr, __half * __restrict__ dV_ptr,\n"
                 "    int B, int Seq, int Q_H, int KV_H, int q_row_stride, int kv_row_stride,\n"
                 "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
-                "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = 24;\n"
+                "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
                 "    int kv_h = blockIdx.x %% KV_H; int b = blockIdx.x / KV_H; int kv_blk = blockIdx.y;\n"
                 "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
+                "    int r_own = lane & 15; int c_half = lane >> 4;\n"
                 "    int group_g = Q_H / KV_H; int kv_base = kv_blk * 32 + warp_id * 16;\n"
                 "    int out_stride = Q_H * HD;\n"
-                "    const float fval = %.6ff; (void)fval;\n"
                 "    __shared__ __half s_k[32][%d];\n"
                 "    __shared__ __half s_v[32][%d];\n"
-                "    __shared__ __half s_q[16][%d];\n"
-                "    __shared__ __half s_do[16][%d];\n"
+                "    __shared__ __half s_qdo[16][%d];\n"
                 "    __shared__ float  s_D[16];\n"
                 "    __shared__ float  s_lse[16];\n"
-                "    __shared__ float  s_st[2][16][24];\n"
-                "    __shared__ float  s_dpt[2][16][24];\n"
-                "    __shared__ __half s_pt[2][16][24];\n"
-                "    __shared__ __half s_dst[2][16][24];\n"
-                "    __shared__ float  s_dk[2][16][%d];\n"
-                "    __shared__ float  s_dv[2][16][%d];\n"
+                "    __shared__ float  s_st[2][16][%d];\n"
+                "    __shared__ float  s_dpt[2][16][%d];\n"
+                "    __shared__ __half s_pt[2][16][%d];\n"
+                "    __shared__ __half s_dst[2][16][%d];\n"
+                "    float acc_dk[%d];\n"
+                "    float acc_dv[%d];\n"
+                "    #pragma unroll\n"
+                "    for (int i = 0; i < %d; i++) { acc_dk[i] = 0.0f; acc_dv[i] = 0.0f; }\n"
                 "    const __half *b_k  = K_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    const __half *b_v  = V_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    __half *b_dk = dK_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
@@ -1871,22 +1978,18 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        s_k[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "        s_v[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "    }\n"
-                "    for (int i = lane; i < 16 * HD16; i += 32) {\n"
-                "        s_dk[warp_id][i / HD16][i %% HD16] = 0.0f;\n"
-                "        s_dv[warp_id][i / HD16][i %% HD16] = 0.0f;\n"
-                "    }\n"
                 "    __syncthreads();\n"
                 "    for (int g = 0; g < group_g; g++) {\n"
                 "        int q_h = kv_h * group_g + g;\n"
-                "        float w_h = hook_w ? hook_w[q_h] : %.6ff; (void)w_h;\n"
+                "        float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
+                "        float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
                 "        const __half *b_q  = Q_ptr    + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
                 "        const __half *b_o  = Out_ptr  + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "        const __half *b_do = dOut_ptr + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "        for (int q_base = 0; q_base < Seq; q_base += 16) {\n"
                 "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
                 "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
-                "                s_q[r][c]  = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
-                "                s_do[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
+                "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                 "            }\n"
                 "            if (tid < 16) {\n"
                 "                int q_pos = q_base + tid;\n"
@@ -1902,8 +2005,16 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "            }\n"
                 "            __syncthreads();\n"
                 "            for (int ks = 0; ks < HD16; ks += 16) {\n"
-                "                tkm_tc_gemm_16x16x16_tn(&s_k[warp_id * 16][ks], HPAD, &s_q[0][ks],  HPAD, &s_st[warp_id][0][0],  SPAD, ks > 0);\n"
-                "                tkm_tc_gemm_16x16x16_tn(&s_v[warp_id * 16][ks], HPAD, &s_do[0][ks], HPAD, &s_dpt[warp_id][0][0], SPAD, ks > 0);\n"
+                "                tkm_tc_gemm_16x16x16_tn(&s_k[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_st[warp_id][0][0], SPAD, ks > 0);\n"
+                "            }\n"
+                "            __syncthreads();\n"
+                "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
+                "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
+                "            }\n"
+                "            __syncthreads();\n"
+                "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                "                tkm_tc_gemm_16x16x16_tn(&s_v[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_dpt[warp_id][0][0], SPAD, ks > 0);\n"
                 "            }\n"
                 "            __syncwarp();\n"
                 "            if (lane < 16) {\n"
@@ -1913,14 +2024,15 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                    int win_m = (window > 0) ? (causal ? ((q_pos - key_pos) >= window) : (abs(q_pos - key_pos) >= window)) : 0;\n"
                 "                    int w2d_m = (win_2d > 0 && grid_w > 0) ? (((q_pos / grid_w) / win_2d != (key_pos / grid_w) / win_2d) || ((q_pos %% grid_w) / win_2d != (key_pos %% grid_w) / win_2d)) : 0;\n"
                 "                    int masked = (q_pos >= Seq || key_pos >= Seq || (causal && key_pos > q_pos) || win_m || w2d_m);\n",
-                nid, hd, hd_p16, hd_pad, sp_score ? sp_score->default_fval : (sp_norm ? sp_norm->default_fval : 1.0f),
-                hd_pad, hd_pad, hd_pad, hd_pad, hd_pad, hd_pad, def_w);
+                min_cta, nid, hd, hd_p16, hd_pad, s_pad,
+                hd_pad, hd_pad, hd_pad, s_pad, s_pad, s_pad, s_pad, acc_regs, acc_regs, acc_regs,
+                def_w_score, def_w_norm);
 
             if (sp_mask) {
                 sb_printf(sb, "                    if (!masked) {\n"
                               "                        float m_ok = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_mask, sp_mask->fwd_expr, "m_ok", "=",
-                                    "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                        ");
+                                    "0.0f", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                        ");
                 sb_printf(sb, "                        if (m_ok <= 0.0f) masked = 1;\n"
                               "                    }\n");
             }
@@ -1936,14 +2048,14 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                        float v = u;\n");
             if (sp_score) {
                 emit_attn_hook_eval(sb, sp_score, sp_score->fwd_expr, "v", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                        ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                        ");
             }
             if (use_norm) {
                 emit_attn_hook_eval(sb, sp_norm, sp_norm->fwd_expr, "p_val", "=",
-                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                        ");
+                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_norm", "                        ");
                 sb_printf(sb, "                        float dn_ds = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_norm, dnorm_ds, "dn_ds", "=",
-                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                        ");
+                                    "v", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_norm", "                        ");
                 sb_printf(sb, "                        float dv_grad = dp * dn_ds;\n");
             } else {
                 sb_printf(sb,
@@ -1953,7 +2065,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             if (sp_score) {
                 sb_printf(sb, "                        float ds_du = 1.0f;\n");
                 emit_attn_hook_eval(sb, sp_score, dscore_ds, "ds_du", "=",
-                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_h", "                        ");
+                                    "u", "(float)q_pos", "(float)key_pos", "(float)q_h", "(float)Q_H", "(float)Seq", "w_score", "                        ");
                 sb_printf(sb, "                        ds_val = dv_grad * ds_du * dsc_cap * scale;\n");
             } else {
                 sb_printf(sb, "                        ds_val = dv_grad * dsc_cap * scale;\n");
@@ -1965,23 +2077,46 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                }\n"
                 "            }\n"
                 "            __syncwarp();\n"
-                "            for (int d = 0; d < HD16; d += 16) {\n"
-                "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0],  SPAD, &s_do[0][d], HPAD, &s_dv[warp_id][0][d], HPAD, 1);\n"
-                "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_q[0][d],  HPAD, &s_dk[warp_id][0][d], HPAD, 1);\n"
+                "            for (int t = 0; t < %d; t++) {\n"
+                "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
+                "                __syncwarp();\n"
+                "                #pragma unroll\n"
+                "                for (int j = 0; j < 8; j++) acc_dv[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
+                "                __syncwarp();\n"
+                "            }\n"
+                "            __syncthreads();\n"
+                "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
+                "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
+                "            }\n"
+                "            __syncthreads();\n"
+                "            for (int t = 0; t < %d; t++) {\n"
+                "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
+                "                __syncwarp();\n"
+                "                #pragma unroll\n"
+                "                for (int j = 0; j < 8; j++) acc_dk[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
+                "                __syncwarp();\n"
                 "            }\n"
                 "            __syncthreads();\n"
                 "        }\n"
                 "    }\n"
-                "    if (lane < 16 && (kv_base + lane) < Seq) {\n"
-                "        __half *dst_k = b_dk + (size_t)(kv_base + lane) * kv_row_stride;\n"
-                "        __half *dst_v = b_dv + (size_t)(kv_base + lane) * kv_row_stride;\n"
-                "        for (int d = 0; d < HD; d++) {\n"
-                "            dst_k[d] = __float2half(__half2float(dst_k[d]) + s_dk[warp_id][lane][d]);\n"
-                "            dst_v[d] = __float2half(__half2float(dst_v[d]) + s_dv[warp_id][lane][d]);\n"
+                "    if ((kv_base + r_own) < Seq) {\n"
+                "        __half *dst_k = b_dk + (size_t)(kv_base + r_own) * kv_row_stride;\n"
+                "        __half *dst_v = b_dv + (size_t)(kv_base + r_own) * kv_row_stride;\n"
+                "        #pragma unroll\n"
+                "        for (int t = 0; t < %d; t++) {\n"
+                "            #pragma unroll\n"
+                "            for (int j = 0; j < 8; j++) {\n"
+                "                int col = t * 16 + c_half * 8 + j;\n"
+                "                if (col < HD) {\n"
+                "                    dst_k[col] = __float2half(__half2float(dst_k[col]) + acc_dk[t * 8 + j]);\n"
+                "                    dst_v[col] = __float2half(__half2float(dst_v[col]) + acc_dv[t * 8 + j]);\n"
+                "                }\n"
+                "            }\n"
                 "        }\n"
                 "    }\n"
                 "}\n"
-                "#endif\n\n");
+                "#endif\n\n", hd_tiles, hd_tiles, hd_tiles);
         }
 
         free(dscore_ds); free(dscore_dw); free(dnorm_ds); free(dnorm_dw);

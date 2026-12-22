@@ -3232,25 +3232,32 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             CUDA_CHECK(cudaMalloc(&st->d_save_istd, lsz));
             CUDA_CHECK(cudaMemset(st->d_save_istd, 0, lsz));
         }
-        /* v14.0.0: Optional per-head learnable weight for GQA score / attn_norm hook */
-        const TkmOpSpec *hsp = NULL;
+        /* v14.0.0: Optional per-head learnable weights for GQA score (d_hook_w) and attn_norm (d_hook_w2) */
+        int qh = n->q_heads > 0 ? n->q_heads : 1;
         if (TKM_HAS_HOOK(n->attn_score_spec_id)) {
             const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->attn_score_spec_id);
-            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) hsp = sp;
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w_len = qh;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w, NULL, &st->d_vhook_w, &st->d_v2hook_w, &st->d_dhook_w,
+                        qh, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w, NULL, qh, 0.0f, sp->default_fval);
+                }
+            }
         }
-        if (!hsp && TKM_HAS_HOOK(n->attn_norm_spec_id)) {
+        if (TKM_HAS_HOOK(n->attn_norm_spec_id)) {
             const TkmOpSpec *sp = tkm_find_spec_by_id(&rt->graph, n->attn_norm_spec_id);
-            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) hsp = sp;
-        }
-        if (hsp) {
-            int qh = n->q_heads > 0 ? n->q_heads : 1;
-            st->hook_w_len = qh;
-            if (train_base) {
-                alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
-                    &st->d_hook_w, NULL, &st->d_vhook_w, &st->d_v2hook_w, &st->d_dhook_w,
-                    qh, 0.0f, hsp->default_fval);
-            } else {
-                alloc_inference_param(rt, base_sgd, &st->d_hook_w, NULL, qh, 0.0f, hsp->default_fval);
+            if (sp && (sp->res_flags & RES_PARAM_WEIGHT)) {
+                st->hook_w2_len = qh;
+                if (train_base) {
+                    alloc_and_register_param(rt, sgd, is_adamw, 0, 1,
+                        &st->d_hook_w2, NULL, &st->d_vhook_w2, &st->d_v2hook_w2, &st->d_dhook_w2,
+                        qh, 0.0f, sp->default_fval);
+                } else {
+                    alloc_inference_param(rt, base_sgd, &st->d_hook_w2, NULL, qh, 0.0f, sp->default_fval);
+                }
             }
         }
     } else if (n->op == OP_GROUPNORM) {
@@ -5757,12 +5764,13 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                 if (rt->nstate[i].jit_hook_fwd) {
                     __half *out_h = (__half*)out_ptr;
                     float *lse_p = rt->nstate[i].d_save_istd;
-                    const float *hw_p = rt->nstate[i].d_hook_w;
+                    const float *hw_p  = rt->nstate[i].d_hook_w;
+                    const float *hw2_p = rt->nstate[i].d_hook_w2;
                     int qh = n->q_heads, kvh = n->kv_heads, caus = n->causal;
                     float scap = n->attn_softcap;
                     int win = n->sliding_window, w2d = n->window_2d, gw = n->W;
                     void *kargs[] = {
-                        &Q_p, &K_p, &V_p, &out_h, &lse_p, &hw_p,
+                        &Q_p, &K_p, &V_p, &out_h, &lse_p, &hw_p, &hw2_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
                         &sc, &caus, &scap, &win, &w2d, &gw
                     };
@@ -6247,23 +6255,29 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                         CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dhook_w, 0,
                                                    (size_t)rt->nstate[i].hook_w_len * sizeof(float), rt->stream));
                     }
+                    if (rt->nstate[i].d_dhook_w2 && !accum_param) {
+                        CUDA_CHECK(cudaMemsetAsync(rt->nstate[i].d_dhook_w2, 0,
+                                                   (size_t)rt->nstate[i].hook_w2_len * sizeof(float), rt->stream));
+                    }
                     const __half *O_p  = (const __half*)out_act;
                     const __half *dO_p = (const __half*)dout;
                     const float *lse_p = rt->nstate[i].d_save_istd;
                     const float *hw_p  = rt->nstate[i].d_hook_w;
+                    const float *hw2_p = rt->nstate[i].d_hook_w2;
                     float *hdw_p       = rt->nstate[i].d_dhook_w;
+                    float *hdw2_p      = rt->nstate[i].d_dhook_w2;
                     int qh = n->q_heads, kvh = n->kv_heads, caus = n->causal;
                     float scap = n->attn_softcap;
                     int win = n->sliding_window, w2d = n->window_2d, gw = n->W;
                     void *kargs_q[] = {
-                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &dQ_p, &hdw_p,
+                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dQ_p, &hdw_p, &hdw2_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
                         &sc, &caus, &scap, &win, &w2d, &gw
                     };
                     CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd, grid_q.x, grid_q.y, 1, 64, 1, 1,
                                             0, (CUstream)rt->stream, kargs_q, NULL));
                     void *kargs_kv[] = {
-                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &dK_p, &dV_p,
+                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dK_p, &dV_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
                         &sc, &caus, &scap, &win, &w2d, &gw
                     };

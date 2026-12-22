@@ -52,6 +52,7 @@ typedef enum {
     FN_ATAN,
     FN_ABS,
     FN_FLOOR,
+    FN_TRUNC,
     FN_STEP,
     FN_SIGMOID,
     FN_WHERE
@@ -263,6 +264,7 @@ static int f_mk(TkmFArena *ar, TkmFKind kind, int a, int b, int c) {
             case FN_ATAN:     r = atan(va); break;
             case FN_ABS:      r = fabs(va); break;
             case FN_FLOOR:    r = floor(va); break;
+            case FN_TRUNC:    r = trunc(va); break;
             case FN_STEP:     r = (va > 0.0) ? 1.0 : 0.0; break;
             case FN_SIGMOID:  r = eval_sigmoid_f64(va); break;
             default: ok = 0; break;
@@ -494,6 +496,7 @@ static int fp_parse_primary(FParser *fp) {
             if (!strcmp(name, "atan"))     return f_mk_unary(fp->ar, FN_ATAN,     args[0]);
             if (!strcmp(name, "abs"))      return f_mk_unary(fp->ar, FN_ABS,      args[0]);
             if (!strcmp(name, "floor"))    return f_mk_unary(fp->ar, FN_FLOOR,    args[0]);
+            if (!strcmp(name, "trunc"))    return f_mk_unary(fp->ar, FN_TRUNC,    args[0]);
             if (!strcmp(name, "step"))     return f_mk_unary(fp->ar, FN_STEP,     args[0]);
             if (!strcmp(name, "sigmoid"))  return f_mk_unary(fp->ar, FN_SIGMOID,  args[0]);
             if (!strcmp(name, "silu")) {
@@ -716,6 +719,7 @@ int tkm_formula_eval_vars_f64(const char *expr,
             case FN_ATAN:     r = atan(a); break;
             case FN_ABS:      r = fabs(a); break;
             case FN_FLOOR:    r = floor(a); break;
+            case FN_TRUNC:    r = trunc(a); break;
             case FN_STEP:     r = (a > 0.0) ? 1.0 : 0.0; break;
             case FN_SIGMOID:  r = eval_sigmoid_f64(a); break;
             case FN_WHERE:    r = (a > 0.0) ? b : c; break;
@@ -769,6 +773,7 @@ static int f_diff_rec(TkmFArena *ar, int id, int var_kind, int *memo, int memo_c
         case FN_LT: case FN_LE: case FN_GT: case FN_GE:
         case FN_EQ: case FN_NE: case FN_AND: case FN_OR:
         case FN_FLOOR:
+        case FN_TRUNC:
         case FN_STEP:
             res = f_const(ar, 0.0);
             break;
@@ -799,7 +804,7 @@ static int f_diff_rec(TkmFArena *ar, int id, int var_kind, int *memo, int memo_c
             int da = f_diff_rec(ar, n.a, var_kind, memo, memo_cap, depth + 1);
             int db = f_diff_rec(ar, n.b, var_kind, memo, memo_cap, depth + 1);
             if (da < 0 || db < 0) return -1;
-            int q = f_mk_unary(ar, FN_FLOOR, f_mk_binary(ar, FN_DIV, n.a, n.b));
+            int q = f_mk_unary(ar, FN_TRUNC, f_mk_binary(ar, FN_DIV, n.a, n.b));
             res = f_mk_binary(ar, FN_SUB, da, f_mk_binary(ar, FN_MUL, q, db));
             break;
         }
@@ -1011,6 +1016,7 @@ static void f_serialize_rec(const TkmFArena *ar, int id, FStrBuf *sb, int depth)
         case FN_ATAN:     fsb_printf(sb, "atan(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_ABS:      fsb_printf(sb, "abs(");      f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_FLOOR:    fsb_printf(sb, "floor(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_TRUNC:    fsb_printf(sb, "trunc(");    f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_STEP:     fsb_printf(sb, "step(");     f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_SIGMOID:  fsb_printf(sb, "sigmoid(");  f_serialize_rec(ar, n->a, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_WHERE:
@@ -1264,6 +1270,8 @@ static void f_emit_cuda_node(const TkmFArena *ar, int id, const int *tmp_id,
             fsb_printf(sb, "fabsf("); f_emit_cuda_node(ar, n->a, tmp_id, cuda_names, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_FLOOR:
             fsb_printf(sb, "floorf("); f_emit_cuda_node(ar, n->a, tmp_id, cuda_names, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
+        case FN_TRUNC:
+            fsb_printf(sb, "truncf("); f_emit_cuda_node(ar, n->a, tmp_id, cuda_names, 1, sb, depth + 1); fsb_printf(sb, ")"); break;
         case FN_STEP:
             fsb_printf(sb, "((");
             f_emit_cuda_node(ar, n->a, tmp_id, cuda_names, 1, sb, depth + 1);

@@ -41,6 +41,9 @@ int tkm_st_node_has_params(const TkmRuntime *rt, int nid,
                            int *has_W, int *has_bias, int *has_w_vec, int *has_beta, int *is_aliased_W);
 int tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
                            int *quant_type, int *group_size, int *in_dim, int *out_dim);
+int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
+int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2);
+int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h_w1, const float *h_w2);
 int tkm_st_read_w4a16_node(TkmRuntime *rt, int nid,
                            uint32_t *h_q4, uint16_t *h_scales, uint8_t *h_zeros);
 int tkm_st_write_w4a16_node(TkmRuntime *rt, int nid,
@@ -1301,8 +1304,10 @@ int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
         int lora_r = 0, num_slices_lora = 0, lora_slice_n[3] = {0, 0, 0}, l_in = 0;
         float lora_alpha = 0.0f;
         tkm_st_node_lora_info(rt, nid, &lora_r, &lora_alpha, &num_slices_lora, lora_slice_n, &l_in);
+        int hw1_len = 0, hw2_len = 0;
+        tkm_st_node_hook_w_info(rt, nid, &hw1_len, &hw2_len);
 
-        if (!has_W && !has_bias && !has_w_vec && !has_beta && lora_r <= 0) continue;
+        if (!has_W && !has_bias && !has_w_vec && !has_beta && lora_r <= 0 && hw1_len <= 0 && hw2_len <= 0) continue;
 
         const TkmNode *n = &g->nodes[nid];
         int in_dim = 0, out_dim = 0;
@@ -1662,6 +1667,25 @@ int tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
             int64_t sh[1] = { C };
             snprintf(key, sizeof(key), "%s.beta", node_effective_scope(g, nid));
             append_export(&exports, &cnt, &cap, key, 1, sh, h_beta, (size_t)C);
+        }
+
+        if (hw1_len > 0) {
+            float *h_hw1 = (float*)malloc((size_t)hw1_len * sizeof(float));
+            if (h_hw1 && tkm_st_read_hook_weights(rt, nid, h_hw1, NULL)) {
+                int64_t sh[1] = { hw1_len };
+                snprintf(key, sizeof(key), "%s.hook_w", node_effective_scope(g, nid));
+                append_export(&exports, &cnt, &cap, key, 1, sh, h_hw1, (size_t)hw1_len);
+            }
+            free(h_hw1);
+        }
+        if (hw2_len > 0) {
+            float *h_hw2 = (float*)malloc((size_t)hw2_len * sizeof(float));
+            if (h_hw2 && tkm_st_read_hook_weights(rt, nid, NULL, h_hw2)) {
+                int64_t sh[1] = { hw2_len };
+                snprintf(key, sizeof(key), "%s.hook_w2", node_effective_scope(g, nid));
+                append_export(&exports, &cnt, &cap, key, 1, sh, h_hw2, (size_t)hw2_len);
+            }
+            free(h_hw2);
         }
 
         free(h_W);
@@ -2160,6 +2184,8 @@ typedef struct {
     int     in_dim, out_dim, C, bias_elems;
     int     quant_type, group_size, lora_r, num_slices_lora;
     int     lora_slice_n[3];
+    int     hook_w1_len, hook_w2_len;
+    uint8_t got_hook_w1, got_hook_w2;
 } StNodeLoadState;
 
 int tkm_load_safetensors(TkmRuntime *rt, const char *path,
@@ -2183,7 +2209,9 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
         float lora_alpha = 0.0f;
         tkm_st_node_quant_info(rt, nid, &s->quant_type, &s->group_size, &q_in, &q_out);
         tkm_st_node_lora_info(rt, nid, &s->lora_r, &lora_alpha, &s->num_slices_lora, s->lora_slice_n, &l_in);
-        if (!has_W && !has_bias && !has_w_vec && !has_beta && s->lora_r <= 0) continue;
+        tkm_st_node_hook_w_info(rt, nid, &s->hook_w1_len, &s->hook_w2_len);
+        if (!has_W && !has_bias && !has_w_vec && !has_beta && s->lora_r <= 0 &&
+            s->hook_w1_len <= 0 && s->hook_w2_len <= 0) continue;
 
         tkm_audit_get_node_dims(rt, nid, &s->in_dim, &s->out_dim);
         const TkmNode *n = &g->nodes[nid];
@@ -2724,6 +2752,41 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                 free(st->h_w_vec); st->h_w_vec = NULL;
                 free(st->h_beta);  st->h_beta = NULL;
                 st->wrote_dense = 1;
+            }
+
+            if (ok && st->hook_w1_len > 0 && !st->got_hook_w1) {
+                uint32_t flags = TKM_ST_NONE;
+                snprintf(key, sizeof(key), "%s.hook_w", node_effective_scope(g, nid));
+                const StTensorEntry *e = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &flags);
+                if (e) {
+                    float *h_hw1 = (float*)malloc((size_t)st->hook_w1_len * sizeof(float));
+                    if (!h_hw1 ||
+                        !decode_tensor_to_f32(e, data_base, 1, st->hook_w1_len, 0, flags, st->hook_w1_len, h_hw1) ||
+                        !tkm_st_write_hook_weights(rt, nid, h_hw1, NULL)) {
+                        ok = 0;
+                    } else {
+                        st->got_hook_w1 = 1;
+                        loaded_count++;
+                    }
+                    free(h_hw1);
+                }
+            }
+            if (ok && st->hook_w2_len > 0 && !st->got_hook_w2) {
+                uint32_t flags = TKM_ST_NONE;
+                snprintf(key, sizeof(key), "%s.hook_w2", node_effective_scope(g, nid));
+                const StTensorEntry *e = resolve_tkm_tensor(entries, num_entries, custom_map, num_map_entries, key, &flags);
+                if (e) {
+                    float *h_hw2 = (float*)malloc((size_t)st->hook_w2_len * sizeof(float));
+                    if (!h_hw2 ||
+                        !decode_tensor_to_f32(e, data_base, 1, st->hook_w2_len, 0, flags, st->hook_w2_len, h_hw2) ||
+                        !tkm_st_write_hook_weights(rt, nid, NULL, h_hw2)) {
+                        ok = 0;
+                    } else {
+                        st->got_hook_w2 = 1;
+                        loaded_count++;
+                    }
+                    free(h_hw2);
+                }
             }
 
             if (ok && st->lora_r > 0 && st->num_slices_lora > 0 && st->in_dim > 0) {

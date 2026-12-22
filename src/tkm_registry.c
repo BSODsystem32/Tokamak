@@ -808,6 +808,13 @@ static int tkm_custom_spec_build_ex(TkmOpSpec *out,
                 fprintf(stderr, "[TKM CustomOp Error] Invalid parameter name in '%s'.\n", dsl_name);
                 return 0;
             }
+            if (strcmp(param_names[i], "fval") == 0 ||
+                strcmp(param_names[i], "default") == 0 ||
+                strcmp(param_names[i], "pi") == 0) {
+                fprintf(stderr, "[TKM CustomOp Error] Reserved identifier '%s' cannot be used as a parameter in '%s'.\n",
+                        param_names[i], dsl_name);
+                return 0;
+            }
             for (int j = 0; j < n_vars; j++) {
                 if (strcmp(norm_params[j], param_names[i]) == 0) {
                     fprintf(stderr, "[TKM CustomOp Error] Duplicate parameter '%s' in '%s'.\n", param_names[i], dsl_name);

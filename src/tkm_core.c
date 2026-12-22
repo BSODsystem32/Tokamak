@@ -508,7 +508,7 @@ static void parse_args(TkmGraph *g, const char **p, TkmNode *n) {
                     else n->conv_groups = (int)v;
                 }
                 else if (!strcmp(key, "q") || !strcmp(key, "heads") || !strcmp(key, "num_heads")) n->q_heads = (int)v;
-                else if (!strcmp(key, "kv")) n->kv_heads = (int)v;
+                else if (!strcmp(key, "kv") || !strcmp(key, "kv_heads")) n->kv_heads = (int)v;
                 else if (!strcmp(key, "ctx_dim") || !strcmp(key, "enc_dim") || !strcmp(key, "kv_dim")) n->ctx_dim = (int)v;
                 else if (!strcmp(key, "d") && n->op == OP_MOE_FFN) n->moe_interm = (int)v;
                 else if (!strcmp(key, "d") || (!strcmp(key, "dim") && n->op == OP_GATED_DELTANET)) n->head_dim = (int)v;
@@ -732,6 +732,10 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
                 snprintf(btag, sizeof(btag), "br%d", nb);
                 join_scope(bscope, sizeof(bscope), scope_path, btag);
             }
+            if (nb >= 8) {
+                fprintf(stderr, "[TKM Parse Error] Too many branches in '{ ... }' block (max 8).\n");
+                exit(1);
+            }
             ends[nb++] = parse_chain(g, p, cur_in, btag, bscope, symtab);
             if (nb > 0) record_scope_sym(symtab, bscope, ends[nb - 1]);
             skip_ws(p);
@@ -744,10 +748,18 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
         read_label_ident(p, mop_s, sizeof(mop_s));
         const TkmOpSpec *mspec = tkm_find_spec_in_graph(g, mop_s, NULL);
         if (!mspec) { fprintf(stderr, "Unknown merge op '%s'\n", mop_s); exit(1); }
-        if (mspec->op == OP_USER_FLUID && mspec->num_inputs >= 2 && nb != mspec->num_inputs) {
-            fprintf(stderr, "[TKM Parse Error] Multi-input defop '%s' expects %d branch(es), got %d.\n",
-                    mop_s, mspec->num_inputs, nb);
-            exit(1);
+        if (mspec->op == OP_USER_FLUID) {
+            int eff_in = (mspec->num_params == 0 && mspec->num_inputs == 0) ? 1 : mspec->num_inputs;
+            if (eff_in < 2 || eff_in > 3) {
+                fprintf(stderr, "[TKM Parse Error] defop '%s' has %d data input(s); merge block '{ ... } -> %s' only supports 2- or 3-input defops.\n",
+                        mop_s, eff_in, mop_s);
+                exit(1);
+            }
+            if (nb != eff_in) {
+                fprintf(stderr, "[TKM Parse Error] Multi-input defop '%s' expects %d branch(es), got %d.\n",
+                        mop_s, eff_in, nb);
+                exit(1);
+            }
         }
         int nid = new_node(g, mspec, nb > 0 ? ends[0] : -1, nb > 1 ? ends[1] : -1, nb > 2 ? ends[2] : -1, tag, scope_path);
         if (!strcmp(mop_s, "AdaRMSNorm")) g->nodes[nid].adaln_rms = 1;
@@ -764,6 +776,14 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     if (!spec) {
         fprintf(stderr, "[TKM Error] Unknown operator '%s' (Define via 'defop', register via C API, or add to tkm_registry.c)\n", op_s);
         exit(1);
+    }
+    if (spec->op == OP_USER_FLUID) {
+        int eff_in = (spec->num_params == 0 && spec->num_inputs == 0) ? 1 : spec->num_inputs;
+        if (eff_in != 1) {
+            fprintf(stderr, "[TKM Parse Error] Operator '%s' expects %d data input(s) and cannot be used as a 1-input chain op.\n",
+                    op_s, eff_in);
+            exit(1);
+        }
     }
 
     int nid = new_node(g, spec, cur_in, -1, -1, tag, scope_path);
@@ -863,7 +883,11 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             memcpy(expr_buf, estart, elen);
             expr_buf[elen] = '\0';
             int reg_rc;
-            if (n_pnames == 0 || (n_pnames == 1 && !strcmp(pnames[0], "x"))) {
+            if (n_pnames == 0 && has_w) {
+                const char *w_only[1] = { "w" };
+                reg_rc = tkm_graph_register_multivar_op(g, op_name, w_only, 1, expr_buf, 1, def_fval,
+                                                        "DSL defop (v14 weight-only hook)");
+            } else if (n_pnames == 0 || (n_pnames == 1 && !strcmp(pnames[0], "x"))) {
                 reg_rc = tkm_graph_register_formula_op(g, op_name, expr_buf, NULL, NULL, has_w, def_fval,
                                                        "DSL defop (graph-scoped static auto-diff)");
             } else {
@@ -1524,6 +1548,11 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->C     = in0->C;
                 break;
             case OP_GATED_DELTANET: {
+                if (n->q_heads <= 0 || n->head_dim <= 0 || n->head_dim > 128) {
+                    fprintf(stderr, "[TKM Shape Error] GatedDeltaNet node #%d (%s): requires q_heads > 0 and 0 < head_dim <= 128 (got q_heads=%d, head_dim=%d).\n",
+                            i, n->scope_name[0] ? n->scope_name : n->tag, n->q_heads, n->head_dim);
+                    exit(1);
+                }
                 int inner = n->q_heads * n->head_dim;
                 n->c_out = in0->C;
                 n->C     = in0->C;

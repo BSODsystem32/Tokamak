@@ -1020,10 +1020,27 @@ static int handle_api_graph_compile(const char *body, size_t len,
             sb_printf(&sb, ",\"c_out\":%d,\"k\":%d,\"s\":%d,\"p\":%d,\"fval\":",
                       n->c_out, n->k, n->s, n->p);
             sb_json_num(&sb, (double)n->fval);
-            sb_printf(&sb, ",\"fval_explicit\":%s,\"q_heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"vocab_size\":%d,\"norm_groups\":%d,\"is_custom\":%s}",
+            sb_printf(&sb, ",\"fval_explicit\":%s,\"q_heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"vocab_size\":%d,\"norm_groups\":%d,\"causal\":%s,\"no_bias\":%s,\"is_custom\":%s",
                       n->fval_explicit ? "true" : "false",
                       n->q_heads, n->kv_heads, n->head_dim, n->vocab_size, n->norm_groups,
+                      n->causal ? "true" : "false",
+                      n->no_bias ? "true" : "false",
                       (n->op == OP_USER_FLUID) ? "true" : "false");
+            {
+                const TkmOpSpec *h_sc = TKM_HAS_HOOK(n->attn_score_spec_id) ? tkm_find_spec_by_id(&g_raw, n->attn_score_spec_id) : NULL;
+                const TkmOpSpec *h_mk = TKM_HAS_HOOK(n->attn_mask_spec_id)  ? tkm_find_spec_by_id(&g_raw, n->attn_mask_spec_id)  : NULL;
+                const TkmOpSpec *h_nm = TKM_HAS_HOOK(n->attn_norm_spec_id)  ? tkm_find_spec_by_id(&g_raw, n->attn_norm_spec_id)  : NULL;
+                const TkmOpSpec *h_dc = TKM_HAS_HOOK(n->ssm_decay_spec_id)  ? tkm_find_spec_by_id(&g_raw, n->ssm_decay_spec_id)  : NULL;
+                const TkmOpSpec *h_bt = TKM_HAS_HOOK(n->ssm_beta_spec_id)   ? tkm_find_spec_by_id(&g_raw, n->ssm_beta_spec_id)   : NULL;
+                const TkmOpSpec *h_st = TKM_HAS_HOOK(n->ssm_state_spec_id)  ? tkm_find_spec_by_id(&g_raw, n->ssm_state_spec_id)  : NULL;
+                sb_append(&sb, ",\"score_hook\":"); sb_json_str(&sb, h_sc ? h_sc->dsl_name : "");
+                sb_append(&sb, ",\"mask_hook\":");  sb_json_str(&sb, h_mk ? h_mk->dsl_name : "");
+                sb_append(&sb, ",\"norm_hook\":");  sb_json_str(&sb, h_nm ? h_nm->dsl_name : "");
+                sb_append(&sb, ",\"decay_hook\":"); sb_json_str(&sb, h_dc ? h_dc->dsl_name : "");
+                sb_append(&sb, ",\"beta_hook\":");  sb_json_str(&sb, h_bt ? h_bt->dsl_name : "");
+                sb_append(&sb, ",\"state_hook\":"); sb_json_str(&sb, h_st ? h_st->dsl_name : "");
+            }
+            sb_append_char(&sb, '}');
         }
     }
     sb_append(&sb, "],\"custom_ops\":[");
@@ -1034,8 +1051,13 @@ static int handle_api_graph_compile(const char *body, size_t len,
         sb_json_str(&sb, cs->dsl_name);
         sb_append(&sb, ",\"fwd_expr\":");
         sb_json_str(&sb, cs->fwd_expr ? cs->fwd_expr : "");
-        sb_printf(&sb, ",\"has_weight\":%s,\"default_fval\":",
-                  (cs->res_flags & RES_PARAM_WEIGHT) ? "true" : "false");
+        sb_printf(&sb, ",\"has_weight\":%s,\"num_inputs\":%d,\"params\":[",
+                  (cs->res_flags & RES_PARAM_WEIGHT) ? "true" : "false", cs->num_inputs);
+        for (int k = 0; k < cs->num_params; k++) {
+            if (k > 0) sb_append_char(&sb, ',');
+            sb_json_str(&sb, cs->param_names[k]);
+        }
+        sb_append(&sb, "],\"default_fval\":");
         sb_json_num(&sb, (double)cs->default_fval);
         sb_append_char(&sb, '}');
     }

@@ -25,6 +25,9 @@
 #include <cuda_fp16.h>
 
 extern "C" int tkm_audit_check_runtime_pointers(const TkmRuntime *rt);
+extern "C" int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
+extern "C" int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2);
+extern "C" int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h_w1, const float *h_w2);
 
 /* =========================================================================
    Shared Diff Statistics & Bridge Implementations
@@ -6631,6 +6634,191 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
 
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.21e Tokamak Studio v14.0.0 Multi-Mode Formula Lab API] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 6. HD=128 Multi-Hook Attention (separate score w + norm w2 + mask fval) & Safetensors Round-Trip */
+    {
+        int ok = 1;
+        const char *dsl =
+            "defop WinMask(q, k, default=8.0) = abs(q - k) < fval\n"
+            "defop ScoreBias(s, q, k, h, nh, w=0.25) = s - w * 0.01 * abs(q - k)\n"
+            "defop NormScale(s, w=0.5) = sigmoid(s * w)\n"
+            "input: 1x16x256\n"
+            "flow:\n"
+            "  attn: { q: FC(256, bias=false); k: FC(256, bias=false); v: FC(256, bias=false) } -> GQA(q=2, kv=2, d=128, mask=WinMask, score=ScoreBias, attn_norm=NormScale)\n"
+            "  out: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] L1.21f HD=128 multi-hook attention ignite failed (check 48KB shmem cap).\n");
+            ok = 0;
+        } else {
+            int n_el = 2 * 16 * 256;
+            float *hx = (float*)malloc((size_t)n_el * sizeof(float));
+            uint8_t *hy = (uint8_t*)malloc(2 * 16 * sizeof(uint8_t));
+            for (int i = 0; i < n_el; i++) hx[i] = 0.08f * sinf((float)(i + 1) * 0.13f);
+            for (int i = 0; i < 32; i++)   hy[i] = (uint8_t)(i % 8);
+            for (int st = 0; st < 3; st++) {
+                float loss = tkm_runtime_step(rt, hx, hy, 5e-2f);
+                if (!isfinite(loss)) { fprintf(stderr, "  [FAIL] L1.21f non-finite loss at step %d\n", st); ok = 0; break; }
+            }
+            int gqa_nid = -1;
+            for (int i = 0; i < g.num_nodes; i++) {
+                if (!g.nodes[i].dead && g.nodes[i].op == OP_GQA_ATTN) { gqa_nid = i; break; }
+            }
+            int hw1_len = 0, hw2_len = 0;
+            if (gqa_nid >= 0) tkm_st_node_hook_w_info(rt, gqa_nid, &hw1_len, &hw2_len);
+            float w1_before[2] = {0, 0}, w2_before[2] = {0, 0};
+            if (gqa_nid < 0 || hw1_len != 2 || hw2_len != 2) {
+                fprintf(stderr, "  [FAIL] L1.21f expected both d_hook_w(2) and d_hook_w2(2) on GQA node (got %d, %d).\n", hw1_len, hw2_len);
+                ok = 0;
+            } else {
+                tkm_st_read_hook_weights(rt, gqa_nid, w1_before, w2_before);
+                if (fabsf(w1_before[0] - 0.25f) < 1e-7f && fabsf(w2_before[0] - 0.5f) < 1e-7f) {
+                    fprintf(stderr, "  [FAIL] L1.21f expected hook_w/hook_w2 to update during training.\n");
+                    ok = 0;
+                }
+                const char *tmp_st = "_tkm_audit_v14_hook_rt.safetensors";
+                if (!tkm_save_safetensors(rt, tmp_st)) {
+                    fprintf(stderr, "  [FAIL] L1.21f tkm_save_safetensors failed.\n");
+                    ok = 0;
+                } else {
+                    float zero2[2] = { -9.0f, -9.0f };
+                    tkm_st_write_hook_weights(rt, gqa_nid, zero2, zero2);
+                    if (!tkm_load_safetensors(rt, tmp_st, NULL, 0)) {
+                        fprintf(stderr, "  [FAIL] L1.21f tkm_load_safetensors failed.\n");
+                        ok = 0;
+                    } else {
+                        float w1_after[2] = {0, 0}, w2_after[2] = {0, 0};
+                        tkm_st_read_hook_weights(rt, gqa_nid, w1_after, w2_after);
+                        for (int h = 0; h < 2; h++) {
+                            if (fabsf(w1_after[h] - w1_before[h]) > 1e-5f || fabsf(w2_after[h] - w2_before[h]) > 1e-5f) {
+                                fprintf(stderr, "  [FAIL] L1.21f hook_w round-trip mismatch head %d: w1(%g vs %g) w2(%g vs %g)\n",
+                                        h, w1_after[h], w1_before[h], w2_after[h], w2_before[h]);
+                                ok = 0;
+                            }
+                        }
+                    }
+                    remove(tmp_st);
+                }
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21f HD=128 Multi-Hook Attention (Dual w/w2 + Mask fval + Safetensors)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* 7. CTA-Norm C=128 Twin-FC Custom Epilogue, mod(a,b) trunc diff, Reserved Names & Parser Guards */
+    {
+        int ok = 1;
+        /* 7a. CTA-Norm C=128 Twin-FC custom epilogue + RMSNorm */
+        const char *dsl_cta =
+            "defop SwiGLUMod128(g, u, w=1.0) = silu(g * w) * u\n"
+            "input: 1x4x128\n"
+            "flow:\n"
+            "  ffn: { g: FC(128); u: FC(128) } -> SwiGLUMod128 -> RMSNorm\n"
+            "  out: FC(8) -> SoftmaxCE\n";
+        TkmGraph g = {0};
+        tkm_parse_dsl(&g, dsl_cta, 2);
+        tkm_optimize_and_bind(&g);
+        tkm_plan_memory(&g);
+        char *src = tkm_codegen_cuda_string(&g);
+        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        free(src);
+        if (!rt) {
+            fprintf(stderr, "  [FAIL] L1.21g CTA-Norm C=128 Twin-FC custom epilogue ignite failed.\n");
+            ok = 0;
+        } else {
+            int n_el = 2 * 4 * 128;
+            float *hx = (float*)malloc((size_t)n_el * sizeof(float));
+            uint8_t *hy = (uint8_t*)malloc(2 * 4 * sizeof(uint8_t));
+            for (int i = 0; i < n_el; i++) hx[i] = 0.1f * sinf((float)(i + 1) * 0.21f);
+            for (int i = 0; i < 8; i++)    hy[i] = (uint8_t)(i % 8);
+            float l0 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            float l1 = tkm_runtime_step(rt, hx, hy, 1e-2f);
+            if (!isfinite(l0) || !isfinite(l1)) {
+                fprintf(stderr, "  [FAIL] L1.21g CTA-Norm C=128 non-finite loss (%g, %g).\n", l0, l1);
+                ok = 0;
+            }
+            free(hx); free(hy);
+            tkm_runtime_free(rt);
+        }
+        tkm_graph_free(&g);
+
+        /* 7b. mod(a, b) partial derivative wrt b at opposite signs (a=-1.3, b=2.0 -> d/db = -trunc(-0.65) = 0.0) */
+        {
+            const char *vars[2] = { "a", "b" };
+            double vals[2] = { -1.3, 2.0 };
+            char *db_expr = tkm_formula_diff_vars_string("mod(a, b)", vars, 2, "b", NULL, 0);
+            double db_val = 999.0;
+            if (!db_expr || !tkm_formula_eval_vars_f64(db_expr, vars, vals, 2, 1.0, &db_val) || fabs(db_val) > 1e-9) {
+                fprintf(stderr, "  [FAIL] L1.21g mod(-1.3, 2.0) d/db expected 0.0, got %g (%s)\n",
+                        db_val, db_expr ? db_expr : "(null)");
+                ok = 0;
+            }
+            free(db_expr);
+        }
+
+        /* 7c. Reserved param names & parser/shape guards */
+        {
+            TkmGraph gt;
+            memset(&gt, 0, sizeof(gt));
+            const char *bad_p[1] = { "fval" };
+            if (tkm_graph_register_multivar_op(&gt, "BadRes", bad_p, 1, "fval + 1", 0, 1.0f, NULL) != -1) {
+                fprintf(stderr, "  [FAIL] L1.21g reserved parameter 'fval' should be rejected.\n");
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            char errbuf[256];
+            /* Weight-only defop (w=0.5) should parse cleanly and attach to GQA score hook */
+            const char *dsl_wonly =
+                "defop ConstShift(w=0.5) = softplus(w)\n"
+                "input: 1x8x64\n"
+                "flow:\n"
+                "  a: { q: FC(64); k: FC(64); v: FC(64) } -> GQA(q=2, kv=2, d=32, score=ConstShift)\n"
+                "  out: FC(64)\n";
+            if (!tkm_parse_dsl_safe(&gt, dsl_wonly, 1, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.21g weight-only defop failed: %s\n", errbuf);
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            /* 2-input defop used in 1-input chain must be rejected at parse time */
+            const char *dsl_bad_arity =
+                "defop PairOp(a, b) = a + b\n"
+                "input: 1x1x16\n"
+                "flow:\n"
+                "  x: FC(16) -> PairOp\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_arity, 1, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.21g 2-input defop in 1-input chain should be rejected.\n");
+                ok = 0;
+            }
+            tkm_graph_free(&gt);
+
+            /* GatedDeltaNet head_dim > 128 must be rejected at shape inference */
+            const char *dsl_bad_gdn =
+                "input: 1x8x384\n"
+                "flow:\n"
+                "  s: GatedDeltaNet(heads=2, d=192)\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_gdn, 1, errbuf, sizeof(errbuf))) {
+                if (tkm_optimize_and_bind_safe(&gt, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.21g GatedDeltaNet d=192 should be rejected.\n");
+                    ok = 0;
+                }
+            }
+            tkm_graph_free(&gt);
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.21g CTA-Norm C=128 Twin-FC, mod() trunc Diff & Parser/Shape Guards] %s\n", ok ? "PASS" : "FAIL");
     }
 
     return fails;
