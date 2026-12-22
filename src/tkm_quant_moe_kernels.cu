@@ -137,8 +137,9 @@ void k_w4a16_gemv_hw_fwd_h(const __half * __restrict__ X,
         d      += tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
         acc = fmaf(d, s, acc);
     }
+    unsigned int shfl_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     #pragma unroll
-    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(shfl_mask, acc, m);
     if (lane == 0) Y[n] = __float2half(acc);
 }
 
@@ -517,8 +518,9 @@ void k_w8a16_gemv_hw_fwd_h(const __half * __restrict__ X,
         d      += tkm_w8_dot8_f4(make_int2(pw4.z, pw4.w), __ldg(&x_f4[x_idx + 1]));
         acc = fmaf(d, s, acc);
     }
+    unsigned int shfl_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     #pragma unroll
-    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(shfl_mask, acc, m);
     if (lane == 0) Y[n] = __float2half(acc);
 }
 

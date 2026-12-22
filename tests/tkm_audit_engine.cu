@@ -7078,6 +7078,51 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
             tkm_free_string(csrc);
         }
         tkm_graph_free(&g);
+
+        /* Odd N_out=17 guard: verifies half-warp shfl_mask safety on divergent warps (W4A16 & W8A16) */
+        if (ok) {
+            const char *dsl_odd_w4 =
+                "input: 1x1x896\n"
+                "flow:\n"
+                "  p4: FC(17, bias=false, quant=w4a16, group_size=64)\n";
+            const char *dsl_odd_w8 =
+                "input: 1x1x896\n"
+                "flow:\n"
+                "  p8: FC(17, bias=false, quant=w8a16, group_size=64)\n";
+            const char *odd_dsls[2] = { dsl_odd_w4, dsl_odd_w8 };
+            float h_in[896], h_out[17];
+            for (int i = 0; i < 896; i++) h_in[i] = 0.02f * (float)((i % 11) - 5);
+            for (int k = 0; k < 2 && ok; k++) {
+                TkmGraph go;
+                tkm_graph_init(&go);
+                if (!tkm_parse_dsl_safe(&go, odd_dsls[k], 1, errbuf, sizeof(errbuf)) ||
+                    !tkm_optimize_and_bind_safe(&go, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d parse/opt failed: %s\n", k, errbuf);
+                    ok = 0;
+                } else {
+                    tkm_plan_memory_ex(&go, 0);
+                    char *cs = tkm_codegen_cuda_string_ex(&go, 0);
+                    TkmRuntime *rto = cs ? tkm_runtime_ignite_inference(&go, cs) : NULL;
+                    if (!rto) {
+                        fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d ignite failed.\n", k);
+                        ok = 0;
+                    } else {
+                        size_t nret = tkm_runtime_forward(rto, h_in, h_out, 17);
+                        if (nret != 17) { ok = 0; }
+                        for (int j = 0; j < 17 && ok; j++) {
+                            if (!isfinite(h_out[j])) {
+                                fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d non-finite out[%d]\n", k, j);
+                                ok = 0;
+                            }
+                        }
+                        tkm_runtime_free(rto);
+                    }
+                    tkm_free_string(cs);
+                }
+                tkm_graph_free(&go);
+            }
+        }
+
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.22a W4A16/W8A16 LOP3+uint4 Half-Warp GEMV & Vectorized Split-KV] %s\n", ok ? "PASS" : "FAIL");
     }
