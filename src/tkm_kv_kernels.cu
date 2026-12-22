@@ -85,11 +85,21 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
         const __half2 *v2 = reinterpret_cast<const __half2*>(
             V_cache + (((size_t)b * max_seq_len + t) * KV_H + kv_h) * HEAD_DIM);
         float dot = 0.0f;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            float2 kv = __half22float2(__ldg(&k2[lane * H2_PER_LANE + u]));
-            dot = fmaf(rq[u].x, kv.x, dot);
-            dot = fmaf(rq[u].y, kv.y, dot);
+        if (H2_PER_LANE == 2) {
+            uint2 kv_u2 = __ldg(reinterpret_cast<const uint2*>(&k2[lane * 2]));
+            float2 kv0 = __half22float2(*reinterpret_cast<const __half2*>(&kv_u2.x));
+            float2 kv1 = __half22float2(*reinterpret_cast<const __half2*>(&kv_u2.y));
+            dot = fmaf(rq[0].x, kv0.x, dot);
+            dot = fmaf(rq[0].y, kv0.y, dot);
+            dot = fmaf(rq[1].x, kv1.x, dot);
+            dot = fmaf(rq[1].y, kv1.y, dot);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                float2 kv = __half22float2(__ldg(&k2[lane * H2_PER_LANE + u]));
+                dot = fmaf(rq[u].x, kv.x, dot);
+                dot = fmaf(rq[u].y, kv.y, dot);
+            }
         }
         #pragma unroll
         for (int m = 16; m >= 1; m >>= 1)
@@ -97,15 +107,25 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
         if (softcap > 0.0f) dot = tanhf(dot / softcap) * softcap;
 
         float m_new = fmaxf(m_w, dot);
-        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        float p     = expf(dot - m_new);
+        float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+        float p     = __expf(dot - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            float2 vv = __half22float2(__ldg(&v2[lane * H2_PER_LANE + u]));
-            acc[u].x = fmaf(p, vv.x, acc[u].x * alpha);
-            acc[u].y = fmaf(p, vv.y, acc[u].y * alpha);
+        if (H2_PER_LANE == 2) {
+            uint2 vv_u2 = __ldg(reinterpret_cast<const uint2*>(&v2[lane * 2]));
+            float2 vv0 = __half22float2(*reinterpret_cast<const __half2*>(&vv_u2.x));
+            float2 vv1 = __half22float2(*reinterpret_cast<const __half2*>(&vv_u2.y));
+            acc[0].x = fmaf(p, vv0.x, acc[0].x * alpha);
+            acc[0].y = fmaf(p, vv0.y, acc[0].y * alpha);
+            acc[1].x = fmaf(p, vv1.x, acc[1].x * alpha);
+            acc[1].y = fmaf(p, vv1.y, acc[1].y * alpha);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                float2 vv = __half22float2(__ldg(&v2[lane * H2_PER_LANE + u]));
+                acc[u].x = fmaf(p, vv.x, acc[u].x * alpha);
+                acc[u].y = fmaf(p, vv.y, acc[u].y * alpha);
+            }
         }
     }
 
@@ -292,31 +312,45 @@ void k_gqa_kvcache_attn_fwd_q8(const __half * __restrict__ Q_ptr,
         const int8_t *vq = V_q8 + head_off * HEAD_DIM;
 
         float dot = 0.0f;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            int c0 = (lane * H2_PER_LANE + u) * 2;
-            float kx = (float)__ldg(&kq[c0 + 0]) * ks;
-            float ky = (float)__ldg(&kq[c0 + 1]) * ks;
-            dot = fmaf(rq[u].x, kx, dot);
-            dot = fmaf(rq[u].y, ky, dot);
+        if (H2_PER_LANE == 2) {
+            uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(kq + lane * 4));
+            dot = fmaf(rq[0].x, (float)(int8_t)((k4 >>  0) & 0xFF), dot);
+            dot = fmaf(rq[0].y, (float)(int8_t)((k4 >>  8) & 0xFF), dot);
+            dot = fmaf(rq[1].x, (float)(int8_t)((k4 >> 16) & 0xFF), dot);
+            dot = fmaf(rq[1].y, (float)(int8_t)((k4 >> 24) & 0xFF), dot);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                uint16_t k2p = __ldg(reinterpret_cast<const uint16_t*>(kq + (lane * H2_PER_LANE + u) * 2));
+                dot = fmaf(rq[u].x, (float)(int8_t)(k2p & 0xFF), dot);
+                dot = fmaf(rq[u].y, (float)(int8_t)(k2p >> 8),   dot);
+            }
         }
+        dot *= ks;
         #pragma unroll
         for (int m = 16; m >= 1; m >>= 1)
             dot += __shfl_xor_sync(0xffffffff, dot, m);
         if (softcap > 0.0f) dot = tanhf(dot / softcap) * softcap;
 
         float m_new = fmaxf(m_w, dot);
-        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        float p     = expf(dot - m_new);
+        float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+        float p     = __expf(dot - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            int c0 = (lane * H2_PER_LANE + u) * 2;
-            float vx = (float)__ldg(&vq[c0 + 0]) * vs;
-            float vy = (float)__ldg(&vq[c0 + 1]) * vs;
-            acc[u].x = fmaf(p, vx, acc[u].x * alpha);
-            acc[u].y = fmaf(p, vy, acc[u].y * alpha);
+        float p_vs = p * vs;
+        if (H2_PER_LANE == 2) {
+            uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(vq + lane * 4));
+            acc[0].x = fmaf(p_vs, (float)(int8_t)((v4 >>  0) & 0xFF), acc[0].x * alpha);
+            acc[0].y = fmaf(p_vs, (float)(int8_t)((v4 >>  8) & 0xFF), acc[0].y * alpha);
+            acc[1].x = fmaf(p_vs, (float)(int8_t)((v4 >> 16) & 0xFF), acc[1].x * alpha);
+            acc[1].y = fmaf(p_vs, (float)(int8_t)((v4 >> 24) & 0xFF), acc[1].y * alpha);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                uint16_t v2p = __ldg(reinterpret_cast<const uint16_t*>(vq + (lane * H2_PER_LANE + u) * 2));
+                acc[u].x = fmaf(p_vs, (float)(int8_t)(v2p & 0xFF), acc[u].x * alpha);
+                acc[u].y = fmaf(p_vs, (float)(int8_t)(v2p >> 8),   acc[u].y * alpha);
+            }
         }
     }
 
@@ -739,25 +773,45 @@ void k_gqa_splitkv_part_h(const __half * __restrict__ Q_ptr,
         const __half2 *v2 = reinterpret_cast<const __half2*>(
             V_cache + (((size_t)b * max_seq_len + t) * KV_H + kv_h) * HEAD_DIM);
         float dot = 0.0f;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            float2 kv = __half22float2(__ldg(&k2[lane * H2_PER_LANE + u]));
-            dot = fmaf(rq[u].x, kv.x, dot);
-            dot = fmaf(rq[u].y, kv.y, dot);
+        if (H2_PER_LANE == 2) {
+            uint2 kv_u2 = __ldg(reinterpret_cast<const uint2*>(&k2[lane * 2]));
+            float2 kv0 = __half22float2(*reinterpret_cast<const __half2*>(&kv_u2.x));
+            float2 kv1 = __half22float2(*reinterpret_cast<const __half2*>(&kv_u2.y));
+            dot = fmaf(rq[0].x, kv0.x, dot);
+            dot = fmaf(rq[0].y, kv0.y, dot);
+            dot = fmaf(rq[1].x, kv1.x, dot);
+            dot = fmaf(rq[1].y, kv1.y, dot);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                float2 kv = __half22float2(__ldg(&k2[lane * H2_PER_LANE + u]));
+                dot = fmaf(rq[u].x, kv.x, dot);
+                dot = fmaf(rq[u].y, kv.y, dot);
+            }
         }
         #pragma unroll
         for (int m = 16; m >= 1; m >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, m);
         if (softcap > 0.0f) dot = tanhf(dot / softcap) * softcap;
         float m_new = fmaxf(m_w, dot);
-        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        float p     = expf(dot - m_new);
+        float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+        float p     = __expf(dot - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            float2 vv = __half22float2(__ldg(&v2[lane * H2_PER_LANE + u]));
-            acc[u].x = fmaf(p, vv.x, acc[u].x * alpha);
-            acc[u].y = fmaf(p, vv.y, acc[u].y * alpha);
+        if (H2_PER_LANE == 2) {
+            uint2 vv_u2 = __ldg(reinterpret_cast<const uint2*>(&v2[lane * 2]));
+            float2 vv0 = __half22float2(*reinterpret_cast<const __half2*>(&vv_u2.x));
+            float2 vv1 = __half22float2(*reinterpret_cast<const __half2*>(&vv_u2.y));
+            acc[0].x = fmaf(p, vv0.x, acc[0].x * alpha);
+            acc[0].y = fmaf(p, vv0.y, acc[0].y * alpha);
+            acc[1].x = fmaf(p, vv1.x, acc[1].x * alpha);
+            acc[1].y = fmaf(p, vv1.y, acc[1].y * alpha);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                float2 vv = __half22float2(__ldg(&v2[lane * H2_PER_LANE + u]));
+                acc[u].x = fmaf(p, vv.x, acc[u].x * alpha);
+                acc[u].y = fmaf(p, vv.y, acc[u].y * alpha);
+            }
         }
     }
     splitkv_finalize_cta<HEAD_DIM, NUM_WARPS>(
@@ -832,27 +886,43 @@ void k_gqa_splitkv_part_q8(const __half * __restrict__ Q_ptr,
         const int8_t *kq = K_q8 + head_off * HEAD_DIM;
         const int8_t *vq = V_q8 + head_off * HEAD_DIM;
         float dot = 0.0f;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            int c0 = (lane * H2_PER_LANE + u) * 2;
-            dot = fmaf(rq[u].x, (float)__ldg(&kq[c0 + 0]) * ks, dot);
-            dot = fmaf(rq[u].y, (float)__ldg(&kq[c0 + 1]) * ks, dot);
+        if (H2_PER_LANE == 2) {
+            uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(kq + lane * 4));
+            dot = fmaf(rq[0].x, (float)(int8_t)((k4 >>  0) & 0xFF), dot);
+            dot = fmaf(rq[0].y, (float)(int8_t)((k4 >>  8) & 0xFF), dot);
+            dot = fmaf(rq[1].x, (float)(int8_t)((k4 >> 16) & 0xFF), dot);
+            dot = fmaf(rq[1].y, (float)(int8_t)((k4 >> 24) & 0xFF), dot);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                uint16_t k2p = __ldg(reinterpret_cast<const uint16_t*>(kq + (lane * H2_PER_LANE + u) * 2));
+                dot = fmaf(rq[u].x, (float)(int8_t)(k2p & 0xFF), dot);
+                dot = fmaf(rq[u].y, (float)(int8_t)(k2p >> 8),   dot);
+            }
         }
+        dot *= ks;
         #pragma unroll
         for (int m = 16; m >= 1; m >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, m);
         if (softcap > 0.0f) dot = tanhf(dot / softcap) * softcap;
         float m_new = fmaxf(m_w, dot);
-        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        float p     = expf(dot - m_new);
+        float alpha = (l_w > 0.0f) ? __expf(m_w - m_new) : 0.0f;
+        float p     = __expf(dot - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
-        #pragma unroll
-        for (int u = 0; u < H2_PER_LANE; u++) {
-            int c0 = (lane * H2_PER_LANE + u) * 2;
-            float vx = (float)__ldg(&vq[c0 + 0]) * vs;
-            float vy = (float)__ldg(&vq[c0 + 1]) * vs;
-            acc[u].x = fmaf(p, vx, acc[u].x * alpha);
-            acc[u].y = fmaf(p, vy, acc[u].y * alpha);
+        float p_vs = p * vs;
+        if (H2_PER_LANE == 2) {
+            uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(vq + lane * 4));
+            acc[0].x = fmaf(p_vs, (float)(int8_t)((v4 >>  0) & 0xFF), acc[0].x * alpha);
+            acc[0].y = fmaf(p_vs, (float)(int8_t)((v4 >>  8) & 0xFF), acc[0].y * alpha);
+            acc[1].x = fmaf(p_vs, (float)(int8_t)((v4 >> 16) & 0xFF), acc[1].x * alpha);
+            acc[1].y = fmaf(p_vs, (float)(int8_t)((v4 >> 24) & 0xFF), acc[1].y * alpha);
+        } else {
+            #pragma unroll
+            for (int u = 0; u < H2_PER_LANE; u++) {
+                uint16_t v2p = __ldg(reinterpret_cast<const uint16_t*>(vq + (lane * H2_PER_LANE + u) * 2));
+                acc[u].x = fmaf(p_vs, (float)(int8_t)(v2p & 0xFF), acc[u].x * alpha);
+                acc[u].y = fmaf(p_vs, (float)(int8_t)(v2p >> 8),   acc[u].y * alpha);
+            }
         }
     }
     splitkv_finalize_cta<HEAD_DIM, NUM_WARPS>(
