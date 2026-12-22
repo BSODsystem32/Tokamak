@@ -6815,6 +6815,20 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
                 }
             }
             tkm_graph_free(&gt);
+
+            /* Hooked non-causal GQA head_dim > 256 must be rejected at shape inference */
+            const char *dsl_bad_hgqa =
+                "defop Win288(q, k) = abs(q - k) <= 4\n"
+                "input: 1x8x288\n"
+                "flow:\n"
+                "  a: { q: FC(288); k: FC(288); v: FC(288) } -> GQA(q=1, kv=1, d=288, mask=Win288)\n";
+            if (tkm_parse_dsl_safe(&gt, dsl_bad_hgqa, 1, errbuf, sizeof(errbuf))) {
+                if (tkm_optimize_and_bind_safe(&gt, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.21g hooked GQA d=288 should be rejected.\n");
+                    ok = 0;
+                }
+            }
+            tkm_graph_free(&gt);
         }
 
         if (!ok) fails++;

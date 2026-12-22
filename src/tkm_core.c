@@ -1892,6 +1892,15 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                         i, n->tag, n->window_2d, n->H, n->W);
                 exit(1);
             }
+            if ((TKM_HAS_HOOK(n->attn_score_spec_id) ||
+                 TKM_HAS_HOOK(n->attn_mask_spec_id) ||
+                 TKM_HAS_HOOK(n->attn_norm_spec_id)) &&
+                n->head_dim > 256) {
+                fprintf(stderr,
+                        "[TKM Shape Error] Hooked GQA node #%d (%s) requires head_dim <= 256 (got %d; JIT Attention static shared memory limit).\n",
+                        i, n->tag, n->head_dim);
+                exit(1);
+            }
         }
         if (!n->dead && n->op == OP_MOE_FFN) {
             if (n->moe_experts < 2 || n->moe_experts > 256 ||
