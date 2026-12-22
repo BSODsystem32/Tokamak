@@ -1,0 +1,159 @@
+# Tokamak Hardware Benchmarks
+
+All measurements below were collected on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6,144 MiB VRAM, CUDA 13.3, Windows 11) with zero Python, zero PyTorch, and zero LLVM runtime dependencies.
+
+---
+
+## 1. Built-in Multi-Architecture Training Suite (`tkm bench`)
+
+End-to-end `Forward + Backward + SGD` captured into a single `cudaGraphExec_t` across 4 architectures (ResNet, ConvNeXt, SIREN, Exotic-LLaMA):
+
+```bash
+tkm.exe bench
+```
+
+```text
+=========================================================================================
+ Architecture                       | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s
+------------------------------------+-------+--------+------------------+---------+----------
+ ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  59.72 MB (67.5%) |   6.460 |   79257.6
+ ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  69.29 MB (72.9%) |   8.672 |   29522.0
+ SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   1.099 |  931936.8
+ Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  61.288 |     522.1
+=========================================================================================
+```
+
+---
+
+## 2. 1B-Scale LLaMA Autoregressive Inference (Zero-Host-Update CUDA Graph Decode)
+
+16-Layer LLaMA architecture (`d=2048`, 32 Q-heads / 8 KV-heads, `head_dim=64`, SwiGLU `FFN=5632`, `Vocab=32,000`, `MaxSeq=2048`, 787M params, 4.16 MB Arena) ignited via `tkm_load_string_inference` / `tkm_runtime_ignite_inference` with in-graph GPU greedy sampling (`prompt=128`, `decode=128` tokens):
+
+| Configuration | Allocated VRAM | Prefill (`tok/s`) | Decode (`ms/tok`) | Decode (`tok/s`) | Speedup vs FP16 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **FP16 + FP16 KV** | 1,610 MB | **4,918.9** | 8.268 ms | 120.9 tok/s | 1.00x |
+| **W8A16 + FP16 KV** | 982 MB (-39%) | 2,472.6 | 4.374 ms | 228.6 tok/s | 1.89x |
+| **W4A16 + FP16 KV** | 624 MB (-61%) | 2,472.1 | 3.808 ms | 262.6 tok/s | 2.17x |
+| **W4A16 + INT8 KV** | 592 MB (-63%) | 2,849.8 | 3.754 ms | 266.4 tok/s | 2.20x |
+| **W4A16 + INT4 KV** | **584 MB (-64%)** | 2,355.6 | **3.735 ms** | **267.7 tok/s** | **2.21x** |
+
+---
+
+## 3. Precision & Quantization Matrix (8-Layer 1024d Transformer, 91.2M params)
+
+Inference-only forward pass (`B=1, Seq=128`, 3.19 MB Arena) and full AdamW CUDA-Graph training (`B=8, Seq=128`, 294.06 MB Arena) on `sm_86`:
+
+| Mode / Precision | Inference VRAM | Forward (`ms`) | Forward (`tok/s`) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **FP16** (Native) | 220 MB | **3.057 ms** | **41,872 tok/s** | Train: `43.78 ms/step` (`23,392 tok/s`) |
+| **BF16** (Native) | 220 MB | 3.129 ms | 40,911 tok/s | FP32 dynamic range; Train: `52.80 ms/step` (`19,394 tok/s`) |
+| **W8A16** | 142 MB (-35%) | 4.091 ms | 31,286 tok/s | Frozen quantized weights + fused dequant GEMM |
+| **W4A16** | **84 MB (-62%)** | 5.382 ms | 23,785 tok/s | Group-wise 4-bit weights (`gs=128`) |
+| **FP8 (E4M3FN)** | 140 MB (-36%) | 6.578 ms | 19,459 tok/s | `sm_86` software dequant fallback (`sm_89+` uses native `cublasLt` FP8 Tensor Cores) |
+| **FP8 (E5M2)** | 140 MB (-36%) | 6.625 ms | 19,320 tok/s | `sm_86` software dequant fallback (`sm_89+` uses native `cublasLt` FP8 Tensor Cores) |
+
+---
+
+## 4. Activation Checkpointing & Diffusion Training (`AdamW` CUDA Graph)
+
+| Workload | Arena VRAM | Savings | Latency (`ms/step`) | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| **16L BF16 Transformer (`B=16, Seq=256`) — Standard** | 1,220.25 MB | baseline | 124.847 ms | 32,808 tok/s |
+| **16L BF16 Transformer (`B=16, Seq=256`) — `checkpoint`** | **164.12 MB** | **-86.5%** | 161.924 ms (+29.7%) | 25,296 tok/s |
+| **DiT Rectified-Flow (`4L + AdaLN-Zero + 2D-RoPE`, `B=32`)** | 193.82 MB | — | 18.414 ms | **1,737.8 samples/s** |
+| **Multi-Scale UNet + Spatial Attn (`32x32x4`, `B=32`)** | 163.11 MB | — | 24.391 ms | **1,312.0 samples/s** |
+
+---
+
+## 5. Real-World HuggingFace Model Benchmarks (Zero-Python Pure-C)
+
+End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via `hf_llm_chat.exe`, `hf_whisper_asr.exe`, and `hf_diffusion.exe` (greedy `--temp 0`, `RTX 3060 Laptop 6 GB VRAM`, `CUDA 13.3`):
+
+### 5.1 LLM Inference (`Qwen2.5` & `Qwen3`, `--max-tokens 128 --max-seq 2048`)
+
+| Model | Configuration | Prefill (`tok/s`) | Decode (`tok/s`) | Decode (`ms/tok`) | Speedup vs FP16 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen2.5-0.5B-Instruct** (494M, 24L) | `FP16 + FP16 KV` | 1,429.5 | 198.9 tok/s | 5.03 ms | 1.00x |
+| **Qwen2.5-0.5B-Instruct** | `W8A16 + FP16 KV` | 1,281.4 | 252.5 tok/s | 3.96 ms | 1.27x |
+| **Qwen2.5-0.5B-Instruct** | `W4A16 + FP16 KV` | **2,668.6** | 247.4 tok/s | 4.04 ms | 1.24x |
+| **Qwen2.5-0.5B-Instruct** | `W4A16 + INT8 KV` | 2,573.4 | **262.4 tok/s** | **3.81 ms** | **1.32x** |
+| **Qwen2.5-1.5B-Instruct** (1.54B, 28L) | `FP16 + FP16 KV` | **2,463.2** | 68.6 tok/s | 14.58 ms | 1.00x |
+| **Qwen2.5-1.5B-Instruct** | `W8A16 + FP16 KV` | 536.1 | 112.6 tok/s | 8.88 ms | 1.64x |
+| **Qwen2.5-1.5B-Instruct** | `W4A16 + FP16 KV` | 1,070.3 | 125.8 tok/s | 7.95 ms | 1.83x |
+| **Qwen2.5-1.5B-Instruct** | `W4A16 + INT8 KV` | 1,048.1 | **127.4 tok/s** | **7.85 ms** | **1.86x** |
+| **Qwen3-0.6B** (596M, 28L, QK-Norm, `--no-think`) | `FP16 + FP16 KV` | **3,598.7** | 137.9 tok/s | 7.25 ms | 1.00x |
+| **Qwen3-0.6B** | `W4A16 + INT8 KV` | 2,128.1 | **199.5 tok/s** | **5.01 ms** | **1.45x** |
+| **Qwen3-1.7B** (1.72B, 28L, QK-Norm, `--no-think`) | `FP16 + FP16 KV` | **1,964.2** | 60.2 tok/s | 16.62 ms | 1.00x |
+| **Qwen3-1.7B** | `W4A16 + FP16 KV` | 1,018.8 | **106.9 tok/s** | **9.35 ms** | **1.78x** |
+| **Qwen3-1.7B** | `W4A16 + INT8 KV` | 996.3 | 106.0 tok/s | 9.43 ms | 1.76x |
+
+> Note: `W4A16 + INT8 KV` offers the best speed/quality trade-off across all tested checkpoints (output remains coherent and accurate). Aggressive `INT4 KV` (`--kv-quant int4`) achieves similar throughput (`126.5 tok/s` on 1.5B) but exhibits noticeable quality degradation on 1.5B models and is recommended only when long-context VRAM pressure requires it.
+
+### 5.2 Speculative Decoding (`Qwen3-1.7B`, `W4A16 + INT8 KV`, `--no-think`)
+
+| Mode | Workload | Decode (`tok/s`) | Speedup | Acceptance / Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| **Baseline** | C code refactoring (64 tok) | 111.9 tok/s | 1.00x | 572.2 ms |
+| **N-gram Prompt Lookup (`--spec-ngram 5`)** | C code refactoring (64 tok) | **165.4 tok/s** | **1.48x** | **0 extra VRAM**, `54.2%` accepted (`2.37 tok/step`), bit-exact output |
+| **Draft-Target (`Qwen3-0.6B` -> `1.7B`, `k=5`)** | Open-ended QA | 63.4 tok/s | 0.60x | `35.1%` accepted (`2.67 tok/step`); both models are 28L deep (`199` vs `106 tok/s` = 1.88x ratio), so Draft-Target is best suited to larger target/draft ratios (e.g., 7B+ target with 0.5B draft) |
+
+### 5.3 Speech-to-Text ASR (`openai/whisper-tiny`, `jfk.wav` 11.00 s 16 kHz)
+
+| Precision | Mel | Encoder | Decoder (`tok/s`) | Total | RTF | Real-Time Speed |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **FP16** | 49.42 ms | 15.44 ms | 116.67 ms (`197.1 tok/s`) | 181.54 ms | `0.0165x` | **60.6x** |
+| **W8A16** | 49.90 ms | 14.12 ms | 101.08 ms (`227.5 tok/s`) | 165.09 ms | `0.0150x` | **66.6x** |
+| **W4A16** | 49.05 ms | 13.03 ms | 85.51 ms (`257.3 tok/s`) | **147.60 ms** | **`0.0134x`** | **74.5x** |
+
+### 5.4 Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)
+
+| Resolution & Mode | UNet Arena | VAE Arena | End-to-End Total* | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **512x512 FP16** | 95.07 MB | 428.09 MB | 82.02 s | Cold first-run NVRTC compile (602 UNet + 132 VAE kernels) + staged load + 20 steps + decode |
+| **512x512 W4A16** | 95.07 MB | 428.09 MB | **54.57 s** | Warm NVRTC cache + W4A16 quantized UNet projections + staged load + 20 steps + decode |
+| **768x768 FP16 (`--tiled-vae --vae-tile 512`)** | 213.90 MB | **428.09 MB** | 152.75 s | Feathered Tiled VAE holds VAE Arena constant at 512x512 budget — zero OOM on 6 GB VRAM |
+
+*\*`hf_diffusion.exe --low-vram` timings include sequential CLIP (`123M`) -> UNet (`860M`) -> VAE (`49M`) staging and weight loading per invocation.*
+
+---
+
+## 6. Feature-Specific & Release-Era Observed Results (v7.0 – v12.0)
+
+Observed on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)** across AWQ/GPTQ, QLoRA, DPO/SimPO/GRPO, VLM, Byte-Trie JSON, GGUF, Paged KV, Host-Offloaded MoE, Hybrid SSM, and Resident SD 1.5:
+
+| Model / Mode | Configuration | Peak VRAM (`+Delta` over idle) | Prefill | Decode | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Qwen2.5-0.5B-Instruct** | `FP16` (`24L, H=896`) | `3150 MiB` (`+1184 MiB`) | `1143.9 tok/s` | `169.1 tok/s` | Baseline `FP16` CUDA Graph |
+| **Qwen2.5-0.5B-Instruct** | On-the-Fly `W4A16 (g=128)` | `2557 MiB` (`+591 MiB`) | `1071.3 tok/s` | **`223.8 tok/s`** | `-593 MiB` VRAM, `+32.3%` decode |
+| **Qwen2.5-0.5B-Instruct** | Live `QLoRA (r=16, alpha=32)` | `2920 MiB` (`+954 MiB`) | — | `187.5 tok/s`* | `33.56 MB` trainable FP32 (`45.9 ms/step`); `*`PEFT reload |
+| **Qwen2.5-1.5B-Instruct-AWQ** | Native `AWQ (g=128)` (`28L, H=1536`) | `4509 MiB` (`+2458 MiB`) | `817.1 tok/s` | `114.4 tok/s` | `22.61 MB` activation arena |
+| **Qwen2.5-1.5B-Instruct-GPTQ-Int4** | Native `GPTQ (g=128)` (`28L, H=1536`) | `4174 MiB` (`+2178 MiB`) | `732.9 tok/s` | **`123.2 tok/s`** | `22.61 MB` activation arena |
+| **Qwen3-0.6B** (`v7.1.0`) | `FP16` (`28L, H=1024, hd=128, V=152K`) | `3906 MiB` (`+1910 MiB`) | `2984.6 tok/s` | `135.8 tok/s` | `max-seq 2048`, `--no-think`, `19.92 MB` Arena |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W8A16 Emb + INT8 KV` | `2681 MiB` (`+677 MiB`) | `1707.5 tok/s` | **`224.0 tok/s`** | `-1233 MiB` delta vs `FP16`, **`+64.9%`** decode |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`--no-think`) | `2519 MiB` (**`+570 MiB`**) | `1804.9 tok/s` | **`227.8 tok/s`** | `-1340 MiB` (`3.35x` delta savings), outlier-protected `INT4` KV |
+| **Qwen3-0.6B** (`v7.1.0`) | `W4A16 + W4A16 Emb + INT4 KV` (`<think>`) | `2541 MiB` (`+697 MiB`) | `1608.6 tok/s` | **`234.3 tok/s`** | `<think>` chain-of-thought reasoning trace |
+| **Qwen3-0.6B** (`v7.2.0`) | `W4A16 + INT8 KV` (WMMA Prefill + `tkm_serve`) | — | **`2382.6 tok/s`** | `188.1 tok/s` | 108-tok WMMA prefill; `tkm_serve` SSE (54 chunks), `cached_tokens=31`, Hot LoRA + `json_schema` |
+| **Qwen3-1.7B** (`v7.2.0`) | Multi-Shard `W4A16 + INT8 KV` (WMMA Baseline) | — | **`1328.3 tok/s`** | **`112.5 tok/s`** | `19.30 MB` Arena; `250 tok` prefill at `1271.9 tok/s` (`196.6 ms`) |
+| **Qwen3-1.7B** (`v7.2.0`) | Constrained `--json-schema` (`V=151936`) | — | `1328.3 tok/s` | `25.5 tok/s` | `$defs/$ref`, `enum`, `minItems`/`maxItems`, `additionalProperties: false` validated |
+| **Qwen3-0.6B** (`v8.0.0`) | Single-Base `DPO` (`W4A16 + W8A16 Emb`, `seq=96`) | `19.25 MB` LoRA | — | `313.9 ms/step` | `392` LoRA tensors (`5.05M` params); Loss `0.69315 -> 0.00654`, Margin `+5.03` |
+| **Qwen3-0.6B** (`v8.0.0`) | Reference-Free `SimPO` (`W4A16 + W8A16 Emb`) | `19.25 MB` LoRA | — | `240.1 ms/step` | Loss `0.00140 -> 0.00000`, Margin `+20.26`; PEFT reload verified (`171.2 tok/s`) |
+| **Qwen3-0.6B** (`v8.0.0`) | Online `GRPO` (`G=4`, `max_new=24`, `INT8` KV) | `19.25 MB` LoRA | — | `1819.8 ms/step` | Live GPU group rollouts + C reward (`0.75 -> peak 1.625`, `SurrObj +0.058`) |
+| **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C ViT+PixelShuffle + LLM (`FP16`, `PNG`) | `22.50 MB` ViT Arena | **`5914.5 tok/s`** | **`350.8 tok/s`** | **`51.0 ms`** ViT+Proj (`64` img tokens); zero-Python `tkm_image` PNG decode |
+| **SmolVLM-256M-Instruct** (`v8.0.0`) | Pure-C `W4A16` VLM + `tkm_serve` OpenAI Vision | `22.50 MB` + `48.69 MB` | **`5577.4 tok/s`** | **`463.5 tok/s`** | **`49.7 ms`** ViT+Proj; `tkm_serve` Base64 `cached_tokens=70/83`, hash invalidation verified |
+| **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `TkmVocabTrie` `--json-schema` | `19.92 MB` Arena | **`2054.7 tok/s`** | **`174.5 tok/s`** | `10.9x` over `16.0 tok/s` baseline; `103` JSON tokens (`>90`-char strings via TCO) |
+| **Qwen3-0.6B** (`v9.0.0`) | `W4A16 + INT8 KV` + `spec_exec` (`--spec-ngram 5`) | `19.92 MB` Arena | `1467.8 tok/s` | **`253.3 tok/s`** | Static `spec_exec` CUDA Graph (`462.0 ms` capture); `23/30` (`76.7%`, `1.79 tok/step`) |
+| **Qwen3-0.6B** (`v9.0.0`) | `tkm_serve` (`--kv-slots 4`, `tools`, `/v1/embeddings`) | — | — | — | `tools` non-stream/SSE `tool_calls`, `1024`-d/`256`-d L2=1.0, `cached_tokens=77/135` restore |
+| **Qwen2.5-0.5B-Q4_K_M.gguf** (`v10.0.0`) | Single-File `.gguf` (`Q4_K`/`Q6_K -> W4A16 + INT8 KV`) | `20.81 MB` Arena | **`1785.1 tok/s`** | **`204.7 tok/s`** | `291` GGUF tensors via `mmap` + embedded GGUF BPE tokenizer |
+| **Qwen2.5-0.5B-Q4_K_M.gguf** (`v10.0.0`) | Single-File `.gguf` `DPO` (`seq=96`, `16.78 MB` LoRA) | `139.07 MB` Arena | — | `249.0 ms/step` | Loss `0.69315 -> 0.00118`, Margin `+7.25`; exported `336` PEFT tensors |
+| **Qwen3-0.6B-Q8_0.gguf** (`v10.0.0`) | Single-File `.gguf` (`0-ULP Q8_0 -> W8A16(32) + INT8 KV`) | `19.92 MB` Arena | — | — | `310` GGUF tensors; lossless `0-ULP` repack + split-half RoPE + `hd=128 QKNorm` |
+| **SmolVLM-256M-Instruct** (`v10.0.0`) | Multimodal `VLM SFT` & `VLM-DPO` (`64` img tok, `seq=192`) | `9.32 MB` LoRA | `3136.0 tok/s`* | **`74.7`** / **`163.6 ms/step`** | Single `cudaGraphExec_t` SFT (`74.7 ms`) & VLM-DPO (`163.6 ms`, Margin `+2.09`); `*`PEFT reload `230.4 tok/s` |
+| **tiny_moe_lm.tkm** (`v10.0.0`) | Sparse `MoE(E=4, k=2)` (`batch=16`, `Fwd+Bwd+AdamW`) | `3.38 MB` Arena | — | **`18.82 ms/step`** | `850.4 samples/s` in single captured `cudaGraphExec_t` |
+| **SmolLM2-135M-Q8_0.gguf** (`v11.0.0`) | `W8A16(32) + INT8 Paged KV` (`--paged-kv --max-batch 8`) | `256` KV Pages (`16 tok/pg`) | — | **`297.2 -> 1671.1 tok/s`** | `B=1: 297.2`, `B=4: 989.1`, **`B=8: 1671.1 tok/s`** (`5.62x`); `1760` CoW prefix tok hits |
+| **4L Sparse MoE (`108.6M`)** (`v11.0.0`) | `E=16, k=2, D=1024, Shared=512` (`FP16` vs Host Offload) | **`240.0 -> 72.0 MiB`** (`-70.0%`) | **`16015.5 tok/s`** | **`955.2`** / `239.5 tok/s` | Token-Grouped Tensor Core prefill; `-168.0 MiB` VRAM via 2-stream Pinned Offload |
+| **4L Sparse MoE (`108.6M`)** (`v11.0.0`) | `E=16, k=2, D=1024, Shared=512` (`W4A16` vs Host Offload) | **`84.0 -> 40.0 MiB`** (`-52.4%`) | **`14772.8 tok/s`** | **`2192.6`** / **`454.0 tok/s`** | `6.0x` smaller than `FP16`; grouped WMMA prefill + double-buffered offload |
+| **openai/whisper-tiny** (`v11.0.0`) | Pure-C WAV+Slaney-Mel + `Conv1D`/`CrossGQA` (`FP16` / `W8A16`) | `14.74 + 3.24 MB` Arena | `56.8 ms` Mel + `17.2 ms` Enc | **`195.4 tok/s`** (`117.7 ms`) | `11.0s` `jfk.wav` exact transcript in **`191.8 ms`** (**`RTF=0.0174x`**, `57.4x` real-time) + `/v1/audio/transcriptions` |
+| **tiny_hybrid_ssm.tkm** (`v11.0.0`) | Hybrid `Conv1D + GatedDeltaNet + SharedMoE + GQA` (`B=16`) | `3.00 MB` Arena | — | **`17.435 ms/step`** | **`917.7 samples/s`** (`Fwd+Bwd+AdamW` with 16-step checkpointed SSM adjoint) |
+| **tiny_dit_flow.tkm** (`v12.0.0`) | `AdaLN-Zero + 2D-RoPE + PixelShuffle` Flow DiT (`B=16`) | `2.06 MB` Arena | — | **`16.990 ms/step`** | **`941.7 samples/s`** (`Fwd+MSELoss+Bwd+AdamW` in single `cudaGraphExec_t`) |
+| **tiny_unet_diffusion.tkm** (`v12.0.0`) | `GroupNorm + @skip Concat + Upsample2D` U-Net (`B=16`) | `2.58 MB` Arena | — | **`20.079 ms/step`** | **`796.9 samples/s`** (`Fwd+MSELoss+Bwd+AdamW` in single `cudaGraphExec_t`) |
+| **tiny_diffusion_train** (`v12.0.0`) | Class-Conditioned Flow `DiT` / `UNet` + `CFG=2.5` (`25` steps) | `FP16` (`16x16x3` RGB) | `2.31` / `2.60 ms/step` | **`14.26`** / **`12.86 ms`** | Flow-MSE `5.13 -> 0.34` (`DiT`) & `1.98 -> 0.27` (`UNet`); zero-sync `diff_fwd_exec` PNG grid |
+| **stable-diffusion-v1-5** (`v12.0.0`) | Pure-C `CLIP + UNet + VAE` (`1.03B` `FP16`, `DPM++ 2M`, `20` steps) | `1.54 + 190.5 + 390.5 MB` Arena | `1054` `.safetensors` | **`25.08 s`** (`512x512`) | Resident in `6 GB` VRAM (`low_vram=OFF`); `hf_diffusion` & `tkm_serve` `/v1/images/generations` |

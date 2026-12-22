@@ -192,3 +192,84 @@ To prevent kernel indexing, shared-memory, fusion, or CUDA Graph bugs from corru
 2. **Layer 2 — Multi-Tier Mathematical, Tokenizer, Grammar, Image & Audio Codec Verification (`tkm_cpu_ref.c`, `tkm_audit_math.c`, `tkm_audit_grammar.c`, `tkm_audit_image.c`, `tkm_audit_audio.c`)**:
    * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 79 operators (including `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
    * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`, LoRA `dA`/`dB`) verification across `DiT`/`UNet`/`VAE` + `MSELoss` pipelines, external `CrossGQA` (`tkm_runtime_get_cross_context_grads`), `GatedDeltaNet` `W4A16`/`W8A16` QLoRA, `MoE` `W4A16` QLoRA + SharedGate, synthetic `mmproj.gguf` CLIP ViT end-to-end loading/encoding, `.gguf` `0-ULP` `Q4_0`/`Q8_0` + `Q4_K`, multimodal SFT/VLM-DPO, 4,096-vocab `TkmVocabTrie` grammar audit, pure-C PNG (including `tkm_image_save_png_memory` & `tkm_image_from_float_nhwc`)/JPEG/BMP/PPM image audit, and pure-C WAV/Sinc-Resampler/Stockham-RFFT-400/Slaney-Mel audio audit.
+
+
+---
+
+## 7. Project Structure
+
+```text
+tkm/
+├── include/
+│   ├── tkm.h                   # Core IR, Unified ABI Signature table & Public C APIs
+│   ├── tkm_tokenizer.h         # Optional Standalone Pure-C ByteLevel & SentencePiece BPE API
+│   ├── tkm_grammar.h           # Optional Standalone Pure-C EBNF & JSON Schema Grammar API
+│   ├── tkm_image.h             # Optional Standalone Pure-C PNG/JPEG/BMP/PPM Codec & VLM API
+│   └── tkm_audio.h             # Optional Standalone Pure-C WAV/Resampler/RFFT/Slaney-Mel API
+├── src/
+│   ├── tkm_registry.c          # [Contributor Hub] Operator Specs, Paper Credits & Fusion Rules
+│   ├── tkm_formula.c           # Multi-Variable Formula Parser, Symbolic Auto-Diff & DAG CSE
+│   ├── tkm_core.c              # DSL Parser, Hierarchical Scopes & Liveness Arena Planner
+│   ├── tkm_codegen.c           # Table-Driven Bi-Directional NVRTC CUDA C++ & Hook JIT Generator
+│   ├── tkm_safetensors.c       # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
+│   ├── tkm_gguf.c              # Zero-Dependency Pure-C mmap .gguf v2/v3 Inspector & Loader
+│   ├── tkm_tokenizer.c         # Standalone Pure-C HuggingFace & GGUF BPE Engine
+│   ├── tkm_grammar.c           # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
+│   ├── tkm_image.c             # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
+│   ├── tkm_audio.c             # Standalone Pure-C WAV Decoder, Sinc Resampler & Slaney Mel Frontend
+│   ├── tkm_gpu_internal.cuh    # Shared Zero-RDC GPU Runtime Structs & Cross-TU Kernel Prototypes
+│   ├── tkm_sampling_helpers.cuh # Shared Device Top-K / Top-P CDF & Grammar Bitmask Helpers
+│   ├── tkm_v11_kernels.cuh     # Conv1D, CrossGQA, GatedDeltaNet SSM & Positional Kernels
+│   ├── tkm_v12_kernels.cuh     # TimeEmbed, GroupNorm, AdaLN, Spatial Attn & MSELoss Kernels
+│   ├── tkm_nvrtc.cu            # NVRTC Compiler, Persistent SHA-256 CUBIN/PTX Disk Cache & PTX Audit
+│   ├── tkm_quant_moe_kernels.cu # WMMA W4A16/W8A16/FP8 Quantized GEMMs & Token-Grouped Sparse MoE
+│   ├── tkm_gpu.cu              # Core CUDA Graph Runtime, Dynamic Optimizer, GradAccum & LR Scheduler
+│   ├── tkm_kv_infer.cu         # Stateful KV-Cache, Speculative Decoding, VLM & DPO/SimPO/GRPO
+│   ├── tkm_paged_kv.cu         # Block-Table Paged KV-Cache, CoW Prefix Sharing & Continuous Batching
+│   ├── tkm_diffusion.cu        # Generative Diffusion, Flow-Matching Training & 4-Solver CFG Sampling
+│   ├── tkm_lora_moe_audit.cu   # Safetensors Quant/LoRA/MoE Bridges, Host Offload & Audit Probes
+│   ├── tkm_multigpu.cu         # Single-Node Multi-GPU Pipeline & Tensor Parallelism Collectives
+│   ├── tkm_studio.c            # Pure-C Local Web Studio HTTP Server & JSON APIs
+│   ├── tkm_studio_ui.h         # Embedded Zero-Dependency HTML5/SVG/Canvas Multilingual Studio UI
+│   └── main.c                  # Standalone CLI Entry (tkm.exe / tkm)
+├── examples/
+│   ├── hf_common.h             # Shared HF/GGUF LLM config, safetensors inspector & DSL synthesizer
+│   ├── hf_vlm_common.h         # Shared HF & mmproj.gguf ViT config & multimodal encoder helpers
+│   ├── hf_whisper_common.h     # Shared OpenAI Whisper Conv1D Encoder + CrossGQA Decoder helpers
+│   ├── hf_diffusion_common.h   # Shared Pure-C Diffusers CLIP + UNet/DiT + AutoencoderKL VAE helpers
+│   ├── hf_llm_chat.c           # Generic zero-Python HF/GGUF runner (+ Speculative, Grammar, MoE)
+│   ├── hf_vlm_chat.c           # Zero-Python Multimodal VLM runner (HF & mmproj.gguf + PNG/JPEG)
+│   ├── hf_whisper_asr.c        # Zero-Python OpenAI Whisper Speech-to-Text runner (WAV -> Text)
+│   ├── hf_diffusion.c          # Zero-Python Text-to-Image / Img2Img / Inpainting Diffusion runner
+│   ├── tkm_serve.c             # Pure-C OpenAI Server (Paged KV, Vision, Whisper, Images)
+│   ├── tiny_llm_train.c        # Pure-C Tiny-Llama AdamW pre-training, resume & generation
+│   ├── tiny_diffusion_train.c  # Pure-C DiT / UNet Rectified-Flow trainer & PNG grid sampler
+│   ├── qlora_finetune.c        # Pure-C QLoRA fine-tuner (standalone + HF PEFT exporter)
+│   ├── align_finetune.c        # Zero-extra-VRAM Single-Base SFT / DPO / SimPO / Online GRPO aligner
+│   ├── mnist_idx.c             # External C ABI caller using raw MNIST IDX files
+│   └── cifar10_bin.c           # External C ABI caller for CIFAR-10 binary batches
+├── tests/
+│   ├── tkm_audit.h             # Decoupled Layer-1 & Layer-2 verification interface
+│   ├── tkm_audit_engine.cu     # Layer 1: Zero-calculus NVRTC, Paged KV, MoE, SSM, Hook & Graph Audit
+│   ├── tkm_cpu_ref.c           # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
+│   ├── tkm_audit_math.c        # Layer 2: GPU-vs-FP64, Alignment, VLM, mmproj, CrossGQA, GDN & MoE
+│   ├── tkm_audit_grammar.c     # Standalone Constrained EBNF & JSON Schema PDA Audit
+│   ├── tkm_audit_image.c       # Standalone PNG/JPEG/BMP/PPM/Base64/SmolVLM Codec Audit
+│   ├── tkm_audit_audio.c       # Standalone WAV/Sinc-Resampler/RFFT-400/Slaney-Mel Audio Audit
+│   └── audit_main.c            # Unified CLI runner (tkm_audit.exe / tkm_audit)
+├── models/                     # Reference .tkm graphs (ResNet, LLaMA, MoE, Hybrid SSM, VLM, DiT, UNet)
+├── docs/
+│   ├── ARCHITECTURE.md         # Compiler passes, Paged KV, MoE, Whisper, SSM, Hooks & Two-Tier Audit
+│   ├── BENCHMARKS.md           # Full RTX 3060 hardware benchmark tables (LLM, VLM, ASR, Diffusion)
+│   ├── CLI_GUIDE.md            # Complete CLI & zero-Python application reference
+│   ├── C_API.md                # Host-side C ABI, SDK linking & deployment guide
+│   ├── CONTRIBUTING_OP.md      # Formula-only & learnable w operator authoring guide
+│   ├── OPERATORS.md            # Registered research operators & academic paper credits
+│   ├── SPEC_DSL.md             # Complete .tkm language & operator specification
+│   └── TRADEMARK.md            # Branding and redistribution policy
+├── assets/                     # Logo & Tokamak Studio screenshots
+├── build.bat                   # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
+├── Makefile                    # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.0.0)
+└── README.md
+```
