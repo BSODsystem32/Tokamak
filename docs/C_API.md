@@ -1098,7 +1098,17 @@ int   tkm_graph_register_formula_op(TkmGraph *g, const char *dsl_name,
                                     const char *fwd_expr, const char *bwd_expr,
                                     const char *bwd_w_expr, int has_weight,
                                     float default_fval, const char *citation);
+int   tkm_graph_register_multivar_op(TkmGraph *g, const char *dsl_name,
+                                     const char *const *param_names, int num_params,
+                                     const char *fwd_expr, int has_weight,
+                                     float default_fval, const char *citation);
+int   tkm_register_multivar_op(const char *dsl_name,
+                               const char *const *param_names, int num_params,
+                               const char *fwd_expr, int has_weight,
+                               float default_fval, const char *citation);
 ```
+
+`tkm_graph_register_multivar_op` and `tkm_register_multivar_op` (`v14.0.0`) register multi-variable formula operators (up to 8 named parameters plus optional learnable `w`) used as 2–3 input FFN/GEMM epilogues, `GQA(score=, mask=, attn_norm=)` hooks, or `GatedDeltaNet(decay=, beta=, state_update=)` hooks, automatically computing all symbolic partial derivatives.
 
 When `bwd_expr` (or `bwd_w_expr` when `has_weight != 0`) is `NULL`, Tokamak automatically derives the symbolic derivative from `fwd_expr` and optimizes both forward and backward kernels via DAG CSE and strength reduction. `dsl_name` must match `[A-Za-z_][A-Za-z0-9_]*` (max 63 characters). `tkm_graph_register_formula_op` registers a graph-scoped static operator owned by `g` (identical to `.tkm` `defop` declarations), whereas `tkm_register_formula_op` registers a process-wide operator reusable across graphs (up to a static cap of `TKM_MAX_CUSTOM_OPS = 128`). Global registration and `tkm_reset_custom_ops()` are not thread-safe and must be called from a single thread before building or compiling any graphs/runtimes; re-registering an existing name with an identical formula is idempotent, redefining it with a different formula is rejected, and `tkm_reset_custom_ops()` refuses to clear the registry while any active graph/runtime references global custom operators. For multi-threaded workloads or isolated per-model operators, prefer `.tkm` `defop` or `tkm_graph_register_formula_op`. `tkm_codegen_cuda_string_ex(g, 0)` omits backward kernels entirely; `tkm_codegen_cuda_string(g)` guards backward kernels with `#ifndef TKM_INFER_ONLY` so `tkm_runtime_ignite_inference` automatically skips compiling them.
 

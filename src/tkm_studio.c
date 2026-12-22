@@ -52,7 +52,7 @@ typedef int tkm_sock_t;
 #include <stdlib.h>
 #include <string.h>
 
-#define TKM_STUDIO_VERSION      "13.3.2"
+#define TKM_STUDIO_VERSION      "14.0.0"
 #define TKM_STUDIO_MAX_REQ_BODY (256 * 1024)
 #define TKM_STUDIO_MAX_HDR_LEN  (16 * 1024)
 
@@ -534,6 +534,9 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sanitize_op_ident(raw_name, op_name, sizeof(op_name));
     free(raw_name);
 
+    char *raw_mode = json_get_string_alloc(body, len, "mode");
+    const char *mode = (raw_mode && raw_mode[0]) ? raw_mode : "pointwise";
+
     double w_val = 1.0, fval = 1.0, xmin = -4.0, xmax = 4.0;
     int has_w = 0, samples = 201;
     json_get_double(body, len, "w", &w_val);
@@ -547,47 +550,129 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     if (samples > 512) samples = 512;
     if (xmax <= xmin) { xmin = -4.0; xmax = 4.0; }
 
+    /* Configure variable table & default fixed values by Hook mode */
+    const char *vnames[TKM_FORMULA_MAX_VARS];
+    double base_vals[TKM_FORMULA_MAX_VARS];
+    int n_vars = 0;
+    int primary_idx = 0;
+    int w_idx = -1;
+    int diff_all_data = 0;
+    if (!strcmp(mode, "epilogue")) {
+        vnames[0] = "g"; base_vals[0] = 0.0;
+        vnames[1] = "u"; base_vals[1] = 0.7;
+        vnames[2] = "r"; base_vals[2] = 0.3;
+        n_vars = 3; diff_all_data = 1;
+        if (has_w) { vnames[3] = "w"; base_vals[3] = w_val; w_idx = 3; n_vars = 4; }
+    } else if (!strcmp(mode, "attn_score") || !strcmp(mode, "attn_norm")) {
+        vnames[0] = "s";   base_vals[0] = 0.0;
+        vnames[1] = "q";   base_vals[1] = 8.0;
+        vnames[2] = "k";   base_vals[2] = 3.0;
+        vnames[3] = "h";   base_vals[3] = 1.0;
+        vnames[4] = "nh";  base_vals[4] = 8.0;
+        vnames[5] = "seq"; base_vals[5] = 64.0;
+        n_vars = 6;
+        if (has_w) { vnames[6] = "w"; base_vals[6] = w_val; w_idx = 6; n_vars = 7; }
+    } else if (!strcmp(mode, "attn_mask")) {
+        vnames[0] = "q";   base_vals[0] = 0.0;
+        vnames[1] = "k";   base_vals[1] = 0.0;
+        vnames[2] = "h";   base_vals[2] = 0.0;
+        vnames[3] = "nh";  base_vals[3] = 8.0;
+        vnames[4] = "seq"; base_vals[4] = 64.0;
+        n_vars = 5; has_w = 0;
+    } else if (!strcmp(mode, "ssm_decay")) {
+        vnames[0] = "a"; base_vals[0] = 0.0;
+        n_vars = 1;
+        if (has_w) { vnames[1] = "w"; base_vals[1] = w_val; w_idx = 1; n_vars = 2; }
+    } else if (!strcmp(mode, "ssm_state")) {
+        vnames[0] = "s"; base_vals[0] = 0.0;
+        vnames[1] = "k"; base_vals[1] = 0.5;
+        vnames[2] = "v"; base_vals[2] = 0.8;
+        vnames[3] = "u"; base_vals[3] = 0.2;
+        vnames[4] = "g"; base_vals[4] = 0.9;
+        vnames[5] = "b"; base_vals[5] = 0.4;
+        n_vars = 6; has_w = 0; diff_all_data = 1;
+    } else {
+        mode = "pointwise";
+        vnames[0] = "x"; base_vals[0] = 0.0;
+        vnames[1] = "w"; base_vals[1] = w_val;
+        w_idx = 1; n_vars = 2;
+    }
+    const char *pvar = vnames[primary_idx];
+
     /* Validate syntax */
     char err_buf[256] = "";
-    if (!tkm_formula_validate(expr, err_buf, sizeof(err_buf))) {
+    if (!tkm_formula_validate_vars(expr, vnames, n_vars, err_buf, sizeof(err_buf))) {
         sb_append(&sb, "{\"ok\":false,\"error\":");
         sb_json_str(&sb, err_buf[0] ? err_buf : "Invalid formula syntax.");
         sb_append_char(&sb, '}');
-        free(expr);
+        free(raw_mode); free(expr);
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
     }
 
-    /* Symbolic differentiation */
-    char *bwd_x = tkm_formula_diff_string(expr, "x", err_buf, sizeof(err_buf));
+    /* Symbolic differentiation w.r.t. primary variable & optional w / extra inputs */
+    char *bwd_x = tkm_formula_diff_vars_string(expr, vnames, n_vars, pvar, err_buf, sizeof(err_buf));
     if (!bwd_x) {
         sb_append(&sb, "{\"ok\":false,\"error\":");
-        sb_json_str(&sb, err_buf[0] ? err_buf : "Symbolic differentiation w.r.t. x failed.");
+        sb_json_str(&sb, err_buf[0] ? err_buf : "Symbolic differentiation failed.");
         sb_append_char(&sb, '}');
-        free(expr);
+        free(raw_mode); free(expr);
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
     }
 
     char *bwd_w = NULL;
-    if (has_w) {
-        bwd_w = tkm_formula_diff_string(expr, "w", err_buf, sizeof(err_buf));
+    if (has_w && w_idx >= 0) {
+        bwd_w = tkm_formula_diff_vars_string(expr, vnames, n_vars, "w", err_buf, sizeof(err_buf));
         if (!bwd_w) {
             sb_append(&sb, "{\"ok\":false,\"error\":");
             sb_json_str(&sb, err_buf[0] ? err_buf : "Symbolic differentiation w.r.t. w failed.");
             sb_append_char(&sb, '}');
-            free(bwd_x);
-            free(expr);
+            free(bwd_x); free(raw_mode); free(expr);
             return studio_return_json(&sb, 200, out_ct, out_body, out_len);
         }
     }
 
-    /* DAG CSE CUDA previews (dw before grad to match compiler bwd order) */
-    char *cuda_fwd = tkm_formula_emit_cuda_cse(expr, "val", "=", "x", "w", "    ");
-    char *cuda_bwd = has_w
-        ? tkm_formula_emit_cuda_joint_cse(bwd_w, "dw", "+= grad *", bwd_x, "grad", "*=", "x", "w", "    ")
-        : tkm_formula_emit_cuda_cse(bwd_x, "grad", "*=", "x", "w", "    ");
+    /* Extra partial derivatives for multi-var modes */
+    char *partials[TKM_FORMULA_MAX_VARS];
+    for (int i = 0; i < TKM_FORMULA_MAX_VARS; i++) partials[i] = NULL;
+    partials[0] = bwd_x;
+    if (diff_all_data) {
+        for (int i = 1; i < n_vars; i++) {
+            if (i == w_idx) continue;
+            partials[i] = tkm_formula_diff_vars_string(expr, vnames, n_vars, vnames[i], NULL, 0);
+        }
+    }
+
+    /* DAG CSE CUDA previews */
+    const char *fwd_e[1] = { expr };
+    const char *fwd_d[1] = { "val" };
+    const char *fwd_a[1] = { "=" };
+    char *cuda_fwd = tkm_formula_emit_cuda_vars_cse(fwd_e, fwd_d, fwd_a, 1, vnames, vnames, n_vars, "    ");
+
+    const char *bwd_e[TKM_FORMULA_MAX_STMTS];
+    const char *bwd_d[TKM_FORMULA_MAX_STMTS];
+    const char *bwd_a[TKM_FORMULA_MAX_STMTS];
+    char dst_buf[TKM_FORMULA_MAX_STMTS][24];
+    int nb = 0;
+    if (has_w && bwd_w) {
+        bwd_e[nb] = bwd_w; bwd_d[nb] = "dw"; bwd_a[nb] = "+= grad *"; nb++;
+    }
+    if (diff_all_data) {
+        for (int i = 0; i < n_vars && nb < TKM_FORMULA_MAX_STMTS; i++) {
+            if (i == w_idx || !partials[i]) continue;
+            snprintf(dst_buf[nb], sizeof(dst_buf[nb]), "d_%s", vnames[i]);
+            bwd_e[nb] = partials[i]; bwd_d[nb] = dst_buf[nb]; bwd_a[nb] = "= grad *"; nb++;
+        }
+    } else {
+        bwd_e[nb] = bwd_x; bwd_d[nb] = "grad"; bwd_a[nb] = "*="; nb++;
+    }
+    char *cuda_bwd = tkm_formula_emit_cuda_vars_cse(bwd_e, bwd_d, bwd_a, nb, vnames, vnames, n_vars, "    ");
 
     /* Build JSON response */
-    sb_append(&sb, "{\"ok\":true,\"name\":");
+    sb_append(&sb, "{\"ok\":true,\"mode\":");
+    sb_json_str(&sb, mode);
+    sb_append(&sb, ",\"primary_var\":");
+    sb_json_str(&sb, pvar);
+    sb_append(&sb, ",\"name\":");
     sb_json_str(&sb, op_name);
     sb_append(&sb, ",\"expr\":");
     sb_json_str(&sb, expr);
@@ -596,7 +681,19 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sb_append(&sb, ",\"bwd_w\":");
     if (bwd_w) sb_json_str(&sb, bwd_w);
     else       sb_append(&sb, "null");
-    sb_append(&sb, ",\"cuda_fwd\":");
+    sb_append(&sb, ",\"partials\":[");
+    int pcnt = 0;
+    for (int i = 0; i < n_vars; i++) {
+        const char *pe = (i == w_idx) ? bwd_w : partials[i];
+        if (!pe) continue;
+        if (pcnt++ > 0) sb_append_char(&sb, ',');
+        sb_append(&sb, "{\"var\":");
+        sb_json_str(&sb, vnames[i]);
+        sb_append(&sb, ",\"expr\":");
+        sb_json_str(&sb, pe);
+        sb_append_char(&sb, '}');
+    }
+    sb_append(&sb, "],\"cuda_fwd\":");
     sb_json_str(&sb, cuda_fwd ? cuda_fwd : "");
     sb_append(&sb, ",\"cuda_bwd\":");
     sb_json_str(&sb, cuda_bwd ? cuda_bwd : "");
@@ -605,15 +702,43 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     StudioBuf dsl_snip, c_snip;
     sb_init(&dsl_snip, 256);
     sb_init(&c_snip, 256);
-    if (has_w) {
-        sb_printf(&dsl_snip, "defop %s(x, w=%.6g) = %s", op_name, w_val, expr);
-        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 1, ", op_name, expr);
-        sb_append_c_float(&c_snip, w_val);
+    sb_printf(&dsl_snip, "defop %s(", op_name);
+    int d_n = 0;
+    for (int i = 0; i < n_vars; i++) {
+        if (i == w_idx && !has_w) continue;
+        if (d_n++ > 0) sb_append(&dsl_snip, ", ");
+        if (i == w_idx) sb_printf(&dsl_snip, "w=%.6g", w_val);
+        else            sb_append(&dsl_snip, vnames[i]);
+    }
+    sb_printf(&dsl_snip, ") = %s", expr);
+    if (!strcmp(mode, "attn_score"))
+        sb_printf(&dsl_snip, "\n# Usage: GQA(q=8, kv=2, d=64, score=%s)", op_name);
+    else if (!strcmp(mode, "attn_mask"))
+        sb_printf(&dsl_snip, "\n# Usage: GQA(q=8, kv=2, d=64, mask=%s)", op_name);
+    else if (!strcmp(mode, "attn_norm"))
+        sb_printf(&dsl_snip, "\n# Usage: GQA(q=8, kv=2, d=64, attn_norm=%s)", op_name);
+    else if (!strcmp(mode, "ssm_decay"))
+        sb_printf(&dsl_snip, "\n# Usage: GatedDeltaNet(heads=4, d=32, decay=%s)", op_name);
+    else if (!strcmp(mode, "ssm_state"))
+        sb_printf(&dsl_snip, "\n# Usage: GatedDeltaNet(heads=4, d=32, state_update=%s)", op_name);
+    else if (!strcmp(mode, "epilogue"))
+        sb_printf(&dsl_snip, "\n# Usage: { gate: FC(128); up: FC(128); skip: Identity } -> %s", op_name);
+
+    if (!strcmp(mode, "pointwise")) {
+        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, %d, ", op_name, expr, has_w ? 1 : 0);
+        sb_append_c_float(&c_snip, has_w ? w_val : fval);
         sb_append(&c_snip, ", \"Custom\");");
     } else {
-        sb_printf(&dsl_snip, "defop %s(x) = %s", op_name, expr);
-        sb_printf(&c_snip, "tkm_register_formula_op(\"%s\", \"%s\", NULL, NULL, 0, ", op_name, expr);
-        sb_append_c_float(&c_snip, fval);
+        sb_printf(&c_snip, "const char *vars[] = {");
+        int cn = 0;
+        for (int i = 0; i < n_vars; i++) {
+            if (i == w_idx) continue;
+            if (cn++ > 0) sb_append(&c_snip, ",");
+            sb_printf(&c_snip, "\"%s\"", vnames[i]);
+        }
+        sb_printf(&c_snip, "};\ntkm_graph_register_multivar_op(&g, \"%s\", vars, %d, \"%s\", %d, ",
+                  op_name, cn, expr, has_w ? 1 : 0);
+        sb_append_c_float(&c_snip, has_w ? w_val : fval);
         sb_append(&c_snip, ", \"Custom\");");
     }
     if (dsl_snip.oom || c_snip.oom) sb.oom = 1;
@@ -624,7 +749,10 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sb_free(&dsl_snip);
     sb_free(&c_snip);
 
-    /* Sample curve arrays */
+    /* Sample curve arrays along primary variable */
+    double eval_v[TKM_FORMULA_MAX_VARS];
+    for (int i = 0; i < n_vars; i++) eval_v[i] = base_vals[i];
+
     sb_append(&sb, ",\"curve\":{\"x\":[");
     for (int i = 0; i < samples; i++) {
         double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
@@ -633,28 +761,28 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     }
     sb_append(&sb, "],\"y\":[");
     for (int i = 0; i < samples; i++) {
-        double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+        eval_v[primary_idx] = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
         double y = 0.0;
         if (i > 0) sb_append_char(&sb, ',');
-        if (tkm_formula_eval_f64(expr, x, w_val, fval, &y) && isfinite(y)) sb_json_num(&sb, y);
+        if (tkm_formula_eval_vars_f64(expr, vnames, eval_v, n_vars, fval, &y) && isfinite(y)) sb_json_num(&sb, y);
         else sb_append(&sb, "null");
     }
     sb_append(&sb, "],\"dy\":[");
     for (int i = 0; i < samples; i++) {
-        double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+        eval_v[primary_idx] = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
         double dy = 0.0;
         if (i > 0) sb_append_char(&sb, ',');
-        if (tkm_formula_eval_f64(bwd_x, x, w_val, fval, &dy) && isfinite(dy)) sb_json_num(&sb, dy);
+        if (tkm_formula_eval_vars_f64(bwd_x, vnames, eval_v, n_vars, fval, &dy) && isfinite(dy)) sb_json_num(&sb, dy);
         else sb_append(&sb, "null");
     }
     sb_append(&sb, "]");
     if (bwd_w) {
         sb_append(&sb, ",\"dw\":[");
         for (int i = 0; i < samples; i++) {
-            double x = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
+            eval_v[primary_idx] = xmin + (xmax - xmin) * (double)i / (double)(samples - 1);
             double dw = 0.0;
             if (i > 0) sb_append_char(&sb, ',');
-            if (tkm_formula_eval_f64(bwd_w, x, w_val, fval, &dw) && isfinite(dw)) sb_json_num(&sb, dw);
+            if (tkm_formula_eval_vars_f64(bwd_w, vnames, eval_v, n_vars, fval, &dw) && isfinite(dw)) sb_json_num(&sb, dw);
             else sb_append(&sb, "null");
         }
         sb_append_char(&sb, ']');
@@ -674,12 +802,13 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     for (int i = 0; i < 5; i++) {
         double xp = probes[i];
         double fp = 0.0, fm = 0.0, fp2 = 0.0, fm2 = 0.0, anal = 0.0;
-        int ok = tkm_formula_eval_f64(expr, xp + h,       w_val, fval, &fp)  &&
-                 tkm_formula_eval_f64(expr, xp - h,       w_val, fval, &fm)  &&
-                 tkm_formula_eval_f64(expr, xp + 2.0 * h, w_val, fval, &fp2) &&
-                 tkm_formula_eval_f64(expr, xp - 2.0 * h, w_val, fval, &fm2) &&
-                 tkm_formula_eval_f64(bwd_x, xp,          w_val, fval, &anal);
-        if (!ok || !isfinite(fp) || !isfinite(fm) || !isfinite(fp2) || !isfinite(fm2) || !isfinite(anal)) {
+        eval_v[primary_idx] = xp + h;       int ok1 = tkm_formula_eval_vars_f64(expr, vnames, eval_v, n_vars, fval, &fp);
+        eval_v[primary_idx] = xp - h;       int ok2 = tkm_formula_eval_vars_f64(expr, vnames, eval_v, n_vars, fval, &fm);
+        eval_v[primary_idx] = xp + 2.0 * h; int ok3 = tkm_formula_eval_vars_f64(expr, vnames, eval_v, n_vars, fval, &fp2);
+        eval_v[primary_idx] = xp - 2.0 * h; int ok4 = tkm_formula_eval_vars_f64(expr, vnames, eval_v, n_vars, fval, &fm2);
+        eval_v[primary_idx] = xp;           int ok5 = tkm_formula_eval_vars_f64(bwd_x, vnames, eval_v, n_vars, fval, &anal);
+        if (!(ok1 && ok2 && ok3 && ok4 && ok5) ||
+            !isfinite(fp) || !isfinite(fm) || !isfinite(fp2) || !isfinite(fm2) || !isfinite(anal)) {
             continue;
         }
         double num = (-fp2 + 8.0 * fp - 8.0 * fm + fm2) / (12.0 * h);
@@ -715,8 +844,10 @@ static int handle_api_formula_analyze(const char *body, size_t len,
     sb_free(&pbuf);
     free(cuda_fwd);
     free(cuda_bwd);
+    for (int i = 1; i < n_vars; i++) free(partials[i]);
     free(bwd_w);
     free(bwd_x);
+    free(raw_mode);
     free(expr);
     return studio_return_json(&sb, 200, out_ct, out_body, out_len);
 }

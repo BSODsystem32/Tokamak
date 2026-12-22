@@ -1018,6 +1018,11 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
         if (n->op == OP_GQA_ATTN) {
+            if (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id)) {
+                fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) uses programmable Attention hooks (score/mask/attn_norm), which are not yet supported in Paged-KV decode.\n", i, n->tag);
+                free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
+                return 0;
+            }
             if (num_kv >= TKM_MAX_KV_LAYERS) return 0;
             pk->node_to_kv_slot[i]      = num_kv;
             pk->kv_layer_heads[num_kv]  = n->kv_heads;

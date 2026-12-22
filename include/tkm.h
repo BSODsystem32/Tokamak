@@ -161,6 +161,11 @@ typedef struct {
     const char      *bwd_expr;
     const char      *bwd_w_expr;
     const char      *citation;
+    /* v14.0.0: Multi-variable programmable defop & Hook metadata (zero-initialized for built-ins) */
+    int              num_inputs;
+    int              num_params;
+    char             param_names[8][16];
+    const char      *bwd_input_exprs[3];
 } TkmOpSpec;
 
 typedef enum {
@@ -248,6 +253,13 @@ typedef struct {
     int        is_ext_cond;
     int        adaln_rms;
     int        fval_explicit;
+    /* v14.0.0: Programmable Attention & SSM Hook spec IDs (TKM_HOOK_NONE = default built-in) */
+    int        attn_score_spec_id;
+    int        attn_mask_spec_id;
+    int        attn_norm_spec_id;
+    int        ssm_decay_spec_id;
+    int        ssm_beta_spec_id;
+    int        ssm_state_spec_id;
 
     int        left_nodes[TKM_MAX_CHAIN];
     int        left_len;
@@ -282,6 +294,8 @@ typedef struct {
 } PlasmaGroup;
 
 #define TKM_GRAPH_INIT_MAGIC 0x544B4752u
+#define TKM_HOOK_NONE        (-1000000)
+#define TKM_HAS_HOOK(sid)    ((sid) != TKM_HOOK_NONE)
 
 typedef struct TkmGraph {
     uint32_t         init_magic;
@@ -323,6 +337,7 @@ const TkmOpSpec     *tkm_find_spec_by_name(const char *dsl_name);
 const TkmOpSpec     *tkm_find_spec_by_index(int index);
 const TkmOpSpec     *tkm_find_spec_by_node(const TkmNode *node);
 const TkmOpSpec     *tkm_find_spec_for_node(const TkmGraph *g, const TkmNode *node);
+const TkmOpSpec     *tkm_find_spec_by_id(const TkmGraph *g, int spec_id);
 const TkmOpSpec     *tkm_find_spec_in_graph(const TkmGraph *g, const char *dsl_name, int *out_spec_id);
 int                  tkm_get_spec_index(const TkmOpSpec *spec);
 int                  tkm_get_spec_count(void);
@@ -348,6 +363,22 @@ TKM_API int          tkm_graph_register_formula_op(TkmGraph   *g,
                                                    int         has_weight,
                                                    float       default_fval,
                                                    const char *citation);
+/* v14.0.0: Multi-variable programmable defop / Hook registration (graph-scoped & global) */
+TKM_API int          tkm_graph_register_multivar_op(TkmGraph          *g,
+                                                    const char        *dsl_name,
+                                                    const char *const *param_names,
+                                                    int                num_params,
+                                                    const char        *fwd_expr,
+                                                    int                has_weight,
+                                                    float              default_fval,
+                                                    const char        *citation);
+TKM_API int          tkm_register_multivar_op(const char        *dsl_name,
+                                              const char *const *param_names,
+                                              int                num_params,
+                                              const char        *fwd_expr,
+                                              int                has_weight,
+                                              float              default_fval,
+                                              const char        *citation);
 int                  tkm_eval_math_expr(const char *expr, float x, float fval, float *out_value);
 int                  tkm_eval_math_expr_w(const char *expr, float x, float w, float fval, float *out_value);
 int                  tkm_eval_math_expr_w_f64(const char *expr, double x, double w, double fval, double *out_value);

@@ -326,12 +326,45 @@ static int new_node(TkmGraph *g, const TkmOpSpec *spec, int in0, int in1, int in
     n->upsample_mode = 0;
     n->time_flip_sin_to_cos = 1;
     n->rng_type = RNG_DEFAULT;
+    n->attn_score_spec_id = TKM_HOOK_NONE;
+    n->attn_mask_spec_id  = TKM_HOOK_NONE;
+    n->attn_norm_spec_id  = TKM_HOOK_NONE;
+    n->ssm_decay_spec_id  = TKM_HOOK_NONE;
+    n->ssm_beta_spec_id   = TKM_HOOK_NONE;
+    n->ssm_state_spec_id  = TKM_HOOK_NONE;
     snprintf(n->tag, sizeof(n->tag), "%s_%d", tag ? tag : (spec ? spec->dsl_name : "input"), id);
     assign_unique_scope(g, n, scope_path);
     return id;
 }
 
-static void parse_args(const char **p, TkmNode *n) {
+static int resolve_hook_spec(TkmGraph *g, const char *hook_name, const char *role,
+                             const char *const *allowed_vars, int n_allowed) {
+    int sid = -1;
+    const TkmOpSpec *sp = tkm_find_spec_in_graph(g, hook_name, &sid);
+    if (!sp || !sp->fwd_expr) {
+        fprintf(stderr, "[TKM Error] Unknown or non-formula hook '%s' for %s (define via 'defop').\n",
+                hook_name, role);
+        exit(1);
+    }
+    for (int i = 0; i < sp->num_params; i++) {
+        int ok = 0;
+        for (int j = 0; j < n_allowed; j++) {
+            if (strcmp(sp->param_names[i], allowed_vars[j]) == 0) { ok = 1; break; }
+        }
+        if (!ok) {
+            fprintf(stderr, "[TKM Error] Hook '%s' for %s uses unsupported variable '%s'.\n",
+                    hook_name, role, sp->param_names[i]);
+            exit(1);
+        }
+    }
+    if (tkm_is_global_custom_spec_id(sid) && !g->uses_global_custom_ops) {
+        g->uses_global_custom_ops = 1;
+        tkm_custom_ops_retain();
+    }
+    return sid;
+}
+
+static void parse_args(TkmGraph *g, const char **p, TkmNode *n) {
     skip_ws(p);
     if (**p != '(') return;
     (*p)++;
@@ -349,10 +382,48 @@ static void parse_args(const char **p, TkmNode *n) {
                 char rname[32];
                 read_label_ident(p, rname, sizeof(rname));
                 n->rng_type = tkm_parse_rng_name(rname);
-            } else if (!strcmp(key, "causal") || !strcmp(key, "mask")) {
+            } else if (!strcmp(key, "causal")) {
                 char value[32];
                 read_label_ident(p, value, sizeof(value));
                 n->causal = !strcmp(value, "true") || !strcmp(value, "causal") || !strcmp(value, "1");
+            } else if (!strcmp(key, "mask")) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                if (!strcmp(value, "true") || !strcmp(value, "causal") || !strcmp(value, "1")) {
+                    n->causal = 1;
+                } else if (!strcmp(value, "false") || !strcmp(value, "none") || !strcmp(value, "0")) {
+                    n->causal = 0;
+                } else if (n->op == OP_GQA_ATTN) {
+                    static const char *const k_mask_vars[] = { "q", "k", "h", "nh", "seq" };
+                    n->attn_mask_spec_id = resolve_hook_spec(g, value, "GQA(mask=...)", k_mask_vars, 5);
+                } else {
+                    n->causal = 0;
+                }
+            } else if (!strcmp(key, "score") && n->op == OP_GQA_ATTN) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                static const char *const k_score_vars[] = { "s", "q", "k", "h", "nh", "seq", "w" };
+                n->attn_score_spec_id = resolve_hook_spec(g, value, "GQA(score=...)", k_score_vars, 7);
+            } else if (!strcmp(key, "attn_norm") && n->op == OP_GQA_ATTN) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                static const char *const k_norm_vars[] = { "s", "q", "k", "h", "nh", "seq", "w" };
+                n->attn_norm_spec_id = resolve_hook_spec(g, value, "GQA(attn_norm=...)", k_norm_vars, 7);
+            } else if (!strcmp(key, "decay") && n->op == OP_GATED_DELTANET) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                static const char *const k_decay_vars[] = { "a", "x", "w" };
+                n->ssm_decay_spec_id = resolve_hook_spec(g, value, "GatedDeltaNet(decay=...)", k_decay_vars, 3);
+            } else if (!strcmp(key, "beta") && n->op == OP_GATED_DELTANET) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                static const char *const k_beta_vars[] = { "b", "x", "w" };
+                n->ssm_beta_spec_id = resolve_hook_spec(g, value, "GatedDeltaNet(beta=...)", k_beta_vars, 3);
+            } else if (!strcmp(key, "state_update") && n->op == OP_GATED_DELTANET) {
+                char value[64];
+                read_label_ident(p, value, sizeof(value));
+                static const char *const k_state_vars[] = { "s", "k", "v", "u", "g", "b" };
+                n->ssm_state_spec_id = resolve_hook_spec(g, value, "GatedDeltaNet(state_update=...)", k_state_vars, 6);
             } else if (!strcmp(key, "bias")) {
                 char value[32];
                 read_label_ident(p, value, sizeof(value));
@@ -669,13 +740,18 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
         if (**p == '}') (*p)++;
         skip_ws(p);
         if ((*p)[0] == '-' && (*p)[1] == '>') *p += 2;
-        char mop_s[32];
+        char mop_s[64];
         read_label_ident(p, mop_s, sizeof(mop_s));
-        const TkmOpSpec *mspec = tkm_find_spec_by_name(mop_s);
+        const TkmOpSpec *mspec = tkm_find_spec_in_graph(g, mop_s, NULL);
         if (!mspec) { fprintf(stderr, "Unknown merge op '%s'\n", mop_s); exit(1); }
+        if (mspec->op == OP_USER_FLUID && mspec->num_inputs >= 2 && nb != mspec->num_inputs) {
+            fprintf(stderr, "[TKM Parse Error] Multi-input defop '%s' expects %d branch(es), got %d.\n",
+                    mop_s, mspec->num_inputs, nb);
+            exit(1);
+        }
         int nid = new_node(g, mspec, nb > 0 ? ends[0] : -1, nb > 1 ? ends[1] : -1, nb > 2 ? ends[2] : -1, tag, scope_path);
         if (!strcmp(mop_s, "AdaRMSNorm")) g->nodes[nid].adaln_rms = 1;
-        parse_args(p, &g->nodes[nid]);
+        parse_args(g, p, &g->nodes[nid]);
         return nid;
     }
 
@@ -698,7 +774,7 @@ static int parse_step(TkmGraph *g, const char **p, int cur_in, const char *tag, 
     } else if (!strcmp(op_s, "AdaRMSNorm")) {
         g->nodes[nid].adaln_rms = 1;
     }
-    parse_args(p, &g->nodes[nid]);
+    parse_args(g, p, &g->nodes[nid]);
     if ((spec->op == OP_CONV || spec->op == OP_CONV1D || spec->op == OP_FC) && !g->nodes[nid].no_bias) {
         int bid = new_node(g, tkm_find_spec_by_op(OP_BIAS), nid, -1, -1, tag, scope_path);
         /* Pair Bias directly with its owning Conv/FC scope so they expose <scope>.weight and <scope>.bias */
@@ -729,7 +805,7 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             break;
         }
         if (match_kw(p, "defop")) {
-            /* Syntax: defop Name(x[, w][, default=1.5]) = <math_expr> [;|\n] */
+            /* Syntax: defop Name(p0[, p1, ...][, w[=1.0]][, default=1.5]) = <math_expr> [;|\n] */
             skip_ws(p);
             char op_name[64];
             read_label_ident(p, op_name, sizeof(op_name));
@@ -740,6 +816,9 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             skip_ws(p);
             int has_w = 0;
             float def_fval = 1.0f;
+            char pnames_buf[8][16];
+            const char *pnames[8];
+            int n_pnames = 0;
             if (**p == '(') {
                 (*p)++;
                 while (**p && **p != ')') {
@@ -749,8 +828,17 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
                     skip_ws(p);
                     if (!strcmp(param, "w")) {
                         has_w = 1;
+                        if (**p == '=') { (*p)++; def_fval = (float)read_num(p); }
                     } else if (!strcmp(param, "default") || !strcmp(param, "fval")) {
                         if (**p == '=') { (*p)++; def_fval = (float)read_num(p); }
+                    } else if (param[0]) {
+                        if (n_pnames >= 8 || strlen(param) >= 16) {
+                            fprintf(stderr, "[TKM Error] Too many or too long parameters in defop '%s'.\n", op_name);
+                            exit(1);
+                        }
+                        snprintf(pnames_buf[n_pnames], sizeof(pnames_buf[n_pnames]), "%s", param);
+                        pnames[n_pnames] = pnames_buf[n_pnames];
+                        n_pnames++;
                     }
                     skip_ws(p);
                     if (**p == ',') (*p)++;
@@ -774,8 +862,15 @@ static int parse_statement_block(TkmGraph *g, const char **p, int cur_tail, int 
             if (!expr_buf) { fprintf(stderr, "[TKM Error] OOM parsing defop '%s'.\n", op_name); exit(1); }
             memcpy(expr_buf, estart, elen);
             expr_buf[elen] = '\0';
-            if (tkm_graph_register_formula_op(g, op_name, expr_buf, NULL, NULL, has_w, def_fval,
-                                              "DSL defop (graph-scoped static auto-diff)") == -1) {
+            int reg_rc;
+            if (n_pnames == 0 || (n_pnames == 1 && !strcmp(pnames[0], "x"))) {
+                reg_rc = tkm_graph_register_formula_op(g, op_name, expr_buf, NULL, NULL, has_w, def_fval,
+                                                       "DSL defop (graph-scoped static auto-diff)");
+            } else {
+                reg_rc = tkm_graph_register_multivar_op(g, op_name, pnames, n_pnames, expr_buf, has_w, def_fval,
+                                                        "DSL defop (v14 multi-variable static auto-diff)");
+            }
+            if (reg_rc == -1) {
                 fprintf(stderr, "[TKM Error] Failed to compile defop '%s' = %s\n", op_name, expr_buf);
                 free(expr_buf);
                 exit(1);
@@ -1384,6 +1479,25 @@ void tkm_infer_shapes(TkmGraph *g) {
             case OP_MUL:
                 if (n->c_out > 0) n->C = n->c_out;
                 break;
+            case OP_USER_FLUID:
+                if (n->c_out > 0) n->C = n->c_out;
+                if (n->in1 >= 0) {
+                    const TkmNode *b1 = &g->nodes[n->in1];
+                    if (in0->H != b1->H || in0->W != b1->W || in0->C != b1->C) {
+                        fprintf(stderr, "[TKM Shape Error] Multi-input defop node #%d (%s) branch 1 mismatch: [%dx%dx%d] vs [%dx%dx%d]\n",
+                                i, n->tag, in0->H, in0->W, in0->C, b1->H, b1->W, b1->C);
+                        exit(1);
+                    }
+                }
+                if (n->in2 >= 0) {
+                    const TkmNode *b2 = &g->nodes[n->in2];
+                    if (in0->H != b2->H || in0->W != b2->W || in0->C != b2->C) {
+                        fprintf(stderr, "[TKM Shape Error] Multi-input defop node #%d (%s) branch 2 mismatch: [%dx%dx%d] vs [%dx%dx%d]\n",
+                                i, n->tag, in0->H, in0->W, in0->C, b2->H, b2->W, b2->C);
+                        exit(1);
+                    }
+                }
+                break;
             case OP_GQA_ATTN:
                 n->C = n->q_heads * n->head_dim;
                 if (n->head_dim > 0) {
@@ -1495,6 +1609,8 @@ static void bind_node_fwd_resources(const TkmGraph *g, TkmKernelSig *fs, const T
     }
     if ((f & RES_BRANCH_IN) && n->in1 >= 0)
         add_karg(fs, KARG_BRANCH_IN,  n->in1, slot, "const __half2* __restrict__", "branch_in");
+    if ((f & RES_BRANCH_IN) && n->in2 >= 0)
+        add_karg(fs, KARG_BRANCH_IN,  n->in2, slot, "const __half2* __restrict__", "branch2_in");
 }
 
 static void bind_node_bwd_resources(const TkmGraph *g, TkmKernelSig *bs, const TkmNode *n, int slot) {
@@ -1504,6 +1620,10 @@ static void bind_node_bwd_resources(const TkmGraph *g, TkmKernelSig *bs, const T
     if ((f & RES_BRANCH_IN) && n->in1 >= 0) {
         add_karg(bs, KARG_BRANCH_IN,   n->in1, slot, "const __half2* __restrict__", "branch_in");
         add_karg(bs, KARG_DBRANCH_OUT, n->in1, slot, "__half2* __restrict__",       "dbranch_out");
+    }
+    if ((f & RES_BRANCH_IN) && n->in2 >= 0) {
+        add_karg(bs, KARG_BRANCH_IN,   n->in2, slot, "const __half2* __restrict__", "branch2_in");
+        add_karg(bs, KARG_DBRANCH_OUT, n->in2, slot, "__half2* __restrict__",       "dbranch2_out");
     }
     if (f & RES_SAVE_MASK)    add_karg(bs, KARG_SAVE_MASK,   n->id,  slot, "const uint16_t* __restrict__", "save_mask");
     if ((f & RES_SAVE_XHAT) && (n->op != OP_QKNORM || n->q_c == 0 || n->has_qknorm))
@@ -1577,7 +1697,7 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
         for (int i = 0; vec4_ok && i < pg->count; i++) {
             const TkmNode *cn = &g->nodes[pg->node_ids[i]];
             const TkmOpSpec *sp = tkm_find_spec_for_node(g, cn);
-            if (cn->op == OP_ROPE || (sp && (sp->res_flags & (RES_RNG_SEED | RES_SAVE_MASK)))) {
+            if (cn->op == OP_ROPE || (sp && (sp->res_flags & (RES_RNG_SEED | RES_SAVE_MASK | RES_BRANCH_IN)))) {
                 vec4_ok = 0;
                 break;
             }
@@ -1625,6 +1745,13 @@ static int tkm_nodes_struct_equal(const TkmGraph *g, const TkmNode *a, const Tkm
     if (a->has_qknorm != b->has_qknorm || a->has_rope != b->has_rope) return 0;
     if (a->pos2d_mode != b->pos2d_mode) return 0;
     if ((a->in1 >= 0) != (b->in1 >= 0)) return 0;
+    if ((a->in2 >= 0) != (b->in2 >= 0)) return 0;
+    if (a->attn_score_spec_id != b->attn_score_spec_id ||
+        a->attn_mask_spec_id  != b->attn_mask_spec_id ||
+        a->attn_norm_spec_id  != b->attn_norm_spec_id ||
+        a->ssm_decay_spec_id  != b->ssm_decay_spec_id ||
+        a->ssm_beta_spec_id   != b->ssm_beta_spec_id ||
+        a->ssm_state_spec_id  != b->ssm_state_spec_id) return 0;
     if (memcmp(&a->fval, &b->fval, sizeof(float)) != 0) return 0;
     if (memcmp(&a->fval2, &b->fval2, sizeof(float)) != 0) return 0;
     if (memcmp(&a->rope_theta, &b->rope_theta, sizeof(float)) != 0) return 0;
@@ -2025,7 +2152,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             PlasmaGroup *pg = &g->groups[gid];
             pg->anchor_id = n->in0;
             pg->H = n->H; pg->W = n->W; pg->C = n->C;
-            if (n->op == OP_MUL && n->left_len > 0) pg->is_twin_epilogue = 1;
+            if ((n->op == OP_MUL || n->op == OP_USER_FLUID) && n->left_len > 0) pg->is_twin_epilogue = 1;
 
             int cur = i;
             while (cur >= 0 && cur < g->num_nodes && pg->count < TKM_MAX_GROUP_OPS) {
