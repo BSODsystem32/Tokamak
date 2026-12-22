@@ -7004,14 +7004,141 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+
+    /* L1.22a: W4A16/W8A16 LOP3/uint4/half-warp GEMV & Vectorized FP16/INT8 Split-KV */
+    {
+        int ok = 1;
+        /* Qwen2.5-0.5B-like dims: K=896 (triggers half-warp uint4/int4 fast path) + K=2048 (full-warp) */
+        const char *dsl_w4_kv =
+            "input: 1x16x1\n"
+            "flow:\n"
+            "  emb: Embedding(256, 896)\n"
+            "  b0: {\n"
+            "    q: RMSNorm -> FC(896, bias=false, quant=w4a16, group_size=64) -> RoPE(d=64)\n"
+            "    k: RMSNorm -> FC(128, bias=false, quant=w4a16, group_size=64) -> RoPE(d=64)\n"
+            "    v: RMSNorm -> FC(128, bias=false, quant=w4a16, group_size=64)\n"
+            "  } -> GQA(q=14, kv=2, d=64, causal=true) -> FC(896, bias=false, quant=w4a16, group_size=64)\n"
+            "  ffn: {\n"
+            "    g: RMSNorm -> FC(2048, bias=false, quant=w4a16, group_size=64) -> SiLU\n"
+            "    u: RMSNorm -> FC(2048, bias=false, quant=w4a16, group_size=64)\n"
+            "  } -> Mul -> FC(896, bias=false, quant=w4a16, group_size=64)\n"
+            "  out: RMSNorm -> FC(256, bias=false, quant=w8a16, group_size=64)\n";
+
+        TkmGraph g;
+        tkm_graph_init(&g);
+        char errbuf[256] = {0};
+        if (!tkm_parse_dsl_safe(&g, dsl_w4_kv, 1, errbuf, sizeof(errbuf)) ||
+            !tkm_optimize_and_bind_safe(&g, errbuf, sizeof(errbuf))) {
+            fprintf(stderr, "  [FAIL] L1.22a DSL parse/opt failed: %s\n", errbuf);
+            ok = 0;
+        } else {
+            tkm_plan_memory_ex(&g, 0);
+            char *csrc = tkm_codegen_cuda_string_ex(&g, 0);
+            TkmRuntime *rt_f16 = csrc ? tkm_runtime_ignite_inference(&g, csrc) : NULL;
+            TkmRuntime *rt_i8  = csrc ? tkm_runtime_ignite_inference(&g, csrc) : NULL;
+            if (!rt_f16 || !rt_i8) {
+                fprintf(stderr, "  [FAIL] L1.22a ignite failed.\n");
+                ok = 0;
+            } else {
+                /* Exercise both FP16 Split-KV and INT8 Split-KV across prefill (16) + 20 decode steps */
+                tkm_runtime_enable_kv_cache_ex(rt_f16, 512, TKM_KV_FP16);
+                tkm_runtime_enable_kv_cache_ex(rt_i8,  512, TKM_KV_INT8);
+                int32_t prompt[16];
+                for (int i = 0; i < 16; i++) prompt[i] = (i * 7 + 3) % 256;
+                float logits_f16[256], logits_i8[256];
+                /* Prefill 16 tokens (exercises WMMA W4A16 & multirow GEMV) */
+                if (!tkm_runtime_prefill_tokens(rt_f16, prompt, 16, logits_f16, 256) ||
+                    !tkm_runtime_prefill_tokens(rt_i8,  prompt, 16, logits_i8,  256)) {
+                    fprintf(stderr, "  [FAIL] L1.22a prefill failed.\n");
+                    ok = 0;
+                }
+                /* Decode 20 tokens (exercises half-warp & full-warp W4/W8 GEMV + Split-KV CUDA Graph) */
+                for (int step = 0; step < 20 && ok; step++) {
+                    int32_t tok = (step * 11 + 5) % 256;
+                    if (!tkm_runtime_decode_step_token(rt_f16, &tok, logits_f16, 256) ||
+                        !tkm_runtime_decode_step_token(rt_i8,  &tok, logits_i8,  256)) {
+                        fprintf(stderr, "  [FAIL] L1.22a decode step %d failed.\n", step);
+                        ok = 0;
+                        break;
+                    }
+                    for (int v = 0; v < 256; v++) {
+                        if (!isfinite(logits_f16[v]) || !isfinite(logits_i8[v])) {
+                            fprintf(stderr, "  [FAIL] L1.22a non-finite logit at step %d v=%d\n", step, v);
+                            ok = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (rt_f16) tkm_runtime_free(rt_f16);
+            if (rt_i8)  tkm_runtime_free(rt_i8);
+            tkm_free_string(csrc);
+        }
+        tkm_graph_free(&g);
+
+        /* Odd N_out=17 guard: verifies half-warp shfl_mask safety on divergent warps (W4A16 & W8A16) */
+        if (ok) {
+            const char *dsl_odd_w4 =
+                "input: 1x1x896\n"
+                "flow:\n"
+                "  p4: FC(17, bias=false, quant=w4a16, group_size=64)\n";
+            const char *dsl_odd_w8 =
+                "input: 1x1x896\n"
+                "flow:\n"
+                "  p8: FC(17, bias=false, quant=w8a16, group_size=64)\n";
+            const char *odd_dsls[2] = { dsl_odd_w4, dsl_odd_w8 };
+            float h_in[896], h_out[17];
+            for (int i = 0; i < 896; i++) h_in[i] = 0.02f * (float)((i % 11) - 5);
+            for (int k = 0; k < 2 && ok; k++) {
+                TkmGraph go;
+                tkm_graph_init(&go);
+                if (!tkm_parse_dsl_safe(&go, odd_dsls[k], 1, errbuf, sizeof(errbuf)) ||
+                    !tkm_optimize_and_bind_safe(&go, errbuf, sizeof(errbuf))) {
+                    fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d parse/opt failed: %s\n", k, errbuf);
+                    ok = 0;
+                } else {
+                    tkm_plan_memory_ex(&go, 0);
+                    char *cs = tkm_codegen_cuda_string_ex(&go, 0);
+                    TkmRuntime *rto = cs ? tkm_runtime_ignite_inference(&go, cs) : NULL;
+                    if (!rto) {
+                        fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d ignite failed.\n", k);
+                        ok = 0;
+                    } else {
+                        size_t nret = tkm_runtime_forward(rto, h_in, h_out, 17);
+                        if (nret != 17) { ok = 0; }
+                        for (int j = 0; j < 17 && ok; j++) {
+                            if (!isfinite(h_out[j])) {
+                                fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d non-finite out[%d]\n", k, j);
+                                ok = 0;
+                            }
+                        }
+                        tkm_runtime_free(rto);
+                    }
+                    tkm_free_string(cs);
+                }
+                tkm_graph_free(&go);
+            }
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.22a W4A16/W8A16 LOP3+uint4 Half-Warp GEMV & Vectorized Split-KV] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0–v14.0 BF16/FP8, CUSTOM OPS, STUDIO & PROGRAMMABLE HOOKS GATE   \n");
+    printf("  LAYER 1 (LATEST): v13.0–v14.2 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
     printf("=========================================================================================\n");
     int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
+    fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -7046,6 +7173,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
+    fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

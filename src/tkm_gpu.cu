@@ -2252,15 +2252,21 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
     const NodeGpuState *st = &rt->nstate[nid];
     int K = st->in_dim, N_out = st->out_dim;
     if (st->quant_type == TKM_QUANT_W4A16) {
-        if (rows == 1 && !d_active_rows) {
+        int gs = st->quant_group_size;
+        int w4_hw_ok = ((K & 31) == 0 && K < 2048 && gs >= 32 && (gs & (gs - 1)) == 0);
+        if (rows == 1 && w4_hw_ok) {
+            k_w4a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
+                (__half*)out_ptr, d_active_rows, K, N_out, gs);
+        } else if (rows == 1 && !d_active_rows) {
             dim3 g4((N_out + 7) / 8, 1);
             k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                (__half*)out_ptr, 1, K, N_out, st->quant_group_size);
+                (__half*)out_ptr, 1, K, N_out, gs);
         } else if (rows <= 8) {
             k_w4a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                (__half*)out_ptr, d_active_rows, rows, K, N_out, st->quant_group_size);
+                (__half*)out_ptr, d_active_rows, rows, K, N_out, gs);
         } else if (rows <= 256) {
             dim3 gwm((N_out + 63) / 64, (rows + 31) / 32);
             k_w4a16_wmma_gemm_fwd_h<<<gwm, 128, 0, rt->stream>>>(
@@ -2287,15 +2293,21 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
             }
         }
     } else if (st->quant_type == TKM_QUANT_W8A16) {
-        if (rows == 1 && !d_active_rows) {
+        int gs = st->quant_group_size;
+        int w8_hw_ok = ((K & 15) == 0 && K < 2048 && gs >= 16 && (gs & (gs - 1)) == 0);
+        if (rows == 1 && w8_hw_ok) {
+            k_w8a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
+                (__half*)out_ptr, d_active_rows, K, N_out, gs);
+        } else if (rows == 1 && !d_active_rows) {
             dim3 g8((N_out + 7) / 8, 1);
             k_w8a16_gemv_fwd_h<<<g8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
-                (__half*)out_ptr, 1, K, N_out, st->quant_group_size);
+                (__half*)out_ptr, 1, K, N_out, gs);
         } else if (rows <= 8) {
             k_w8a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, st->d_W_q8, st->d_W_qscales,
-                (__half*)out_ptr, d_active_rows, rows, K, N_out, st->quant_group_size);
+                (__half*)out_ptr, d_active_rows, rows, K, N_out, gs);
         } else {
             int gs = st->quant_group_size;
             int ng = K / gs;
@@ -2384,7 +2396,11 @@ static void exec_raw_quant_proj_fwd(TkmRuntime *rt, int quant_type, int gs,
                                     int rows, const int32_t *d_active_rows,
                                     int K, int N_out, const void *in_ptr, void *out_ptr) {
     if (quant_type == TKM_QUANT_W4A16) {
-        if (rows == 1 && !d_active_rows) {
+        int w4_hw_ok = ((K & 31) == 0 && K < 2048 && gs >= 32 && (gs & (gs - 1)) == 0);
+        if (rows == 1 && w4_hw_ok) {
+            k_w4a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, d_active_rows, K, N_out, gs);
+        } else if (rows == 1 && !d_active_rows) {
             dim3 g4((N_out + 7) / 8, 1);
             k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, 1, K, N_out, gs);
@@ -2412,7 +2428,11 @@ static void exec_raw_quant_proj_fwd(TkmRuntime *rt, int quant_type, int gs,
             }
         }
     } else if (quant_type == TKM_QUANT_W8A16) {
-        if (rows == 1 && !d_active_rows) {
+        int w8_hw_ok = ((K & 15) == 0 && K < 2048 && gs >= 16 && (gs & (gs - 1)) == 0);
+        if (rows == 1 && w8_hw_ok) {
+            k_w8a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
+                (const __half*)in_ptr, d_q8, d_sc, (__half*)out_ptr, d_active_rows, K, N_out, gs);
+        } else if (rows == 1 && !d_active_rows) {
             dim3 g8((N_out + 7) / 8, 1);
             k_w8a16_gemv_fwd_h<<<g8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, d_q8, d_sc, (__half*)out_ptr, 1, K, N_out, gs);

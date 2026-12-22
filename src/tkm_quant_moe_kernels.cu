@@ -34,6 +34,115 @@ __global__ void k_w4a16_init_default(uint32_t * __restrict__ q4,
     }
 }
 
+/* =========================================================================
+   v14.2.0: Fast branchless 4-bit -> FP16x2 LOP3 unpack & vectorized GEMV
+   ========================================================================= */
+static __device__ __forceinline__ __half2 tkm_w4_lop3_h2(uint32_t shifted_pq, __half2 bias_h2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t res;
+    /* (shifted_pq & 0x000F000F) | 0x64006400 => LUT = (0xF0 & 0xCC) | 0xAA = 0xEA */
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
+        : "=r"(res)
+        : "r"(shifted_pq), "r"(0x000F000Fu), "r"(0x64006400u));
+    return __hsub2(*reinterpret_cast<const __half2*>(&res), bias_h2);
+#else
+    float lo = (float)(shifted_pq & 0xFu) - (__low2float(bias_h2) - 1024.0f);
+    float hi = (float)((shifted_pq >> 16) & 0xFu) - (__high2float(bias_h2) - 1024.0f);
+    return __floats2half2_rn(lo, hi);
+#endif
+}
+
+/* Dot product of 8 packed 4-bit weights (pq) with 8 FP16 activations (xv = float4)
+ * using single-cycle __byte_perm + LOP3 + FP16x2 FMA, accumulated in FP32. */
+static __device__ __forceinline__ float tkm_w4_dot8_f4(uint32_t pq, float4 xv, __half2 bias_h2) {
+    uint32_t x01 = __float_as_uint(xv.x);
+    uint32_t x23 = __float_as_uint(xv.y);
+    uint32_t x45 = __float_as_uint(xv.z);
+    uint32_t x67 = __float_as_uint(xv.w);
+    uint32_t r04 = __byte_perm(x01, x45, 0x5410u);
+    uint32_t r15 = __byte_perm(x01, x45, 0x7632u);
+    uint32_t r26 = __byte_perm(x23, x67, 0x5410u);
+    uint32_t r37 = __byte_perm(x23, x67, 0x7632u);
+    __half2 w04 = tkm_w4_lop3_h2(pq,       bias_h2);
+    __half2 w15 = tkm_w4_lop3_h2(pq >> 4,  bias_h2);
+    __half2 w26 = tkm_w4_lop3_h2(pq >> 8,  bias_h2);
+    __half2 w37 = tkm_w4_lop3_h2(pq >> 12, bias_h2);
+    __half2 p0  = __hfma2(*reinterpret_cast<const __half2*>(&r15), w15,
+                          __hmul2(*reinterpret_cast<const __half2*>(&r04), w04));
+    __half2 p1  = __hfma2(*reinterpret_cast<const __half2*>(&r37), w37,
+                          __hmul2(*reinterpret_cast<const __half2*>(&r26), w26));
+    float2 f0 = __half22float2(p0);
+    float2 f1 = __half22float2(p1);
+    return (f0.x + f0.y) + (f1.x + f1.y);
+}
+
+static __device__ __forceinline__ float tkm_w8_dot8_f4(int2 pw, float4 xv) {
+    uint32_t x01 = __float_as_uint(xv.x);
+    uint32_t x23 = __float_as_uint(xv.y);
+    uint32_t x45 = __float_as_uint(xv.z);
+    uint32_t x67 = __float_as_uint(xv.w);
+    __half2 h01 = *reinterpret_cast<const __half2*>(&x01);
+    __half2 h23 = *reinterpret_cast<const __half2*>(&x23);
+    __half2 h45 = *reinterpret_cast<const __half2*>(&x45);
+    __half2 h67 = *reinterpret_cast<const __half2*>(&x67);
+    float2 f01 = __half22float2(h01);
+    float2 f23 = __half22float2(h23);
+    float2 f45 = __half22float2(h45);
+    float2 f67 = __half22float2(h67);
+    float d = 0.0f;
+    d = fmaf(f01.x, (float)(int8_t)((pw.x >>  0) & 0xFF), d);
+    d = fmaf(f01.y, (float)(int8_t)((pw.x >>  8) & 0xFF), d);
+    d = fmaf(f23.x, (float)(int8_t)((pw.x >> 16) & 0xFF), d);
+    d = fmaf(f23.y, (float)(int8_t)((pw.x >> 24) & 0xFF), d);
+    d = fmaf(f45.x, (float)(int8_t)((pw.y >>  0) & 0xFF), d);
+    d = fmaf(f45.y, (float)(int8_t)((pw.y >>  8) & 0xFF), d);
+    d = fmaf(f67.x, (float)(int8_t)((pw.y >> 16) & 0xFF), d);
+    d = fmaf(f67.y, (float)(int8_t)((pw.y >> 24) & 0xFF), d);
+    return d;
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_hw_fwd_h(const __half * __restrict__ X,
+                           const uint32_t * __restrict__ W_q4,
+                           const __half * __restrict__ scales,
+                           const uint8_t * __restrict__ zeros,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size) {
+    if (d_active_rows && *d_active_rows <= 0) return;
+    int hw_id = threadIdx.x >> 4;   /* 0..15 (16 half-warps per CTA) */
+    int lane  = threadIdx.x & 15;   /* 0..15 */
+    int n     = blockIdx.x * 16 + hw_id;
+    if (n >= N_out) return;
+
+    int K32 = K >> 5;
+    int g_shift = __ffs(group_size) - 1;
+    int ng = K >> g_shift;
+    const uint4   *w_u4  = reinterpret_cast<const uint4*>(W_q4 + (size_t)n * (size_t)(K >> 3));
+    const float4  *x_f4  = reinterpret_cast<const float4*>(X);
+    const __half  *s_row = scales + (size_t)n * (size_t)ng;
+    const uint8_t *z_row = zeros  + (size_t)n * (size_t)ng;
+
+    float acc = 0.0f;
+    for (int k32 = lane; k32 < K32; k32 += 16) {
+        uint4 pq4 = __ldg(&w_u4[k32]);
+        int g = (k32 << 5) >> g_shift;
+        float s = __half2float(__ldg(&s_row[g]));
+        float z = (float)__ldg(&z_row[g]);
+        __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+        int x_idx = k32 << 2;
+        float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2);
+        d      += tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2);
+        d      += tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2);
+        d      += tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+        acc = fmaf(d, s, acc);
+    }
+    unsigned int shfl_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+    #pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(shfl_mask, acc, m);
+    if (lane == 0) Y[n] = __float2half(acc);
+}
+
 __global__ __launch_bounds__(256, 4)
 void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
                         const uint32_t * __restrict__ W_q4,
@@ -48,31 +157,44 @@ void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
     if (r >= rows || n >= N_out) return;
 
     int K8 = K >> 3;
-    int ng = K / group_size;
+    int is_pow2 = ((group_size & (group_size - 1)) == 0);
+    int g_shift = is_pow2 ? (__ffs(group_size) - 1) : 0;
+    int ng = is_pow2 ? (K >> g_shift) : (K / group_size);
     const __half   *x_row = X + (size_t)r * (size_t)K;
     const uint32_t *w_row = W_q4 + (size_t)n * (size_t)K8;
     const __half   *s_row = scales + (size_t)n * (size_t)ng;
     const uint8_t  *z_row = zeros  + (size_t)n * (size_t)ng;
+    const float4   *x_f4  = reinterpret_cast<const float4*>(x_row);
 
     float acc = 0.0f;
-    for (int k8 = lane; k8 < K8; k8 += 32) {
-        uint32_t pq = w_row[k8];
-        int g = (k8 << 3) / group_size;
-        float s = __half2float(s_row[g]);
-        float z = (float)z_row[g];
-        const __half2 *xh2 = (const __half2*)(x_row + (k8 << 3));
-        __half2 h01 = xh2[0], h23 = xh2[1], h45 = xh2[2], h67 = xh2[3];
-        float dot8 = 0.0f;
-        dot8 = fmaf(__low2float(h01),  (float)((pq >>  0) & 0xFu) - z, dot8);
-        dot8 = fmaf(__high2float(h01), (float)((pq >>  4) & 0xFu) - z, dot8);
-        dot8 = fmaf(__low2float(h23),  (float)((pq >>  8) & 0xFu) - z, dot8);
-        dot8 = fmaf(__high2float(h23), (float)((pq >> 12) & 0xFu) - z, dot8);
-        dot8 = fmaf(__low2float(h45),  (float)((pq >> 16) & 0xFu) - z, dot8);
-        dot8 = fmaf(__high2float(h45), (float)((pq >> 20) & 0xFu) - z, dot8);
-        dot8 = fmaf(__low2float(h67),  (float)((pq >> 24) & 0xFu) - z, dot8);
-        dot8 = fmaf(__high2float(h67), (float)((pq >> 28) & 0xFu) - z, dot8);
-        acc = fmaf(dot8, s, acc);
+    if ((K & 31) == 0 && is_pow2 && group_size >= 32) {
+        int K32 = K >> 5;
+        const uint4 *w_u4 = reinterpret_cast<const uint4*>(w_row);
+        for (int k32 = lane; k32 < K32; k32 += 32) {
+            uint4 pq4 = __ldg(&w_u4[k32]);
+            int g = (k32 << 5) >> g_shift;
+            float s = __half2float(__ldg(&s_row[g]));
+            float z = (float)__ldg(&z_row[g]);
+            __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+            int x_idx = k32 << 2;
+            float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2);
+            d      += tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2);
+            d      += tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2);
+            d      += tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+            acc = fmaf(d, s, acc);
+        }
+    } else {
+        for (int k8 = lane; k8 < K8; k8 += 32) {
+            uint32_t pq = __ldg(&w_row[k8]);
+            int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+            float s = __half2float(__ldg(&s_row[g]));
+            float z = (float)__ldg(&z_row[g]);
+            __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+            float d = tkm_w4_dot8_f4(pq, __ldg(&x_f4[k8]), bias_h2);
+            acc = fmaf(d, s, acc);
+        }
     }
+    #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
     if (lane == 0) Y[(size_t)r * (size_t)N_out + (size_t)n] = __float2half(acc);
 }
@@ -95,43 +217,83 @@ void k_w4a16_multirow_gemv_fwd_h(const __half * __restrict__ X,
     if (n >= N_out || act_rows <= 0) return;
 
     int K8 = K >> 3;
-    int ng = K / group_size;
+    int is_pow2 = ((group_size & (group_size - 1)) == 0);
+    int g_shift = is_pow2 ? (__ffs(group_size) - 1) : 0;
+    int ng = is_pow2 ? (K >> g_shift) : (K / group_size);
     const uint32_t *w_row = W_q4   + (size_t)n * (size_t)K8;
     const __half   *s_row = scales + (size_t)n * (size_t)ng;
     const uint8_t  *z_row = zeros  + (size_t)n * (size_t)ng;
+
+    /* Dedicated single-row fast path (CUDA Graph decode with d_active_rows == 1) */
+    if (act_rows == 1) {
+        const float4 *x_f4 = reinterpret_cast<const float4*>(X);
+        float acc = 0.0f;
+        if ((K & 31) == 0 && is_pow2 && group_size >= 32) {
+            int K32 = K >> 5;
+            const uint4 *w_u4 = reinterpret_cast<const uint4*>(w_row);
+            for (int k32 = lane; k32 < K32; k32 += 32) {
+                uint4 pq4 = __ldg(&w_u4[k32]);
+                int g = (k32 << 5) >> g_shift;
+                float s = __half2float(__ldg(&s_row[g]));
+                float z = (float)__ldg(&z_row[g]);
+                __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+                int x_idx = k32 << 2;
+                float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+                acc = fmaf(d, s, acc);
+            }
+        } else {
+            for (int k8 = lane; k8 < K8; k8 += 32) {
+                uint32_t pq = __ldg(&w_row[k8]);
+                int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+                float s = __half2float(__ldg(&s_row[g]));
+                float z = (float)__ldg(&z_row[g]);
+                __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+                acc = fmaf(tkm_w4_dot8_f4(pq, __ldg(&x_f4[k8]), bias_h2), s, acc);
+            }
+        }
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+        if (lane == 0) Y[n] = __float2half(acc);
+        return;
+    }
 
     float acc[8];
     #pragma unroll
     for (int r = 0; r < 8; r++) acc[r] = 0.0f;
 
-    for (int k8 = lane; k8 < K8; k8 += 32) {
-        uint32_t pq = __ldg(&w_row[k8]);
-        int g = (k8 << 3) / group_size;
-        float s = __half2float(__ldg(&s_row[g]));
-        float z = (float)__ldg(&z_row[g]);
-        float w0 = ((float)((pq >>  0) & 0xFu) - z) * s;
-        float w1 = ((float)((pq >>  4) & 0xFu) - z) * s;
-        float w2 = ((float)((pq >>  8) & 0xFu) - z) * s;
-        float w3 = ((float)((pq >> 12) & 0xFu) - z) * s;
-        float w4 = ((float)((pq >> 16) & 0xFu) - z) * s;
-        float w5 = ((float)((pq >> 20) & 0xFu) - z) * s;
-        float w6 = ((float)((pq >> 24) & 0xFu) - z) * s;
-        float w7 = ((float)((pq >> 28) & 0xFu) - z) * s;
-
-        int k_base = k8 << 3;
-        for (int r = 0; r < act_rows; r++) {
-            const __half2 *xh2 = (const __half2*)(X + (size_t)r * (size_t)K + k_base);
-            __half2 h01 = __ldg(&xh2[0]), h23 = __ldg(&xh2[1]), h45 = __ldg(&xh2[2]), h67 = __ldg(&xh2[3]);
-            float a = acc[r];
-            a = fmaf(__low2float(h01),  w0, a);
-            a = fmaf(__high2float(h01), w1, a);
-            a = fmaf(__low2float(h23),  w2, a);
-            a = fmaf(__high2float(h23), w3, a);
-            a = fmaf(__low2float(h45),  w4, a);
-            a = fmaf(__high2float(h45), w5, a);
-            a = fmaf(__low2float(h67),  w6, a);
-            a = fmaf(__high2float(h67), w7, a);
-            acc[r] = a;
+    if ((K & 31) == 0 && is_pow2 && group_size >= 32) {
+        int K32 = K >> 5;
+        const uint4 *w_u4 = reinterpret_cast<const uint4*>(w_row);
+        for (int k32 = lane; k32 < K32; k32 += 32) {
+            uint4 pq4 = __ldg(&w_u4[k32]);
+            int g = (k32 << 5) >> g_shift;
+            float s = __half2float(__ldg(&s_row[g]));
+            float z = (float)__ldg(&z_row[g]);
+            __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+            int x_idx = k32 << 2;
+            for (int r = 0; r < act_rows; r++) {
+                const float4 *x_f4 = reinterpret_cast<const float4*>(X + (size_t)r * (size_t)K);
+                float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2);
+                d      += tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+                acc[r] = fmaf(d, s, acc[r]);
+            }
+        }
+    } else {
+        for (int k8 = lane; k8 < K8; k8 += 32) {
+            uint32_t pq = __ldg(&w_row[k8]);
+            int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+            float s = __half2float(__ldg(&s_row[g]));
+            float z = (float)__ldg(&z_row[g]);
+            __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+            for (int r = 0; r < act_rows; r++) {
+                const float4 *x_f4 = reinterpret_cast<const float4*>(X + (size_t)r * (size_t)K);
+                acc[r] = fmaf(tkm_w4_dot8_f4(pq, __ldg(&x_f4[k8]), bias_h2), s, acc[r]);
+            }
         }
     }
     for (int r = 0; r < act_rows; r++) {
@@ -217,13 +379,23 @@ void k_w4a16_wmma_gemm_fwd_h(const __half * __restrict__ X,
         if (n < N_out && k8 < K8) {
             uint32_t pq = __ldg(&W_q4[(size_t)n * (size_t)K8 + (size_t)k8]);
             int g       = (k8 << 3) / group_size;
-            float s     = __half2float(__ldg(&scales[(size_t)n * (size_t)ng + (size_t)g]));
+            __half  sh  = __ldg(&scales[(size_t)n * (size_t)ng + (size_t)g]);
+            __half2 s2  = __half2half2(sh);
             float z     = (float)__ldg(&zeros[(size_t)n * (size_t)ng + (size_t)g]);
-            #pragma unroll
-            for (int q = 0; q < 8; q++) {
-                float w = ((float)((pq >> (4 * q)) & 0xFu) - z) * s;
-                smem.ab.w[n_loc][k8_loc * 8 + q] = __float2half(w);
-            }
+            __half2 b2  = __half2half2(__float2half(1024.0f + z));
+            __half2 w04 = __hmul2(tkm_w4_lop3_h2(pq,       b2), s2);
+            __half2 w15 = __hmul2(tkm_w4_lop3_h2(pq >> 4,  b2), s2);
+            __half2 w26 = __hmul2(tkm_w4_lop3_h2(pq >> 8,  b2), s2);
+            __half2 w37 = __hmul2(tkm_w4_lop3_h2(pq >> 12, b2), s2);
+            int c0 = k8_loc * 8;
+            smem.ab.w[n_loc][c0 + 0] = __low2half(w04);
+            smem.ab.w[n_loc][c0 + 1] = __low2half(w15);
+            smem.ab.w[n_loc][c0 + 2] = __low2half(w26);
+            smem.ab.w[n_loc][c0 + 3] = __low2half(w37);
+            smem.ab.w[n_loc][c0 + 4] = __high2half(w04);
+            smem.ab.w[n_loc][c0 + 5] = __high2half(w15);
+            smem.ab.w[n_loc][c0 + 6] = __high2half(w26);
+            smem.ab.w[n_loc][c0 + 7] = __high2half(w37);
         } else {
             #pragma unroll
             for (int q = 0; q < 8; q++) smem.ab.w[n_loc][k8_loc * 8 + q] = __float2half(0.0f);
@@ -317,6 +489,42 @@ __global__ void k_w8a16_init_default(int8_t * __restrict__ q8,
 }
 
 __global__ __launch_bounds__(256, 4)
+void k_w8a16_gemv_hw_fwd_h(const __half * __restrict__ X,
+                           const int8_t * __restrict__ W_q8,
+                           const __half * __restrict__ scales,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size) {
+    if (d_active_rows && *d_active_rows <= 0) return;
+    int hw_id = threadIdx.x >> 4;
+    int lane  = threadIdx.x & 15;
+    int n     = blockIdx.x * 16 + hw_id;
+    if (n >= N_out) return;
+
+    int K16 = K >> 4;
+    int g_shift = __ffs(group_size) - 1;
+    int ng = K >> g_shift;
+    const int4   *w_i4  = reinterpret_cast<const int4*>(W_q8 + (size_t)n * (size_t)K);
+    const float4 *x_f4  = reinterpret_cast<const float4*>(X);
+    const __half *s_row = scales + (size_t)n * (size_t)ng;
+
+    float acc = 0.0f;
+    for (int k16 = lane; k16 < K16; k16 += 16) {
+        int4 pw4 = __ldg(&w_i4[k16]);
+        int g = (k16 << 4) >> g_shift;
+        float s = __half2float(__ldg(&s_row[g]));
+        int x_idx = k16 << 1;
+        float d = tkm_w8_dot8_f4(make_int2(pw4.x, pw4.y), __ldg(&x_f4[x_idx + 0]));
+        d      += tkm_w8_dot8_f4(make_int2(pw4.z, pw4.w), __ldg(&x_f4[x_idx + 1]));
+        acc = fmaf(d, s, acc);
+    }
+    unsigned int shfl_mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+    #pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) acc += __shfl_xor_sync(shfl_mask, acc, m);
+    if (lane == 0) Y[n] = __float2half(acc);
+}
+
+__global__ __launch_bounds__(256, 4)
 void k_w8a16_gemv_fwd_h(const __half * __restrict__ X,
                         const int8_t * __restrict__ W_q8,
                         const __half * __restrict__ scales,
@@ -329,29 +537,36 @@ void k_w8a16_gemv_fwd_h(const __half * __restrict__ X,
     if (r >= rows || n >= N_out) return;
 
     int K8 = K >> 3;
-    int ng = K / group_size;
+    int is_pow2 = ((group_size & (group_size - 1)) == 0);
+    int g_shift = is_pow2 ? (__ffs(group_size) - 1) : 0;
+    int ng = is_pow2 ? (K >> g_shift) : (K / group_size);
     const __half *x_row = X + (size_t)r * (size_t)K;
-    const int2   *w_row = (const int2*)(W_q8 + (size_t)n * (size_t)K);
+    const int2   *w_row = reinterpret_cast<const int2*>(W_q8 + (size_t)n * (size_t)K);
     const __half *s_row = scales + (size_t)n * (size_t)ng;
+    const float4 *x_f4  = reinterpret_cast<const float4*>(x_row);
 
     float acc = 0.0f;
-    for (int k8 = lane; k8 < K8; k8 += 32) {
-        int2 pw = w_row[k8];
-        int g = (k8 << 3) / group_size;
-        float s = __half2float(s_row[g]);
-        const __half2 *xh2 = (const __half2*)(x_row + (k8 << 3));
-        __half2 h01 = xh2[0], h23 = xh2[1], h45 = xh2[2], h67 = xh2[3];
-        float dot8 = 0.0f;
-        dot8 = fmaf(__low2float(h01),  (float)(int8_t)((pw.x >>  0) & 0xFF), dot8);
-        dot8 = fmaf(__high2float(h01), (float)(int8_t)((pw.x >>  8) & 0xFF), dot8);
-        dot8 = fmaf(__low2float(h23),  (float)(int8_t)((pw.x >> 16) & 0xFF), dot8);
-        dot8 = fmaf(__high2float(h23), (float)(int8_t)((pw.x >> 24) & 0xFF), dot8);
-        dot8 = fmaf(__low2float(h45),  (float)(int8_t)((pw.y >>  0) & 0xFF), dot8);
-        dot8 = fmaf(__high2float(h45), (float)(int8_t)((pw.y >>  8) & 0xFF), dot8);
-        dot8 = fmaf(__low2float(h67),  (float)(int8_t)((pw.y >> 16) & 0xFF), dot8);
-        dot8 = fmaf(__high2float(h67), (float)(int8_t)((pw.y >> 24) & 0xFF), dot8);
-        acc = fmaf(dot8, s, acc);
+    if ((K & 15) == 0 && is_pow2 && group_size >= 16) {
+        int K16 = K >> 4;
+        const int4 *w_i4 = reinterpret_cast<const int4*>(w_row);
+        for (int k16 = lane; k16 < K16; k16 += 32) {
+            int4 pw4 = __ldg(&w_i4[k16]);
+            int g = (k16 << 4) >> g_shift;
+            float s = __half2float(__ldg(&s_row[g]));
+            int x_idx = k16 << 1;
+            float d = tkm_w8_dot8_f4(make_int2(pw4.x, pw4.y), __ldg(&x_f4[x_idx + 0]));
+            d      += tkm_w8_dot8_f4(make_int2(pw4.z, pw4.w), __ldg(&x_f4[x_idx + 1]));
+            acc = fmaf(d, s, acc);
+        }
+    } else {
+        for (int k8 = lane; k8 < K8; k8 += 32) {
+            int2 pw = __ldg(&w_row[k8]);
+            int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+            float s = __half2float(__ldg(&s_row[g]));
+            acc = fmaf(tkm_w8_dot8_f4(pw, __ldg(&x_f4[k8])), s, acc);
+        }
     }
+    #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
     if (lane == 0) Y[(size_t)r * (size_t)N_out + (size_t)n] = __float2half(acc);
 }
@@ -373,41 +588,69 @@ void k_w8a16_multirow_gemv_fwd_h(const __half * __restrict__ X,
     if (n >= N_out || act_rows <= 0) return;
 
     int K8 = K >> 3;
-    int ng = K / group_size;
-    const int2   *w_row = (const int2*)(W_q8 + (size_t)n * (size_t)K);
+    int is_pow2 = ((group_size & (group_size - 1)) == 0);
+    int g_shift = is_pow2 ? (__ffs(group_size) - 1) : 0;
+    int ng = is_pow2 ? (K >> g_shift) : (K / group_size);
+    const int2   *w_row = reinterpret_cast<const int2*>(W_q8 + (size_t)n * (size_t)K);
     const __half *s_row = scales + (size_t)n * (size_t)ng;
+
+    if (act_rows == 1) {
+        const float4 *x_f4 = reinterpret_cast<const float4*>(X);
+        float acc = 0.0f;
+        if ((K & 15) == 0 && is_pow2 && group_size >= 16) {
+            int K16 = K >> 4;
+            const int4 *w_i4 = reinterpret_cast<const int4*>(w_row);
+            for (int k16 = lane; k16 < K16; k16 += 32) {
+                int4 pw4 = __ldg(&w_i4[k16]);
+                int g = (k16 << 4) >> g_shift;
+                float s = __half2float(__ldg(&s_row[g]));
+                int x_idx = k16 << 1;
+                float d = tkm_w8_dot8_f4(make_int2(pw4.x, pw4.y), __ldg(&x_f4[x_idx + 0]));
+                d      += tkm_w8_dot8_f4(make_int2(pw4.z, pw4.w), __ldg(&x_f4[x_idx + 1]));
+                acc = fmaf(d, s, acc);
+            }
+        } else {
+            for (int k8 = lane; k8 < K8; k8 += 32) {
+                int2 pw = __ldg(&w_row[k8]);
+                int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+                float s = __half2float(__ldg(&s_row[g]));
+                acc = fmaf(tkm_w8_dot8_f4(pw, __ldg(&x_f4[k8])), s, acc);
+            }
+        }
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+        if (lane == 0) Y[n] = __float2half(acc);
+        return;
+    }
 
     float acc[8];
     #pragma unroll
     for (int r = 0; r < 8; r++) acc[r] = 0.0f;
 
-    for (int k8 = lane; k8 < K8; k8 += 32) {
-        int2 pw = __ldg(&w_row[k8]);
-        int g = (k8 << 3) / group_size;
-        float s = __half2float(__ldg(&s_row[g]));
-        float w0 = (float)(int8_t)((pw.x >>  0) & 0xFF) * s;
-        float w1 = (float)(int8_t)((pw.x >>  8) & 0xFF) * s;
-        float w2 = (float)(int8_t)((pw.x >> 16) & 0xFF) * s;
-        float w3 = (float)(int8_t)((pw.x >> 24) & 0xFF) * s;
-        float w4 = (float)(int8_t)((pw.y >>  0) & 0xFF) * s;
-        float w5 = (float)(int8_t)((pw.y >>  8) & 0xFF) * s;
-        float w6 = (float)(int8_t)((pw.y >> 16) & 0xFF) * s;
-        float w7 = (float)(int8_t)((pw.y >> 24) & 0xFF) * s;
-
-        int k_base = k8 << 3;
-        for (int r = 0; r < act_rows; r++) {
-            const __half2 *xh2 = (const __half2*)(X + (size_t)r * (size_t)K + k_base);
-            __half2 h01 = __ldg(&xh2[0]), h23 = __ldg(&xh2[1]), h45 = __ldg(&xh2[2]), h67 = __ldg(&xh2[3]);
-            float a = acc[r];
-            a = fmaf(__low2float(h01),  w0, a);
-            a = fmaf(__high2float(h01), w1, a);
-            a = fmaf(__low2float(h23),  w2, a);
-            a = fmaf(__high2float(h23), w3, a);
-            a = fmaf(__low2float(h45),  w4, a);
-            a = fmaf(__high2float(h45), w5, a);
-            a = fmaf(__low2float(h67),  w6, a);
-            a = fmaf(__high2float(h67), w7, a);
-            acc[r] = a;
+    if ((K & 15) == 0 && is_pow2 && group_size >= 16) {
+        int K16 = K >> 4;
+        const int4 *w_i4 = reinterpret_cast<const int4*>(w_row);
+        for (int k16 = lane; k16 < K16; k16 += 32) {
+            int4 pw4 = __ldg(&w_i4[k16]);
+            int g = (k16 << 4) >> g_shift;
+            float s = __half2float(__ldg(&s_row[g]));
+            int x_idx = k16 << 1;
+            for (int r = 0; r < act_rows; r++) {
+                const float4 *x_f4 = reinterpret_cast<const float4*>(X + (size_t)r * (size_t)K);
+                float d = tkm_w8_dot8_f4(make_int2(pw4.x, pw4.y), __ldg(&x_f4[x_idx + 0]));
+                d      += tkm_w8_dot8_f4(make_int2(pw4.z, pw4.w), __ldg(&x_f4[x_idx + 1]));
+                acc[r] = fmaf(d, s, acc[r]);
+            }
+        }
+    } else {
+        for (int k8 = lane; k8 < K8; k8 += 32) {
+            int2 pw = __ldg(&w_row[k8]);
+            int g = is_pow2 ? ((k8 << 3) >> g_shift) : ((k8 << 3) / group_size);
+            float s = __half2float(__ldg(&s_row[g]));
+            for (int r = 0; r < act_rows; r++) {
+                const float4 *x_f4 = reinterpret_cast<const float4*>(X + (size_t)r * (size_t)K);
+                acc[r] = fmaf(tkm_w8_dot8_f4(pw, __ldg(&x_f4[k8])), s, acc[r]);
+            }
         }
     }
     for (int r = 0; r < act_rows; r++) {

@@ -158,6 +158,22 @@ function Test-NeedsRebuild {
     return $false
 }
 
+function Remove-PartialOutputs {
+    param($Spec)
+    if ($Spec.PSObject.Properties["Output"] -and -not [string]::IsNullOrWhiteSpace($Spec.Output)) {
+        if (Test-Path $Spec.Output) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $Spec.Output
+        }
+    }
+    if ($Spec.PSObject.Properties["Outputs"] -and $Spec.Outputs) {
+        foreach ($p in $Spec.Outputs) {
+            if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path $p)) {
+                Remove-Item -Force -ErrorAction SilentlyContinue $p
+            }
+        }
+    }
+}
+
 function Invoke-ParallelJobs {
     param(
         [array]$JobSpecs,
@@ -210,6 +226,7 @@ function Invoke-ParallelJobs {
                 $running.RemoveAt($i)
 
                 if ($code -ne 0) {
+                    Remove-PartialOutputs $item.Spec
                     $stdout = if (Test-Path $item.OutLog) { Get-Content -Raw $item.OutLog } else { "" }
                     $stderr = if (Test-Path $item.ErrLog) { Get-Content -Raw $item.ErrLog } else { "" }
                     Write-Host "[Error] Failed ($code): $($item.Spec.Name)"
@@ -226,7 +243,21 @@ function Invoke-ParallelJobs {
 
         if ($failed -and $running.Count -gt 0) {
             foreach ($item in $running) {
-                try { if (-not $item.Proc.HasExited) { $item.Proc.Kill() } } catch {}
+                $wasKilled = $false
+                try {
+                    if (-not $item.Proc.HasExited) {
+                        $wasKilled = $true
+                        & cmd.exe /c "taskkill /T /F /PID $($item.Proc.Id) >nul 2>nul" | Out-Null
+                        [void]$item.Proc.WaitForExit(3000)
+                    } elseif ($item.Proc.ExitCode -ne 0) {
+                        $wasKilled = $true
+                    }
+                } catch {
+                    $wasKilled = $true
+                }
+                if ($wasKilled) {
+                    Remove-PartialOutputs $item.Spec
+                }
                 $item.Proc.Dispose()
             }
             $running.Clear()
@@ -277,7 +308,7 @@ foreach ($src in $LibCSrcs) {
     $obj  = "build\obj\lib\$base.obj"
     $LibObjs += $obj
     if (Test-NeedsRebuild -Output $obj -Inputs (@($src) + $HdrCoreC)) {
-        $CJobs += [PSCustomObject]@{ Name = $src; Command = "cl.exe $ClCommon /Fo`"$obj`" `"$src`"" }
+        $CJobs += [PSCustomObject]@{ Name = $src; Output = $obj; Command = "cl.exe $ClCommon /Fo`"$obj`" `"$src`"" }
     } else {
         $script:SkippedCount++
     }
@@ -288,7 +319,7 @@ foreach ($src in $LibCuSrcs) {
     $obj  = "build\obj\lib\$base.obj"
     $LibObjs += $obj
     if (Test-NeedsRebuild -Output $obj -Inputs (@($src) + $HdrCoreCu)) {
-        $CuJobs += [PSCustomObject]@{ Name = $src; Command = "nvcc $NvccCommon -c `"$src`" -o `"$obj`"" }
+        $CuJobs += [PSCustomObject]@{ Name = $src; Output = $obj; Command = "nvcc $NvccCommon -c `"$src`" -o `"$obj`"" }
     } else {
         $script:SkippedCount++
     }
@@ -312,7 +343,7 @@ if ($WantAudit -and -not $WantTkm) {
 
 foreach ($es in $ExtraSpecs) {
     if (Test-NeedsRebuild -Output $es.Obj -Inputs (@($es.Src) + $es.Deps)) {
-        $CJobs += [PSCustomObject]@{ Name = $es.Src; Command = "cl.exe $ClCommon /Fo`"$($es.Obj)`" `"$($es.Src)`"" }
+        $CJobs += [PSCustomObject]@{ Name = $es.Src; Output = $es.Obj; Command = "cl.exe $ClCommon /Fo`"$($es.Obj)`" `"$($es.Src)`"" }
     } else {
         $script:SkippedCount++
     }
@@ -329,7 +360,7 @@ if ($WantAudit) {
         $obj  = "build\obj\tests\$base.obj"
         $AuditObjs += $obj
         if (Test-NeedsRebuild -Output $obj -Inputs (@($src) + $HdrTests)) {
-            $CJobs += [PSCustomObject]@{ Name = $src; Command = "cl.exe $ClCommon /Itests /Fo`"$obj`" `"$src`"" }
+            $CJobs += [PSCustomObject]@{ Name = $src; Output = $obj; Command = "cl.exe $ClCommon /Itests /Fo`"$obj`" `"$src`"" }
         } else {
             $script:SkippedCount++
         }
@@ -338,7 +369,7 @@ if ($WantAudit) {
     $engObj = "build\obj\tests\tkm_audit_engine.obj"
     $AuditObjs += $engObj
     if (Test-NeedsRebuild -Output $engObj -Inputs (@($engSrc) + $HdrTests)) {
-        $CuJobs += [PSCustomObject]@{ Name = $engSrc; Command = "nvcc $NvccCommon -Itests -c `"$engSrc`" -o `"$engObj`"" }
+        $CuJobs += [PSCustomObject]@{ Name = $engSrc; Output = $engObj; Command = "nvcc $NvccCommon -Itests -c `"$engSrc`" -o `"$engObj`"" }
     } else {
         $script:SkippedCount++
     }
@@ -362,13 +393,13 @@ if ($WantExamples) {
     foreach ($ex in $Examples) {
         $objDll = "build\obj\examples_dll\$($ex.Name).obj"
         if (Test-NeedsRebuild -Output $objDll -Inputs (@($ex.Src) + $HdrExInc)) {
-            $CJobs += [PSCustomObject]@{ Name = "$($ex.Src) [DLL]"; Command = "cl.exe $ClCommon /DTKM_USE_DLL /Fo`"$objDll`" `"$($ex.Src)`"" }
+            $CJobs += [PSCustomObject]@{ Name = "$($ex.Src) [DLL]"; Output = $objDll; Command = "cl.exe $ClCommon /DTKM_USE_DLL /Fo`"$objDll`" `"$($ex.Src)`"" }
         } else {
             $script:SkippedCount++
         }
         $objSta = "build\obj\examples_static\$($ex.Name).obj"
         if (Test-NeedsRebuild -Output $objSta -Inputs (@($ex.Src) + $HdrExInc)) {
-            $CJobs += [PSCustomObject]@{ Name = "$($ex.Src) [Static]"; Command = "cl.exe $ClCommon /Fo`"$objSta`" `"$($ex.Src)`"" }
+            $CJobs += [PSCustomObject]@{ Name = "$($ex.Src) [Static]"; Output = $objSta; Command = "cl.exe $ClCommon /Fo`"$objSta`" `"$($ex.Src)`"" }
         } else {
             $script:SkippedCount++
         }
@@ -381,8 +412,8 @@ if ($WantTkm -and (Test-Path "src\tkm.rc")) {
     $rcCmd = Get-Command rc.exe -ErrorAction SilentlyContinue
     if ($rcCmd) {
         $ResFile = "src\tkm.res"
-        if (Test-NeedsRebuild -Output $ResFile -Inputs @("src\tkm.rc")) {
-            $CJobs += [PSCustomObject]@{ Name = "src\tkm.rc"; Command = "rc.exe /nologo src\tkm.rc" }
+        if (Test-NeedsRebuild -Output $ResFile -Inputs @("src\tkm.rc", "src\tkm.ico")) {
+            $CJobs += [PSCustomObject]@{ Name = "src\tkm.rc"; Output = $ResFile; Command = "rc.exe /nologo src\tkm.rc" }
         } else {
             $script:SkippedCount++
         }
@@ -407,9 +438,10 @@ if ($AllCompileJobs.Count -gt 0) {
 $script:MtimeCache.Clear()
 
 # --- 2. Auto-generate build\tkm.def from include\tkm.h for DLL export (shared objs) ---
-$DefFile = "build\tkm.def"
+$DefFile  = "build\tkm.def"
+$DefStamp = "build\tkm.def.stamp"
 if ($WantDll) {
-    if (Test-NeedsRebuild -Output $DefFile -Inputs @("include\tkm.h")) {
+    if ((-not (Test-Path $DefFile)) -or (Test-NeedsRebuild -Output $DefStamp -Inputs @("include\tkm.h"))) {
         $hdrText = Get-Content -Raw "include\tkm.h"
         $matches = [regex]::Matches($hdrText, '(?m)^\s*TKM_API\s+[^;()]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(')
         if ($matches.Count -eq 0) {
@@ -428,6 +460,7 @@ if ($WantDll) {
             [System.IO.File]::WriteAllText((Join-Path $Root $DefFile), $newDef, (New-Object System.Text.UTF8Encoding $false))
             Write-Host "[Tokamak] Updated $DefFile ($($matches.Count) exported TKM_API symbols)"
         }
+        [System.IO.File]::WriteAllText((Join-Path $Root $DefStamp), "$($matches.Count)", (New-Object System.Text.UTF8Encoding $false))
     }
 }
 
@@ -438,6 +471,7 @@ $LibLinkJobs = @()
 if ($WantLib -and (Test-NeedsRebuild -Output "tkm_static.lib" -Inputs $LibObjs)) {
     $LibLinkJobs += [PSCustomObject]@{
         Name    = "tkm_static.lib"
+        Output  = "tkm_static.lib"
         Command = "nvcc --lib $Arch $LibObjArgs -o tkm_static.lib"
     }
 } elseif ($WantLib) {
@@ -447,6 +481,7 @@ if ($WantLib -and (Test-NeedsRebuild -Output "tkm_static.lib" -Inputs $LibObjs))
 if ($WantDll -and ((Test-NeedsRebuild -Output "tkm.dll" -Inputs ($LibObjs + @($DefFile))) -or (-not (Test-Path "tkm.lib")))) {
     $LibLinkJobs += [PSCustomObject]@{
         Name    = "tkm.dll (+ tkm.lib)"
+        Outputs = @("tkm.dll", "tkm.lib", "tkm.exp")
         Command = "nvcc --shared $NvccLink $LibObjArgs -Xlinker `"/DEF:$DefFile`" -lnvrtc -lcuda -lcublas -lcublasLt -o tkm.dll"
     }
 } elseif ($WantDll) {
@@ -469,6 +504,7 @@ if ($WantTkm) {
         $resArg = if ($ResFile -ne "") { "`"$ResFile`"" } else { "" }
         $ExeLinkJobs += [PSCustomObject]@{
             Name    = "tkm.exe"
+            Output  = "tkm.exe"
             Command = "nvcc $NvccLink `"build\obj\extra\main.obj`" `"build\obj\extra\tkm_studio.obj`" tkm_static.lib $resArg -Xlinker `"/IMPLIB:build\tkm_exe.lib`" -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm.exe"
         }
     } else {
@@ -489,6 +525,7 @@ if ($WantAudit) {
         $auditArgs = (($auditExtra + $AuditObjs) | ForEach-Object { "`"$_`"" }) -join " "
         $ExeLinkJobs += [PSCustomObject]@{
             Name    = "tkm_audit.exe"
+            Output  = "tkm_audit.exe"
             Command = "nvcc $NvccLink $auditArgs tkm_static.lib -Xlinker `"/IMPLIB:build\tkm_audit.lib`" -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm_audit.exe"
         }
     } else {
@@ -508,6 +545,7 @@ if ($WantExamples) {
         if (Test-NeedsRebuild -Output $dllExe -Inputs (@($dllObj, "tkm.lib") + $extraObjs)) {
             $ExeLinkJobs += [PSCustomObject]@{
                 Name    = $dllExe
+                Output  = $dllExe
                 Command = "link.exe /nologo /OUT:`"$dllExe`" `"$dllObj`" $extraArgs tkm.lib $($ex.Libs)"
             }
         } else {
@@ -520,6 +558,7 @@ if ($WantExamples) {
         if (Test-NeedsRebuild -Output $staExe -Inputs (@($staObj, "tkm_static.lib") + $extraObjs)) {
             $ExeLinkJobs += [PSCustomObject]@{
                 Name    = $staExe
+                Output  = $staExe
                 Command = "link.exe /nologo /OUT:`"$staExe`" `"$staObj`" $extraArgs tkm_static.lib $($ex.Libs) $CudaLibs"
             }
         } else {
