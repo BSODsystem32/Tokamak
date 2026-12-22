@@ -574,7 +574,7 @@ static void print_usage(const char *prog) {
     printf("  %s bench\n", prog);
     printf("  %s demo\n", prog);
     printf("  %s studio  [--host 127.0.0.1] [--port 8080] [--open]\n", prog);
-    printf("  %s inspect <model.tkm> [--batch N] [--emit out.cu]\n", prog);
+    printf("  %s inspect <model.tkm> [--batch N] [--train|--inference] [--emit out.cu] [--emit-arena map.json|-]\n", prog);
     printf("  %s run     <model.tkm> [--batch N] [--steps S] [--lr LR] [--train|--inference] [--save w.bin] [--load w.bin]\n", prog);
     printf("                 Default mode: auto (training when a loss sink exists, otherwise inference).\n\n");
 }
@@ -657,9 +657,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const char *mode     = argv[1];
-    const char *tkm_path = argv[2];
-    const char *emit_cu  = NULL;
+    const char *mode       = argv[1];
+    const char *tkm_path   = argv[2];
+    const char *emit_cu    = NULL;
+    const char *emit_arena = NULL;
     const char *save_bin = NULL;
     const char *load_bin = NULL;
     const char *save_st  = NULL;
@@ -676,6 +677,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--train")) requested_mode = 0;
         else if (!strcmp(argv[i], "--inference") || !strcmp(argv[i], "--infer")) requested_mode = 1;
         else if (!strcmp(argv[i], "--emit") && i + 1 < argc) emit_cu = argv[++i];
+        else if (!strcmp(argv[i], "--emit-arena") && i + 1 < argc) emit_arena = argv[++i];
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_bin = argv[++i];
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load_bin = argv[++i];
         else if (!strcmp(argv[i], "--save-st") && i + 1 < argc) save_st = argv[++i];
@@ -698,7 +700,27 @@ int main(int argc, char **argv) {
             fputs(cuda_src, f);
             fclose(f);
             printf("  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
+        } else {
+            fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_cu);
         }
+    }
+    if (emit_arena) {
+        char *arena_json = tkm_graph_export_arena_json(&g_shared_graph, train_plan);
+        if (!arena_json) {
+            fprintf(stderr, "  [Error] Failed to serialize Arena memory map JSON.\n");
+        } else if (!strcmp(emit_arena, "-")) {
+            fputs(arena_json, stdout);
+        } else {
+            FILE *f = fopen(emit_arena, "w");
+            if (f) {
+                fputs(arena_json, f);
+                fclose(f);
+                printf("  [Arena]   Emitted static Arena memory map JSON to '%s'\n", emit_arena);
+            } else {
+                fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_arena);
+            }
+        }
+        free(arena_json);
     }
 
     if (!strcmp(mode, "run")) {

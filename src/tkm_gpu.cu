@@ -3787,6 +3787,11 @@ extern "C" int tkm_runtime_get_device(const TkmRuntime *rt) {
     return rt ? rt->device_id : 0;
 }
 
+extern "C" char *tkm_runtime_export_arena_json(const TkmRuntime *rt) {
+    if (!rt) return NULL;
+    return tkm_graph_export_arena_json(&rt->graph, rt->training_enabled);
+}
+
 extern "C" TkmRuntime *tkm_runtime_ignite_ex(const TkmGraph *g, const char *cuda_src, int training_enabled, int strict_ieee) {
     return tkm_runtime_ignite_mode(g, cuda_src, training_enabled, strict_ieee);
 }

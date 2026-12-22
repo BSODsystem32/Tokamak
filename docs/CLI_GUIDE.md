@@ -43,11 +43,11 @@ tkm.exe studio --port 8080 --open
 ./tkm studio --host 127.0.0.1 --port 8080
 ```
 
-### Inspect, Export CUDA Source & Working Demo
+### Inspect, Export CUDA Source & Arena Map
 ```bash
-# Inspect graph fusion, arena planning, and emit generated NVRTC CUDA C++
-tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu
-tkm.exe inspect models/llama3_style.tkm --batch 1
+# Inspect graph fusion, arena planning, and emit generated NVRTC CUDA C++ + Arena offset JSON
+tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu --emit-arena arena_map.json
+tkm.exe inspect models/llama3_style.tkm --batch 1 --inference --emit-arena -
 
 # Run training or inference explicitly (--infer is an alias for --inference)
 tkm.exe run models/llama3_style.tkm --batch 1 --steps 1 --inference

@@ -270,6 +270,6 @@ tkm/
 ├── assets/                     # Logo & Tokamak Studio screenshots
 ├── build.bat                   # Windows MSVC Build Script (CLI, DLL, static lib, examples, audit)
 ├── Makefile                    # Linux GCC/NVCC Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.0.1)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.1.0)
 └── README.md
 ```

@@ -407,6 +407,7 @@ TKM_API void  tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int ena
 TKM_API void  tkm_plan_memory(TkmGraph *g);
 TKM_API void  tkm_plan_memory_ex(TkmGraph *g, int training_enabled);
 TKM_API void  tkm_dump_summary(const TkmGraph *g, FILE *out);
+TKM_API char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode);
 TKM_API char *tkm_codegen_cuda_string(const TkmGraph *g);
 TKM_API char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
 
@@ -909,6 +910,7 @@ TKM_API int         tkm_gpu_can_access_peer(int src_dev, int dst_dev);
 TKM_API TkmRuntime *tkm_runtime_ignite_on_device(const TkmGraph *g, const char *cuda_src,
                                                  int device_id, int training_enabled);
 TKM_API int         tkm_runtime_get_device(const TkmRuntime *rt);
+TKM_API char       *tkm_runtime_export_arena_json(const TkmRuntime *rt);
 
 /* Multi-GPU Pipeline Engine (single-batch sequential stage-to-stage handoff over P2P / pinned host;
    micro-batch 1F1B overlap is not yet implemented). */
