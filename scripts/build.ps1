@@ -469,7 +469,7 @@ if ($WantTkm) {
         $resArg = if ($ResFile -ne "") { "`"$ResFile`"" } else { "" }
         $ExeLinkJobs += [PSCustomObject]@{
             Name    = "tkm.exe"
-            Command = "nvcc $NvccLink `"build\obj\extra\main.obj`" `"build\obj\extra\tkm_studio.obj`" tkm_static.lib $resArg -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm.exe"
+            Command = "nvcc $NvccLink `"build\obj\extra\main.obj`" `"build\obj\extra\tkm_studio.obj`" tkm_static.lib $resArg -Xlinker `"/IMPLIB:build\tkm_exe.lib`" -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm.exe"
         }
     } else {
         $script:SkippedCount++
@@ -489,7 +489,7 @@ if ($WantAudit) {
         $auditArgs = (($auditExtra + $AuditObjs) | ForEach-Object { "`"$_`"" }) -join " "
         $ExeLinkJobs += [PSCustomObject]@{
             Name    = "tkm_audit.exe"
-            Command = "nvcc $NvccLink $auditArgs tkm_static.lib -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm_audit.exe"
+            Command = "nvcc $NvccLink $auditArgs tkm_static.lib -Xlinker `"/IMPLIB:build\tkm_audit.lib`" -lnvrtc -lcuda -lcublas -lcublasLt -lws2_32 -o tkm_audit.exe"
         }
     } else {
         $script:SkippedCount++
