@@ -1150,19 +1150,22 @@ Arena layout and `PlasmaGroup` fusion table in a single canonical JSON format
 1. **C ABI (Graph or Ignited Runtime — no internal struct coupling):**
    ```c
    /* From a compiled TkmGraph (after tkm_optimize_and_bind + tkm_plan_memory_ex) */
+   tkm_plan_memory_ex(&g, train_mode);
    char *cuda_src   = tkm_codegen_cuda_string_ex(&g, train_mode);
-   char *arena_json = tkm_graph_export_arena_json(&g, train_mode);
+   char *arena_json = tkm_graph_export_arena_json(&g, train_mode); /* pass -1 to auto-match planned mode */
    /* ... write to disk or parse in host tooling ... */
-   free(arena_json);
-   free(cuda_src);
+   tkm_free_string(arena_json);
+   tkm_free_string(cuda_src);
 
    /* Or directly from an already-ignited TkmRuntime */
    char *rt_json = tkm_runtime_export_arena_json(rt);
    /* ... */
-   free(rt_json);
+   tkm_free_string(rt_json);
    ```
    Both functions return a heap-allocated NUL-terminated JSON string (release with
-   `free()`), or `NULL` on invalid input or allocation failure.
+   `tkm_free_string()`, which is safe across Windows DLL CRT / FFI boundaries),
+   or `NULL` on invalid input, allocation failure, or if `train_mode` disagrees
+   with the mode last passed to `tkm_plan_memory_ex()`.
 
 2. **Headless CLI (`tkm inspect`):**
    ```bash
@@ -1211,7 +1214,7 @@ Arena layout and `PlasmaGroup` fusion table in a single canonical JSON format
 | `nodes[].out_bytes` | `uint64` | Tensor byte size in `d_arena` (`0` when `slot == -1`). |
 | `nodes[].grad_offset` | `uint64` | Byte offset from `d_grad_arena` base pointer (`0` when `train_mode == false` or `slot == -1`). |
 | `nodes[].live_birth` / `live_death` | `int` | Inclusive topological step interval `[birth, death]` during which this slot is live. |
-| `nodes[].ckpt_id` / `is_custom` | `int`/`bool` | Activation checkpoint block ID (`-1` if none) and whether the op is a user `defop`. |
+| `nodes[].ckpt_id` / `is_custom` | `int`/`bool` | Activation checkpoint block ID (`0` if none; 1-based when checkpointing is enabled) and whether the op is a user `defop`. |
 
 ## 8. Numerical gradient probe APIs
 

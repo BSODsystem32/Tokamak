@@ -6385,16 +6385,27 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
                     fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=1) missing expected fields\n");
                     ok = 0;
                 }
-                free(gj);
+                tkm_free_string(gj);
 
-                char *gj_inf = tkm_graph_export_arena_json(&ag, 0);
-                if (!gj_inf || !strstr(gj_inf, "\"train_mode\": false") ||
-                    !strstr(gj_inf, "\"grad_arena_bytes\": 0")) {
-                    fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=0) failed\n");
+                /* Must reject train_mode mismatch against planned memory layout */
+                if (tkm_graph_export_arena_json(&ag, 0) != NULL) {
+                    fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=0) did not reject train-planned graph\n");
                     ok = 0;
                 }
-                free(gj_inf);
 
+                /* Re-plan for inference and export inference layout */
+                tkm_plan_memory_ex(&ag, 0);
+                char *gj_inf = tkm_graph_export_arena_json(&ag, 0);
+                if (!gj_inf || !strstr(gj_inf, "\"train_mode\": false") ||
+                    !strstr(gj_inf, "\"grad_arena_bytes\": 0") ||
+                    !strstr(gj_inf, "\"bwd_func\":\"\"")) {
+                    fprintf(stderr, "  [FAIL] tkm_graph_export_arena_json(train=0) failed after inference re-plan\n");
+                    ok = 0;
+                }
+                tkm_free_string(gj_inf);
+
+                /* Re-plan back to training for runtime ignite check */
+                tkm_plan_memory_ex(&ag, 1);
                 if (dev_cnt > 0) {
                     char *csrc = tkm_codegen_cuda_string(&ag);
                     TkmRuntime *art = csrc ? tkm_runtime_ignite(&ag, csrc) : NULL;
@@ -6408,10 +6419,10 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
                             fprintf(stderr, "  [FAIL] tkm_runtime_export_arena_json failed\n");
                             ok = 0;
                         }
-                        free(rj);
+                        tkm_free_string(rj);
                         tkm_runtime_free(art);
                     }
-                    free(csrc);
+                    tkm_free_string(csrc);
                 }
             }
             tkm_graph_free(&ag);

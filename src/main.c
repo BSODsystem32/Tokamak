@@ -685,13 +685,15 @@ int main(int argc, char **argv) {
     }
 
     char *dsl_text = load_text_file(tkm_path);
+    int arena_to_stdout = (emit_arena && !strcmp(emit_arena, "-"));
+    FILE *log_out = arena_to_stdout ? stderr : stdout;
 
-    printf("=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
+    fprintf(log_out, "=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
     tkm_parse_dsl(&g_shared_graph, dsl_text, batch_sz);
     tkm_optimize_and_bind(&g_shared_graph);
     int train_plan = (requested_mode == 1) ? 0 : ((requested_mode == 0) ? 1 : graph_has_loss_sink(&g_shared_graph));
     tkm_plan_memory_ex(&g_shared_graph, train_plan);
-    tkm_dump_summary(&g_shared_graph, stdout);
+    tkm_dump_summary(&g_shared_graph, log_out);
 
     char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
     if (emit_cu) {
@@ -699,7 +701,7 @@ int main(int argc, char **argv) {
         if (f) {
             fputs(cuda_src, f);
             fclose(f);
-            printf("  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
+            fprintf(log_out, "  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
         } else {
             fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_cu);
         }
@@ -708,28 +710,29 @@ int main(int argc, char **argv) {
         char *arena_json = tkm_graph_export_arena_json(&g_shared_graph, train_plan);
         if (!arena_json) {
             fprintf(stderr, "  [Error] Failed to serialize Arena memory map JSON.\n");
-        } else if (!strcmp(emit_arena, "-")) {
+        } else if (arena_to_stdout) {
             fputs(arena_json, stdout);
+            fflush(stdout);
         } else {
             FILE *f = fopen(emit_arena, "w");
             if (f) {
                 fputs(arena_json, f);
                 fclose(f);
-                printf("  [Arena]   Emitted static Arena memory map JSON to '%s'\n", emit_arena);
+                fprintf(log_out, "  [Arena]   Emitted static Arena memory map JSON to '%s'\n", emit_arena);
             } else {
                 fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_arena);
             }
         }
-        free(arena_json);
+        tkm_free_string(arena_json);
     }
 
     if (!strcmp(mode, "run")) {
         int inference_only = requested_mode >= 0
             ? requested_mode
             : !graph_has_loss_sink(&g_shared_graph);
-        printf("  [Runtime Mode] %s%s\n",
-               inference_only ? "inference" : "training",
-               requested_mode < 0 ? " (auto)" : " (user-selected)");
+        fprintf(log_out, "  [Runtime Mode] %s%s\n",
+                inference_only ? "inference" : "training",
+                requested_mode < 0 ? " (auto)" : " (user-selected)");
         TkmRuntime *rt = inference_only
             ? tkm_runtime_ignite_inference(&g_shared_graph, cuda_src)
             : tkm_runtime_ignite(&g_shared_graph, cuda_src);
@@ -749,17 +752,17 @@ int main(int argc, char **argv) {
                 free(input);
                 free(output);
                 tkm_runtime_free(rt);
-                free(cuda_src);
+                tkm_free_string(cuda_src);
                 return 1;
             }
-            printf("  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
+            fprintf(log_out, "  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
             for (int s = 0; s < steps; s++)
                 tkm_runtime_forward(rt, input, output, output_n);
             free(input);
             free(output);
         } else {
             tkm_runtime_step(rt, NULL, NULL, lr);
-            printf("  [Execution] Running %d Fwd+Bwd+SGD steps via CUDA Graph...\n", steps);
+            fprintf(log_out, "  [Execution] Running %d Fwd+Bwd+SGD steps via CUDA Graph...\n", steps);
             for (int s = 0; s < steps; s++)
                 tkm_runtime_step(rt, NULL, NULL, lr);
         }
@@ -771,11 +774,11 @@ int main(int argc, char **argv) {
         tkm_runtime_free(rt);
 
         double ms = tkm_time_ms() - t0;
-        printf("  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
-               steps, ms, ms / steps, (double)(steps * batch_sz) / (ms / 1000.0));
+        fprintf(log_out, "  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
+                steps, ms, ms / steps, (double)(steps * batch_sz) / (ms / 1000.0));
     }
 
-    free(cuda_src);
+    tkm_free_string(cuda_src);
     free(dsl_text);
     tkm_graph_free(&g_shared_graph);
     return 0;

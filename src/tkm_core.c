@@ -61,6 +61,14 @@ void tkm_core_fatal(const char *fmt, ...) {
     exit(1);
 }
 
+static int tkm_core_diag_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 #define fprintf tkm_core_err_printf
 #define exit(c) tkm_core_exit(c)
 
@@ -2161,8 +2169,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 }
                 cur = next_id;
             }
-            printf("  [Rule Hit: Fused 2D Coordinate+Pixel Pipeline] %d bricks -> PlasmaGroup #%d (PRNG=%s)\n",
-                   pg->count, gid, tkm_rng_name(n->rng_type));
+            tkm_core_diag_printf("  [Rule Hit: Fused 2D Coordinate+Pixel Pipeline] %d bricks -> PlasmaGroup #%d (PRNG=%s)\n",
+                                 pg->count, gid, tkm_rng_name(n->rng_type));
             build_group_abi(g, pg);
             continue;
         }
@@ -2603,6 +2611,7 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     g->total_arena_bytes = peak_bytes;
     g->grad_arena_bytes  = grad_peak;
     g->naive_arena_bytes = naive_bytes;
+    g->memory_planned    = training_enabled ? 2 : 1;
 }
 
 void tkm_plan_memory(TkmGraph *g) {
@@ -2748,19 +2757,34 @@ static const char *tkm_arena_cat_name(TkmOpCat cat) {
     }
 }
 
+void tkm_free_string(char *s) {
+    free(s);
+}
+
 char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode) {
     if (!g || g->num_nodes < 0 || (g->num_nodes > 0 && !g->nodes)) return NULL;
     if (g->num_groups < 0 || (g->num_groups > 0 && !g->groups)) return NULL;
 
+    int tm;
+    if (g->memory_planned == 1 || g->memory_planned == 2) {
+        int planned_tm = (g->memory_planned == 2) ? 1 : 0;
+        if (train_mode < 0) {
+            tm = planned_tm;
+        } else {
+            tm = train_mode ? 1 : 0;
+            if (tm != planned_tm) return NULL;
+        }
+    } else {
+        tm = (train_mode < 0) ? 1 : (train_mode ? 1 : 0);
+    }
+
     int uniq_grps = 0, vec4_grps = 0;
     for (int i = 0; i < g->num_groups; i++) {
-        if (g->groups[i].dup_of_group < 0) {
-            uniq_grps++;
-            if (g->groups[i].is_vec4_pointwise) vec4_grps++;
-        }
+        if (g->groups[i].dup_of_group < 0) uniq_grps++;
+        if (g->groups[i].is_vec4_pointwise) vec4_grps++;
     }
-    double savings_pct = (g->naive_arena_bytes > 0)
-        ? 100.0 * (1.0 - (double)g->total_arena_bytes / (double)g->naive_arena_bytes)
+    double savings_pct = (g->naive_arena_bytes > 0 && g->total_arena_bytes <= g->naive_arena_bytes)
+        ? 100.0 * (double)(g->naive_arena_bytes - g->total_arena_bytes) / (double)g->naive_arena_bytes
         : 0.0;
     const char *dtype_s = (g->compute_dtype == TKM_DTYPE_BF16) ? "bf16" : "fp16";
 
@@ -2785,9 +2809,9 @@ char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode) {
         "  \"groups\": [",
         g->batch_size,
         dtype_s,
-        train_mode ? "true" : "false",
+        tm ? "true" : "false",
         (unsigned long long)g->total_arena_bytes,
-        (unsigned long long)(train_mode ? g->grad_arena_bytes : 0),
+        (unsigned long long)(tm ? g->grad_arena_bytes : 0),
         (unsigned long long)g->naive_arena_bytes,
         savings_pct,
         g->num_groups,
@@ -2800,7 +2824,7 @@ char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode) {
         tkm_jb_printf(&jb, "\"id\":%d,\"func\":", pg->id);
         tkm_jb_json_str(&jb, pg->fwd_sig.func_name);
         tkm_jb_puts(&jb, ",\"bwd_func\":");
-        tkm_jb_json_str(&jb, train_mode ? pg->bwd_sig.func_name : "");
+        tkm_jb_json_str(&jb, tm ? pg->bwd_sig.func_name : "");
         tkm_jb_printf(&jb, ",\"anchor_id\":%d,\"out_node_id\":%d,\"shape\":[%d,%d,%d]",
                       pg->anchor_id, pg->out_node_id, pg->H, pg->W, pg->C);
         tkm_jb_printf(&jb, ",\"dup_of\":%d,\"has_norm\":%s,\"is_twin_epilogue\":%s,\"is_vec4\":%s,\"node_ids\":[",
@@ -2840,7 +2864,7 @@ char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode) {
             n->out_buf_id,
             (unsigned long long)n->out_offset,
             (unsigned long long)n->out_bytes,
-            (unsigned long long)(train_mode ? n->grad_offset : 0),
+            (unsigned long long)(tm ? n->grad_offset : 0),
             n->live_birth,
             n->live_death,
             n->ckpt_id,
