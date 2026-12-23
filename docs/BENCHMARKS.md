@@ -16,13 +16,13 @@ tkm.exe bench
 =========================================================================================
  Architecture                       | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s
 ------------------------------------+-------+--------+------------------+---------+----------
- ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     12 |  59.72 MB (67.5%) |   6.427 |   79663.4
- ConvNeXt-Vision + DyT + xATLU      |   256 |     12 |  69.29 MB (72.9%) |   8.559 |   29911.7
- SIREN-PINN Periodic Field Net      |  1024 |     14 |  12.31 MB (72.2%) |   1.106 |  925781.1
- Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     50 | 520.47 MB (30.8%) |  59.050 |     541.9
+ ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     10 |  59.72 MB (67.5%) |   6.514 |   78594.4
+ ConvNeXt-Vision + DyT + xATLU      |   256 |     10 |  69.29 MB (72.9%) |   8.800 |   29092.0
+ SIREN-PINN Periodic Field Net      |  1024 |     12 |  12.29 MB (72.3%) |   1.136 |  901482.5
+ Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     48 | 520.31 MB (30.8%) |  55.543 |     576.1
 =========================================================================================
 ```
-*(Re-verified on **v14.1.2**, CUDA 13.3, RTX 3060 Laptop GPU `sm_86`.)*
+*(Re-verified on **v14.2.1**, CUDA 13.3, RTX 3060 Laptop GPU `sm_86`; `Exotic-LLaMA` improved `+6.3%` over `v14.1.2` `59.050 ms/step` via FA2 `cp.async` double-buffering + `cuBLASLt` epilogue fusion.)*
 
 ---
 
@@ -102,8 +102,8 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 
 | Precision | Mel | Encoder | Decoder (`tok/s`) | Total | RTF | Real-Time Speed |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP16** (`v14.1.2`) | 49.67 ms | 22.89 ms | 117.32 ms (`196.0 tok/s`) | 189.87 ms | `0.0173x` | **57.9x** |
-| **W8A16** (`v14.1.2`) | 48.76 ms | 13.90 ms | **89.30 ms (`257.5 tok/s`)** | **151.97 ms** | **`0.0138x`** | **72.4x** |
+| **FP16** (`v14.2.1`, `12+12x cuBLASLt`) | 49.84 ms | **18.73 ms** | **114.45 ms (`201.0 tok/s`)** | **183.01 ms** | **`0.0166x`** | **60.1x** |
+| **W8A16** (`v14.2.1`) | 48.45 ms | **13.18 ms** | **91.02 ms (`252.7 tok/s`)** | **152.64 ms** | **`0.0139x`** | **72.1x** |
 | **W4A16** (`v14.1.2`) | 47.88 ms | 14.72 ms | 89.71 ms (`245.2 tok/s`) | 152.31 ms | `0.0138x` | **72.2x** |
 
 ### 5.4 Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)
@@ -222,3 +222,15 @@ End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cu
 | **Built-in `GatedDeltaNet` (Long Seq, `D=128`)** | `B=8, T=256` | `H=2, D=128` | — | **6.357 ms/step** (`1,258 samp/s`) | — |
 
 *\*Compared against v14.1.2 `NT=64` / `NT=128` recurrence baselines from Section 7.3.*
+
+### 7.6 v14.2.1 `cuBLASLt` Epilogue Fusion & Ampere `cp.async` Hook Benchmarks (`RTX 3060 Laptop sm_86`)
+
+| Workload (`v14.2.1`) | Fusion / Kernels | Arena VRAM | Latency (`ms/step`) | Throughput | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **`models/tiny_dit_flow.tkm`** (`B=16`, AdamW) | **19× `cuBLASLt` Epilogue**, `43 -> 6` (`86.0%` dedup) | 96.68 MB | **13.219 ms** | **1,210.4 samp/s** | **`+28.5%`** vs v12 (`16.990 ms`), **`+5.7%`** vs v14.1.2 (`13.967 ms`) |
+| **8L `1024-d` MLP `GELU`** (`B=256`, SGD) | **9/9 `cuBLASLt` Epilogue (`0` NVRTC kernels)** | **4.51 MB (`-47.0%`)** | **3.945 ms** | **64,893.7 samp/s** | Zero standalone Bias/GELU kernel launches |
+| **8L `1024-d` MLP `ReLU`** (`B=256`, SGD) | **9/9 `cuBLASLt` Epilogue (`0` NVRTC kernels)** | **4.51 MB (`-47.0%`)** | **3.795 ms** | **67,466.0 samp/s** | Zero standalone Bias/ReLU kernel launches |
+| **4L `GQA` Built-in FA2 `cp.async`** (`1x128x512`, `d=64`, `B=16`) | `4 -> 1` PlasmaGroup (`75%` dedup) | 38.08 MB | **9.349 ms** | 1,711.4 samp/s | 2-stage Ampere `cp.async` double-buffering |
+| **4L `GQA` + `attn_norm=SigmoidAttn`** (`1x128x512`, `d=64`, `B=16`) | `4 -> 1` + Hook JIT `cp.async` | 38.08 MB | **8.920 ms** | **1,793.8 samp/s** | Faster than built-in Softmax (`-4.6%`) |
+| **4L `GQA` + `AlibiSoftCap` + `CausalWin`** (`1x128x512`, `d=64`, `B=16`) | `4 -> 1` + Dual-Hook JIT `cp.async` | 38.08 MB | **8.847 ms** | **1,808.5 samp/s** | Faster than built-in Softmax (`-5.4%`) via early-stop |
+| **4L `GQA` Built-in FA2 `cp.async`** (`1x256x512`, `d=128`, `B=8`) | `4 -> 1` PlasmaGroup (`75%` dedup) | 42.08 MB | **10.864 ms** | 736.4 samp/s | `HD=128` 2-stage double-buffering (`<= 43.1 KB` SMEM) |

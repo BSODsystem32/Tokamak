@@ -6227,7 +6227,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.2.0\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.2.1\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -7226,6 +7226,58 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
             }
             if (rt_fused) tkm_runtime_free(rt_fused);
             if (rt_ref)   tkm_runtime_free(rt_ref);
+        }
+
+        /* 1b. v14.2.1 regression guard: cuBLASLt HOST pointer mode at rows=512 & rows=1500 (Whisper-scale) */
+        const int reg_rows[2] = { 512, 1500 };
+        for (int rr = 0; rr < 2 && ok; rr++) {
+            int R = reg_rows[rr];
+            char rdsl[256];
+            snprintf(rdsl, sizeof(rdsl),
+                     "input: 1x%dx384\nflow:\n  h1: FC(1536, bias=true) -> GELU -> FC(384, bias=true)", R);
+            TkmRuntime *rt_f = tkm_audit_compile_dsl(rdsl, 1, 1, 1, 0, strict_ieee);
+            TkmRuntime *rt_r = tkm_audit_compile_dsl(rdsl, 1, 0, 1, 0, strict_ieee);
+            if (!rt_f || !rt_r) {
+                fprintf(stderr, "  [FAIL] L1.22b reg R=%d compile failed\n", R);
+                ok = 0;
+            } else {
+                const TkmGraph *gf = tkm_runtime_get_graph(rt_f);
+                const TkmGraph *gr = tkm_runtime_get_graph(rt_r);
+                for (int i = 0; i < gf->num_nodes; i++) {
+                    const TkmNode *nf = &gf->nodes[i];
+                    if (nf->dead || nf->op != OP_FC) continue;
+                    int K = gf->nodes[nf->in0].C, N = nf->C;
+                    float *hW = (float*)malloc((size_t)K * N * sizeof(float));
+                    float *hb = (float*)malloc((size_t)N * sizeof(float));
+                    for (int j = 0; j < K * N; j++) hW[j] = 0.03f * sinf((float)(j * 11 + i * 5 + 1) * 0.13f);
+                    for (int j = 0; j < N; j++)     hb[j] = 0.25f * cosf((float)(j * 3 + i * 7 + 1) * 0.19f);
+                    tkm_audit_write_node_weights(rt_f, i, hW, hb, NULL, NULL);
+                    tkm_audit_write_node_weights(rt_r, i, hW, NULL, NULL, NULL);
+                    if (nf->fused_bias_nid >= 0 && nf->fused_bias_nid < gr->num_nodes)
+                        tkm_audit_write_node_weights(rt_r, nf->fused_bias_nid, NULL, hb, NULL, NULL);
+                    free(hW); free(hb);
+                }
+                int Nel = R * 384;
+                float *hi = (float*)malloc((size_t)Nel * sizeof(float));
+                float *of = (float*)malloc((size_t)Nel * sizeof(float));
+                float *or_ = (float*)malloc((size_t)Nel * sizeof(float));
+                for (int j = 0; j < Nel; j++) hi[j] = 0.4f * sinf((float)(j + 1) * 0.07f);
+                tkm_runtime_forward(rt_f, hi, of, Nel);
+                tkm_runtime_forward(rt_r, hi, or_, Nel);
+                float merr = 0.0f;
+                for (int j = 0; j < Nel; j++) {
+                    float e = fabsf(of[j] - or_[j]);
+                    if (e > merr) merr = e;
+                }
+                if (!isfinite(merr) || merr > 2e-2f) {
+                    fprintf(stderr, "  [FAIL] L1.22b reg R=%d max_err=%.5f (of[0]=%.5f or[0]=%.5f)\n",
+                            R, merr, of[0], or_[0]);
+                    ok = 0;
+                }
+                free(hi); free(of); free(or_);
+            }
+            if (rt_f) tkm_runtime_free(rt_f);
+            if (rt_r) tkm_runtime_free(rt_r);
         }
 
         /* 2. 128-bit float4 CTA Norm (RMSNorm & LayerNorm) across C = 256, 512, 1024, 2048 */

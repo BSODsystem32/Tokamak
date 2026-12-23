@@ -2,6 +2,17 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.2.1 highlights
+
+Patch release fixing a **CUDA 13.3 `cuBLASLt` `POINTER_MODE_DEVICE` silent matmul bug** and refreshing the **v14.2 hardware benchmark suite**:
+
+* **`cuBLASLt` Epilogue `CUBLASLT_POINTER_MODE_HOST` Fix (`src/tkm_gpu.cu`, `tests/tkm_audit_engine.cu`)**:
+  * Switched `tkm_cublaslt_fc_fwd` and `tkm_cublaslt_fc_bwd_dw_dbias` from `CUBLASLT_POINTER_MODE_DEVICE` to `CUBLASLT_POINTER_MODE_HOST` (`alpha = 1.0f`, `beta = 0.0f`). On CUDA 13.3 (`sm_86`), `cublasLtMatmul` under `DEVICE` pointer mode with `CUBLASLT_EPILOGUE_BIAS` / `GELU_BIAS` silently dropped `A * B` (writing only `bias`) for certain row counts (`rows = 512, 1496, 1500, 1504` — notably breaking Whisper-tiny `FP16` 1500-frame Audio Encoder). `HOST` scalar mode is CUDA-Graph-capture safe, eliminates the corruption, and allows `cuBLASLt` to skip reading `C` when `beta == 0`.
+  * Added `rows = 512` and `rows = 1500` Whisper-scale `FC(1536, bias=true) -> GELU -> FC(384, bias=true)` regression tests to `L1.22b`, verified with `tkm_audit --all` and all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
+  * Corrected static SMEM accounting comment in `k_gdn_chunk_grads_bwd` (`src/tkm_gdn_chunk.cu`, `42,244 B / ~41.3 KB <= 48 KB`).
+* **v14.2.1 Hardware Benchmarks (`docs/BENCHMARKS.md`)**:
+  * Re-measured `tkm bench` (`Exotic-LLaMA` `59.050 -> 55.543 ms/step`, `+6.3%`), `tiny_dit_flow.tkm` (`19x` `cuBLASLt` epilogue fusion, `13.219 ms/step`, `+28.5%` vs v12), `0`-NVRTC-kernel `cuBLASLt` 8L `1024-d` `GELU`/`ReLU` MLP (`-47.0%` Arena VRAM), v14 `GQA` `cp.async` Hooks (`AlibiSoftCap + CausalWin` `8.847 ms/step`), and `openai/whisper-tiny` `FP16` (`Encoder 22.89 -> 18.73 ms`, `+22.2%`, `183.01 ms` total, `60.1x` real-time).
+
 ## v14.2.0 highlights
 
 Minor performance release delivering a **4-track bare-metal CUDA kernel & Tensor Core upgrade** across quantized LLM decode, cuBLASLt GEMM epilogue fusion, Ampere FlashAttention-2 `cp.async` double-buffering, and Chunk-wise WY Parallel Tensor Core GatedDeltaNet training:
