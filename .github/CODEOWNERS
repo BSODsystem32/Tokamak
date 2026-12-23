@@ -1,0 +1,10 @@
+# Default owner for all files in Tokamak
+* @BSODsystem32
+
+# Security, CI/CD, and release workflows
+/.github/ @BSODsystem32
+/SECURITY.md @BSODsystem32
+
+# Core compiler, C ABI, and CUDA kernels
+/include/ @BSODsystem32
+/src/ @BSODsystem32

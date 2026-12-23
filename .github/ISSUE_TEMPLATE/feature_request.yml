@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new operator, DSL capability, hardware optimization, or tooling improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / Problem Statement
+      description: What problem does this solve or what research/production workflow does it unlock?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Design
+      description: Describe the API, DSL syntax, or kernel behavior you envision.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in submitting a PR for this feature.
