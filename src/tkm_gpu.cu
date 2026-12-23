@@ -608,14 +608,67 @@ void k_opt_reduce_grad_norm(const SgdTensorList * __restrict__ sgd, TkmOptState 
     int64_t total = (sgd->count > 0) ? sgd->offset[sgd->count] : 0;
     double local_sq = 0.0;
     int    local_inf = 0;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        int t = find_tensor_slot(sgd, idx);
-        int local = (int)(idx - sgd->offset[t]);
-        float g = sgd->grad[t][local];
-        if (!isfinite(g)) local_inf = 1;
-        else local_sq += (double)g * (double)g;
+
+    if (total > 0) {
+        int tid = threadIdx.x;
+        int64_t chunk = (total + (int64_t)gridDim.x - 1) / (int64_t)gridDim.x;
+        int64_t blk_start = (int64_t)blockIdx.x * chunk;
+        int64_t blk_end   = blk_start + chunk;
+        if (blk_end > total) blk_end = total;
+
+        if (blk_start < blk_end) {
+            int t = find_tensor_slot(sgd, blk_start);
+            int64_t cur = blk_start;
+            while (cur < blk_end && t < sgd->count) {
+                int64_t t_start = sgd->offset[t];
+                int64_t t_end   = sgd->offset[t + 1];
+                int64_t seg_end = (t_end < blk_end) ? t_end : blk_end;
+                int64_t len     = seg_end - cur;
+                if (len > 0) {
+                    const float *g_base = sgd->grad[t] + (cur - t_start);
+                    int head = (int)((4u - (unsigned int)(((uintptr_t)g_base >> 2) & 3u)) & 3u);
+                    if ((int64_t)head > len) head = (int)len;
+                    if (tid < head) {
+                        float g = __ldg(&g_base[tid]);
+                        if (!isfinite(g)) local_inf = 1;
+                        else local_sq += (double)g * (double)g;
+                    }
+                    int64_t rem = len - (int64_t)head;
+                    int64_t n_vec = rem >> 2;
+                    if (n_vec > 0) {
+                        const float4 *g4 = reinterpret_cast<const float4 *>(g_base + head);
+                        float chunk_sq = 0.0f;
+                        int cnt = 0;
+                        for (int64_t i = (int64_t)tid; i < n_vec; i += 256) {
+                            float4 v = __ldg(&g4[i]);
+                            if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w))) {
+                                local_inf = 1;
+                            } else {
+                                chunk_sq = fmaf(v.x, v.x, chunk_sq);
+                                chunk_sq = fmaf(v.y, v.y, chunk_sq);
+                                chunk_sq = fmaf(v.z, v.z, chunk_sq);
+                                chunk_sq = fmaf(v.w, v.w, chunk_sq);
+                            }
+                            if (++cnt == 16) {
+                                local_sq += (double)chunk_sq;
+                                chunk_sq = 0.0f;
+                                cnt = 0;
+                            }
+                        }
+                        if (cnt > 0) local_sq += (double)chunk_sq;
+                    }
+                    int64_t tail_off = (int64_t)head + (n_vec << 2);
+                    int tail_len = (int)(len - tail_off);
+                    if (tid < tail_len) {
+                        float g = __ldg(&g_base[tail_off + tid]);
+                        if (!isfinite(g)) local_inf = 1;
+                        else local_sq += (double)g * (double)g;
+                    }
+                }
+                cur = seg_end;
+                t++;
+            }
+        }
     }
     for (int m = 16; m >= 1; m >>= 1) {
         local_sq  += __shfl_xor_sync(0xffffffff, local_sq, m);
@@ -4471,7 +4524,7 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                         int cur = (rows - r0 < chunk) ? (rows - r0) : chunk;
                         int cur_valid = (valid_limit > r0) ? ((valid_limit - r0 < cur) ? (valid_limit - r0) : cur) : 0;
                         tkm_gpu_exec_fc_or_quant_lora_fwd(rt, head_id, hn, cur, head_in + (size_t)r0 * K_in, logits_buf);
-                        k_softmax_loss_fwd_bwd_h<<<(cur + 7) / 8, 256, 0, rt->stream>>>(
+                        tkm_launch_softmax_loss_fwd_bwd(
                             logits_buf,
                             rt->use_i32_labels ? NULL : (rt->d_labels + r0),
                             rt->use_i32_labels ? (rt->d_labels_i32 + r0) : NULL,
@@ -4479,7 +4532,8 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                             (!is_eval && rt->d_opt_state) ? &rt->d_opt_state->loss_scale : NULL,
                             dlogits_buf,
                             rt->d_loss_buf, rt->d_corr_buf, cur, in_cols, is_eval,
-                            cur_valid, loss_kind, n->fval, rows, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+                            cur_valid, loss_kind, n->fval, rows, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0,
+                            rt->stream);
                         if (!is_eval && rt->training_enabled && dlogits_buf && head_din) {
                             tkm_gpu_exec_fc_or_quant_lora_bwd(rt, head_id, hn, cur,
                                 head_in + (size_t)r0 * K_in, dlogits_buf,
@@ -4488,7 +4542,7 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                     }
                     break;
                 }
-                k_softmax_loss_fwd_bwd_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                tkm_launch_softmax_loss_fwd_bwd(
                     (const __half*)in_ptr,
                     rt->use_i32_labels ? NULL : rt->d_labels,
                     rt->use_i32_labels ? rt->d_labels_i32 : NULL,
@@ -4497,7 +4551,8 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                     (__half*)dout_ptr,
                     rt->d_loss_buf, rt->d_corr_buf, rows, in_cols, is_eval,
                     is_eval ? (valid_examples * rows + B - 1) / B : rows, loss_kind, n->fval, rows,
-                    (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+                    (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0,
+                    rt->stream);
                 break;
             }
             case OP_MSE_LOSS: {
