@@ -1,6 +1,6 @@
 # Tokamak Command-Line & Application Guide
 
-Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI example binaries (`hf_llm_chat`, `hf_vlm_chat`, `hf_whisper_asr`, `hf_diffusion`, `tkm_serve`, `tiny_llm_train`, `tiny_diffusion_train`, `qlora_finetune`, `align_finetune`, `mnist_idx`).
+Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI example binaries (`hf_llm_chat`, `hf_vlm_chat`, `hf_whisper_asr`, `hf_diffusion`, `tkm_serve`, `tiny_llm_train`, `tiny_diffusion_train`, `qlora_finetune`, `align_finetune`, `mnist_idx`, `cifar10_bin`).
 
 ---
 
@@ -10,9 +10,12 @@ Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, and `cuGraphKernelNodeGetParams` bindings independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
 ```bash
-tkm_audit.exe --verbose
-tkm_audit.exe --strict-ieee
-tkm_audit.exe --latest --verbose
+tkm_audit.exe --verbose          # Run all tiers (-v is an alias for --verbose)
+tkm_audit.exe --layer1           # Run Layer 1 (engine/arena/NVRTC/Graph) only
+tkm_audit.exe --layer2           # Run Layer 2 (FP64/GPU math & codecs) only
+tkm_audit.exe --strict-ieee      # Strict IEEE-754 tolerances
+tkm_audit.exe --latest --verbose # Run latest release feature audits only
+tkm_audit.exe --headless         # Force CPU/NVRTC headless CI mode
 ```
 
 On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
@@ -22,6 +25,7 @@ Mathematically audits analytical CUDA gradients against coherent directional fin
 
 ```bash
 tkm.exe numcheck
+tkm.exe numcheck --headless      # CPU-only FP64 Richardson check (no GPU required)
 ```
 
 ```text
@@ -39,7 +43,7 @@ Start the embedded zero-dependency pure-C HTTP Web Studio (no Qt, no Electron, n
 
 ```bash
 tkm.exe studio --port 8080 --open
-# On a headless remote GPU server (access via ssh -L 8080:127.0.0.1:8080 user@gpu-box):
+# On a headless remote GPU server (bind 127.0.0.1 for SSH tunnel, or 0.0.0.0 for LAN):
 ./tkm studio --host 127.0.0.1 --port 8080
 ```
 
@@ -49,15 +53,23 @@ tkm.exe studio --port 8080 --open
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu --emit-arena arena_map.json
 tkm.exe inspect models/llama3_style.tkm --batch 1 --inference --emit-arena -
 
-# Run training or inference explicitly (--infer is an alias for --inference)
+# Run training or inference (defaults: --batch 64, --steps 100, --lr 1e-3; mode auto-detects from loss sink)
 tkm.exe run models/llama3_style.tkm --batch 1 --steps 1 --inference
-tkm.exe run models/resnet_mnist.tkm --batch 64 --steps 100 --train
+tkm.exe run models/resnet_mnist.tkm --batch 64 --steps 100 --train --lr 1e-3 --save weights.bin
+# Optional weight I/O flags for `run`: --load <w.bin>, --save <w.bin>, --load-st <w.safetensors>, --save-st <w.safetensors>
 
 # End-to-end synthetic CNN+Twin-Branch training & checkpoint verification
 tkm.exe demo
 
-# List registered operators and paper citations
+# Hardware benchmarks (single suite or full suite across reference models)
+tkm.exe bench
+tkm.exe bench-all
+
+# Registry & persistent CUBIN/PTX cache utilities
+tkm.exe verify-registry
+tkm.exe list-ops                 # List all registered operators (add --cited for paper references)
 tkm.exe list-ops --cited
+tkm.exe cache-clear              # Clear default persistent NVRTC CUBIN cache (or pass [dir])
 ```
 
 > **LLaMA 3 8B-Style Decoder (`models/llama3_style.tkm`)**: Describes 32 layers, 4096 hidden width, 32Q/8KV heads (`d=128`), 14336 SwiGLU FFN, and 128256 logits. For token inputs, use `input: tokens 1xSeq` + `Embedding(vocab, dim)` + `FC(vocab, tie=emb, bias=false)`, load `.safetensors` with `TKM_ST_TRANSPOSE_2D` and `TKM_ST_PERMUTE_ROPE_SPLIT_HALF`, and enable KV-cache generation via `tkm_runtime_enable_kv_cache`, `tkm_runtime_prefill_tokens`, and `tkm_runtime_decode_step_token`.

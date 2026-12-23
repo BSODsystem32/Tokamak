@@ -17,7 +17,7 @@ Thank you for your interest in contributing to **Tokamak**! Because Tokamak is a
    ```bash
    ./tkm verify-registry
    ./tkm numcheck --headless
-   ./tkm_audit --all
+   ./tkm_audit --verbose
    ```
 
 ## CUDA Kernel & Safety Requirements

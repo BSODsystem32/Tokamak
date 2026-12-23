@@ -40,10 +40,11 @@ Inspect all registered operators and citations from the CLI with `tkm list-ops -
 
 | Operator | Category | Credit / Reference |
 | :--- | :---: | :--- |
-| **`GQA` / `CrossGQA`** | Anchor | Ainslie et al., EMNLP 2023 ([arXiv:2305.13245](https://arxiv.org/abs/2305.13245)); Dao et al., ICLR 2024 FlashAttention-2 ([arXiv:2307.08691](https://arxiv.org/abs/2307.08691)) |
+| **`GQA`** | Anchor | Ainslie et al., EMNLP 2023 ([arXiv:2305.13245](https://arxiv.org/abs/2305.13245)); Dao et al., ICLR 2024 FlashAttention-2 ([arXiv:2307.08691](https://arxiv.org/abs/2307.08691)) |
+| **`CrossGQA`** | Anchor | Vaswani et al., NeurIPS 2017 ([arXiv:1706.03762](https://arxiv.org/abs/1706.03762)); Ainslie et al., EMNLP 2023 ([arXiv:2305.13245](https://arxiv.org/abs/2305.13245)) |
 | **`GatedDeltaNet`** | Anchor | Yang et al., ICLR 2025 ([arXiv:2412.06464](https://arxiv.org/abs/2412.06464)) |
 | **`MoE`** | Anchor | Shazeer et al., ICLR 2017 ([arXiv:1701.06538](https://arxiv.org/abs/1701.06538)); Jiang et al., Mixtral ([arXiv:2401.04088](https://arxiv.org/abs/2401.04088)) |
-| **`GroupNorm` / `AdaLN`** | Norm | Wu & He, ECCV 2018 ([arXiv:1803.08494](https://arxiv.org/abs/1803.08494)); Peebles & Xie, ICCV 2023 DiT ([arXiv:2212.09748](https://arxiv.org/abs/2212.09748)) |
+| **`GroupNorm` / `AdaLN`** | Anchor | Wu & He, ECCV 2018 ([arXiv:1803.08494](https://arxiv.org/abs/1803.08494)); Peebles & Xie, ICCV 2023 DiT ([arXiv:2212.09748](https://arxiv.org/abs/2212.09748)) |
 | **`RoPE`** | Fluid | Su et al., Neurocomputing 2024 RoFormer ([arXiv:2104.09864](https://arxiv.org/abs/2104.09864)) |
 | **`DyT` / `LayerScale` / `SoftCap`** | Fluid | Zhu et al., CVPR 2025 ([arXiv:2503.10622](https://arxiv.org/abs/2503.10622)); Touvron et al., ICCV 2021 CaiT ([arXiv:2103.17239](https://arxiv.org/abs/2103.17239)); Gemma Team, 2024 ([arXiv:2408.00118](https://arxiv.org/abs/2408.00118)) |
 | **`PReLU` / `Sin` / `CosGate` / `xATLU`** | Fluid | He et al., ICCV 2015 ([arXiv:1502.01852](https://arxiv.org/abs/1502.01852)); Sitzmann et al., NeurIPS 2020 ([arXiv:2006.09661](https://arxiv.org/abs/2006.09661)); Noel et al., 2021 GCU ([arXiv:2108.12943](https://arxiv.org/abs/2108.12943)); Chabal et al., 2025 |

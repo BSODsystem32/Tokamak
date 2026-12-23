@@ -82,10 +82,10 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
 * **Register-Chunked Wide-Channel CTA ($C_2 > 256$, i.e., $C > 512$)**: Each thread holds $K_{\text{vec}} = \lceil C_2 / 256 \rceil$ `float2` pairs in registers, accumulating local sums before a single CTA-wide reduction.
 * **Two-Pass Centered Variance**: `LN` and `BN` evaluate $\mu = \mathbb{E}[x]$ first and then $\sigma^2 = \mathbb{E}[(x - \mu)^2]$, preventing catastrophic cancellation on large-offset activations.
 
-### 5.2 2-Pass WMMA `16x16x16` GQA FlashAttention-2
-* **Forward**: Computes exact online-softmax attention in Tensor Core `16x16x16` tiles with `SMEM_PAD_16 = 24` bank-conflict-free shared-memory padding, saving per-head log-sum-exp $L = m + \ln \ell$.
-* **Backward Pass 1 (`k_gqa_flash_attn_tc_bwd_dq`)**: Query-centric Tensor Core pass computing row-wise $D_i = \sum_d dO_{i,d} O_{i,d}$ and exact $dQ$ with zero atomic operations.
-* **Backward Pass 2 (`k_gqa_flash_attn_tc_bwd_dkv`)**: KV-centric Tensor Core pass iterating over all query heads in each GQA group ($g = Q_H / KV_H$) and reducing exact $dK$ and $dV$ in registers before writing once to global memory.
+### 5.2 2-Pass Tensor Core GQA FlashAttention-2 (`mma.sync` 64×64 & WMMA)
+* **Forward**: On `sm_80+` with `d ∈ {64, 128}` (`FP16`/`BF16`), dispatches inline PTX `mma.sync.m16n8k16` + `ldmatrix` + 2-stage `cp.async` double-buffered `64×64` tile kernels (`src/tkm_fa2_mma.cuh`, `<= 48 KB` SMEM) with online softmax and per-head log-sum-exp $L = m + \ln \ell$. Falls back seamlessly to `cp.async`-pipelined WMMA `32×16` tiles for `d = 80, 96`, `sm_75`, and programmable Hook JIT FA2.
+* **Backward Pass 1 (`k_gqa_flash_attn_mma64_bwd_dq` / `tc_bwd_dq`)**: Query-centric Tensor Core pass computing row-wise $D_i = \sum_d dO_{i,d} O_{i,d}$ and exact $dQ$ with zero atomic operations (`32×HD` `Q`/`dO` tiles on `mma64`, `<= 48.25 KB` SMEM).
+* **Backward Pass 2 (`k_gqa_flash_attn_mma64_bwd_dkv` / `tc_bwd_dkv`)**: KV-centric Tensor Core pass iterating over all query heads in each GQA group ($g = Q_H / KV_H$) and reducing exact $dK$ and $dV$ in registers before writing once to global memory.
 
 ### 5.3 In-Graph `AdamW`, Dynamic Loss Scaler & Stateful `KV-Cache` Decode Graph
 * **Zero-Host-Sync Optimizer & Loss Scaler**: For `optimizer: adamw(..., grad_clip=..., loss_scale=dynamic)`, `k_opt_begin_step`, `k_opt_reduce_grad_norm` (FP64 global squared-norm & Inf/NaN reduction), `k_opt_finalize_scale` (automatic backoff/growth + global L2 clipping), and `k_tkm_multi_tensor_adamw` all execute inside the captured training `cudaGraphExec_t`.
@@ -163,7 +163,7 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
   * Synthesizes `.tkm` graphs on the fly for CLIP Text Encoder + `UNet2DConditionModel` (`SD 1.5` / `Tiny-SD` / `SD 2.1`) or `DiT` + `AutoencoderKL` VAE Decoder directly from `.safetensors` (with 1D `.bias[r0:r1]` slicing, `4D [O,I,1,1] <-> 2D [O,I]` bridging, and `--low-vram` sequential staging), and serves in-memory Base64 PNGs (`tkm_image_save_png_memory`) via `POST /v1/images/generations`.
 
 ### 5.12 Modular GPU Backend, Persistent `CUBIN` Cache, Dynamic IR & Zero-Sync GradAccum (`v12.1.0`)
-* **Modular Zero-RDC CUDA Split (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**: Separates NVRTC compilation/caching (`tkm_nvrtc.cu`), quantized/MoE kernels (`tkm_quant_moe_kernels.cu`), FlashAttention-2 WMMA Forward (`tkm_flash_attn_fwd.cu`), Backward `dQ` (`tkm_flash_attn_bwd_dq.cu`), Backward `dK/dV` (`tkm_flash_attn_bwd_dkv.cu`), Dense/Split-KV inference kernels (`tkm_kv_kernels.cu`), core graph/optimizer runtime (`tkm_gpu.cu`), stateful KV/speculative/alignment (`tkm_kv_infer.cu`), Paged-KV continuous batching (`tkm_paged_kv.cu`), generative diffusion (`tkm_diffusion.cu`), serialization/audit bridges (`tkm_lora_moe_audit.cu`), and multi-GPU collectives (`tkm_multigpu.cu`) into 12 parallel-compilable translation units.
+* **Modular Zero-RDC CUDA Split (`src/tkm_*.cu`, `src/tkm_gpu_internal.cuh`)**: Separates NVRTC compilation/caching (`tkm_nvrtc.cu`), quantized/MoE kernels (`tkm_quant_moe_kernels.cu`), FlashAttention-2 Forward (`tkm_flash_attn_fwd.cu`), Backward `dQ` (`tkm_flash_attn_bwd_dq.cu`), Backward `dK/dV` (`tkm_flash_attn_bwd_dkv.cu`), Dense/Split-KV inference kernels (`tkm_kv_kernels.cu`), GatedDeltaNet Chunk-wise WY (`tkm_gdn_chunk.cu`), GPU Whisper Mel (`tkm_audio_gpu.cu`), core graph/optimizer runtime (`tkm_gpu.cu`), stateful KV/speculative/alignment (`tkm_kv_infer.cu`), Paged-KV continuous batching (`tkm_paged_kv.cu`), generative diffusion (`tkm_diffusion.cu`), serialization/audit bridges (`tkm_lora_moe_audit.cu`), and multi-GPU collectives (`tkm_multigpu.cu`) into 14 parallel-compilable translation units.
 * **SHA-256 `CUBIN`/PTX Disk Cache & Dynamic IR**: Compiles NVRTC Plasma/decode/paged modules directly to `sm_XX` SASS `CUBIN` cached in `.tkm_cache/*.tkmjit` (with payload SHA-256 verification and atomic rename), while dynamically growing `TkmGraph` (`nodes`/`groups`) and 64-bit `SgdTensorList` (`int64_t` offsets) without static array caps.
 * **3-Graph Gradient Accumulation & Device-Side LR Schedule**: Captures `accum_first_exec`, `accum_mid_exec`, and `step_exec` for $K$-step micro-batch accumulation, folding $1/K$ mean scaling and `TKM_LR_{COSINE,LINEAR,CONSTANT_WARMUP}` updates directly into `k_opt_finalize_scale` with zero host sync.
 
@@ -172,13 +172,25 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
 * **Feathered Tiled VAE, LRU Bucket Cache & `/v1/images/edits` (`src/tkm_diffusion.cu`, `examples/hf_diffusion_common.h`, `examples/tkm_serve.c`)**: Synthesizes the full `AutoencoderKL` VAE Encoder (with asymmetric `pad_rb` stride-2 convolutions), adds 2D raised-cosine feathered tiled VAE encode/decode + 3-slot LRU resolution bucket caching, and exposes `tkm_runtime_sample_diffusion_ex` for `img2img`, noise-matched latent `inpainting`, and multi-sample GPU batching.
 
 ### 5.14 Production Serving Hardening, Chunked Prefill & LoRA/GGUF Export (`v12.3.0`)
-* **Chunked Prefill & Grammar-Constrained Speculative Decoding (`src/tkm_paged_kv.cu`, `src/tkm_kv_infer.cu`, `examples/tkm_serve.c`)**: Interleaves long prompt prefill chunks (`tkm_runtime_paged_prefill_chunk`) between decode steps, enforces per-step PDA grammar bitmasks during speculative verification (`tkm_runtime_spec_set_step_bitmasks`), and hardens `tkm_serve` with `--api-key` auth, SSE disconnect cancellation, and Prometheus `/metrics`.
+* **Chunked Prefill & Grammar-Constrained Speculative Decoding (`src/tkm_paged_kv.cu`, `src/tkm_kv_infer.cu`, `examples/tkm_serve.c`)**: Interleaves long prompt prefill chunks (`tkm_runtime_paged_prefill_chunk`) between decode steps, enforces per-step PDA grammar bitmasks during speculative verification (`tkm_runtime_set_spec_vocab_bitmasks`), and hardens `tkm_serve` with `--api-key` auth, SSE disconnect cancellation, and Prometheus `/metrics`.
 * **LoRA Merge & Quantized Exporters (`src/tkm_lora_moe_audit.cu`, `src/tkm_safetensors.c`, `src/tkm_gguf.c`)**: Adds in-place `tkm_runtime_merge_lora`, non-destructive `tkm_save_safetensors_ex` (with optional `W4A16`/`W8A16` re-quantization), and `tkm_save_gguf` (`F16`/`F32`/`Q8_0`/`Q4_0`).
 
 ### 5.15 Native `BF16` Pipeline, `FP8` + `sm_89+ cublasLt` & Multi-GPU P2P Parallelism (`v13.0.0`)
 * **Zero-Duplicate `BF16` NVRTC/cuBLAS/WMMA Pipeline (`src/tkm_nvrtc.cu`, `src/tkm_gpu.cu`, `src/tkm_v12_kernels.cuh`)**: Adds `#ifdef TKM_USE_BF16` (`cvt.rn.bf16.f32`) to the standalone NVRTC prelude with SHA-256 CUBIN cache isolation, propagates `CUDA_R_16BF` through `cublasGemmEx`, templates `k_gqa_flash_attn_tc_*` for native `__nv_bfloat16` WMMA (guarded via `TkmWmmaActTrait` for `< sm_80` build safety), and extends `k_v12_spatial_attn_*`, `k_v12_mse_loss_fwd_bwd_h`, Diffusion, LoRA, and weight I/O helpers with explicit `is_bf16` dispatch.
 * **`FP8` (`E4M3FN` / `E5M2`) + `sm_89+ cublasLt` (`src/tkm_quant_moe_kernels.cu`)**: Stores `[N, K]` row-major FP8 weights with tensor + per-row scales; on `sm_89+` runs two-stage multi-block NaN/Inf-safe dynamic E4M3 activation quantization (`k_fp8_amax_reduce_act` + `k_fp8_quantize_act_scaled`) followed by `cublasLtMatmul` (`CUBLAS_COMPUTE_32F`, `FAST_ACCUM`) + `k_fp8_apply_row_scales`, automatically falling back to tiled `k_fp8_dequant_tile` + `cublasGemmEx` on `sm_80`–`sm_86`.
-* **8th CUDA Unit: Single-Node Multi-GPU Engine (`src/tkm_multigpu.cu`)**: Provides device-pinned `tkm_runtime_ignite_on_device`, `TkmPipelineEngine` (sequential stage-to-stage handoff over `cudaMemcpyPeerAsync`, same-GPU D2D + events, or `cudaHostAllocPortable` pinned-host staging), and concurrent Column/Row Tensor Parallelism collectives (`tkm_tp_gather_concat_f32`, `tkm_tp_allreduce_sum_f32`) with non-fatal `MG_CUDA_OK` error handling.
+* **Single-Node Multi-GPU Engine (`src/tkm_multigpu.cu`)**: Provides device-pinned `tkm_runtime_ignite_on_device`, `TkmPipelineEngine` (sequential stage-to-stage handoff over `cudaMemcpyPeerAsync`, same-GPU D2D + events, or `cudaHostAllocPortable` pinned-host staging), and concurrent Column/Row Tensor Parallelism collectives (`tkm_tp_gather_concat_f32`, `tkm_tp_allreduce_sum_f32`) with non-fatal `MG_CUDA_OK` error handling.
+
+### 5.16 Programmable Multi-Variable `defop` Hooks, Structural Kernel Deduplication & Tokamak Studio (`v14.0.0`–`v14.1.x`)
+* **Multi-Variable Formula AST, Symbolic Auto-Diff & DAG CSE (`src/tkm_formula.c`, `src/tkm_formula.h`, `src/tkm_codegen.c`)**: Extends `defop` to up to 8 named parameters plus optional learnable `w`, automatically deriving all partial derivatives and compiling them into: (1) 2–3 input fused FFN/GEMM epilogues (`OP_FC_TWIN_FUSED`), (2) standalone PTX `mma.sync` FlashAttention-2 hooks (`GQA(score=, mask=, attn_norm=)`), and (3) 16-step checkpointed adjoint SSM hooks (`GatedDeltaNet(decay=, beta=, state_update=)`).
+* **Structural Kernel Deduplication & Arena JSON Export (`src/tkm_codegen.c`, `src/tkm_core.c`, `src/tkm_studio.c`)**: Deduplicates structurally identical `PlasmaGroup` kernels across repeated Transformer layers (up to `85.5%` fewer NVRTC kernels) and exports canonical `schema_version: 1` arena maps via `tkm_graph_export_arena_json` / `tkm_runtime_export_arena_json` and the embedded pure-C **Tokamak Studio** (`tkm studio`).
+
+### 5.17 `cuBLASLt` Epilogue Fusion, `LOP3` Quantized GEMV & Chunk-Wise WY `GatedDeltaNet` (`v14.2.0`)
+* **`cuBLASLt` Epilogue Fusion & `vec4` Normalization (`src/tkm_gpu.cu`, `src/tkm_codegen.c`)**: Fuses `FC -> Bias [-> ReLU/GELU]` into single-launch `cublasLtMatmul` (`CUBLASLT_POINTER_MODE_HOST`, CUDA Graph safe) with `BGRADA` backward bias reduction, paired with `uint4`/`float4` 128-bit vectorized CTA `RMSNorm`/`LN`/`BN` Plasma groups.
+* **`LOP3` Half-Warp GEMV & Chunk-Wise WY `GatedDeltaNet` (`src/tkm_quant_moe_kernels.cu`, `src/tkm_gdn_chunk.cu`)**: Accelerates `W4A16`/`W8A16` decode with inline PTX `lop3.b32` + `__byte_perm` half-warp kernels, and adds 5-kernel Chunk-wise WY parallel Tensor Core `GatedDeltaNet` training (`T >= 32, D <= 128`, `FP16`/`BF16`) with `cp.async` double-buffered FA2.
+
+### 5.18 GPU Whisper Mel, `mma.sync` 64×64 FA2 & `ncu`/SASS Micro-Architecture Tuning (`v14.3.0`–`v14.3.1`)
+* **Fused Single-Pass GPU Whisper Log-Mel (`src/tkm_audio_gpu.cu`)**: Implements a 400-pt Stockham RFFT (`4×4×5×5`) fused directly with the 80/128-bin Slaney Mel filterbank (`tkm_gpu_whisper_log_mel`), cutting 30s 128-bin Mel extraction to `0.81 ms` warm E2E (`~59x` vs CPU).
+* **Ampere+ `mma.sync` 64×64 FA2, `W4A16` Quarter-Warp/Prefill & Vectorized Loss/Opt (`src/tkm_fa2_mma.cuh`, `src/tkm_quant_moe_kernels.cu`, `src/tkm_gpu.cu`)**: Replaces WMMA `32×16` on `sm_80+` `HD ∈ {64, 128}` with `mma.sync.m16n8k16` + `ldmatrix` `64×64` forward/backward kernels (`2.91x–3.59x` Fwd+Bwd); adds Quarter-Warp / 128-thread `W4A16` decode GEMV and `K_TILE=32` prefill WMMA (`+74%` prefill); and vectorizes `SoftmaxCE` (`uint4` 2-pass online softmax, `12.52x`) and multi-tensor `GradNorm` (`float4` CTA-slice with 64-element FP64 flush, `2.34x`).
 
 ---
 
@@ -190,7 +202,7 @@ To prevent kernel indexing, shared-memory, fusion, or CUDA Graph bugs from corru
    * Static liveness-overlap disjointness proofs (training & inference), `Register-Only` confinement, kernel ABI binding checks, and in-memory NVRTC PTX compilation checks (including ViT `PosEmbed2D`+`PixelShuffle`, 3D `M-RoPE`, `Conv1D`, `CrossGQA`, `GatedDeltaNet`, and v12 Diffusion `@<scope>` skip-DAG ops `TimeEmbed`/`CondInput`/`GroupNorm`/`AdaLN`/`Unpatchify`/`Upsample2D`/`Concat`/`MSELoss`).
    * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation ($d = 64$ & $d = 128$), fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), multi-runtime isolation, `FP16`/`INT8`/`INT4` `KV-Cache` prefill+decode vs. eager equivalence, Block-Table Paged KV-Cache (`FP16` & `INT8` ragged `B=3`, CoW prefix block reuse, `fork_seq` tail split, per-sequence bitmask sampling), stateful `GatedDeltaNet` + causal `Conv1D` decode & `spec_exec` rollback, Token-Grouped `MoE` & 2-stream Pinned Host Offload (`FP16`/`W8A16`/`W4A16`), `v11`/`v12` `.safetensors` round-trips (including 1D `.bias[r0:r1]` slicing & `4D [O,I,1,1] <-> 2D [O,I]` bridging), Diffusion multi-solver/CFG consistency, `GroupNorm`/`Odd-Bias`/`step_with_dout` `accum_param=0` zero-grad checks, Multi-Row GEMV, Split-KV Flash-Decoding, `TkmKvSnapshot` `0-ULP` restore, and dynamic loss-scaler Inf injection probes.
 2. **Layer 2 — Multi-Tier Mathematical, Tokenizer, Grammar, Image & Audio Codec Verification (`tkm_cpu_ref.c`, `tkm_audit_math.c`, `tkm_audit_grammar.c`, `tkm_audit_image.c`, `tkm_audit_audio.c`)**:
-   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 79 operators (including `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
+   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 98 registered operator specs (including dynamic evaluation of all formula-defined `OP_USER_FLUID` operators, `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
    * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`, LoRA `dA`/`dB`) verification across `DiT`/`UNet`/`VAE` + `MSELoss` pipelines, external `CrossGQA` (`tkm_runtime_get_cross_context_grads`), `GatedDeltaNet` `W4A16`/`W8A16` QLoRA, `MoE` `W4A16` QLoRA + SharedGate, synthetic `mmproj.gguf` CLIP ViT end-to-end loading/encoding, `.gguf` `0-ULP` `Q4_0`/`Q8_0` + `Q4_K`, multimodal SFT/VLM-DPO, 4,096-vocab `TkmVocabTrie` grammar audit, pure-C PNG (including `tkm_image_save_png_memory` & `tkm_image_from_float_nhwc`)/JPEG/BMP/PPM image audit, and pure-C WAV/Sinc-Resampler/Stockham-RFFT-400/Slaney-Mel audio audit.
 
 
@@ -209,6 +221,7 @@ tkm/
 ├── src/
 │   ├── tkm_registry.c          # [Contributor Hub] Operator Specs, Paper Credits & Fusion Rules
 │   ├── tkm_formula.c           # Multi-Variable Formula Parser, Symbolic Auto-Diff & DAG CSE
+│   ├── tkm_formula.h           # Formula AST & Symbolic Auto-Diff Internal Interface
 │   ├── tkm_core.c              # DSL Parser, Hierarchical Scopes & Liveness Arena Planner
 │   ├── tkm_codegen.c           # Table-Driven Bi-Directional NVRTC CUDA C++ & Hook JIT Generator
 │   ├── tkm_safetensors.c       # Zero-Dependency Pure-C mmap .safetensors Loader & Exporter
@@ -237,7 +250,9 @@ tkm/
 │   ├── tkm_lora_moe_audit.cu   # Safetensors Quant/LoRA/MoE Bridges, Host Offload & Audit Probes
 │   ├── tkm_multigpu.cu         # Single-Node Multi-GPU Pipeline & Tensor Parallelism Collectives
 │   ├── tkm_studio.c            # Pure-C Local Web Studio HTTP Server & JSON APIs
+│   ├── tkm_studio.h            # Local Web Studio Internal Interface
 │   ├── tkm_studio_ui.h         # Embedded Zero-Dependency HTML5/SVG/Canvas Multilingual Studio UI
+│   ├── tkm.rc                  # Windows Executable Icon & Version Resource
 │   └── main.c                  # Standalone CLI Entry (tkm.exe / tkm)
 ├── examples/
 │   ├── hf_common.h             # Shared HF/GGUF LLM config, safetensors inspector & DSL synthesizer
@@ -259,6 +274,7 @@ tkm/
 │   ├── tkm_audit.h             # Decoupled Layer-1 & Layer-2 verification interface
 │   ├── tkm_audit_engine.cu     # Layer 1: Zero-calculus NVRTC, Paged KV, MoE, SSM, Hook & Graph Audit
 │   ├── tkm_cpu_ref.c           # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
+│   ├── tkm_cpu_ref.h           # Self-verified FP64 Reference Header
 │   ├── tkm_audit_math.c        # Layer 2: GPU-vs-FP64, Alignment, VLM, mmproj, CrossGQA, GDN & MoE
 │   ├── tkm_audit_grammar.c     # Standalone Constrained EBNF & JSON Schema PDA Audit
 │   ├── tkm_audit_image.c       # Standalone PNG/JPEG/BMP/PPM/Base64/SmolVLM Codec Audit
@@ -277,8 +293,8 @@ tkm/
 ├── assets/                     # Logo & Tokamak Studio screenshots
 ├── scripts/
 │   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
-├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, clean, rebuild)
+├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, fast, examples, clean, rebuild)
 ├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
 ├── CHANGELOG.md                # Release notes (v3.0.0 – v14.3.1)
-└── README.md
+└── README.MD
 ```

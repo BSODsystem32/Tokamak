@@ -475,9 +475,9 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   ```c
   typedef struct {
       float beta;
-      float label_smoothing;
-      int   reference_free; /* 0 = DPO (single-base toggle), 1 = SimPO */
       float simpo_gamma;
+      int   reference_free; /* 0 = DPO (single-base toggle), 1 = SimPO */
+      float label_smoothing;
   } TkmDpoCfg;
 
   typedef float (*TkmRewardFn)(
@@ -487,9 +487,9 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   typedef struct {
       int          group_size;
       int          max_new_tokens;
-      int          ppo_epochs;
       float        clip_eps;
       float        kl_beta;
+      int          ppo_epochs;
       int32_t      eos_token_id;
       TkmSampleCfg rollout_sample;
   } TkmGrpoCfg;
@@ -689,8 +689,17 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
   * `tkm_runtime_sample_diffusion`: Captures the denoiser forward pass into `diff_fwd_exec` and steps all $N$ solver iterations (`Rectified-Flow`, `DDIM`, `Euler`, or `DPM-Solver++ 2M`, with optional 2-row Classifier-Free Guidance when `guidance_scale > 1.0` and `B >= 2`) completely in VRAM with a single final `cudaStreamSynchronize`. Companion `include/tkm_image.h` adds `tkm_image_save_png_memory` and `tkm_image_from_float_nhwc`.
 * **Persistent JIT Cache, Dynamic IR, Gradient Accumulation & In-VRAM LR Schedule (`v12.1.0`)**:
   ```c
+  typedef enum {
+      TKM_LR_NONE            = 0,
+      TKM_LR_COSINE          = 1,
+      TKM_LR_LINEAR          = 2,
+      TKM_LR_CONSTANT_WARMUP = 3
+  } TkmLrSchedType;
+
   void  tkm_graph_init(TkmGraph *g);
   void  tkm_graph_free(TkmGraph *g);
+  int   tkm_graph_alloc_node(TkmGraph *g);
+  int   tkm_graph_alloc_group(TkmGraph *g);
   int   tkm_graph_clone(TkmGraph *dst, const TkmGraph *src);
   void  tkm_nvrtc_cache_get_stats(size_t *out_hits, size_t *out_misses);
   void  tkm_nvrtc_cache_reset_stats(void);
@@ -704,23 +713,44 @@ int          tkm_runtime_decode_sample_token(TkmRuntime *rt, const int32_t *h_st
 * **Activation Checkpointing & Extended Diffusion Sampling (`v12.2.0`)**:
   ```c
   void  tkm_graph_set_checkpointing(TkmGraph *g, int enable);
-  void  tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid, int ckpt_id);
+  int   tkm_graph_mark_checkpoint_range(TkmGraph *g, int start_nid, int end_nid);
   int   tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
-                                        const float *h_init_latents, const float *h_clean_latents,
-                                        const float *h_inpaint_mask_hw, float strength,
-                                        float *h_out_latents, size_t latent_capacity);
+                                        const float *h_init_latents, const float *h_latent_mask,
+                                        float strength, float *h_out_latents, size_t latent_capacity);
   ```
 * **Chunked Prefill, Grammar Speculative Verification & LoRA / Quantized Exporters (`v12.3.0`)**:
   ```c
-  int   tkm_runtime_paged_prefill_chunk(TkmRuntime *rt, int seq_id, const int32_t *h_tokens,
-                                        int chunk_len, int is_final_chunk, float *h_last_logits);
-  int   tkm_runtime_spec_set_step_bitmasks(TkmRuntime *rt, const uint32_t *h_bitmasks,
-                                           int num_steps, int words_per_step);
+  typedef struct {
+      const char *arch;               /* e.g. "llama", "qwen2", "qwen3" (default "llama") */
+      const char *name;               /* Optional model name */
+      int         vocab_size;
+      int         context_length;
+      int         embedding_length;
+      int         block_count;
+      int         head_count;
+      int         head_count_kv;
+      int         feed_forward_length;
+      float       rms_norm_eps;
+      float       rope_freq_base;
+  } TkmGgufExportMeta;
+
+  int   tkm_runtime_paged_prefill_chunk(TkmRuntime *rt, int seq_id, const int32_t *h_full_prompt,
+                                        int total_prefill_len, int max_chunk_tokens,
+                                        int *out_cached_tokens, int *out_done);
+  int   tkm_runtime_set_spec_vocab_bitmasks(TkmRuntime *rt, const uint32_t *h_bitmasks,
+                                            int num_steps, int vocab_size);
   int   tkm_runtime_merge_lora(TkmRuntime *rt);
   int   tkm_save_safetensors_ex(TkmRuntime *rt, const char *path,
                                 TkmQuantType export_quant, int group_size, int merge_lora);
-  int   tkm_save_gguf(TkmRuntime *rt, const char *path, TkmGgufExportType export_type, int merge_lora);
+  int   tkm_save_gguf(TkmRuntime *rt, const char *path, TkmQuantType export_quant,
+                      int merge_lora, const TkmGgufExportMeta *meta);
   ```
+* **GPU-Accelerated Whisper Log-Mel Frontend (`v14.3.0`)**:
+  ```c
+  int   tkm_gpu_whisper_log_mel(const float *pcm_16k, size_t num_samples,
+                                int n_mels, int n_frames_target, float *out_mel_tm);
+  ```
+  * Runs fused Stockham 400-pt RFFT + Slaney Mel filterbank + `atomicMax` normalization on GPU (`src/tkm_audio_gpu.cu`) into caller-allocated row-major `[n_frames_target, n_mels]` `float32` output; returns `1` on success, `0` on failure (caller may fall back to CPU `tkm_audio_whisper_log_mel`).
 * **Native `BF16`, `FP8` Tensor Core & Single-Node Multi-GPU Parallelism (`v13.0.0`)**:
   ```c
   typedef enum { TKM_DTYPE_FP16 = 0, TKM_DTYPE_BF16 = 1 } TkmDType;
@@ -1102,6 +1132,7 @@ char *tkm_graph_export_arena_json(const TkmGraph *g, int train_mode);
 char *tkm_runtime_export_arena_json(const TkmRuntime *rt);
 char *tkm_codegen_cuda_string(const TkmGraph *g);
 char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward);
+void  tkm_free_string(char *s);
 int   tkm_register_formula_op(const char *dsl_name, const char *fwd_expr,
                               const char *bwd_expr, const char *bwd_w_expr,
                               int has_weight, float default_fval,
@@ -1128,19 +1159,20 @@ When `bwd_expr` (or `bwd_w_expr` when `has_weight != 0`) is `NULL`, Tokamak auto
 The expected order is:
 
 ```text
-zero-initialize TkmGraph
+tkm_graph_init(&g)
 -> tkm_parse_dsl (or tkm_parse_dsl_safe for non-fatal error handling)
 -> tkm_infer_shapes / tkm_optimize_and_bind (or tkm_optimize_and_bind_safe)
--> tkm_plan_memory
--> tkm_codegen_cuda_string
+-> tkm_plan_memory (or tkm_plan_memory_ex)
+-> tkm_codegen_cuda_string (or tkm_codegen_cuda_string_ex)
 -> tkm_runtime_ignite or tkm_runtime_ignite_inference
+-> tkm_free_string(cuda_src) + tkm_graph_free(&g)
 ```
 
 `tkm_optimize_and_bind(g)` is equivalent to `tkm_optimize_and_bind_ex(g, 1, 1)`;
 tooling and differential tests can disable horizontal peephole rules or vertical
 `PlasmaGroup` fusion selectively via `tkm_optimize_and_bind_ex`.
 `tkm_codegen_cuda_string` returns heap-allocated CUDA source; release it with
-the C runtime's `free`. Both runtime constructors copy the graph and compile
+`tkm_free_string()` (safe across Windows DLL CRT / FFI boundaries). Both runtime constructors copy the graph and compile
 the provided generated source, so the caller may release the source and graph
 after the call returns. These lower-level APIs expose the internal graph
 capacity limits in `tkm.h` and are more sensitive to malformed or manually

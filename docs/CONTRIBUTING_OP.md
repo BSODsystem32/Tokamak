@@ -1,5 +1,7 @@
 # Contributor Guide: Adding Custom Operators to Tokamak
 
+> **Research / Prototyping Tip (`v14.0.0+`):** For ad-hoc experiments, you do not need to edit C source files or recompile—define custom operators inline in any `.tkm` file with `defop` (or interactively in `tkm studio`). Use this guide when contributing a permanent built-in operator to `src/tkm_registry.c`.
+
 Tokamak uses a central operator registry (`src/tkm_registry.c`). Both stateless
 and **learnable per-channel (`RES_PARAM_WEIGHT`)** pointwise `CAT_FLUID`
 operators can be registered using **pure scalar math formulas** (`fwd_expr`,
@@ -47,8 +49,9 @@ expressions (zero CUDA syntax):
 
 * `x` represents one scalar channel element; `fval` is the optional DSL scalar
   argument (defaulting to `default_fval`), and `pi` is $\pi$.
-* Supported functions: `exp`, `log` / `ln`, `log1p`, `sqrt`, `sin`, `cos`, `tanh`,
-  `erf`, `atan`, `abs`, `max`, `min`, and `pow`, plus standard arithmetic and parentheses.
+* Supported functions (25): `exp`, `log` / `ln`, `log1p`, `sqrt`, `rsqrt`, `sin`, `cos`, `tanh`,
+  `erf`, `atan`, `abs`, `floor`, `trunc`, `step`, `softplus`, `sigmoid`, `silu`, `relu`, `gelu`,
+  `max`, `min`, `pow`, `mod`, `where`, and `clamp`, plus standard arithmetic and parentheses.
 * Numeric literals in expressions (such as `1.0` or `0.5`) are automatically
   emitted as IEEE-754 single-precision (`f`-suffixed) CUDA literals so generated
   NVRTC kernels never incur accidental FP64 promotion.
@@ -58,7 +61,7 @@ expressions (zero CUDA syntax):
   rewriting $\ln(1 + e^x)$ via `max(x, 0.0) + log(1.0 + exp(-abs(x)))`.
 * For research-derived operators, fill the `citation` field on the `TkmOpSpec`
   entry (displayed by `tkm.exe list-ops --cited`) and cite the source paper in
-  `docs/SPEC_DSL.md` and `README.MD`—for example, `Snake` from BigVGAN (Sang-gil
+  `docs/OPERATORS.md` and `docs/SPEC_DSL.md`—for example, `Snake` from BigVGAN (Sang-gil
   Lee et al., “[BigVGAN: A Universal Neural Vocoder with Large-Scale Training](https://arxiv.org/abs/2206.04658),” ICLR 2023):
   $f_\alpha(x) = x + \sin^2(\alpha x)/\alpha$, $f'_\alpha(x) = 1 + \sin(2\alpha x)$
   with $\alpha > 0$.
