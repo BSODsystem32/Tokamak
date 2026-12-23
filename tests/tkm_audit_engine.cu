@@ -5,6 +5,7 @@
 //   CUDA Graph 0-ULP replay, GraphNode pointer bindings, and multi-runtime isolation.
 
 #include "tkm_audit.h"
+#include "tkm_audio.h"
 #include "../src/tkm_studio.h"
 #include "../src/tkm_formula.h"
 #include <stdlib.h>
@@ -7646,15 +7647,136 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+
+    /* L1.23a: Whisper GPU Log-Mel Spectrogram vs CPU Pure-C Reference (n_mels=80 & 128) */
+    {
+        int ok = 1;
+        float max_err80 = 0.0f, max_err128 = 0.0f;
+        /* Case 1: Short clip (0.8s = 12800 samples, n_frames=100, n_mels=80 -> exercises zero-pad + reflect) */
+        {
+            const size_t N = 12800;
+            const int n_frames = 100, n_mels = 80;
+            float *pcm = (float*)malloc(N * sizeof(float));
+            float *gpu_mel = (float*)malloc((size_t)n_frames * (size_t)n_mels * sizeof(float));
+            if (!pcm || !gpu_mel) {
+                ok = 0;
+            } else {
+                for (size_t i = 0; i < N; i++) {
+                    double t = (double)i / 16000.0;
+                    pcm[i] = (float)(0.5 * sin(2.0 * 3.141592653589793 * 440.0 * t)
+                                   + 0.3 * cos(2.0 * 3.141592653589793 * 1760.0 * t)
+                                   + 0.1 * sin(2.0 * 3.141592653589793 * 5200.0 * t));
+                }
+                TkmAudio a = { 16000, 1, N, pcm };
+                float *cpu_mel = NULL;
+                int cpu_f = 0;
+                if (!tkm_audio_whisper_log_mel(&a, n_mels, n_frames, &cpu_mel, &cpu_f) || cpu_f != n_frames) {
+                    fprintf(stderr, "  [FAIL] L1.23a CPU mel(80) failed\n");
+                    ok = 0;
+                } else if (!tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel)) {
+                    fprintf(stderr, "  [FAIL] L1.23a GPU mel(80) failed\n");
+                    ok = 0;
+                } else {
+                    size_t tot = (size_t)n_frames * (size_t)n_mels;
+                    for (size_t i = 0; i < tot; i++) {
+                        float d = fabsf(gpu_mel[i] - cpu_mel[i]);
+                        if (!isfinite(gpu_mel[i]) || d > max_err80) max_err80 = isfinite(gpu_mel[i]) ? d : 999.0f;
+                    }
+                    if (max_err80 > 1e-4f) {
+                        fprintf(stderr, "  [FAIL] L1.23a mel(80) GPU vs CPU max_err=%.6g > 1e-4\n", max_err80);
+                        ok = 0;
+                    }
+                }
+                free(cpu_mel);
+            }
+            free(pcm);
+            free(gpu_mel);
+        }
+
+        /* Case 2: Full 30s Whisper Large-v3/Turbo clip (480000 samples, n_frames=3000, n_mels=128) */
+        if (ok) {
+            const size_t N = 480000;
+            const int n_frames = 3000, n_mels = 128;
+            float *pcm = (float*)malloc(N * sizeof(float));
+            float *gpu_mel = (float*)malloc((size_t)n_frames * (size_t)n_mels * sizeof(float));
+            if (!pcm || !gpu_mel) {
+                ok = 0;
+            } else {
+                for (size_t i = 0; i < N; i++) {
+                    double t = (double)i / 16000.0;
+                    double env = 0.5 + 0.5 * sin(2.0 * 3.141592653589793 * 0.2 * t);
+                    pcm[i] = (float)(env * (0.4 * sin(2.0 * 3.141592653589793 * (300.0 + 40.0 * t) * t)
+                                          + 0.25 * cos(2.0 * 3.141592653589793 * 2400.0 * t)));
+                }
+                TkmAudio a = { 16000, 1, N, pcm };
+                float *cpu_mel = NULL;
+                int cpu_f = 0;
+                if (!tkm_audio_whisper_log_mel(&a, n_mels, n_frames, &cpu_mel, &cpu_f) || cpu_f != n_frames) {
+                    fprintf(stderr, "  [FAIL] L1.23a CPU mel(128) failed\n");
+                    ok = 0;
+                } else {
+                    /* Warmup + measure GPU Mel 30s latency */
+                    if (!tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel)) {
+                        fprintf(stderr, "  [FAIL] L1.23a GPU mel(128) failed\n");
+                        ok = 0;
+                    } else {
+                        cudaEvent_t ev0, ev1;
+                        cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+                        cudaEventRecord(ev0);
+                        int gok = tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel);
+                        cudaEventRecord(ev1);
+                        cudaEventSynchronize(ev1);
+                        float gpu_ms = 0.0f;
+                        cudaEventElapsedTime(&gpu_ms, ev0, ev1);
+                        cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+                        if (!gok) {
+                            fprintf(stderr, "  [FAIL] L1.23a GPU mel(128) timed run failed\n");
+                            ok = 0;
+                        } else {
+                            size_t tot = (size_t)n_frames * (size_t)n_mels;
+                            for (size_t i = 0; i < tot; i++) {
+                                float d = fabsf(gpu_mel[i] - cpu_mel[i]);
+                                if (!isfinite(gpu_mel[i]) || d > max_err128) max_err128 = isfinite(gpu_mel[i]) ? d : 999.0f;
+                            }
+                            if (max_err128 > 1e-4f) {
+                                fprintf(stderr, "  [FAIL] L1.23a mel(128) GPU vs CPU max_err=%.6g > 1e-4\n", max_err128);
+                                ok = 0;
+                            }
+                            if (verbose) {
+                                printf("    L1.23a Whisper GPU Mel (30s, 128-bin): %.3f ms | err80=%.2e err128=%.2e\n",
+                                       gpu_ms, max_err80, max_err128);
+                            }
+                        }
+                    }
+                }
+                free(cpu_mel);
+            }
+            free(pcm);
+            free(gpu_mel);
+        }
+        if (!ok) fails++;
+        if (verbose || !ok) {
+            printf("  [L1.23a v14.3.0 Whisper GPU Log-Mel (80/128-bin vs CPU)] %s (err80=%.2e, err128=%.2e)\n",
+                   ok ? "PASS" : "FAIL", max_err80, max_err128);
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0–v14.2 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
+    printf("  LAYER 1 (LATEST): v13.0–v14.3 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
     printf("=========================================================================================\n");
     int fails = test_1_18_v13_0_bf16_fp8_and_multigpu(strict_ieee, verbose);
     fails += test_1_19_v13_2_custom_ops_and_jit_opt(strict_ieee, verbose);
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
+    fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -7690,6 +7812,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_20_v13_3_web_studio_and_safe_dsl(strict_ieee, verbose);
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
+    fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

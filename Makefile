@@ -19,6 +19,7 @@ LIB_CU_SRCS := src/tkm_nvrtc.cu \
                src/tkm_flash_attn_bwd_dkv.cu \
                src/tkm_kv_kernels.cu \
                src/tkm_gdn_chunk.cu \
+               src/tkm_audio_gpu.cu \
                src/tkm_gpu.cu \
                src/tkm_kv_infer.cu \
                src/tkm_paged_kv.cu \
