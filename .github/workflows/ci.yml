@@ -13,6 +13,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
   build-and-verify:
     name: Build & Multi-Tier Verify (${{ matrix.os }})
