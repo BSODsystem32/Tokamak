@@ -1692,7 +1692,7 @@ static __device__ __forceinline__ void tkm_online_sm_step(float &mx, int &pred, 
 
 static __device__ __forceinline__ void tkm_online_sm_merge(float &mx, int &pred, float &sum,
                                                            float omx, int opd, float osum) {
-    if (osum > 0.0f) {
+    if (!(osum == 0.0f)) {
         if (sum == 0.0f) {
             mx = omx; pred = opd; sum = osum;
         } else {
@@ -1901,6 +1901,7 @@ static void k_softmax_loss_cta_fwd_bwd_t(const ActT * __restrict__ logits,
     }
     #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) brier_dot += __shfl_xor_sync(0xffffffffu, brier_dot, m);
+    __syncthreads();
     if (lane == 0) s_sum[wid] = brier_dot;
     __syncthreads();
     if (wid == 0) {
@@ -1911,6 +1912,7 @@ static void k_softmax_loss_cta_fwd_bwd_t(const ActT * __restrict__ logits,
     }
     __syncthreads();
     brier_dot = s_sum[0];
+    __syncthreads();
 
     float mse_row_sum = 0.0f;
     float mse_scale = (2.0f / (float)cols) * out_scale;
