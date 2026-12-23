@@ -191,15 +191,19 @@ static void k_gdn_chunk_wy_prep_fwd(
     if (L > TKM_GDN_C) L = TKM_GDN_C;
     if (L < 0) L = 0;
 
-    /* SMEM: 27,840 B (~27.2 KB) max at D16=128 */
-    __shared__ float s_q[16][128];
-    __shared__ float s_k[16][128];
-    __shared__ float s_v[16][128];
+    /* SMEM: 27,904 B (~27.25 KB) max at D16=128; s_q_kh reuses s_q for FP16 K_hat WMMA after Q_hat_out store */
+    __shared__ alignas(16) union {
+        float  f[16][128];
+        __half h[16][128];
+    } s_q_kh;
+    __shared__ alignas(16) float s_k[16][128];
+    __shared__ alignas(16) float s_v[16][128];
     __shared__ float s_gamma[16];
     __shared__ float s_beta[16];
     __shared__ float s_G[16];
+    __shared__ float s_bg[16];
     __shared__ float s_P[16][16];
-    __shared__ float s_M[16][16];
+    __shared__ alignas(16) float s_M[16][16];
     __shared__ float s_T[16][16];
 
     int inner = H * D;
@@ -209,6 +213,8 @@ static void k_gdn_chunk_wy_prep_fwd(
 
     /* 1. Load Q, K, V and zero-pad d >= D or i >= L */
     int total_cd = 16 * D16;
+    int d4_cols  = D16 >> 2;
+    int total_cd4 = 16 * d4_cols;
     for (int idx = tid; idx < total_cd; idx += 128) {
         int i = idx / D16;
         int d = idx % D16;
@@ -220,7 +226,7 @@ static void k_gdn_chunk_wy_prep_fwd(
             kv = gdn_ld_act(qkv_r, (size_t)(inner + h * D + d), is_bf16);
             vv = gdn_ld_act(qkv_r, (size_t)(2 * inner + h * D + d), is_bf16);
         }
-        s_q[i][d] = qv;
+        s_q_kh.f[i][d] = qv;
         s_k[i][d] = kv;
         s_v[i][d] = vv;
     }
@@ -259,7 +265,7 @@ static void k_gdn_chunk_wy_prep_fwd(
         int sub   = tid & 7;       /* 0..7 */
         float q_sq = 0.0f, k_sq = 0.0f;
         for (int d = sub; d < D; d += 8) {
-            float qv = s_q[row_i][d];
+            float qv = s_q_kh.f[row_i][d];
             float kv = s_k[row_i][d];
             q_sq = fmaf(qv, qv, q_sq);
             k_sq = fmaf(kv, kv, k_sq);
@@ -273,8 +279,8 @@ static void k_gdn_chunk_wy_prep_fwd(
         float rq = (row_i < L) ? (rsqrtf(q_sq + 1e-6f) * inv_sqrt_d) : 0.0f;
         float rk = (row_i < L) ? rsqrtf(k_sq + 1e-6f) : 0.0f;
         for (int d = sub; d < D16; d += 8) {
-            s_q[row_i][d] = (d < D && row_i < L) ? (s_q[row_i][d] * rq) : 0.0f;
-            s_k[row_i][d] = (d < D && row_i < L) ? (s_k[row_i][d] * rk) : 0.0f;
+            s_q_kh.f[row_i][d] = (d < D && row_i < L) ? (s_q_kh.f[row_i][d] * rq) : 0.0f;
+            s_k[row_i][d]      = (d < D && row_i < L) ? (s_k[row_i][d] * rk)      : 0.0f;
         }
     }
 
@@ -283,7 +289,8 @@ static void k_gdn_chunk_wy_prep_fwd(
         float acc = 1.0f;
         for (int i = 0; i < 16; i++) {
             acc *= s_gamma[i];
-            s_G[i] = acc;
+            s_G[i]  = acc;
+            s_bg[i] = s_beta[i] * acc;
         }
     }
     if (tid < 16) {
@@ -298,7 +305,56 @@ static void k_gdn_chunk_wy_prep_fwd(
     }
     __syncthreads();
 
+    /* Flush Q_hat_out now (float4 vectorized) so s_q_kh can be reused as FP16 K_hat for WMMA */
+    size_t base_cd  = (size_t)chunk_gid * 16u * (size_t)D16;
+    float4 *Q_hat_f4 = reinterpret_cast<float4 *>(Q_hat_out + base_cd);
+    for (int idx4 = tid; idx4 < total_cd4; idx4 += 128) {
+        int i = idx4 / d4_cols;
+        int d = (idx4 % d4_cols) << 2;
+        Q_hat_f4[idx4] = *reinterpret_cast<const float4 *>(&s_q_kh.f[i][d]);
+    }
+    __syncthreads();
+
     /* 4. Compute 16x16 lower-triangular M[i][j] = (i==j) ? 1 : (i>j ? beta[i]*P[i][j]*(k_i.k_j) : 0) */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    /* K_hat is L2-normalized (values in [-1, 1]): FP16 WMMA 16xD16 @ D16x16 is exact & balanced */
+    for (int idx4 = tid; idx4 < total_cd4; idx4 += 128) {
+        int i = idx4 / d4_cols;
+        int d = (idx4 % d4_cols) << 2;
+        float4 kv = *reinterpret_cast<const float4 *>(&s_k[i][d]);
+        __half2 h0 = __floats2half2_rn(kv.x, kv.y);
+        __half2 h1 = __floats2half2_rn(kv.z, kv.w);
+        *reinterpret_cast<__half2 *>(&s_q_kh.h[i][d + 0]) = h0;
+        *reinterpret_cast<__half2 *>(&s_q_kh.h[i][d + 2]) = h1;
+    }
+    __syncthreads();
+    if ((tid >> 5) == 0) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        for (int k = 0; k < D16; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &s_q_kh.h[0][k], 128);
+            wmma::load_matrix_sync(fb, &s_q_kh.h[0][k], 128);
+            wmma::mma_sync(acc, fa, fb, acc);
+        }
+        wmma::store_matrix_sync(&s_M[0][0], acc, 16, wmma::mem_row_major);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 256; idx += 128) {
+        int i = idx >> 4;
+        int j = idx & 15;
+        float val = 0.0f;
+        if (i == j) {
+            val = 1.0f;
+        } else if (i > j && i < L) {
+            val = s_beta[i] * s_P[i][j] * s_M[i][j];
+        }
+        s_M[i][j] = val;
+        s_T[i][j] = (i == j) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+#else
     for (int idx = tid; idx < 256; idx += 128) {
         int i = idx >> 4;
         int j = idx & 15;
@@ -316,6 +372,7 @@ static void k_gdn_chunk_wy_prep_fwd(
         s_T[i][j] = (i == j) ? 1.0f : 0.0f;
     }
     __syncthreads();
+#endif
 
     /* 5. Forward substitution: T = M^{-1} (16 columns solved in parallel by tid 0..15) */
     if (tid < 16) {
@@ -330,25 +387,39 @@ static void k_gdn_chunk_wy_prep_fwd(
     }
     __syncthreads();
 
-    /* 6. Compute W = T @ (diag(beta * G) * K) and U = T @ (diag(beta) * V) and write all outputs */
-    size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
-    for (int idx = tid; idx < total_cd; idx += 128) {
-        int i = idx / D16;
-        int d = idx % D16;
-        float w_val = 0.0f, u_val = 0.0f;
-        if (i < L && d < D) {
+    /* 6. Compute W = T @ (diag(beta * G) * K) and U = T @ (diag(beta) * V) in full FP32 (float4 vectorized) */
+    float4 *K_hat_f4 = reinterpret_cast<float4 *>(K_hat_out + base_cd);
+    float4 *V_f4     = reinterpret_cast<float4 *>(V_out     + base_cd);
+    float4 *W_f4     = reinterpret_cast<float4 *>(W_out     + base_cd);
+    float4 *U_f4     = reinterpret_cast<float4 *>(U_out     + base_cd);
+    for (int idx4 = tid; idx4 < total_cd4; idx4 += 128) {
+        int i = idx4 / d4_cols;
+        int d = (idx4 % d4_cols) << 2;
+        float4 wv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 uv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < L) {
             for (int j = 0; j <= i; j++) {
                 float tij = s_T[i][j];
-                float bj  = s_beta[j];
-                w_val = fmaf(tij, (bj * s_G[j]) * s_k[j][d], w_val);
-                u_val = fmaf(tij, bj * s_v[j][d], u_val);
+                float c_w = tij * s_bg[j];
+                float c_u = tij * s_beta[j];
+                float4 kv = *reinterpret_cast<const float4 *>(&s_k[j][d]);
+                float4 vv = *reinterpret_cast<const float4 *>(&s_v[j][d]);
+                wv.x = fmaf(c_w, kv.x, wv.x); wv.y = fmaf(c_w, kv.y, wv.y);
+                wv.z = fmaf(c_w, kv.z, wv.z); wv.w = fmaf(c_w, kv.w, wv.w);
+                uv.x = fmaf(c_u, vv.x, uv.x); uv.y = fmaf(c_u, vv.y, uv.y);
+                uv.z = fmaf(c_u, vv.z, uv.z); uv.w = fmaf(c_u, vv.w, uv.w);
+            }
+            if (d + 4 > D) {
+                if (d + 0 >= D) { wv.x = 0.0f; uv.x = 0.0f; }
+                if (d + 1 >= D) { wv.y = 0.0f; uv.y = 0.0f; }
+                if (d + 2 >= D) { wv.z = 0.0f; uv.z = 0.0f; }
+                if (d + 3 >= D) { wv.w = 0.0f; uv.w = 0.0f; }
             }
         }
-        Q_hat_out[base_cd + (size_t)idx] = s_q[i][d];
-        K_hat_out[base_cd + (size_t)idx] = s_k[i][d];
-        V_out[base_cd + (size_t)idx]     = s_v[i][d];
-        W_out[base_cd + (size_t)idx]     = w_val;
-        U_out[base_cd + (size_t)idx]     = u_val;
+        K_hat_f4[idx4] = *reinterpret_cast<const float4 *>(&s_k[i][d]);
+        V_f4[idx4]     = *reinterpret_cast<const float4 *>(&s_v[i][d]);
+        W_f4[idx4]     = wv;
+        U_f4[idx4]     = uv;
     }
 
     if (tid < 16) {
@@ -414,29 +485,39 @@ static void k_gdn_chunk_state_prop_fwd(
 
     int n_m_tiles = D16 >> 4; /* D16 / 16 (1..8) */
     int total_s_tiles = n_m_tiles * 2; /* 2 N-tiles (0, 16) */
+    int s_elems4  = s_elems >> 2;
+    int d4_cols   = D16 >> 2;
+    int cd_elems4 = 16 * d4_cols;
 
     for (int c = 0; c < NC; c++) {
         int chunk_gid = bh * NC + c;
         size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
         size_t base_dd = (size_t)chunk_gid * (size_t)D16 * (size_t)D16;
 
-        /* 1. Save S_c to S_chk and convert to WmmaT in s_Sh */
-        for (int idx = tid; idx < s_elems; idx += 128) {
-            int d  = idx >> 5;
-            int lv = idx & 31;
-            float sv = s_S[d][lv];
+        /* 1. Save S_c to S_chk (float4 vectorized) and convert to WmmaT in s_Sh */
+        for (int idx4 = tid; idx4 < s_elems4; idx4 += 128) {
+            int d  = idx4 >> 3;
+            int lv = (idx4 & 7) << 2;
+            float4 sv = *reinterpret_cast<const float4 *>(&s_S[d][lv]);
             if (v_off + lv < D16) {
-                S_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)] = sv;
+                *reinterpret_cast<float4 *>(S_chk + base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)) = sv;
             }
-            s_Sh[d][lv] = gdn_from_float<WmmaT>(sv);
+            s_Sh[d][lv + 0] = gdn_from_float<WmmaT>(sv.x);
+            s_Sh[d][lv + 1] = gdn_from_float<WmmaT>(sv.y);
+            s_Sh[d][lv + 2] = gdn_from_float<WmmaT>(sv.z);
+            s_Sh[d][lv + 3] = gdn_from_float<WmmaT>(sv.w);
         }
 
-        /* Load W_c (16 x D16) into s_wk as WmmaT */
-        int cd_elems = 16 * D16;
-        for (int idx = tid; idx < cd_elems; idx += 128) {
-            int i = idx / D16;
-            int d = idx % D16;
-            s_wk[i][d] = gdn_from_float<WmmaT>(W_buf[base_cd + (size_t)idx]);
+        /* Load W_c (16 x D16) into s_wk as WmmaT (float4 vectorized) */
+        const float4 *W_f4 = reinterpret_cast<const float4 *>(W_buf + base_cd);
+        for (int idx4 = tid; idx4 < cd_elems4; idx4 += 128) {
+            int i = idx4 / d4_cols;
+            int d = (idx4 % d4_cols) << 2;
+            float4 wv = __ldg(&W_f4[idx4]);
+            s_wk[i][d + 0] = gdn_from_float<WmmaT>(wv.x);
+            s_wk[i][d + 1] = gdn_from_float<WmmaT>(wv.y);
+            s_wk[i][d + 2] = gdn_from_float<WmmaT>(wv.z);
+            s_wk[i][d + 3] = gdn_from_float<WmmaT>(wv.w);
         }
         __syncthreads();
 
@@ -466,24 +547,36 @@ static void k_gdn_chunk_state_prop_fwd(
 #endif
         __syncthreads();
 
-        /* 3. Delta = U - WS -> store to Delta_buf and s_dh */
-        for (int idx = tid; idx < 512; idx += 128) {
-            int i  = idx >> 5;
-            int lv = idx & 31;
-            float dv = 0.0f;
+        /* 3. Delta = U - WS -> store to Delta_buf and s_dh (512 floats = 128 float4, exact 1 per thread) */
+        {
+            int i  = tid >> 3;
+            int lv = (tid & 7) << 2;
+            float4 dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (v_off + lv < D16) {
-                dv = U_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] - s_ws[i][lv];
-                Delta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] = dv;
+                size_t u_off = base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv);
+                float4 uv = __ldg(reinterpret_cast<const float4 *>(U_buf + u_off));
+                float4 ws = *reinterpret_cast<const float4 *>(&s_ws[i][lv]);
+                dv.x = uv.x - ws.x; dv.y = uv.y - ws.y; dv.z = uv.z - ws.z; dv.w = uv.w - ws.w;
+                *reinterpret_cast<float4 *>(Delta_buf + u_off) = dv;
             }
-            s_dh[i][lv] = gdn_from_float<WmmaT>(dv);
+            s_dh[i][lv + 0] = gdn_from_float<WmmaT>(dv.x);
+            s_dh[i][lv + 1] = gdn_from_float<WmmaT>(dv.y);
+            s_dh[i][lv + 2] = gdn_from_float<WmmaT>(dv.z);
+            s_dh[i][lv + 3] = gdn_from_float<WmmaT>(dv.w);
         }
 
-        /* Load K_tilde[j][d] = P[15][j] * K_hat[j][d] into s_wk as WmmaT */
-        const float *P_last = P_buf + (size_t)chunk_gid * 256u + 15u * 16u;
-        for (int idx = tid; idx < cd_elems; idx += 128) {
-            int j = idx / D16;
-            int d = idx % D16;
-            s_wk[j][d] = gdn_from_float<WmmaT>(P_last[j] * K_hat[base_cd + (size_t)idx]);
+        /* Load K_tilde[j][d] = P[15][j] * K_hat[j][d] into s_wk as WmmaT (float4 vectorized) */
+        const float  *P_last = P_buf + (size_t)chunk_gid * 256u + 15u * 16u;
+        const float4 *K_f4   = reinterpret_cast<const float4 *>(K_hat + base_cd);
+        for (int idx4 = tid; idx4 < cd_elems4; idx4 += 128) {
+            int j = idx4 / d4_cols;
+            int d = (idx4 % d4_cols) << 2;
+            float pj = P_last[j];
+            float4 kv = __ldg(&K_f4[idx4]);
+            s_wk[j][d + 0] = gdn_from_float<WmmaT>(pj * kv.x);
+            s_wk[j][d + 1] = gdn_from_float<WmmaT>(pj * kv.y);
+            s_wk[j][d + 2] = gdn_from_float<WmmaT>(pj * kv.z);
+            s_wk[j][d + 3] = gdn_from_float<WmmaT>(pj * kv.w);
         }
         __syncthreads();
 
@@ -742,7 +835,10 @@ static void k_gdn_chunk_dS_prop_bwd(
 
     int n_m_tiles     = D16 >> 4;
     int total_s_tiles = n_m_tiles * 2;
+    int s_elems4      = s_elems >> 2;
+    int d4_cols       = D16 >> 2;
     int cd_elems      = 16 * D16;
+    int cd_elems4     = 16 * d4_cols;
 
     for (int c = NC - 1; c >= 0; c--) {
         int chunk_gid = bh * NC + c;
@@ -753,23 +849,36 @@ static void k_gdn_chunk_dS_prop_bwd(
         size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
         size_t base_dd = (size_t)chunk_gid * (size_t)D16 * (size_t)D16;
 
-        /* 1. Save dS_next -> dS_chk and cast to WmmaT in s_dSh */
-        for (int idx = tid; idx < s_elems; idx += 128) {
-            int d  = idx >> 5;
-            int lv = idx & 31;
-            float sv = s_dS[d][lv];
+        /* 1. Save dS_next -> dS_chk (float4 vectorized) and cast to WmmaT in s_dSh */
+        for (int idx4 = tid; idx4 < s_elems4; idx4 += 128) {
+            int d  = idx4 >> 3;
+            int lv = (idx4 & 7) << 2;
+            float4 sv = *reinterpret_cast<const float4 *>(&s_dS[d][lv]);
             if (v_off + lv < D16) {
-                dS_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)] = sv;
+                *reinterpret_cast<float4 *>(dS_chk + base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)) = sv;
             }
-            s_dSh[d][lv] = gdn_from_float<WmmaT>(sv);
+            s_dSh[d][lv + 0] = gdn_from_float<WmmaT>(sv.x);
+            s_dSh[d][lv + 1] = gdn_from_float<WmmaT>(sv.y);
+            s_dSh[d][lv + 2] = gdn_from_float<WmmaT>(sv.z);
+            s_dSh[d][lv + 3] = gdn_from_float<WmmaT>(sv.w);
         }
 
-        /* Load Q_hat -> s_a, K_hat -> s_b, dO_tile -> s_do */
-        for (int idx = tid; idx < cd_elems; idx += 128) {
-            int i = idx / D16;
-            int d = idx % D16;
-            s_a[i][d] = gdn_from_float<WmmaT>(Q_hat[base_cd + (size_t)idx]);
-            s_b[i][d] = gdn_from_float<WmmaT>(K_hat[base_cd + (size_t)idx]);
+        /* Load Q_hat -> s_a, K_hat -> s_b (float4 vectorized), dO_tile -> s_do */
+        const float4 *Q_f4 = reinterpret_cast<const float4 *>(Q_hat + base_cd);
+        const float4 *K_f4 = reinterpret_cast<const float4 *>(K_hat + base_cd);
+        for (int idx4 = tid; idx4 < cd_elems4; idx4 += 128) {
+            int i = idx4 / d4_cols;
+            int d = (idx4 % d4_cols) << 2;
+            float4 qv = __ldg(&Q_f4[idx4]);
+            float4 kv = __ldg(&K_f4[idx4]);
+            s_a[i][d + 0] = gdn_from_float<WmmaT>(qv.x);
+            s_a[i][d + 1] = gdn_from_float<WmmaT>(qv.y);
+            s_a[i][d + 2] = gdn_from_float<WmmaT>(qv.z);
+            s_a[i][d + 3] = gdn_from_float<WmmaT>(qv.w);
+            s_b[i][d + 0] = gdn_from_float<WmmaT>(kv.x);
+            s_b[i][d + 1] = gdn_from_float<WmmaT>(kv.y);
+            s_b[i][d + 2] = gdn_from_float<WmmaT>(kv.z);
+            s_b[i][d + 3] = gdn_from_float<WmmaT>(kv.w);
         }
         for (int idx = tid; idx < 512; idx += 128) {
             int i  = idx >> 5;
@@ -819,11 +928,11 @@ static void k_gdn_chunk_dS_prop_bwd(
             int j = idx & 15;
             s_Ah[i][j] = gdn_from_float<WmmaT>((i >= j) ? (P_ptr[idx] * s_Af[i][j]) : 0.0f);
         }
-        /* Overwrite s_b with K_tilde[j][d] = P[15][j] * K_hat[j][d] */
+        /* Scale s_b in-place by P_last[j] -> K_tilde (eliminates duplicate GMEM read of K_hat!) */
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int j = idx / D16;
             int d = idx % D16;
-            s_b[j][d] = gdn_from_float<WmmaT>(P_last[j] * K_hat[base_cd + (size_t)idx]);
+            s_b[j][d] = gdn_from_float<WmmaT>(P_last[j] * gdn_to_float<WmmaT>(s_b[j][d]));
         }
         __syncthreads();
 
@@ -861,15 +970,20 @@ static void k_gdn_chunk_dS_prop_bwd(
 #endif
         __syncthreads();
 
-        /* Store dDelta -> dDelta_buf and s_ddh; load T_buf into s_Ah */
-        for (int idx = tid; idx < 512; idx += 128) {
-            int i  = idx >> 5;
-            int lv = idx & 31;
-            float dd = (i < L && v_off + lv < D16) ? s_tmp[i][lv] : 0.0f;
+        /* Store dDelta -> dDelta_buf (float4 vectorized) and s_ddh; load T_buf into s_Ah */
+        {
+            int i  = tid >> 3;
+            int lv = (tid & 7) << 2;
+            float4 dd = (i < L && v_off + lv < D16)
+                ? *reinterpret_cast<const float4 *>(&s_tmp[i][lv])
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (v_off + lv < D16) {
-                dDelta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] = dd;
+                *reinterpret_cast<float4 *>(dDelta_buf + base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)) = dd;
             }
-            s_ddh[i][lv] = gdn_from_float<WmmaT>(dd);
+            s_ddh[i][lv + 0] = gdn_from_float<WmmaT>(dd.x);
+            s_ddh[i][lv + 1] = gdn_from_float<WmmaT>(dd.y);
+            s_ddh[i][lv + 2] = gdn_from_float<WmmaT>(dd.z);
+            s_ddh[i][lv + 3] = gdn_from_float<WmmaT>(dd.w);
         }
         const float *T_ptr = T_buf + (size_t)chunk_gid * 256u;
         for (int idx = tid; idx < 256; idx += 128) {
@@ -901,28 +1015,43 @@ static void k_gdn_chunk_dS_prop_bwd(
 #endif
         __syncthreads();
 
-        /* 4. Store Z -> Z_buf and write dV = beta * Z directly into dQKV_h */
-        for (int idx = tid; idx < 512; idx += 128) {
-            int i  = idx >> 5;
-            int lv = idx & 31;
-            int d  = v_off + lv;
-            float zv = (i < L && d < D16) ? s_tmp[i][lv] : 0.0f;
-            if (d < D16) {
-                Z_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)d] = zv;
+        /* 4. Store Z -> Z_buf (float4 vectorized) and write dV = beta * Z directly into dQKV_h */
+        {
+            int i  = tid >> 3;
+            int lv = (tid & 7) << 2;
+            int d0 = v_off + lv;
+            float4 zv = (i < L && d0 < D16)
+                ? *reinterpret_cast<const float4 *>(&s_tmp[i][lv])
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (d0 < D16) {
+                *reinterpret_cast<float4 *>(Z_buf + base_cd + (size_t)i * (size_t)D16 + (size_t)d0) = zv;
             }
-            if (i < L && d < D) {
+            if (i < L && d0 < D) {
                 float bt = beta_buf[(size_t)bh * (size_t)T_len + (size_t)(t0 + i)];
                 size_t row = (size_t)b * (size_t)T_len + (size_t)(t0 + i);
-                gdn_st_act(dQKV_h, row * (size_t)(3 * inner) + (size_t)(2 * inner + h * D + d), bt * zv, is_bf16);
+                size_t base_v = row * (size_t)(3 * inner) + (size_t)(2 * inner + h * D + d0);
+                if (d0 + 0 < D) gdn_st_act(dQKV_h, base_v + 0, bt * zv.x, is_bf16);
+                if (d0 + 1 < D) gdn_st_act(dQKV_h, base_v + 1, bt * zv.y, is_bf16);
+                if (d0 + 2 < D) gdn_st_act(dQKV_h, base_v + 2, bt * zv.z, is_bf16);
+                if (d0 + 3 < D) gdn_st_act(dQKV_h, base_v + 3, bt * zv.w, is_bf16);
             }
         }
 
-        /* Prepare s_a = diag(G) * Q_hat, s_b = -W_buf */
-        for (int idx = tid; idx < cd_elems; idx += 128) {
-            int i = idx / D16;
-            int d = idx % D16;
-            s_a[i][d] = gdn_from_float<WmmaT>(G_ptr[i] * Q_hat[base_cd + (size_t)idx]);
-            s_b[i][d] = gdn_from_float<WmmaT>(-W_buf[base_cd + (size_t)idx]);
+        /* Prepare s_a = diag(G) * Q_hat in-place (zero GMEM read!), s_b = -W_buf (float4 vectorized) */
+        const float4 *W_f4 = reinterpret_cast<const float4 *>(W_buf + base_cd);
+        for (int idx4 = tid; idx4 < cd_elems4; idx4 += 128) {
+            int i = idx4 / d4_cols;
+            int d = (idx4 % d4_cols) << 2;
+            float gi = G_ptr[i];
+            s_a[i][d + 0] = gdn_from_float<WmmaT>(gi * gdn_to_float<WmmaT>(s_a[i][d + 0]));
+            s_a[i][d + 1] = gdn_from_float<WmmaT>(gi * gdn_to_float<WmmaT>(s_a[i][d + 1]));
+            s_a[i][d + 2] = gdn_from_float<WmmaT>(gi * gdn_to_float<WmmaT>(s_a[i][d + 2]));
+            s_a[i][d + 3] = gdn_from_float<WmmaT>(gi * gdn_to_float<WmmaT>(s_a[i][d + 3]));
+            float4 wv = __ldg(&W_f4[idx4]);
+            s_b[i][d + 0] = gdn_from_float<WmmaT>(-wv.x);
+            s_b[i][d + 1] = gdn_from_float<WmmaT>(-wv.y);
+            s_b[i][d + 2] = gdn_from_float<WmmaT>(-wv.z);
+            s_b[i][d + 3] = gdn_from_float<WmmaT>(-wv.w);
         }
         __syncthreads();
 

@@ -972,6 +972,18 @@ __global__ void k_embedding_w4_fwd_h2(const int32_t * __restrict__ token_ids,
                                       __half2 * __restrict__ out_h2,
                                       int rows, int C2, int vocab_size, int group_size);
 __global__ void k_count_valid_labels_i32(const int32_t * __restrict__ labels, int rows, int cols, int * __restrict__ out_valid);
+void tkm_launch_softmax_loss_fwd_bwd(const __half *logits,
+                                     const uint8_t *labels_u8,
+                                     const int32_t *labels_i32,
+                                     const int *d_valid_cnt,
+                                     const float *d_loss_scale,
+                                     __half *dlogits,
+                                     float *loss_acc,
+                                     int *corr_acc,
+                                     int rows, int cols, int is_eval,
+                                     int valid_rows, int loss_kind, float gamma,
+                                     int denom_rows_arg, int is_bf16,
+                                     cudaStream_t stream);
 __global__ __launch_bounds__(256, 4)
 void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
                               const uint8_t * __restrict__ labels_u8,

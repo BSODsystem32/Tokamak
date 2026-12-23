@@ -429,10 +429,11 @@ void k_w4a16_wmma_gemm_fwd_h(const __half * __restrict__ X,
     int block_n = blockIdx.x * 64;
     if (block_m >= M || block_n >= N_out) return;
 
-    __shared__ union {
+    /* K_TILE=32: x[32][40] + w[64][40] = 7,680 B (16B-aligned rows, zero bank conflicts) */
+    __shared__ alignas(16) union {
         struct {
-            __half x[32][24];
-            __half w[64][24];
+            __half x[32][40];
+            __half w[64][40];
         } ab;
         float c[4][16][20];
     } smem;
@@ -443,61 +444,99 @@ void k_w4a16_wmma_gemm_fwd_h(const __half * __restrict__ X,
 
     int K8 = K >> 3;
     int ng = K / group_size;
-    int row_x  = tid >> 2;
-    int col_x  = (tid & 3) * 4;
-    int n_loc  = tid >> 1;
-    int k8_loc = tid & 1;
+    int gs_pow2 = (group_size > 0 && (group_size & (group_size - 1)) == 0);
+    int gs_shift = gs_pow2 ? (__ffs(group_size) - 1) : 0;
+    int same_grp_32 = (group_size >= 32) && ((group_size & 31) == 0);
+    int vec_x = (((uintptr_t)X & 15u) == 0u) && ((K & 7) == 0);
+
+    /* 32x32 half X tile = 128 x uint4 -> exact 1 load per thread, no inner loop */
+    int row_x  = tid >> 2;        /* 0..31 */
+    int col_x  = (tid & 3) * 8;   /* 0, 8, 16, 24 */
+    int n_loc  = tid >> 1;        /* 0..63 */
+    int k_pair = tid & 1;         /* 0: k_sub 0..15 (2 words), 1: k_sub 16..31 (2 words) */
     int n      = block_n + n_loc;
     int has_m1 = (block_m + 16 < M);
+    const uint32_t *w_row = (n < N_out) ? (W_q4   + (size_t)n * (size_t)K8) : NULL;
+    const __half   *s_row = (n < N_out) ? (scales + (size_t)n * (size_t)ng) : NULL;
+    const uint8_t  *z_row = (n < N_out) ? (zeros  + (size_t)n * (size_t)ng) : NULL;
 
-    for (int k0 = 0; k0 < K; k0 += 16) {
+    for (int k0 = 0; k0 < K; k0 += 32) {
         if (block_m + row_x < M) {
-            const __half *xr = X + (size_t)(block_m + row_x) * (size_t)K + k0 + col_x;
-            #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                smem.ab.x[row_x][col_x + q] = (k0 + col_x + q < K) ? __ldg(&xr[q]) : __float2half(0.0f);
+            if (vec_x && (k0 + col_x + 8 <= K)) {
+                const uint4 *xp = reinterpret_cast<const uint4 *>(
+                    X + (size_t)(block_m + row_x) * (size_t)K + (size_t)(k0 + col_x));
+                *reinterpret_cast<uint4 *>(&smem.ab.x[row_x][col_x]) = __ldg(xp);
+            } else {
+                const __half *xr = X + (size_t)(block_m + row_x) * (size_t)K + (size_t)(k0 + col_x);
+                #pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    smem.ab.x[row_x][col_x + q] = (k0 + col_x + q < K) ? __ldg(&xr[q]) : __float2half(0.0f);
+                }
             }
         } else {
-            #pragma unroll
-            for (int q = 0; q < 4; q++) smem.ab.x[row_x][col_x + q] = __float2half(0.0f);
+            *reinterpret_cast<uint4 *>(&smem.ab.x[row_x][col_x]) = make_uint4(0u, 0u, 0u, 0u);
         }
 
-        int k8 = (k0 >> 3) + k8_loc;
-        if (n < N_out && k8 < K8) {
-            uint32_t pq = __ldg(&W_q4[(size_t)n * (size_t)K8 + (size_t)k8]);
-            int g       = (k8 << 3) / group_size;
-            __half  sh  = __ldg(&scales[(size_t)n * (size_t)ng + (size_t)g]);
-            __half2 s2  = __half2half2(sh);
-            float z     = (float)__ldg(&zeros[(size_t)n * (size_t)ng + (size_t)g]);
-            __half2 b2  = __half2half2(__float2half(1024.0f + z));
-            __half2 w04 = __hmul2(tkm_w4_lop3_h2(pq,       b2), s2);
-            __half2 w15 = __hmul2(tkm_w4_lop3_h2(pq >> 4,  b2), s2);
-            __half2 w26 = __hmul2(tkm_w4_lop3_h2(pq >> 8,  b2), s2);
-            __half2 w37 = __hmul2(tkm_w4_lop3_h2(pq >> 12, b2), s2);
-            int c0 = k8_loc * 8;
-            smem.ab.w[n_loc][c0 + 0] = __low2half(w04);
-            smem.ab.w[n_loc][c0 + 1] = __low2half(w15);
-            smem.ab.w[n_loc][c0 + 2] = __low2half(w26);
-            smem.ab.w[n_loc][c0 + 3] = __low2half(w37);
-            smem.ab.w[n_loc][c0 + 4] = __high2half(w04);
-            smem.ab.w[n_loc][c0 + 5] = __high2half(w15);
-            smem.ab.w[n_loc][c0 + 6] = __high2half(w26);
-            smem.ab.w[n_loc][c0 + 7] = __high2half(w37);
-        } else {
+        int k8_base = (k0 >> 3) + k_pair * 2;
+        if (n < N_out) {
+            __half2 s2_shared, b2_shared;
+            if (same_grp_32) {
+                int g = gs_pow2 ? (k0 >> gs_shift) : (k0 / group_size);
+                __half sh = __ldg(&s_row[g]);
+                s2_shared = __half2half2(sh);
+                float z   = (float)__ldg(&z_row[g]);
+                b2_shared = __half2half2(__float2half(1024.0f + z));
+            }
             #pragma unroll
-            for (int q = 0; q < 8; q++) smem.ab.w[n_loc][k8_loc * 8 + q] = __float2half(0.0f);
+            for (int w = 0; w < 2; w++) {
+                int k8 = k8_base + w;
+                int c0 = (k_pair * 2 + w) * 8;
+                if (k8 < K8) {
+                    uint32_t pq = __ldg(&w_row[k8]);
+                    __half2 s2, b2;
+                    if (same_grp_32) {
+                        s2 = s2_shared;
+                        b2 = b2_shared;
+                    } else {
+                        int g = gs_pow2 ? ((k8 << 3) >> gs_shift) : ((k8 << 3) / group_size);
+                        s2 = __half2half2(__ldg(&s_row[g]));
+                        b2 = __half2half2(__float2half(1024.0f + (float)__ldg(&z_row[g])));
+                    }
+                    __half2 w04 = __hmul2(tkm_w4_lop3_h2(pq,       b2), s2);
+                    __half2 w15 = __hmul2(tkm_w4_lop3_h2(pq >> 4,  b2), s2);
+                    __half2 w26 = __hmul2(tkm_w4_lop3_h2(pq >> 8,  b2), s2);
+                    __half2 w37 = __hmul2(tkm_w4_lop3_h2(pq >> 12, b2), s2);
+                    smem.ab.w[n_loc][c0 + 0] = __low2half(w04);
+                    smem.ab.w[n_loc][c0 + 1] = __low2half(w15);
+                    smem.ab.w[n_loc][c0 + 2] = __low2half(w26);
+                    smem.ab.w[n_loc][c0 + 3] = __low2half(w37);
+                    smem.ab.w[n_loc][c0 + 4] = __high2half(w04);
+                    smem.ab.w[n_loc][c0 + 5] = __high2half(w15);
+                    smem.ab.w[n_loc][c0 + 6] = __high2half(w26);
+                    smem.ab.w[n_loc][c0 + 7] = __high2half(w37);
+                } else {
+                    *reinterpret_cast<uint4 *>(&smem.ab.w[n_loc][c0]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else {
+            int c0 = k_pair * 16;
+            *reinterpret_cast<uint4 *>(&smem.ab.w[n_loc][c0 + 0]) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(&smem.ab.w[n_loc][c0 + 8]) = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> frag_b;
-        wmma::load_matrix_sync(frag_b, &smem.ab.w[warp_id * 16][0], 24);
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_a0;
-        wmma::load_matrix_sync(frag_a0, &smem.ab.x[0][0], 24);
-        wmma::mma_sync(acc0, frag_a0, frag_b, acc0);
-        if (has_m1) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_a1;
-            wmma::load_matrix_sync(frag_a1, &smem.ab.x[16][0], 24);
-            wmma::mma_sync(acc1, frag_a1, frag_b, acc1);
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> frag_b;
+            wmma::load_matrix_sync(frag_b, &smem.ab.w[warp_id * 16][ks], 40);
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_a0;
+            wmma::load_matrix_sync(frag_a0, &smem.ab.x[0][ks], 40);
+            wmma::mma_sync(acc0, frag_a0, frag_b, acc0);
+            if (has_m1) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_a1;
+                wmma::load_matrix_sync(frag_a1, &smem.ab.x[16][ks], 40);
+                wmma::mma_sync(acc1, frag_a1, frag_b, acc1);
+            }
         }
         __syncthreads();
     }
@@ -1482,7 +1521,8 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     float inv_rows = 1.0f / (float)(denom_rows > 0 ? denom_rows : 1);
     float lscale   = (d_loss_scale != NULL) ? (*d_loss_scale) : 1.0f;
 
-    float raw_target_prob = expf(tkm_ld_act(&z_row[lbl], is_bf16) - mx) / sum;
+    float inv_sum = 1.0f / sum;
+    float raw_target_prob = expf(tkm_ld_act(&z_row[lbl], is_bf16) - mx) * inv_sum;
     float target_prob = fmaxf(raw_target_prob, 1e-7f);
     float one_minus_p = fmaxf(1.0f - raw_target_prob, 0.0f);
     float focal_weight = powf(one_minus_p, gamma);
@@ -1495,7 +1535,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     float brier_dot = 0.0f;
     if (loss_kind == 2) {
         for (int c = lane; c < cols; c += 32) {
-            float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) / sum;
+            float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) * inv_sum;
             brier_dot += prob * (prob - (c == lbl ? 1.0f : 0.0f));
         }
         for (int m = 16; m >= 1; m >>= 1) brier_dot += __shfl_xor_sync(0xffffffff, brier_dot, m);
@@ -1510,9 +1550,10 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
         }
     }
 
+    float out_scale = inv_rows * lscale;
     float mse_row_sum = 0.0f;
     for (int c = lane; c < cols; c += 32) {
-        float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) / sum;
+        float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) * inv_sum;
         float target = (c == lbl) ? 1.0f : 0.0f;
         float grad;
         if (loss_kind == 0) {
@@ -1524,11 +1565,407 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
             mse_row_sum += diff * diff;
             grad = (2.0f / (float)cols) * prob * (diff - brier_dot);
         }
-        tkm_st_act(&dz_row[c], grad * inv_rows * lscale, is_bf16);
+        tkm_st_act(&dz_row[c], grad * out_scale, is_bf16);
     }
     if (loss_kind == 2 && loss_acc) {
         for (int m = 16; m >= 1; m >>= 1) mse_row_sum += __shfl_xor_sync(0xffffffff, mse_row_sum, m);
         if (lane == 0) atomicAdd(loss_acc, (mse_row_sum / (float)cols) * inv_rows);
+    }
+}
+
+/* =========================================================================
+   v14.3.1: 1-CTA-per-row Vectorized 2-Pass Online Softmax Loss (cols >= 256)
+   - Saturates SMs on chunked LLM vocab heads (e.g. cur=128 rows -> 128 CTAs).
+   - 128-bit uint4 (8x half/bf16) loads/stores + 2-pass online softmax (eliminates
+     full DRAM pass 2) + zero inner-loop divisions + empty-lane NaN guard.
+   ========================================================================= */
+template <typename ActT>
+static __device__ __forceinline__ float tkm_sm_ld1(const ActT *p);
+template <>
+__device__ __forceinline__ float tkm_sm_ld1<__half>(const __half *p) {
+    return __half2float(__ldg(p));
+}
+template <>
+__device__ __forceinline__ float tkm_sm_ld1<__nv_bfloat16>(const __nv_bfloat16 *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat162float(__ldg(p));
+#else
+    uint32_t bits = (uint32_t)__ldg(reinterpret_cast<const uint16_t *>(p)) << 16;
+    return __uint_as_float(bits);
+#endif
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void tkm_sm_st1(ActT *p, float v);
+template <>
+__device__ __forceinline__ void tkm_sm_st1<__half>(__half *p, float v) {
+    *p = __float2half_rn(v);
+}
+template <>
+__device__ __forceinline__ void tkm_sm_st1<__nv_bfloat16>(__nv_bfloat16 *p, float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    *p = __float2bfloat16_rn(v);
+#else
+    uint32_t u = __float_as_uint(v);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    *reinterpret_cast<uint16_t *>(p) = (uint16_t)(u >> 16);
+#endif
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void tkm_sm_u4_to_f8(uint4 u, float v[8]);
+template <>
+__device__ __forceinline__ void tkm_sm_u4_to_f8<__half>(uint4 u, float v[8]) {
+    union { uint4 u; __half2 h[4]; } pk;
+    pk.u = u;
+    float2 f0 = __half22float2(pk.h[0]);
+    float2 f1 = __half22float2(pk.h[1]);
+    float2 f2 = __half22float2(pk.h[2]);
+    float2 f3 = __half22float2(pk.h[3]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+}
+template <>
+__device__ __forceinline__ void tkm_sm_u4_to_f8<__nv_bfloat16>(uint4 u, float v[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    union { uint4 u; __nv_bfloat162 h[4]; } pk;
+    pk.u = u;
+    float2 f0 = __bfloat1622float2(pk.h[0]);
+    float2 f1 = __bfloat1622float2(pk.h[1]);
+    float2 f2 = __bfloat1622float2(pk.h[2]);
+    float2 f3 = __bfloat1622float2(pk.h[3]);
+    v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+#else
+    union { uint4 u; uint16_t b[8]; } pk;
+    pk.u = u;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = __uint_as_float((uint32_t)pk.b[j] << 16);
+#endif
+}
+
+template <typename ActT>
+static __device__ __forceinline__ uint4 tkm_sm_f8_to_u4(const float v[8]);
+template <>
+__device__ __forceinline__ uint4 tkm_sm_f8_to_u4<__half>(const float v[8]) {
+    union { uint4 u; __half2 h[4]; } pk;
+    pk.h[0] = __floats2half2_rn(v[0], v[1]);
+    pk.h[1] = __floats2half2_rn(v[2], v[3]);
+    pk.h[2] = __floats2half2_rn(v[4], v[5]);
+    pk.h[3] = __floats2half2_rn(v[6], v[7]);
+    return pk.u;
+}
+template <>
+__device__ __forceinline__ uint4 tkm_sm_f8_to_u4<__nv_bfloat16>(const float v[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    union { uint4 u; __nv_bfloat162 h[4]; } pk;
+    pk.h[0] = __floats2bfloat162_rn(v[0], v[1]);
+    pk.h[1] = __floats2bfloat162_rn(v[2], v[3]);
+    pk.h[2] = __floats2bfloat162_rn(v[4], v[5]);
+    pk.h[3] = __floats2bfloat162_rn(v[6], v[7]);
+    return pk.u;
+#else
+    union { uint4 u; uint16_t b[8]; } pk;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        uint32_t u32 = __float_as_uint(v[j]);
+        uint32_t lsb = (u32 >> 16) & 1u;
+        u32 += 0x7fffu + lsb;
+        pk.b[j] = (uint16_t)(u32 >> 16);
+    }
+    return pk.u;
+#endif
+}
+
+static __device__ __forceinline__ void tkm_online_sm_step(float &mx, int &pred, float &sum, float v, int c) {
+    if (sum == 0.0f) {
+        mx = v; pred = c; sum = 1.0f;
+    } else if (v > mx) {
+        sum = sum * expf(mx - v) + 1.0f;
+        mx = v; pred = c;
+    } else {
+        if (v == mx && c < pred) pred = c;
+        sum += expf(v - mx);
+    }
+}
+
+static __device__ __forceinline__ void tkm_online_sm_merge(float &mx, int &pred, float &sum,
+                                                           float omx, int opd, float osum) {
+    if (osum > 0.0f) {
+        if (sum == 0.0f) {
+            mx = omx; pred = opd; sum = osum;
+        } else {
+            float nmx = (omx > mx) ? omx : mx;
+            int npd = (omx > mx || (omx == mx && opd < pred)) ? opd : pred;
+            sum = sum * expf(mx - nmx) + osum * expf(omx - nmx);
+            mx = nmx;
+            pred = npd;
+        }
+    }
+}
+
+template <typename ActT>
+__global__ __launch_bounds__(256, 4)
+static void k_softmax_loss_cta_fwd_bwd_t(const ActT * __restrict__ logits,
+                                         const uint8_t * __restrict__ labels_u8,
+                                         const int32_t * __restrict__ labels_i32,
+                                         const int * __restrict__ d_valid_cnt,
+                                         const float * __restrict__ d_loss_scale,
+                                         ActT * __restrict__ dlogits,
+                                         float * __restrict__ loss_acc,
+                                         int * __restrict__ corr_acc,
+                                         int rows, int cols, int is_eval,
+                                         int valid_rows, int loss_kind, float gamma,
+                                         int denom_rows_arg) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    int lbl = labels_i32 ? labels_i32[r] : (labels_u8 ? (int)labels_u8[r] : 0);
+    const ActT *z_row = logits + (size_t)r * (size_t)cols;
+    ActT *dz_row = dlogits ? (dlogits + (size_t)r * (size_t)cols) : NULL;
+
+    int vec_in  = (((uintptr_t)z_row & 15u) == 0u) && ((cols & 7) == 0);
+    int vec_out = dz_row && (((uintptr_t)dz_row & 15u) == 0u) && ((cols & 7) == 0);
+
+    if (!is_eval && (lbl < 0 || lbl >= cols)) {
+        if (dz_row) {
+            if (vec_out) {
+                uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 *dz_u4 = reinterpret_cast<uint4 *>(dz_row);
+                int cols8 = cols >> 3;
+                for (int c8 = tid; c8 < cols8; c8 += 256) dz_u4[c8] = zero4;
+            } else {
+                for (int c = tid; c < cols; c += 256) tkm_sm_st1<ActT>(&dz_row[c], 0.0f);
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_mx[8];
+    __shared__ int   s_pred[8];
+    __shared__ float s_sum[8];
+
+    /* Pass 1: Online Softmax (max + argmax + exp-sum in a single DRAM read pass) */
+    float mx = -1e30f;
+    int pred = cols;
+    float sum = 0.0f;
+
+    if (vec_in) {
+        const uint4 *z_u4 = reinterpret_cast<const uint4 *>(z_row);
+        int cols8 = cols >> 3;
+        for (int c8 = tid; c8 < cols8; c8 += 256) {
+            float v[8];
+            tkm_sm_u4_to_f8<ActT>(__ldg(&z_u4[c8]), v);
+            int c0 = c8 << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                tkm_online_sm_step(mx, pred, sum, v[j], c0 + j);
+            }
+        }
+    } else {
+        for (int c = tid; c < cols; c += 256) {
+            tkm_online_sm_step(mx, pred, sum, tkm_sm_ld1<ActT>(&z_row[c]), c);
+        }
+    }
+
+    /* Warp-level online softmax reduction */
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) {
+        float omx  = __shfl_xor_sync(0xffffffffu, mx, m);
+        int   opd  = __shfl_xor_sync(0xffffffffu, pred, m);
+        float osum = __shfl_xor_sync(0xffffffffu, sum, m);
+        tkm_online_sm_merge(mx, pred, sum, omx, opd, osum);
+    }
+    if (lane == 0) {
+        s_mx[wid]   = mx;
+        s_pred[wid] = pred;
+        s_sum[wid]  = sum;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float wmx  = (lane < 8) ? s_mx[lane]   : -1e30f;
+        int   wpd  = (lane < 8) ? s_pred[lane] : cols;
+        float wsum = (lane < 8) ? s_sum[lane]  : 0.0f;
+        #pragma unroll
+        for (int m = 4; m >= 1; m >>= 1) {
+            float omx  = __shfl_xor_sync(0xffffffffu, wmx, m);
+            int   opd  = __shfl_xor_sync(0xffffffffu, wpd, m);
+            float osum = __shfl_xor_sync(0xffffffffu, wsum, m);
+            tkm_online_sm_merge(wmx, wpd, wsum, omx, opd, osum);
+        }
+        if (lane == 0) {
+            s_mx[0]   = wmx;
+            s_pred[0] = (wpd >= cols) ? 0 : wpd;
+            s_sum[0]  = wsum;
+        }
+    }
+    __syncthreads();
+
+    mx   = s_mx[0];
+    pred = s_pred[0];
+    sum  = s_sum[0];
+
+    if (tid == 0 && corr_acc && (!is_eval || r < valid_rows) && lbl >= 0 && lbl < cols && pred == lbl) {
+        atomicAdd(corr_acc, 1);
+    }
+    if (is_eval) return;
+
+    int denom_rows = (d_valid_cnt != NULL) ? (*d_valid_cnt) : denom_rows_arg;
+    float inv_rows = 1.0f / (float)(denom_rows > 0 ? denom_rows : 1);
+    float lscale   = (d_loss_scale != NULL) ? (*d_loss_scale) : 1.0f;
+    float inv_sum  = 1.0f / sum;
+    float out_scale = inv_rows * lscale;
+
+    /* Fast path: Standard Cross-Entropy (loss_kind == 0) */
+    if (loss_kind == 0) {
+        if (tid == 0 && loss_acc) {
+            float log_py = (tkm_sm_ld1<ActT>(&z_row[lbl]) - mx) - logf(sum);
+            atomicAdd(loss_acc, -log_py * inv_rows);
+        }
+        if (!dz_row) return;
+        float prob_scale = inv_sum * out_scale;
+        if (vec_in && vec_out) {
+            const uint4 *z_u4 = reinterpret_cast<const uint4 *>(z_row);
+            uint4 *dz_u4 = reinterpret_cast<uint4 *>(dz_row);
+            int cols8 = cols >> 3;
+            for (int c8 = tid; c8 < cols8; c8 += 256) {
+                float v[8], g[8];
+                tkm_sm_u4_to_f8<ActT>(__ldg(&z_u4[c8]), v);
+                #pragma unroll
+                for (int j = 0; j < 8; j++) g[j] = expf(v[j] - mx) * prob_scale;
+                int c0 = c8 << 3;
+                if ((unsigned int)(lbl - c0) < 8u) {
+                    g[lbl - c0] -= out_scale;
+                }
+                dz_u4[c8] = tkm_sm_f8_to_u4<ActT>(g);
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                float grad = expf(tkm_sm_ld1<ActT>(&z_row[c]) - mx) * prob_scale;
+                if (c == lbl) grad -= out_scale;
+                tkm_sm_st1<ActT>(&dz_row[c], grad);
+            }
+        }
+        return;
+    }
+
+    /* Focal (loss_kind == 1) & MSE/Brier (loss_kind == 2) */
+    float raw_target_prob = expf(tkm_sm_ld1<ActT>(&z_row[lbl]) - mx) * inv_sum;
+    float target_prob = fmaxf(raw_target_prob, 1e-7f);
+    float one_minus_p = fmaxf(1.0f - raw_target_prob, 0.0f);
+    float focal_weight = powf(one_minus_p, gamma);
+    float focal_grad_scale = 1.0f;
+    if (loss_kind == 1) {
+        focal_grad_scale = (one_minus_p <= 1e-7f)
+            ? 0.0f
+            : (focal_weight - gamma * target_prob * powf(one_minus_p, gamma - 1.0f) * logf(target_prob));
+        if (tid == 0 && loss_acc) {
+            atomicAdd(loss_acc, -focal_weight * logf(target_prob) * inv_rows);
+        }
+        if (!dz_row) return;
+        float fscale = focal_grad_scale * out_scale;
+        float prob_scale = inv_sum * fscale;
+        if (vec_in && vec_out) {
+            const uint4 *z_u4 = reinterpret_cast<const uint4 *>(z_row);
+            uint4 *dz_u4 = reinterpret_cast<uint4 *>(dz_row);
+            int cols8 = cols >> 3;
+            for (int c8 = tid; c8 < cols8; c8 += 256) {
+                float v[8], g[8];
+                tkm_sm_u4_to_f8<ActT>(__ldg(&z_u4[c8]), v);
+                #pragma unroll
+                for (int j = 0; j < 8; j++) g[j] = expf(v[j] - mx) * prob_scale;
+                int c0 = c8 << 3;
+                if ((unsigned int)(lbl - c0) < 8u) g[lbl - c0] -= fscale;
+                dz_u4[c8] = tkm_sm_f8_to_u4<ActT>(g);
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                float grad = expf(tkm_sm_ld1<ActT>(&z_row[c]) - mx) * prob_scale;
+                if (c == lbl) grad -= fscale;
+                tkm_sm_st1<ActT>(&dz_row[c], grad);
+            }
+        }
+        return;
+    }
+
+    /* loss_kind == 2 (MSE / Brier) */
+    float brier_dot = 0.0f;
+    for (int c = tid; c < cols; c += 256) {
+        float prob = expf(tkm_sm_ld1<ActT>(&z_row[c]) - mx) * inv_sum;
+        brier_dot += prob * (prob - (c == lbl ? 1.0f : 0.0f));
+    }
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) brier_dot += __shfl_xor_sync(0xffffffffu, brier_dot, m);
+    if (lane == 0) s_sum[wid] = brier_dot;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int m = 4; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+        if (lane == 0) s_sum[0] = v;
+    }
+    __syncthreads();
+    brier_dot = s_sum[0];
+
+    float mse_row_sum = 0.0f;
+    float mse_scale = (2.0f / (float)cols) * out_scale;
+    for (int c = tid; c < cols; c += 256) {
+        float prob = expf(tkm_sm_ld1<ActT>(&z_row[c]) - mx) * inv_sum;
+        float diff = prob - (c == lbl ? 1.0f : 0.0f);
+        mse_row_sum += diff * diff;
+        if (dz_row) tkm_sm_st1<ActT>(&dz_row[c], mse_scale * prob * (diff - brier_dot));
+    }
+    if (loss_acc) {
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) mse_row_sum += __shfl_xor_sync(0xffffffffu, mse_row_sum, m);
+        if (lane == 0) s_sum[wid] = mse_row_sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_sum[lane] : 0.0f;
+            #pragma unroll
+            for (int m = 4; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+            if (lane == 0) atomicAdd(loss_acc, (v / (float)cols) * inv_rows);
+        }
+    }
+}
+
+void tkm_launch_softmax_loss_fwd_bwd(const __half *logits,
+                                     const uint8_t *labels_u8,
+                                     const int32_t *labels_i32,
+                                     const int *d_valid_cnt,
+                                     const float *d_loss_scale,
+                                     __half *dlogits,
+                                     float *loss_acc,
+                                     int *corr_acc,
+                                     int rows, int cols, int is_eval,
+                                     int valid_rows, int loss_kind, float gamma,
+                                     int denom_rows_arg, int is_bf16,
+                                     cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if (cols >= 256) {
+        if (is_bf16) {
+            k_softmax_loss_cta_fwd_bwd_t<__nv_bfloat16><<<rows, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16 *>(logits),
+                labels_u8, labels_i32, d_valid_cnt, d_loss_scale,
+                reinterpret_cast<__nv_bfloat16 *>(dlogits),
+                loss_acc, corr_acc, rows, cols, is_eval,
+                valid_rows, loss_kind, gamma, denom_rows_arg);
+        } else {
+            k_softmax_loss_cta_fwd_bwd_t<__half><<<rows, 256, 0, stream>>>(
+                logits, labels_u8, labels_i32, d_valid_cnt, d_loss_scale,
+                dlogits, loss_acc, corr_acc, rows, cols, is_eval,
+                valid_rows, loss_kind, gamma, denom_rows_arg);
+        }
+    } else {
+        k_softmax_loss_fwd_bwd_h<<<(rows + 7) / 8, 256, 0, stream>>>(
+            logits, labels_u8, labels_i32, d_valid_cnt, d_loss_scale,
+            dlogits, loss_acc, corr_acc, rows, cols, is_eval,
+            valid_rows, loss_kind, gamma, denom_rows_arg, is_bf16);
     }
 }
 
