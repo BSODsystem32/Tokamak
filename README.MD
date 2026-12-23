@@ -90,7 +90,7 @@ Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6
 | Workload | Configuration | Key Metric | VRAM / Notes |
 | :--- | :--- | :--- | :--- |
 | **1B-Scale LLaMA Decode** (787M) | `W4A16 + INT4 KV` (CUDA Graph) | **267.7 tok/s** (`2.21x` vs FP16) | **584 MB** VRAM (`-64%`), 4.16 MB Arena |
-| **Qwen2.5-0.5B-Instruct** (HF, `v14.3.0`) | `W4A16 + FP16 KV` / `W4A16 + INT8 KV` | **326.9** / **308.0 tok/s** decode | **`1.76x`** vs FP16 (`3.06 ms/tok`), Quarter-Warp `lm_head` |
+| **Qwen2.5-0.5B-Instruct** (HF, `v14.3.1`) | `W4A16 + FP16 KV` / `W4A16 + INT8 KV` | **333.1** / **318.1 tok/s** decode | **`1.80x`** vs FP16 (`3.00 ms/tok`), **3,245 tok/s** Prefill (`+74%`) |
 | **Qwen3-1.7B** (HF, QK-Norm) | `W4A16 + INT8 KV` + `--spec-ngram 5` | **165.4 tok/s** (`1.48x` lossless) | **0 extra VRAM**, bit-exact output |
 | **SmolLM2-135M** (Paged KV) | `--paged-kv --max-batch 8` | **1,671.1 tok/s** (`5.62x` vs B=1) | CoW prefix sharing across 256 KV pages |
 | **Whisper-Tiny ASR** (`11s` WAV, `v14.3.1`) | `W4A16` Fused GPU Mel + FA2 `mma64` | **104.26 ms total (`105.5x` RT)** | **0.81 ms** 30s 128-bin GPU Mel (**~59x** vs CPU, 6.33x kernel) |

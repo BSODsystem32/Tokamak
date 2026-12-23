@@ -76,8 +76,8 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Qwen2.5-0.5B-Instruct** (494M, 24L, `v14.1.2`) | `FP16 + FP16 KV` | 1,786.6 | 185.5 tok/s | 5.39 ms | 1.00x |
 | **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W8A16 + FP16 KV` | 1,073.3 | **275.7 tok/s** | **3.63 ms** | **1.49x** |
-| **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + FP16 KV` | **2,615.1** | 245.5 tok/s* | 4.07 ms* | **+40.0% Prefill** vs `v14.3.0` (`K_TILE=32`) |
-| **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + INT8 KV` | **2,655.3** | 258.7 tok/s* | 3.87 ms* | **+48.6% Prefill** vs `v14.3.0` (`K_TILE=32`) |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + FP16 KV` | **3,245.3** | **333.1 tok/s** | **3.00 ms** | **1.80x** (`+73.8%` Prefill vs `v14.3.0`) |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + INT8 KV` | **3,243.6** | **318.1 tok/s** | **3.14 ms** | **1.71x** (`+81.6%` Prefill vs `v14.3.0`) |
 | **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + FP16 KV` | 1,867.6 | **326.9 tok/s** | **3.06 ms** | **1.76x** |
 | **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + INT8 KV` | 1,786.5 | **308.0 tok/s** | **3.25 ms** | **1.66x** |
 | **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + FP16 KV` | 1,785.4 | 249.1 tok/s | 4.01 ms | 1.34x |
@@ -277,5 +277,5 @@ Locked-clock Nsight Compute (`ncu`) before/after measurements across PR #65 and 
 | **GDN Chunk WY `wy_prep_fwd`** | 18.1 us | **16.1 us** | **1.12x** | WMMA `K@K^T` + full-FP32 `float4` `W`/`U` |
 | **GDN Programmable JIT Backward (`SSM.tkm`, `B=32`)** | 131.0 us | **85.4 us** | **1.53x** | Dead `du_j` pruning + SMEM `s_ds` + `D==NT` elision |
 | **W4A16 Prefill WMMA GEMM (`L1.22a`)** | 63.5 us | **39.9 us** | **1.59x** | `K_TILE=32` + 1-per-thread `uint4` `X` + single `scale`/`zero` |
-| **`Qwen2.5-0.5B-Instruct` W4A16 Prefill (`FP16 / INT8 KV`)** | 1,867.6 / 1,786.5 tok/s | **2,615.1 / 2,655.3 tok/s** | **1.40x / 1.49x** | Real HF checkpoint end-to-end (`+40.0% / +48.6%`) |
+| **`Qwen2.5-0.5B-Instruct` W4A16 Prefill (`FP16 / INT8 KV`)** | 1,867.6 / 1,786.5 tok/s | **3,245.3 / 3,243.6 tok/s** | **1.74x / 1.82x** | Real HF checkpoint end-to-end (`+73.8% / +81.6%`; Decode **333.1 / 318.1 tok/s**) |
 | **`openai/whisper-tiny` (`jfk.wav` 11s) GPU Mel (`FP16 / W8 / W4`)** | 2.07 / 2.01 / 1.79 ms | **1.80 / 1.78 / 1.72 ms** | **1.04x–1.15x** | Cold-start host+H2D+GPU Mel+D2H (`0.810 ms` warm 30s `L1.23a`) |
