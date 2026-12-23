@@ -77,10 +77,12 @@ jobs:
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
           cp README* dist/
+          cp LICENSE THIRD_PARTY_NOTICES.txt dist/
           tar -czvf tkm-linux-x64.tar.gz -C dist .
           cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
           cp src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c dist-sdk/src/
           cp libtkm.a dist-sdk/lib/
+          cp LICENSE THIRD_PARTY_NOTICES.txt dist-sdk/
           cp -a /usr/local/cuda-12.6/lib64/lib{cudart,nvrtc,nvrtc-builtins,cublas,cublasLt}.so* dist-sdk/lib/
           cp -L /usr/local/cuda-12.6/lib64/stubs/libcuda.so dist-sdk/lib/
           test -f dist-sdk/lib/libcudart.so
@@ -149,6 +151,10 @@ jobs:
           mkdir dist\models
           copy models\*.tkm dist\models\
           copy README* dist\
+          copy LICENSE dist\
+          copy THIRD_PARTY_NOTICES.txt dist\
+          if not exist dist\LICENSE exit /b 1
+          if not exist dist\THIRD_PARTY_NOTICES.txt exit /b 1
           tar -a -c -f tkm-windows-x64.zip -C dist *
           mkdir dist-sdk
           mkdir dist-sdk\include
@@ -185,6 +191,10 @@ jobs:
           if not exist dist-sdk\bin\nvrtc-builtins64_*.dll exit /b 1
           if not exist dist-sdk\bin\cublas64_*.dll exit /b 1
           if not exist dist-sdk\bin\cublasLt64_*.dll exit /b 1
+          copy LICENSE dist-sdk\
+          copy THIRD_PARTY_NOTICES.txt dist-sdk\
+          if not exist dist-sdk\LICENSE exit /b 1
+          if not exist dist-sdk\THIRD_PARTY_NOTICES.txt exit /b 1
           tar -a -c -f tkm-sdk-windows-x64.zip -C dist-sdk *
 
       - name: Upload Artifact to Workflow
@@ -263,5 +273,11 @@ jobs:
             release-assets/SHA256SUMS.txt
           overwrite_files: true
           generate_release_notes: true
+          body: |
+            ### Third-Party Binary Notice (NVIDIA CUDA Toolkit Redistributables)
+
+            The prebuilt Windows release archives (`tkm-windows-x64.zip`, `tkm-sdk-windows-x64.zip`) and Linux SDK archive (`tkm-sdk-linux-x64.tar.gz`) bundle NVIDIA CUDA Toolkit redistributable binaries (`cudart*`, `nvrtc*`, `nvrtc-builtins*`, `cublas*`, `cublasLt*`, and `cuda` import/stub libraries).
+
+            These third-party NVIDIA binaries are redistributed under the **NVIDIA CUDA Toolkit End User License Agreement (EULA)** (https://docs.nvidia.com/cuda/eula/index.html) and are **not** governed by Tokamak's Mozilla Public License 2.0 (MPL-2.0). See `THIRD_PARTY_NOTICES.txt` included in each archive for full details.
           draft: false
           prerelease: false
