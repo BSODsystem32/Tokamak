@@ -9,6 +9,12 @@
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
   </p>
+  <p>
+    <b>📖 Wiki &amp; Cookbook:</b>
+    <a href="https://github.com/BSODsystem32/Tokamak/wiki"><b>English</b></a> ·
+    <a href="https://github.com/BSODsystem32/Tokamak/wiki/Home-zh-TW"><b>繁體中文</b></a> ·
+    <a href="https://github.com/BSODsystem32/Tokamak/wiki/Home-ja"><b>日本語</b></a>
+  </p>
 </div>
 
 ---
@@ -156,6 +162,7 @@ int main(void) {
 
 | Document | Contents |
 | :--- | :--- |
+| **📖 Wiki Cookbook** ([EN](https://github.com/BSODsystem32/Tokamak/wiki) / [繁體中文](https://github.com/BSODsystem32/Tokamak/wiki/Home-zh-TW) / [日本語](https://github.com/BSODsystem32/Tokamak/wiki/Home-ja)) | 5-minute quickstart, paper-formula-to-CUDA recipes, training/HF/GGUF guides, VRAM cheat sheet & FAQ |
 | **[docs/SPEC_DSL.md](docs/SPEC_DSL.md)** | Complete `.tkm` markup language, `defop` hooks & operator specification |
 | **[docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)** | Full CLI & zero-Python guide (LLM, GGUF, QLoRA, DPO/SimPO/GRPO, VLM, Whisper, Diffusion, `tkm_serve`) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Complete RTX 3060 benchmark suite across training, quantization, serving & real HF models |
@@ -169,4 +176,4 @@ int main(void) {
 
 ## 📄 License
 
-Tokamak is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE) and [docs/TRADEMARK.md](docs/TRADEMARK.md).
+Tokamak is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) (NVIDIA CUDA redistributables in prebuilt releases), and [docs/TRADEMARK.md](docs/TRADEMARK.md).
