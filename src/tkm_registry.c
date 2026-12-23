@@ -626,7 +626,7 @@ static const TkmOpSpec TKM_OP_REGISTRY[] = {
         "x * x * (1.0 - pow(tanh(max(w * x, 0.0) + log1p(exp(-abs(w * x)))), 2.0)) * (exp(min(w * x, 0.0)) / (1.0 + exp(-abs(w * x))))",
         "Misra (BMVC 2020, Mish, arXiv:1908.08681; learnable per-channel beta)"
     },
-    /* ErfAct: Trainable non-monotonic erf(exp(w * x)) activation (Biswas et al., arXiv:2109.04386). */
+    /* ErfAct: Trainable non-monotonic x * erf(exp(w * x)) activation (Biswas et al., arXiv:2109.04386). */
     {
         OP_USER_FLUID, "ErfAct", CAT_FLUID, RES_PARAM_WEIGHT, 1.0f, NULL, NULL,
         "x * erf(exp(min(w * x, 10.0)))",

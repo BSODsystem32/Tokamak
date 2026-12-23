@@ -1232,7 +1232,7 @@ static void k_gdn_chunk_grads_bwd(
         }
         __syncthreads();
 
-        /* Accumulate dA += dO_t @ Delta_t^T (warp 0) and dM -= Z_t @ Delta_t^T (warp 1) */
+        /* Accumulate dA += dO_t @ Delta_t^T (warp 0) and dM += Z_t @ Delta_t^T (warp 1; negated later at Step 6) */
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         if (wid == 0) {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;

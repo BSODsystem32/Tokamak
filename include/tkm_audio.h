@@ -6,7 +6,7 @@
  *   Optional companion module (NOT compiled into libtkm.so / tkm.dll):
  *     1. Native Pure-C RIFF/WAVE decoder & encoder (8/16/24/32-bit PCM, 32/64-bit IEEE Float,
  *        WAVE_FORMAT_EXTENSIBLE, multi-channel mono downmix, Base64 / data:audio/wav URI)
- *     2. Anti-aliased Blackman-Harris windowed-sinc polyphase resampler (arbitrary SR -> 16 kHz)
+ *     2. Anti-aliased Blackman windowed-sinc resampler (arbitrary SR -> 16 kHz)
  *     3. Exact N=400 Stockham mixed-radix (4x4x5x5) RFFT/STFT & 80/128-bin Slaney Mel Filterbank
  *     4. OpenAI Whisper log-Mel spectrogram extractor ([T, n_mels] row-major for DSL Conv1D)
  */

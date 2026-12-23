@@ -2,12 +2,13 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * src/tkm_gguf.c -- Zero-Dependency Pure-C Single-File .gguf v2/v3 Loader
+ * src/tkm_gguf.c -- Zero-Dependency Pure-C Single-File .gguf v2/v3 Loader & Exporter
  *   1. Native OS File Mapping (CreateFileMappingA / MapViewOfFile on Win32, mmap on POSIX)
  *   2. Strict Bounds-Checked GGUF v2/v3 Metadata & Tensor Header Parser
  *   3. GGML Decoders (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K)
  *   4. 0-ULP Lossless Fast-Path: Q4_0 -> W4A16(group=32) & Q8_0 -> W8A16(group=32)
  *   5. Full Support for Sliced Projections, QKV/Twin Fused, Embeddings & Sparse MoE (OP_MOE_FFN)
+ *   6. GGUF v3 Model Exporter (tkm_save_gguf)
  */
 #include "tkm.h"
 #include <ctype.h>
@@ -29,7 +30,7 @@
 #include <unistd.h>
 #endif
 
-/* Internal runtime hooks exported by src/tkm_gpu.cu */
+/* Internal runtime hooks exported by src/tkm_lora_moe_audit.cu */
 const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt);
 int tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
 int tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);

@@ -128,7 +128,7 @@ void k_v12_diff_q_sample(const float * __restrict__ clean_f32,
          idx += gridDim.x * blockDim.x) {
         int b = idx / L;
         float2 u_rnd = v12_philox_normal2(seed ^ 0xA5A5A5A55A5A5A5Aull, (uint64_t)b, step_ctr);
-        /* Map Gaussian to uniform via logistic / hash for timestep selection */
+        /* Pure Murmur3 integer hash of (seed, batch_idx, step_ctr) for uniform timestep selection */
         uint32_t h_t = (uint32_t)((seed + (uint64_t)b * 0x9E3779B97F4A7C15ull + (uint64_t)step_ctr * 0xBF58476D1CE4E5B9ull) >> 16);
         h_t ^= h_t >> 16; h_t *= 0x85ebca6bu; h_t ^= h_t >> 13; h_t *= 0xc2b2ae35u; h_t ^= h_t >> 16;
         (void)u_rnd;

@@ -2,9 +2,9 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * src/tkm_tokenizer.c -- Standalone Zero-Dependency Pure-C ByteLevel BPE Tokenizer
- *   Directly parses HuggingFace tokenizer.json (GPT-2 / SmolLM2 / Qwen2.5 / Llama-3)
- *   with zero external dependencies. Not linked into libtkm core.
+ * src/tkm_tokenizer.c -- Standalone Zero-Dependency Pure-C BPE Tokenizer
+ *   Directly parses HuggingFace tokenizer.json & .gguf tokenizers (ByteLevel & SentencePiece BPE;
+ *   GPT-2 / SmolLM2 / Qwen2.5 / Llama-3 / Idefics3) with zero external dependencies. Not linked into libtkm core.
  */
 #include "tkm_tokenizer.h"
 #include <ctype.h>

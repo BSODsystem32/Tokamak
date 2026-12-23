@@ -666,6 +666,8 @@ void tkm_gpu_compile_nvrtc_module_ex(int strict_ieee, TkmDType dtype, const char
                                      const char *unit_name, CUmodule *out_mod);
 int  tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
                                       const char *cuda_src, const char *unit_name, CUmodule *out_mod);
+
+/* FP8 cuBLASLt GEMM dispatcher (src/tkm_quant_moe_kernels.cu) */
 int  tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const float *d_W_scale,
                                const float *d_W_row_scales, int is_e5m2,
                                const void *d_in_act, void *d_out_act,
@@ -706,6 +708,8 @@ void tkm_gdn_chunk_wy_bwd(const __half *QKV_h, const __half *dOut_h,
                           __half *dQKV_h, __half *dBA_h, float *db_ba,
                           float *wy_ws, int use_ext_gates,
                           int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
+
+/* MoE, KV-cache & Tensor Core FlashAttention-2 dispatchers (src/tkm_gpu.cu, src/tkm_flash_attn_*.cu) */
 void tkm_gpu_exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
                             int rows, const int32_t *d_active_rows,
                             int save_for_bwd, const void *in_ptr, void *out_ptr);

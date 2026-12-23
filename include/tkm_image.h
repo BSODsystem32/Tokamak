@@ -7,7 +7,7 @@
  *     1. Native Pure-C decoders for PNG (RFC 1950/1951 DEFLATE + filters),
  *        Baseline JPEG (SOF0 1-ch / 3-ch YCbCr 4:4:4, 4:2:2, 4:2:0), BMP (24/32-bit), & PPM/PGM
  *     2. Base64 / data:image/...;base64 URI decoding & PNG/PPM serialization
- *     3. Bilinear RGB resizing, NHWC float normalization & SmolVLM crop preprocessing
+ *     3. Bilinear RGB resizing, NHWC float <-> RGB conversion, SmolVLM/Qwen2-VL preprocessing & M-RoPE positions
  */
 #ifndef TKM_IMAGE_H
 #define TKM_IMAGE_H

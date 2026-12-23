@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 BSODsystem32
 
-/* src/tkm_quant_moe_kernels.cu -- W4A16, W8A16 & Sparse MoE Device Kernels */
+/* src/tkm_quant_moe_kernels.cu -- W4A16/W8A16, Sparse MoE, Softmax/Focal/Brier Loss & FP8 cuBLASLt Kernels */
 #include "tkm_gpu_internal.cuh"
 
 /* =========================================================================

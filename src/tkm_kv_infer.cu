@@ -707,7 +707,7 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     kv->enabled = 1;
     kv->cur_pos = 0;
 
-    /* Warm up cuBLAS FP16 Tensor Core module before stream capture */
+    /* Warm up cuBLAS FP16/BF16 Tensor Core module before stream capture */
     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
         8, 8, 8, rt->d_one, kv->d_decode_arena, rt->act_cuda_type, 8,
         kv->d_decode_arena, rt->act_cuda_type, 8, rt->d_zero,

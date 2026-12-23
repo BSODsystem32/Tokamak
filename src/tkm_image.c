@@ -11,7 +11,7 @@
  *     - BMP (24-bit BGR, 32-bit BGRA, top-down and bottom-up)
  *     - PPM / PGM (P6, P5, P3, P2) & PPM serializer
  *     - Base64 & data:image/...;base64 URI decoding
- *     - Bilinear resize, NHWC normalization, & SmolVLM crop splitting
+ *     - Bilinear resize, NHWC float <-> RGB conversion, SmolVLM/Qwen2-VL preprocessing & M-RoPE positions
  */
 #include "tkm_image.h"
 #include <ctype.h>
@@ -1161,7 +1161,7 @@ int tkm_image_load_base64(const char *b64_or_data_uri, size_t len, TkmImage *out
 }
 
 /* =========================================================================
-   Bilinear Resizing, Float NHWC Conversion & SmolVLM Preprocessing
+   Bilinear Resizing, Float NHWC Conversion & SmolVLM / Qwen2-VL Preprocessing
    ========================================================================= */
 int tkm_image_resize_rgb(const TkmImage *src, int dst_w, int dst_h, TkmImage *out_dst) {
     if (!src || !src->pixels || src->width <= 0 || src->height <= 0 ||
