@@ -207,7 +207,10 @@ static int j_parse_string(JsonCur *c, char *out, size_t cap) {
     while (c->p < c->end) {
         char ch = *c->p++;
         if (ch == '"') {
-            if (out && cap > 0) out[len < cap ? len : cap - 1] = '\0';
+            if (out && cap > 0) {
+                if (len >= cap) return 0;
+                out[len] = '\0';
+            }
             return 1;
         }
         if ((unsigned char)ch < 0x20) return 0;
@@ -727,16 +730,20 @@ static int parse_tensor_slice_spec(const char *spec, char *base_name, size_t cap
             const char *colon = strchr(lb + 1, ':');
             if (colon && colon > lb + 1 && colon + 1 < spec + len - 1) {
                 int valid = 1;
-                long a = 0, b = 0;
+                int64_t a = 0, b = 0;
                 for (const char *q = lb + 1; q < colon; q++) {
                     if (!isdigit((unsigned char)*q)) { valid = 0; break; }
-                    a = a * 10 + (*q - '0');
+                    int d = *q - '0';
+                    if (a > ((int64_t)INT_MAX - d) / 10) { valid = 0; break; }
+                    a = a * 10 + d;
                 }
                 for (const char *q = colon + 1; q < spec + len - 1; q++) {
                     if (!isdigit((unsigned char)*q)) { valid = 0; break; }
-                    b = b * 10 + (*q - '0');
+                    int d = *q - '0';
+                    if (b > ((int64_t)INT_MAX - d) / 10) { valid = 0; break; }
+                    b = b * 10 + d;
                 }
-                if (valid && a >= 0 && b > a) {
+                if (valid && a >= 0 && b > a && b <= (int64_t)INT_MAX) {
                     size_t blen = (size_t)(lb - spec);
                     if (blen >= cap) blen = cap - 1;
                     memcpy(base_name, spec, blen);
@@ -1155,6 +1162,7 @@ static int append_export_typed(ExportTensor **arr, size_t *cnt, size_t *cap,
     e->ndims = ndims;
     for (int d = 0; d < ndims; d++) e->shape[d] = shape[d];
     e->numel = numel;
+    if (elem_bytes > 0 && numel > SIZE_MAX / elem_bytes) return 0;
     size_t bytes = numel * elem_bytes;
     e->data = malloc(bytes > 0 ? bytes : 1);
     if (!e->data) return 0;
@@ -2108,6 +2116,12 @@ static int parse_index_json_shards(const char *idx_path, StShardSet *ss) {
                     if (cur.p >= cur.end || *cur.p != ':') { free(buf); return 0; }
                     cur.p++;
                     if (!j_parse_string(&cur, fname, sizeof(fname))) { free(buf); return 0; }
+                    if (!fname[0] || fname[0] == '/' || fname[0] == '\\' ||
+                        (isalpha((unsigned char)fname[0]) && fname[1] == ':') ||
+                        strstr(fname, "..") != NULL) {
+                        free(buf);
+                        return 0;
+                    }
                     char joined[1024];
                     if (base_dir[0]) snprintf(joined, sizeof(joined), "%s/%s", base_dir, fname);
                     else             snprintf(joined, sizeof(joined), "%s", fname);
@@ -2446,7 +2460,7 @@ int tkm_load_safetensors(TkmRuntime *rt, const char *path,
                         free(hgt);
                     }
                     if (ok && st->moe_got_router && st->moe_got_shared && st->moe_got_shared_gate) {
-                        int all_exp = 1;
+                        int all_exp = (E > 0 && E <= 256) ? 1 : 0;
                         for (int e = 0; e < E && e < 256; e++) {
                             if (!st->moe_got_exp[e]) { all_exp = 0; break; }
                         }

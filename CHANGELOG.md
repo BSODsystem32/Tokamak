@@ -2,6 +2,26 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.2.2 highlights
+
+Comprehensive **full-codebase security, memory-safety, and numerical hardening** patch across CUDA kernels, GPU runtime, Multi-GPU, GGUF/Safetensors/Tokenizer parsers, and C core:
+
+* **CUDA Kernel & Tensor Core Safety (`src/tkm_gdn_chunk.cu`, `src/tkm_paged_kv.cu`, `src/tkm_quant_moe_kernels.cu`, `src/tkm_flash_attn_*.cu`, `src/tkm_gpu_internal.cuh`)**:
+  * Enforced `D <= 128` bounds across GDN Chunk-wise WY allocation, dispatch, and kernel entry to prevent static shared-memory OOB.
+  * Templated all 4 GDN Chunk-wise WY WMMA kernels (`state_prop_fwd`, `output_fwd`, `dS_prop_bwd`, `grads_bwd`) on `ActT` (`__half` / `__nv_bfloat16` via `TkmWmmaActTrait`) so `BF16` training preserves full dynamic range (`> 65504`) without FP16 saturation to `Inf`/`NaN`.
+  * Added `block_table` bounds (`0 <= blk_idx < max_blocks_per_seq`) and `phy_blk >= 0` guards across all 3 Paged-KV attention readers, plus `head_dim <= 256` validation and early-return `node_to_kv_slot` cleanup in `tkm_runtime_enable_paged_kv`.
+  * Hardened `k_moe_router_topk_fwd` and its launcher against `E > 256` / `K_top > E` OOB expert indices.
+  * Upgraded FlashAttention-2 WMMA SMEM alignment to `alignas(16)`, promoted `save_lse` indexing to `size_t`, and guarded 4-byte vectorized sync loads against unaligned pointers/odd strides.
+  * Hardened `tkm_cublaslt_fp8_fc_fwd` with `INT_MAX` element checks, nullable `d_cublas_ws` handling, post-heuristic activation quantization, and `CUBLASLT_POINTER_MODE_HOST`.
+* **GPU Runtime & Multi-GPU (`src/tkm_gpu.cu`, `src/tkm_multigpu.cu`)**:
+  * Fixed `tkm_dataset_create` resident-VRAM path to encode `BF16` inputs with `__float2bfloat16` instead of FP16 bits, and guarded `ds->sample_elems == 0` division-by-zero.
+  * Promoted Multi-GPU `in_elems` calculations to `size_t` with `INT_MAX` bounds checks and cleared sticky CUDA error state on `cudaDeviceEnablePeerAccess` fallback.
+* **C Core, Codegen, Grammar & Model I/O (`src/tkm_codegen.c`, `src/tkm_core.c`, `src/tkm_grammar.c`, `src/tkm_gguf.c`, `src/tkm_safetensors.c`, `src/tkm_tokenizer.c`)**:
+  * Checked `malloc`/`calloc`/`realloc` returns (eliminating self-assign `realloc` leaks and negative `vsnprintf` wraps) in `StrBuf`, `tkm_plan_memory_ex`, and `jcur_parse_val`.
+  * Added overflow, unknown-type (`be == 0`), quantized `ne[0] % be == 0`, and `gs <= 0` guards in `tkm_gguf.c`, and removed dead `ndims == 5` OOB read.
+  * Rejected silent JSON string truncation, `.index.json` path traversal (`..` / absolute paths), `E > 256` MoE completion false positives, slice-spec signed overflow, and export byte-size overflow in `tkm_safetensors.c`, plus `int64_t -> int32_t` token ID range checks in `tkm_tokenizer.c`.
+  * Added `L1.22e` regression tests in `tests/tkm_audit_engine.cu` covering BF16 resident dataset training and BF16 GDN Chunk-WY high-dynamic-range (`> 65504`) forward/backward.
+
 ## v14.2.1 highlights
 
 Patch release fixing a **CUDA 13.3 `cuBLASLt` `POINTER_MODE_DEVICE` silent matmul bug** and refreshing the **v14.2 hardware benchmark suite**:

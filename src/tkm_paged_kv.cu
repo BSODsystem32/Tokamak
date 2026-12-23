@@ -206,7 +206,10 @@ void k_gqa_paged_attn_fwd_h(const __half * __restrict__ Q_ptr,
 
     for (int t = min_k + wid; t <= max_k; t += NUM_WARPS) {
         if (!causal && window > 0 && abs(q_pos - t) >= window) continue;
-        int phy_blk = __ldg(&bt[t >> 4]);
+        int blk_idx = t >> 4;
+        if (blk_idx < 0 || blk_idx >= max_blocks_per_seq) continue;
+        int phy_blk = __ldg(&bt[blk_idx]);
+        if (phy_blk < 0) continue;
         size_t phy_tok = (size_t)phy_blk * (size_t)TKM_PAGED_BLOCK_SIZE + (size_t)(t & 15);
         const __half2 *k2 = reinterpret_cast<const __half2*>(
             K_pool + (phy_tok * (size_t)KV_H + (size_t)kv_h) * (size_t)HEAD_DIM);
@@ -326,7 +329,10 @@ void k_gqa_paged_attn_fwd_q8(const __half * __restrict__ Q_ptr,
 
     for (int t = min_k + wid; t <= max_k; t += NUM_WARPS) {
         if (!causal && window > 0 && abs(q_pos - t) >= window) continue;
-        int phy_blk = __ldg(&bt[t >> 4]);
+        int blk_idx = t >> 4;
+        if (blk_idx < 0 || blk_idx >= max_blocks_per_seq) continue;
+        int phy_blk = __ldg(&bt[blk_idx]);
+        if (phy_blk < 0) continue;
         size_t phy_tok  = (size_t)phy_blk * (size_t)TKM_PAGED_BLOCK_SIZE + (size_t)(t & 15);
         size_t head_off = phy_tok * (size_t)KV_H + (size_t)kv_h;
         float ks = __half2float(__ldg(&K_sc[head_off]));
@@ -439,7 +445,10 @@ void k_gqa_paged_attn_generic_h(const __half * __restrict__ Q_ptr,
     float m_w = -1e30f, l_w = 0.0f;
     for (int t = min_k; t <= max_k; t++) {
         if (!causal && window > 0 && abs(q_pos - t) >= window) continue;
-        int phy_blk = __ldg(&bt[t >> 4]);
+        int blk_idx = t >> 4;
+        if (blk_idx < 0 || blk_idx >= max_blocks_per_seq) continue;
+        int phy_blk = __ldg(&bt[blk_idx]);
+        if (phy_blk < 0) continue;
         size_t phy_tok = (size_t)phy_blk * (size_t)TKM_PAGED_BLOCK_SIZE + (size_t)(t & 15);
         const __half *kh = K_pool + (phy_tok * (size_t)KV_H + (size_t)kv_h) * (size_t)hd;
         const __half *vh = V_pool + (phy_tok * (size_t)KV_H + (size_t)kv_h) * (size_t)hd;
@@ -1023,7 +1032,15 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
                 free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
                 return 0;
             }
-            if (num_kv >= TKM_MAX_KV_LAYERS) return 0;
+            if (n->head_dim <= 0 || n->head_dim > 256) {
+                fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) head_dim=%d exceeds Paged-KV max 256.\n", i, n->tag, n->head_dim);
+                free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
+                return 0;
+            }
+            if (num_kv >= TKM_MAX_KV_LAYERS) {
+                free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
+                return 0;
+            }
             pk->node_to_kv_slot[i]      = num_kv;
             pk->kv_layer_heads[num_kv]  = n->kv_heads;
             pk->kv_layer_hd[num_kv]     = n->head_dim;
@@ -1032,7 +1049,10 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
             has_rec = 1;
         }
     }
-    if (num_kv == 0 && !has_rec) return 0;
+    if (num_kv == 0 && !has_rec) {
+        free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
+        return 0;
+    }
 
     if (c.kv_quant == TKM_KV_INT8) {
         for (int l = 0; l < num_kv; l++) {

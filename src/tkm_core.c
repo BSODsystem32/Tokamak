@@ -2440,11 +2440,21 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         uint8_t *is_pinned = (uint8_t*)calloc((size_t)N, sizeof(uint8_t));
         int *blk_lo = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
         int *blk_hi = (int*)malloc((size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+        if (!is_pinned || !blk_lo || !blk_hi) {
+            free(is_pinned); free(blk_lo); free(blk_hi);
+            fprintf(stderr, "[TKM Error] Out of memory in tkm_plan_memory_ex (ckpt tables)\n");
+            exit(1);
+        }
         /* Normalize interleaved ckpt_id runs so every checkpoint block occupies a
            disjoint, contiguous topological interval in g->nodes[1..N-1]. */
         {
             int orig_max = g->num_ckpt_blocks;
             uint8_t *seen_cid = (uint8_t*)calloc((size_t)(orig_max + 1), sizeof(uint8_t));
+            if (!seen_cid) {
+                free(is_pinned); free(blk_lo); free(blk_hi);
+                fprintf(stderr, "[TKM Error] Out of memory in tkm_plan_memory_ex (seen_cid)\n");
+                exit(1);
+            }
             int active_orig = 0;
             int active_mapped = 0;
             for (int i = 1; i < N; i++) {
@@ -2466,8 +2476,20 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
             }
             free(seen_cid);
             if (g->num_ckpt_blocks > orig_max) {
-                blk_lo = (int*)realloc(blk_lo, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
-                blk_hi = (int*)realloc(blk_hi, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+                int *nlo = (int*)realloc(blk_lo, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+                if (!nlo) {
+                    free(is_pinned); free(blk_lo); free(blk_hi);
+                    fprintf(stderr, "[TKM Error] Out of memory in tkm_plan_memory_ex (blk_lo realloc)\n");
+                    exit(1);
+                }
+                blk_lo = nlo;
+                int *nhi = (int*)realloc(blk_hi, (size_t)(g->num_ckpt_blocks + 1) * sizeof(int));
+                if (!nhi) {
+                    free(is_pinned); free(blk_lo); free(blk_hi);
+                    fprintf(stderr, "[TKM Error] Out of memory in tkm_plan_memory_ex (blk_hi realloc)\n");
+                    exit(1);
+                }
+                blk_hi = nhi;
             }
         }
         for (int c = 0; c <= g->num_ckpt_blocks; c++) {
@@ -2633,6 +2655,11 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     size_t n_cap_p = (size_t)(N > 0 ? N : 1);
     int    *placed_ids = (int*)malloc(n_cap_p * sizeof(int));
     size_t *cands      = (size_t*)malloc((n_cap_p + 1) * sizeof(size_t));
+    if (!placed_ids || !cands) {
+        free(placed_ids); free(cands);
+        fprintf(stderr, "[TKM Error] Out of memory in tkm_plan_memory_ex (arena coloring)\n");
+        exit(1);
+    }
     int num_placed = 0;
     size_t peak_bytes = 0;
 

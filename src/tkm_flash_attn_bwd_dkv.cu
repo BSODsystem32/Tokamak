@@ -38,13 +38,13 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     alignas(16) __shared__ WmmaT  s_q[2][16][HEAD_PAD];
     alignas(16) __shared__ WmmaT  s_do[2][16][HEAD_PAD];
 #else
-    alignas(4) __shared__ WmmaT  s_q[1][16][HEAD_PAD];
-    alignas(4) __shared__ WmmaT  s_do[1][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_q[1][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_do[1][16][HEAD_PAD];
 #endif
     __shared__ float  s_s[2][16][SMEM_PAD_16];
     __shared__ float  s_dp[2][16][SMEM_PAD_16];
-    alignas(4) __shared__ WmmaT  s_pt[2][16][SMEM_PAD_16];
-    alignas(4) __shared__ WmmaT  s_dst[2][16][SMEM_PAD_16];
+    alignas(16) __shared__ WmmaT  s_pt[2][16][SMEM_PAD_16];
+    alignas(16) __shared__ WmmaT  s_dst[2][16][SMEM_PAD_16];
     __shared__ float  s_lse[16];
     __shared__ float  s_D[16];
 
@@ -57,12 +57,18 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_kt[HEAD_DIM / 16];
     wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_vt[HEAD_DIM / 16];
 
+    const bool kv_aligned4 = ((((uintptr_t)b_k | (uintptr_t)b_v) & 3u) == 0u) && ((kv_row_stride & 1) == 0);
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
         WmmaT *dst_k = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
         if (g_r < Seq) {
-            *reinterpret_cast<uint32_t*>(dst_k) = *reinterpret_cast<const uint32_t*>(&b_k[(size_t)g_r * kv_row_stride + c]);
+            if (kv_aligned4) {
+                *reinterpret_cast<uint32_t*>(dst_k) = *reinterpret_cast<const uint32_t*>(&b_k[(size_t)g_r * kv_row_stride + c]);
+            } else {
+                const WmmaT *kp = reinterpret_cast<const WmmaT*>(&b_k[(size_t)g_r * kv_row_stride + c]);
+                dst_k[0] = kp[0]; dst_k[1] = kp[1];
+            }
         } else {
             *reinterpret_cast<uint32_t*>(dst_k) = 0u;
         }
@@ -80,7 +86,12 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
         int g_r = kv_base + r;
         WmmaT *dst_v = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
         if (g_r < Seq) {
-            *reinterpret_cast<uint32_t*>(dst_v) = *reinterpret_cast<const uint32_t*>(&b_v[(size_t)g_r * kv_row_stride + c]);
+            if (kv_aligned4) {
+                *reinterpret_cast<uint32_t*>(dst_v) = *reinterpret_cast<const uint32_t*>(&b_v[(size_t)g_r * kv_row_stride + c]);
+            } else {
+                const WmmaT *vp = reinterpret_cast<const WmmaT*>(&b_v[(size_t)g_r * kv_row_stride + c]);
+                dst_v[0] = vp[0]; dst_v[1] = vp[1];
+            }
         } else {
             *reinterpret_cast<uint32_t*>(dst_v) = 0u;
         }
@@ -135,7 +146,7 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             if (tid < 16) {
                 int g_r = q_tile + tid;
                 if (g_r < Seq) {
-                    s_lse[tid] = save_lse[(b * Q_H + q_h) * Seq + g_r];
+                    s_lse[tid] = save_lse[((size_t)b * (size_t)Q_H + (size_t)q_h) * (size_t)Seq + (size_t)g_r];
                     const ActT *o_p  = b_out  + (size_t)g_r * out_stride;
                     const ActT *do_p = b_dout + (size_t)g_r * out_stride;
                     float sum_d = 0.0f;

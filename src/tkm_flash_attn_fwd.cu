@@ -36,11 +36,11 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     alignas(16) __shared__ WmmaT  s_k[2][16][HEAD_PAD];
     alignas(16) __shared__ WmmaT  s_v[2][16][HEAD_PAD];
 #else
-    alignas(4) __shared__ WmmaT  s_k[1][16][HEAD_PAD];
-    alignas(4) __shared__ WmmaT  s_v[1][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_k[1][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_v[1][16][HEAD_PAD];
 #endif
     __shared__ float  s_scores[2][16][SMEM_PAD_16];
-    alignas(4) __shared__ WmmaT  s_p[2][16][SMEM_PAD_16];
+    alignas(16) __shared__ WmmaT  s_p[2][16][SMEM_PAD_16];
     __shared__ float  s_out[2][16][HEAD_PAD];
 
     const ActT *b_q   = Q_ptr + (size_t)b * Seq * q_row_stride  + q_h * HEAD_DIM;
@@ -48,12 +48,18 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     const ActT *b_v   = V_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
     ActT       *b_out = out   + (size_t)b * Seq * out_stride;
 
+    const bool q_aligned4 = (((uintptr_t)b_q & 3u) == 0u) && ((q_row_stride & 1) == 0);
     for (int i = tid * 2; i < 32 * HEAD_DIM; i += 128) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = q_blk * 32 + r;
         if (g_r < Seq) {
-            *reinterpret_cast<uint32_t*>(&s_q[r][c]) =
-                *reinterpret_cast<const uint32_t*>(&b_q[(size_t)g_r * q_row_stride + c]);
+            if (q_aligned4) {
+                *reinterpret_cast<uint32_t*>(&s_q[r][c]) =
+                    *reinterpret_cast<const uint32_t*>(&b_q[(size_t)g_r * q_row_stride + c]);
+            } else {
+                const WmmaT *qp = reinterpret_cast<const WmmaT*>(&b_q[(size_t)g_r * q_row_stride + c]);
+                s_q[r][c] = qp[0]; s_q[r][c + 1] = qp[1];
+            }
         } else {
             *reinterpret_cast<uint32_t*>(&s_q[r][c]) = 0u;
         }
@@ -176,7 +182,7 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     if (lane < 16 && (q_base + lane) < Seq) {
         float safe_l = fmaxf(l_row, 1e-20f);
         float inv_l  = 1.0f / safe_l;
-        if (save_lse) save_lse[(b * Q_H + q_h) * Seq + q_base + lane] = m_row + __logf(safe_l);
+        if (save_lse) save_lse[((size_t)b * (size_t)Q_H + (size_t)q_h) * (size_t)Seq + (size_t)(q_base + lane)] = m_row + __logf(safe_l);
         ActT *dst_row = b_out + (size_t)(q_base + lane) * out_stride + q_h * HEAD_DIM;
         #pragma unroll
         for (int d = 0; d < HEAD_DIM; d += 2) {

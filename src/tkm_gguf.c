@@ -440,10 +440,24 @@ TkmGgufFile *tkm_gguf_open(const char *gguf_path) {
         te->offset = off;
         size_t be = 0, bb = 0;
         ggml_type_block_info(te->ggml_type, &be, &bb);
-        if (be > 0) {
-            size_t nb = (te->numel + be - 1) / be;
-            te->nbytes = nb * bb;
+        if (be == 0 || bb == 0) {
+            tkm_gguf_close(gf);
+            return NULL;
         }
+        if (be > 1 && (te->ne[0] % (int64_t)be) != 0) {
+            tkm_gguf_close(gf);
+            return NULL;
+        }
+        if (te->numel > SIZE_MAX - (be - 1)) {
+            tkm_gguf_close(gf);
+            return NULL;
+        }
+        size_t nb = (te->numel + be - 1) / be;
+        if (nb > SIZE_MAX / bb) {
+            tkm_gguf_close(gf);
+            return NULL;
+        }
+        te->nbytes = nb * bb;
     }
 
     uint64_t al = gf->alignment ? gf->alignment : 32;
@@ -1096,31 +1110,6 @@ static int decode_gguf_2d_to_f32(const TkmGgufFile *gf, const GgufTensorEntry *t
     size_t ne1 = (te->ndims >= 2) ? (size_t)te->ne[1] : 1;
     size_t rb = ggml_row_bytes(te->ggml_type, ne0);
     if (rb == 0) return 0;
-
-    if (te->ndims == 5 && (flags & TKM_ST_SUM_TEMPORAL_PAIR) && te->ne[2] == 2) {
-        int kW = (int)te->ne[0], kH = (int)te->ne[1], C_in = (int)te->ne[3], C_out = (int)te->ne[4];
-        if (C_out != exp_cols || kW * kH * C_in != exp_rows) return 0;
-        size_t n_rows_raw = (size_t)kH * 2u * (size_t)C_in * (size_t)C_out;
-        float *raw = (float*)malloc(n_rows_raw * ne0 * sizeof(float));
-        if (!raw) return 0;
-        for (size_t r = 0; r < n_rows_raw; r++) {
-            if (!decode_ggml_row_f32(base + r * rb, te->ggml_type, ne0, raw + r * ne0)) { free(raw); return 0; }
-        }
-        for (int co = 0; co < C_out; co++) {
-            for (int ci = 0; ci < C_in; ci++) {
-                for (int ky = 0; ky < kH; ky++) {
-                    for (int kx = 0; kx < kW; kx++) {
-                        size_t s0_i = ((((size_t)co * (size_t)C_in + (size_t)ci) * 2u + 0u) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
-                        size_t s1_i = ((((size_t)co * (size_t)C_in + (size_t)ci) * 2u + 1u) * (size_t)kH + (size_t)ky) * (size_t)kW + (size_t)kx;
-                        size_t d_i  = ((size_t)(ky * kW + kx) * (size_t)C_in + (size_t)ci) * (size_t)C_out + (size_t)co;
-                        dst[d_i] = raw[s0_i] + raw[s1_i];
-                    }
-                }
-            }
-        }
-        free(raw);
-        return 1;
-    }
     if (te->ndims == 4 && (flags & TKM_ST_PERMUTE_CONV_OIHW)) {
         int kW = (int)te->ne[0], kH = (int)te->ne[1], C_in = (int)te->ne[2], C_out = (int)te->ne[3];
         if (C_out != exp_cols || kW * kH * C_in != exp_rows) return 0;
@@ -1240,7 +1229,9 @@ static int load_gguf_quant_slice(TkmRuntime *rt, const TkmGgufFile *gf, int nid,
     int perm_rope = ((flags & TKM_ST_PERMUTE_ROPE_SPLIT_HALF) != 0) ? 1 : 0;
     int fast_ok = ((flags & (TKM_ST_ADD_ONE | TKM_ST_TILE_HEADS)) == 0);
 
+    if (q_K <= 0 || q_N <= 0 || gs <= 0 || (q_K % gs) != 0) return 0;
     if (qtype == TKM_QUANT_W4A16) {
+        if ((q_K % 8) != 0) return 0;
         size_t k8 = (size_t)(q_K / 8), ng = (size_t)(q_K / gs);
         uint32_t *hq4 = (uint32_t*)malloc((size_t)q_N * k8 * sizeof(uint32_t));
         uint16_t *hsc = (uint16_t*)malloc((size_t)q_N * ng * sizeof(uint16_t));

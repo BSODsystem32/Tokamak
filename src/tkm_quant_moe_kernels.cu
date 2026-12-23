@@ -761,10 +761,12 @@ void k_moe_router_topk_fwd(const __half * __restrict__ X,
             if (e_idx[j] == be) g[j] = -2.0f;
         }
         if (lane == 0) {
-            out_topk_idx[(size_t)r * (size_t)K_top + (size_t)k] = be;
-            out_topk_w[(size_t)r * (size_t)K_top + (size_t)k] = bm;
+            int safe_e = (be >= 0 && be < E) ? be : 0;
+            float safe_w = (be >= 0 && be < E && bm > 0.0f) ? bm : 0.0f;
+            out_topk_idx[(size_t)r * (size_t)K_top + (size_t)k] = safe_e;
+            out_topk_w[(size_t)r * (size_t)K_top + (size_t)k] = safe_w;
+            sum_w += safe_w;
         }
-        sum_w += bm;
     }
     if (norm_topk && lane == 0 && sum_w > 0.0f) {
         float inv_w = 1.0f / sum_w;
@@ -1628,21 +1630,13 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
                               const void *d_in_act, void *d_out_act,
                               int rows, int K, int N_out) {
     if (!rt || !rt->cublas_lt || rt->sm_arch < 89) return 0;
+    if (rows <= 0 || K <= 0 || N_out <= 0) return 0;
     if ((rows % 16) != 0 || (K % 16) != 0 || (N_out % 16) != 0) return 0;
     size_t act_elems = (size_t)rows * (size_t)K;
+    if (act_elems == 0 || act_elems > (size_t)INT_MAX) return 0;
     if (!rt->d_fp8_act_ws || rt->fp8_act_ws_elems < act_elems || !rt->d_fp8_act_scale) return 0;
 
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    int q_blks = (int)((act_elems + 255) / 256);
-    if (q_blks > 256) q_blks = 256;
-    if (q_blks < 1) q_blks = 1;
-    CUDA_CHECK(cudaMemsetAsync(rt->d_fp8_act_scale + 1, 0, sizeof(float), rt->stream));
-    k_fp8_amax_reduce_act<<<q_blks, 256, 0, rt->stream>>>(
-        (const __half*)d_in_act, rt->d_fp8_act_scale + 1, (int)act_elems, is_bf16);
-    k_fp8_quantize_act_scaled<<<q_blks, 256, 0, rt->stream>>>(
-        (const __half*)d_in_act, rt->d_fp8_act_ws, rt->d_fp8_act_scale,
-        (int)act_elems, is_bf16);
-
     cublasLtMatmulDesc_t desc = NULL;
     cublasLtMatrixLayout_t a_desc = NULL, b_desc = NULL, d_desc = NULL;
     cublasLtMatmulPreference_t pref = NULL;
@@ -1653,7 +1647,7 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
         cublasOperation_t op_a = CUBLAS_OP_T;
         cublasOperation_t op_b = CUBLAS_OP_N;
         int8_t fast_accum = 1;
-        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_DEVICE;
+        cublasLtPointerMode_t pmode = CUBLASLT_POINTER_MODE_HOST;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pmode, sizeof(pmode)) != CUBLAS_STATUS_SUCCESS) goto cleanup;
@@ -1672,19 +1666,30 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
 
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
     {
-        size_t ws_bytes = 8u * 1024u * 1024u;
+        size_t ws_bytes = rt->d_cublas_ws ? (8u * 1024u * 1024u) : 0u;
         (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
         cublasLtMatmulHeuristicResult_t heur;
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             rt->cublas_lt, desc, a_desc, b_desc, d_desc, d_desc, pref, 1, &heur, &returned);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
+            int q_blks = (int)((act_elems + 255) / 256);
+            if (q_blks > 256) q_blks = 256;
+            if (q_blks < 1) q_blks = 1;
+            CUDA_CHECK(cudaMemsetAsync(rt->d_fp8_act_scale + 1, 0, sizeof(float), rt->stream));
+            k_fp8_amax_reduce_act<<<q_blks, 256, 0, rt->stream>>>(
+                (const __half*)d_in_act, rt->d_fp8_act_scale + 1, (int)act_elems, is_bf16);
+            k_fp8_quantize_act_scaled<<<q_blks, 256, 0, rt->stream>>>(
+                (const __half*)d_in_act, rt->d_fp8_act_ws, rt->d_fp8_act_scale,
+                (int)act_elems, is_bf16);
+
+            const float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t ms = cublasLtMatmul(
                 rt->cublas_lt, desc,
-                rt->d_one,
+                &alpha,
                 d_W_fp8, a_desc,
                 rt->d_fp8_act_ws, b_desc,
-                rt->d_zero,
+                &beta,
                 d_out_act, d_desc,
                 d_out_act, d_desc,
                 &heur.algo,

@@ -138,12 +138,20 @@ static __device__ __forceinline__ void tkm_fa2_load_pair_16_sync(
     WmmaT (*s_a)[HEAD_PAD], WmmaT (*s_b)[HEAD_PAD],
     const ActT *b_a, int stride_a, const ActT *b_b, int stride_b,
     int row_base, int Seq, int tid) {
+    const bool aligned4 = ((((uintptr_t)b_a | (uintptr_t)b_b) & 3u) == 0u) && ((stride_a & 1) == 0) && ((stride_b & 1) == 0);
     for (int i = tid * 2; i < 16 * HEAD_DIM; i += 128) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = row_base + r;
         if (g_r < Seq) {
-            *reinterpret_cast<uint32_t*>(&s_a[r][c]) = *reinterpret_cast<const uint32_t*>(&b_a[(size_t)g_r * stride_a + c]);
-            *reinterpret_cast<uint32_t*>(&s_b[r][c]) = *reinterpret_cast<const uint32_t*>(&b_b[(size_t)g_r * stride_b + c]);
+            if (aligned4) {
+                *reinterpret_cast<uint32_t*>(&s_a[r][c]) = *reinterpret_cast<const uint32_t*>(&b_a[(size_t)g_r * stride_a + c]);
+                *reinterpret_cast<uint32_t*>(&s_b[r][c]) = *reinterpret_cast<const uint32_t*>(&b_b[(size_t)g_r * stride_b + c]);
+            } else {
+                s_a[r][c]     = reinterpret_cast<const WmmaT*>(&b_a[(size_t)g_r * stride_a + c])[0];
+                s_a[r][c + 1] = reinterpret_cast<const WmmaT*>(&b_a[(size_t)g_r * stride_a + c])[1];
+                s_b[r][c]     = reinterpret_cast<const WmmaT*>(&b_b[(size_t)g_r * stride_b + c])[0];
+                s_b[r][c + 1] = reinterpret_cast<const WmmaT*>(&b_b[(size_t)g_r * stride_b + c])[1];
+            }
         } else {
             *reinterpret_cast<uint32_t*>(&s_a[r][c]) = 0u;
             *reinterpret_cast<uint32_t*>(&s_b[r][c]) = 0u;

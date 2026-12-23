@@ -135,6 +135,20 @@ __device__ __forceinline__ void gdn_st_act(__half *p, size_t idx, float v, int i
     }
 }
 
+template <typename T>
+__device__ __forceinline__ T gdn_from_float(float v);
+template <>
+__device__ __forceinline__ __half gdn_from_float<__half>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ __nv_bfloat16 gdn_from_float<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
+
+template <typename T>
+__device__ __forceinline__ float gdn_to_float(T v);
+template <>
+__device__ __forceinline__ float gdn_to_float<__half>(__half v) { return __half2float(v); }
+template <>
+__device__ __forceinline__ float gdn_to_float<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+
 /* ============================================================================
  * FORWARD KERNEL 1: Preprocess + Intra-chunk WY Factorization
  * Grid:  (B * H * NC)
@@ -177,7 +191,7 @@ static void k_gdn_chunk_wy_prep_fwd(
     if (L > TKM_GDN_C) L = TKM_GDN_C;
     if (L < 0) L = 0;
 
-    /* SMEM: ~20 KB max at D16=128 */
+    /* SMEM: 27,840 B (~27.2 KB) max at D16=128 */
     __shared__ float s_q[16][128];
     __shared__ float s_k[16][128];
     __shared__ float s_v[16][128];
@@ -360,6 +374,7 @@ static void k_gdn_chunk_wy_prep_fwd(
  *   3. Delta_tile = U_c_tile - WS      -> store to Delta_buf
  *   4. S_next_tile = G[15]*S_c_tile + K_tilde_c^T @ Delta_tile (D16x16 @ 16x32 via WMMA)
  * ============================================================================ */
+template <typename ActT>
 __global__ __launch_bounds__(128, 2)
 static void k_gdn_chunk_state_prop_fwd(
     const float * __restrict__ K_hat,
@@ -371,6 +386,9 @@ static void k_gdn_chunk_state_prop_fwd(
     float * __restrict__ S_chk,
     int B, int H, int D16, int NC)
 {
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
     int bh    = blockIdx.x;
     int v_blk = blockIdx.y;
     if (bh >= B * H) return;
@@ -381,11 +399,11 @@ static void k_gdn_chunk_state_prop_fwd(
     int wid = tid >> 5;
 
     /* Static SMEM: 16384 + 8192 + 4096 + 2048 + 1024 = 31,744 B (~31 KB <= 48 KB) */
-    __shared__ alignas(16) float  s_S[128][32];
-    __shared__ alignas(16) __half s_Sh[128][32];
-    __shared__ alignas(16) __half s_wk[16][128];
-    __shared__ alignas(16) float  s_ws[16][32];
-    __shared__ alignas(16) __half s_dh[16][32];
+    __shared__ alignas(16) float s_S[128][32];
+    __shared__ alignas(16) WmmaT s_Sh[128][32];
+    __shared__ alignas(16) WmmaT s_wk[16][128];
+    __shared__ alignas(16) float s_ws[16][32];
+    __shared__ alignas(16) WmmaT s_dh[16][32];
 
     /* Initialize S_tile = 0 */
     int s_elems = D16 * 32;
@@ -402,7 +420,7 @@ static void k_gdn_chunk_state_prop_fwd(
         size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
         size_t base_dd = (size_t)chunk_gid * (size_t)D16 * (size_t)D16;
 
-        /* 1. Save S_c to S_chk and convert to half in s_Sh */
+        /* 1. Save S_c to S_chk and convert to WmmaT in s_Sh */
         for (int idx = tid; idx < s_elems; idx += 128) {
             int d  = idx >> 5;
             int lv = idx & 31;
@@ -410,15 +428,15 @@ static void k_gdn_chunk_state_prop_fwd(
             if (v_off + lv < D16) {
                 S_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)] = sv;
             }
-            s_Sh[d][lv] = __float2half(sv);
+            s_Sh[d][lv] = gdn_from_float<WmmaT>(sv);
         }
 
-        /* Load W_c (16 x D16) into s_wk as half */
+        /* Load W_c (16 x D16) into s_wk as WmmaT */
         int cd_elems = 16 * D16;
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int i = idx / D16;
             int d = idx % D16;
-            s_wk[i][d] = __float2half(W_buf[base_cd + (size_t)idx]);
+            s_wk[i][d] = gdn_from_float<WmmaT>(W_buf[base_cd + (size_t)idx]);
         }
         __syncthreads();
 
@@ -429,8 +447,8 @@ static void k_gdn_chunk_state_prop_fwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
             for (int k = 0; k < D16; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
                 wmma::load_matrix_sync(fa, &s_wk[0][k], 128);
                 wmma::load_matrix_sync(fb, &s_Sh[k][n_off], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -442,7 +460,7 @@ static void k_gdn_chunk_state_prop_fwd(
             int i = idx >> 5;
             int lv = idx & 31;
             float sum = 0.0f;
-            for (int d = 0; d < D16; d++) sum = fmaf(__half2float(s_wk[i][d]), s_S[d][lv], sum);
+            for (int d = 0; d < D16; d++) sum = fmaf(gdn_to_float<WmmaT>(s_wk[i][d]), s_S[d][lv], sum);
             s_ws[i][lv] = sum;
         }
 #endif
@@ -457,15 +475,15 @@ static void k_gdn_chunk_state_prop_fwd(
                 dv = U_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] - s_ws[i][lv];
                 Delta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] = dv;
             }
-            s_dh[i][lv] = __float2half(dv);
+            s_dh[i][lv] = gdn_from_float<WmmaT>(dv);
         }
 
-        /* Load K_tilde[j][d] = P[15][j] * K_hat[j][d] into s_wk as half */
+        /* Load K_tilde[j][d] = P[15][j] * K_hat[j][d] into s_wk as WmmaT */
         const float *P_last = P_buf + (size_t)chunk_gid * 256u + 15u * 16u;
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int j = idx / D16;
             int d = idx % D16;
-            s_wk[j][d] = __float2half(P_last[j] * K_hat[base_cd + (size_t)idx]);
+            s_wk[j][d] = gdn_from_float<WmmaT>(P_last[j] * K_hat[base_cd + (size_t)idx]);
         }
         __syncthreads();
 
@@ -478,8 +496,8 @@ static void k_gdn_chunk_state_prop_fwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::load_matrix_sync(acc, &s_S[m_off][n_off], 32, wmma::mem_row_major);
             for (int e = 0; e < acc.num_elements; e++) acc.x[e] *= g_last;
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
             wmma::load_matrix_sync(fa, &s_wk[0][m_off], 128);
             wmma::load_matrix_sync(fb, &s_dh[0][n_off], 32);
             wmma::mma_sync(acc, fa, fb, acc);
@@ -490,7 +508,7 @@ static void k_gdn_chunk_state_prop_fwd(
             int d  = idx >> 5;
             int lv = idx & 31;
             float sum = g_last * s_S[d][lv];
-            for (int j = 0; j < 16; j++) sum = fmaf(__half2float(s_wk[j][d]), __half2float(s_dh[j][lv]), sum);
+            for (int j = 0; j < 16; j++) sum = fmaf(gdn_to_float<WmmaT>(s_wk[j][d]), gdn_to_float<WmmaT>(s_dh[j][lv]), sum);
             s_S[d][lv] = sum;
         }
 #endif
@@ -506,6 +524,7 @@ static void k_gdn_chunk_state_prop_fwd(
  * O_tile = (diag(G) * Q_hat) @ S_c_tile + A_causal @ Delta_tile
  * where A_causal[i][j] = (i >= j) ? P[i][j] * (Q_hat[i] . K_hat[j]) : 0.
  * ============================================================================ */
+template <typename ActT>
 __global__ __launch_bounds__(128, 2)
 static void k_gdn_chunk_output_fwd(
     const float * __restrict__ Q_hat,
@@ -517,6 +536,9 @@ static void k_gdn_chunk_output_fwd(
     __half      * __restrict__ Out_h,
     int B, int T_len, int H, int D, int D16, int NC, int is_bf16)
 {
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
     int chunk_gid = blockIdx.x;
     int v_blk     = blockIdx.y;
     int c  = chunk_gid % NC;
@@ -534,13 +556,13 @@ static void k_gdn_chunk_output_fwd(
     if (L > TKM_GDN_C) L = TKM_GDN_C;
 
     /* Static SMEM: 4096 + 4096 + 8192 + 1024 + 512 + 1024 + 2048 = 20,992 B (~20.5 KB) */
-    __shared__ alignas(16) __half s_q[16][128];
-    __shared__ alignas(16) __half s_k[16][128];
-    __shared__ alignas(16) __half s_Sh[128][32];
-    __shared__ alignas(16) float  s_Af[16][16];
-    __shared__ alignas(16) __half s_Ah[16][16];
-    __shared__ alignas(16) __half s_dh[16][32];
-    __shared__ alignas(16) float  s_out[16][32];
+    __shared__ alignas(16) WmmaT s_q[16][128];
+    __shared__ alignas(16) WmmaT s_k[16][128];
+    __shared__ alignas(16) WmmaT s_Sh[128][32];
+    __shared__ alignas(16) float s_Af[16][16];
+    __shared__ alignas(16) WmmaT s_Ah[16][16];
+    __shared__ alignas(16) WmmaT s_dh[16][32];
+    __shared__ alignas(16) float s_out[16][32];
 
     size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
     size_t base_dd = (size_t)chunk_gid * (size_t)D16 * (size_t)D16;
@@ -549,21 +571,21 @@ static void k_gdn_chunk_output_fwd(
     for (int idx = tid; idx < cd_elems; idx += 128) {
         int i = idx / D16;
         int d = idx % D16;
-        s_q[i][d] = __float2half(Q_hat[base_cd + (size_t)idx]);
-        s_k[i][d] = __float2half(K_hat[base_cd + (size_t)idx]);
+        s_q[i][d] = gdn_from_float<WmmaT>(Q_hat[base_cd + (size_t)idx]);
+        s_k[i][d] = gdn_from_float<WmmaT>(K_hat[base_cd + (size_t)idx]);
     }
     int s_elems = D16 * 32;
     for (int idx = tid; idx < s_elems; idx += 128) {
         int d  = idx >> 5;
         int lv = idx & 31;
         float sv = (v_off + lv < D16) ? S_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)] : 0.0f;
-        s_Sh[d][lv] = __float2half(sv);
+        s_Sh[d][lv] = gdn_from_float<WmmaT>(sv);
     }
     for (int idx = tid; idx < 512; idx += 128) {
         int i  = idx >> 5;
         int lv = idx & 31;
         float dv = (v_off + lv < D16) ? Delta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] : 0.0f;
-        s_dh[i][lv] = __float2half(dv);
+        s_dh[i][lv] = gdn_from_float<WmmaT>(dv);
     }
     __syncthreads();
 
@@ -573,8 +595,8 @@ static void k_gdn_chunk_output_fwd(
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
         wmma::fill_fragment(acc, 0.0f);
         for (int k = 0; k < D16; k += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fb;
             wmma::load_matrix_sync(fa, &s_q[0][k], 128);
             wmma::load_matrix_sync(fb, &s_k[0][k], 128);
             wmma::mma_sync(acc, fa, fb, acc);
@@ -587,7 +609,7 @@ static void k_gdn_chunk_output_fwd(
         int j = idx & 15;
         float sum = 0.0f;
         if (i >= j) {
-            for (int d = 0; d < D16; d++) sum = fmaf(__half2float(s_q[i][d]), __half2float(s_k[j][d]), sum);
+            for (int d = 0; d < D16; d++) sum = fmaf(gdn_to_float<WmmaT>(s_q[i][d]), gdn_to_float<WmmaT>(s_k[j][d]), sum);
         }
         s_Af[i][j] = sum;
     }
@@ -601,12 +623,12 @@ static void k_gdn_chunk_output_fwd(
         int i = idx >> 4;
         int j = idx & 15;
         float av = (i >= j) ? (P_ptr[idx] * s_Af[i][j]) : 0.0f;
-        s_Ah[i][j] = __float2half(av);
+        s_Ah[i][j] = gdn_from_float<WmmaT>(av);
     }
     for (int idx = tid; idx < cd_elems; idx += 128) {
         int i = idx / D16;
         int d = idx % D16;
-        s_q[i][d] = __float2half(G_ptr[i] * Q_hat[base_cd + (size_t)idx]);
+        s_q[i][d] = gdn_from_float<WmmaT>(G_ptr[i] * Q_hat[base_cd + (size_t)idx]);
     }
     __syncthreads();
 
@@ -617,15 +639,15 @@ static void k_gdn_chunk_output_fwd(
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
         wmma::fill_fragment(acc, 0.0f);
         for (int k = 0; k < D16; k += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
             wmma::load_matrix_sync(fa, &s_q[0][k], 128);
             wmma::load_matrix_sync(fb, &s_Sh[k][n_off], 32);
             wmma::mma_sync(acc, fa, fb, acc);
         }
         {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
             wmma::load_matrix_sync(fa, &s_Ah[0][0], 16);
             wmma::load_matrix_sync(fb, &s_dh[0][n_off], 32);
             wmma::mma_sync(acc, fa, fb, acc);
@@ -637,8 +659,8 @@ static void k_gdn_chunk_output_fwd(
         int i  = idx >> 5;
         int lv = idx & 31;
         float sum = 0.0f;
-        for (int d = 0; d < D16; d++) sum = fmaf(__half2float(s_q[i][d]), __half2float(s_Sh[d][lv]), sum);
-        for (int j = 0; j < 16; j++)  sum = fmaf(__half2float(s_Ah[i][j]), __half2float(s_dh[j][lv]), sum);
+        for (int d = 0; d < D16; d++) sum = fmaf(gdn_to_float<WmmaT>(s_q[i][d]), gdn_to_float<WmmaT>(s_Sh[d][lv]), sum);
+        for (int j = 0; j < 16; j++)  sum = fmaf(gdn_to_float<WmmaT>(s_Ah[i][j]), gdn_to_float<WmmaT>(s_dh[j][lv]), sum);
         s_out[i][lv] = sum;
     }
 #endif
@@ -669,6 +691,7 @@ static void k_gdn_chunk_output_fwd(
  *   4. Write dV = diag(beta) * Z directly into dQKV_h
  *   5. dS_c = G[15] * dS_next + (diag(G) Q)^T @ dO_tile - W^T @ dDelta
  * ============================================================================ */
+template <typename ActT>
 __global__ __launch_bounds__(128, 2)
 static void k_gdn_chunk_dS_prop_bwd(
     const float  * __restrict__ Q_hat,
@@ -685,6 +708,9 @@ static void k_gdn_chunk_dS_prop_bwd(
     __half       * __restrict__ dQKV_h,
     int B, int T_len, int H, int D, int D16, int NC, int is_bf16)
 {
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
     int bh    = blockIdx.x;
     int v_blk = blockIdx.y;
     int b     = bh / H;
@@ -698,15 +724,15 @@ static void k_gdn_chunk_dS_prop_bwd(
     int inner = H * D;
 
     /* Static SMEM: 16384 + 8192 + 4096 + 4096 + 1024 + 512 + 1024 + 2048 + 1024 = 38,400 B (~37.5 KB <= 48 KB) */
-    __shared__ alignas(16) float  s_dS[128][32];
-    __shared__ alignas(16) __half s_dSh[128][32];
-    __shared__ alignas(16) __half s_a[16][128];
-    __shared__ alignas(16) __half s_b[16][128];
-    __shared__ alignas(16) float  s_Af[16][16];
-    __shared__ alignas(16) __half s_Ah[16][16];
-    __shared__ alignas(16) __half s_do[16][32];
-    __shared__ alignas(16) float  s_tmp[16][32];
-    __shared__ alignas(16) __half s_ddh[16][32];
+    __shared__ alignas(16) float s_dS[128][32];
+    __shared__ alignas(16) WmmaT s_dSh[128][32];
+    __shared__ alignas(16) WmmaT s_a[16][128];
+    __shared__ alignas(16) WmmaT s_b[16][128];
+    __shared__ alignas(16) float s_Af[16][16];
+    __shared__ alignas(16) WmmaT s_Ah[16][16];
+    __shared__ alignas(16) WmmaT s_do[16][32];
+    __shared__ alignas(16) float s_tmp[16][32];
+    __shared__ alignas(16) WmmaT s_ddh[16][32];
 
     int s_elems = D16 * 32;
     for (int idx = tid; idx < s_elems; idx += 128) {
@@ -727,7 +753,7 @@ static void k_gdn_chunk_dS_prop_bwd(
         size_t base_cd = (size_t)chunk_gid * 16u * (size_t)D16;
         size_t base_dd = (size_t)chunk_gid * (size_t)D16 * (size_t)D16;
 
-        /* 1. Save dS_next -> dS_chk and cast to half in s_dSh */
+        /* 1. Save dS_next -> dS_chk and cast to WmmaT in s_dSh */
         for (int idx = tid; idx < s_elems; idx += 128) {
             int d  = idx >> 5;
             int lv = idx & 31;
@@ -735,15 +761,15 @@ static void k_gdn_chunk_dS_prop_bwd(
             if (v_off + lv < D16) {
                 dS_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)(v_off + lv)] = sv;
             }
-            s_dSh[d][lv] = __float2half(sv);
+            s_dSh[d][lv] = gdn_from_float<WmmaT>(sv);
         }
 
         /* Load Q_hat -> s_a, K_hat -> s_b, dO_tile -> s_do */
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int i = idx / D16;
             int d = idx % D16;
-            s_a[i][d] = __float2half(Q_hat[base_cd + (size_t)idx]);
-            s_b[i][d] = __float2half(K_hat[base_cd + (size_t)idx]);
+            s_a[i][d] = gdn_from_float<WmmaT>(Q_hat[base_cd + (size_t)idx]);
+            s_b[i][d] = gdn_from_float<WmmaT>(K_hat[base_cd + (size_t)idx]);
         }
         for (int idx = tid; idx < 512; idx += 128) {
             int i  = idx >> 5;
@@ -754,7 +780,7 @@ static void k_gdn_chunk_dS_prop_bwd(
                 size_t row = (size_t)b * (size_t)T_len + (size_t)(t0 + i);
                 dov = gdn_ld_act(dOut_h, row * (size_t)inner + (size_t)(h * D + d), is_bf16);
             }
-            s_do[i][lv] = __float2half(dov);
+            s_do[i][lv] = gdn_from_float<WmmaT>(dov);
         }
         __syncthreads();
 
@@ -764,8 +790,8 @@ static void k_gdn_chunk_dS_prop_bwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
             for (int k = 0; k < D16; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fb;
                 wmma::load_matrix_sync(fa, &s_a[0][k], 128);
                 wmma::load_matrix_sync(fb, &s_b[0][k], 128);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -778,7 +804,7 @@ static void k_gdn_chunk_dS_prop_bwd(
             int j = idx & 15;
             float sum = 0.0f;
             if (i >= j) {
-                for (int d = 0; d < D16; d++) sum = fmaf(__half2float(s_a[i][d]), __half2float(s_b[j][d]), sum);
+                for (int d = 0; d < D16; d++) sum = fmaf(gdn_to_float<WmmaT>(s_a[i][d]), gdn_to_float<WmmaT>(s_b[j][d]), sum);
             }
             s_Af[i][j] = sum;
         }
@@ -791,13 +817,13 @@ static void k_gdn_chunk_dS_prop_bwd(
         for (int idx = tid; idx < 256; idx += 128) {
             int i = idx >> 4;
             int j = idx & 15;
-            s_Ah[i][j] = __float2half((i >= j) ? (P_ptr[idx] * s_Af[i][j]) : 0.0f);
+            s_Ah[i][j] = gdn_from_float<WmmaT>((i >= j) ? (P_ptr[idx] * s_Af[i][j]) : 0.0f);
         }
         /* Overwrite s_b with K_tilde[j][d] = P[15][j] * K_hat[j][d] */
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int j = idx / D16;
             int d = idx % D16;
-            s_b[j][d] = __float2half(P_last[j] * K_hat[base_cd + (size_t)idx]);
+            s_b[j][d] = gdn_from_float<WmmaT>(P_last[j] * K_hat[base_cd + (size_t)idx]);
         }
         __syncthreads();
 
@@ -808,15 +834,15 @@ static void k_gdn_chunk_dS_prop_bwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
             {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::col_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
                 wmma::load_matrix_sync(fa, &s_Ah[0][0], 16);
                 wmma::load_matrix_sync(fb, &s_do[0][n_off], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
             }
             for (int k = 0; k < D16; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
                 wmma::load_matrix_sync(fa, &s_b[0][k], 128);
                 wmma::load_matrix_sync(fb, &s_dSh[k][n_off], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -828,8 +854,8 @@ static void k_gdn_chunk_dS_prop_bwd(
             int i  = idx >> 5;
             int lv = idx & 31;
             float sum = 0.0f;
-            for (int m = 0; m < 16; m++)  sum = fmaf(__half2float(s_Ah[m][i]), __half2float(s_do[m][lv]), sum);
-            for (int d = 0; d < D16; d++) sum = fmaf(__half2float(s_b[i][d]), s_dS[d][lv], sum);
+            for (int m = 0; m < 16; m++)  sum = fmaf(gdn_to_float<WmmaT>(s_Ah[m][i]), gdn_to_float<WmmaT>(s_do[m][lv]), sum);
+            for (int d = 0; d < D16; d++) sum = fmaf(gdn_to_float<WmmaT>(s_b[i][d]), s_dS[d][lv], sum);
             s_tmp[i][lv] = sum;
         }
 #endif
@@ -843,11 +869,11 @@ static void k_gdn_chunk_dS_prop_bwd(
             if (v_off + lv < D16) {
                 dDelta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)(v_off + lv)] = dd;
             }
-            s_ddh[i][lv] = __float2half(dd);
+            s_ddh[i][lv] = gdn_from_float<WmmaT>(dd);
         }
         const float *T_ptr = T_buf + (size_t)chunk_gid * 256u;
         for (int idx = tid; idx < 256; idx += 128) {
-            s_Ah[idx >> 4][idx & 15] = __float2half(T_ptr[idx]);
+            s_Ah[idx >> 4][idx & 15] = gdn_from_float<WmmaT>(T_ptr[idx]);
         }
         __syncthreads();
 
@@ -857,8 +883,8 @@ static void k_gdn_chunk_dS_prop_bwd(
             int n_off = wid * 16;
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::col_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
             wmma::load_matrix_sync(fa, &s_Ah[0][0], 16);
             wmma::load_matrix_sync(fb, &s_ddh[0][n_off], 32);
             wmma::mma_sync(acc, fa, fb, acc);
@@ -869,7 +895,7 @@ static void k_gdn_chunk_dS_prop_bwd(
             int i  = idx >> 5;
             int lv = idx & 31;
             float sum = 0.0f;
-            for (int m = i; m < 16; m++) sum = fmaf(__half2float(s_Ah[m][i]), __half2float(s_ddh[m][lv]), sum);
+            for (int m = i; m < 16; m++) sum = fmaf(gdn_to_float<WmmaT>(s_Ah[m][i]), gdn_to_float<WmmaT>(s_ddh[m][lv]), sum);
             s_tmp[i][lv] = sum;
         }
 #endif
@@ -895,8 +921,8 @@ static void k_gdn_chunk_dS_prop_bwd(
         for (int idx = tid; idx < cd_elems; idx += 128) {
             int i = idx / D16;
             int d = idx % D16;
-            s_a[i][d] = __float2half(G_ptr[i] * Q_hat[base_cd + (size_t)idx]);
-            s_b[i][d] = __float2half(-W_buf[base_cd + (size_t)idx]);
+            s_a[i][d] = gdn_from_float<WmmaT>(G_ptr[i] * Q_hat[base_cd + (size_t)idx]);
+            s_b[i][d] = gdn_from_float<WmmaT>(-W_buf[base_cd + (size_t)idx]);
         }
         __syncthreads();
 
@@ -910,15 +936,15 @@ static void k_gdn_chunk_dS_prop_bwd(
             wmma::load_matrix_sync(acc, &s_dS[m_off][n_off], 32, wmma::mem_row_major);
             for (int e = 0; e < acc.num_elements; e++) acc.x[e] *= g_last;
             {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::col_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
                 wmma::load_matrix_sync(fa, &s_a[0][m_off], 128);
                 wmma::load_matrix_sync(fb, &s_do[0][n_off], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
             }
             {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::col_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::col_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb;
                 wmma::load_matrix_sync(fa, &s_b[0][m_off], 128);
                 wmma::load_matrix_sync(fb, &s_ddh[0][n_off], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -931,8 +957,8 @@ static void k_gdn_chunk_dS_prop_bwd(
             int lv = idx & 31;
             float sum = g_last * s_dS[d][lv];
             for (int i = 0; i < 16; i++) {
-                sum = fmaf(__half2float(s_a[i][d]), __half2float(s_do[i][lv]), sum);
-                sum = fmaf(__half2float(s_b[i][d]), __half2float(s_ddh[i][lv]), sum);
+                sum = fmaf(gdn_to_float<WmmaT>(s_a[i][d]), gdn_to_float<WmmaT>(s_do[i][lv]), sum);
+                sum = fmaf(gdn_to_float<WmmaT>(s_b[i][d]), gdn_to_float<WmmaT>(s_ddh[i][lv]), sum);
             }
             s_dS[d][lv] = sum;
         }
@@ -952,6 +978,7 @@ static void k_gdn_chunk_dS_prop_bwd(
  *   dG_next = frob(S_c, dS_next), dA = dO @ Delta^T, dM = -Z @ Delta^T,
  * then backprops through Q/K L2-norm and built-in/hooked gates.
  * ============================================================================ */
+template <typename ActT>
 __global__ __launch_bounds__(128, 2)
 static void k_gdn_chunk_grads_bwd(
     const __half * __restrict__ QKV_h,
@@ -974,6 +1001,9 @@ static void k_gdn_chunk_grads_bwd(
     float        * __restrict__ dbeta_out,  /* non-NULL for hooked gates */
     int B, int T_len, int H, int D, int D16, int NC, int is_bf16)
 {
+    using WmmaT = typename TkmWmmaActTrait<ActT>::type;
+    if (!TkmWmmaActTrait<ActT>::supported) return;
+
     int chunk_gid = blockIdx.x;
     int c  = chunk_gid % NC;
     int bh = chunk_gid / NC;
@@ -995,13 +1025,13 @@ static void k_gdn_chunk_grads_bwd(
      * + s_ks[16][32] float (2K) + s_dA[16][16] (1K) + s_dM[16][16] (1K)
      * + s_P[16][16] (1K) + s_dP[16][16] (1K) + s_G[16] + s_dG[16] + s_beta[16] + s_dbeta[16] + s_dG_next
      * Total 42,244 B (~41.3 KB) <= 48 KB! */
-    __shared__ alignas(16) float  s_dq[16][128];
-    __shared__ alignas(16) float  s_dk[16][128];
-    __shared__ alignas(16) float  s_dkt[16][128];
-    __shared__ alignas(16) __half s_S_tile[128][32];
-    __shared__ alignas(16) __half s_do_t[16][32];
-    __shared__ alignas(16) __half s_z_t[16][32];
-    __shared__ alignas(16) __half s_del_t[16][32];
+    __shared__ alignas(16) float s_dq[16][128];
+    __shared__ alignas(16) float s_dk[16][128];
+    __shared__ alignas(16) float s_dkt[16][128];
+    __shared__ alignas(16) WmmaT s_S_tile[128][32];
+    __shared__ alignas(16) WmmaT s_do_t[16][32];
+    __shared__ alignas(16) WmmaT s_z_t[16][32];
+    __shared__ alignas(16) WmmaT s_del_t[16][32];
     __shared__ alignas(16) float  s_ks[16][32];
     __shared__ alignas(16) float  s_dA[16][16];
     __shared__ alignas(16) float  s_dM[16][16];
@@ -1057,9 +1087,9 @@ static void k_gdn_chunk_grads_bwd(
                 size_t row = (size_t)b * (size_t)T_len + (size_t)(t0 + i);
                 dov = gdn_ld_act(dOut_h, row * (size_t)inner + (size_t)(h * D + vd), is_bf16);
             }
-            s_do_t[i][lv]  = __float2half(dov);
-            s_z_t[i][lv]   = __float2half((vd < D16) ? Z_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd] : 0.0f);
-            s_del_t[i][lv] = __float2half((vd < D16) ? Delta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd] : 0.0f);
+            s_do_t[i][lv]  = gdn_from_float<WmmaT>(dov);
+            s_z_t[i][lv]   = gdn_from_float<WmmaT>((vd < D16) ? Z_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd] : 0.0f);
+            s_del_t[i][lv] = gdn_from_float<WmmaT>((vd < D16) ? Delta_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd] : 0.0f);
         }
         int s_elems = D16 * 32;
         for (int idx = tid; idx < s_elems; idx += 128) {
@@ -1068,7 +1098,7 @@ static void k_gdn_chunk_grads_bwd(
             int vd = v_off + lv;
             float sc = (vd < D16) ? S_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)vd] : 0.0f;
             float ds = (vd < D16) ? dS_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)vd] : 0.0f;
-            s_S_tile[d][lv] = __float2half(sc);
+            s_S_tile[d][lv] = gdn_from_float<WmmaT>(sc);
             dG_next_part = fmaf(sc, ds, dG_next_part);
         }
         __syncthreads();
@@ -1079,8 +1109,8 @@ static void k_gdn_chunk_grads_bwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::load_matrix_sync(acc, &s_dA[0][0], 16, wmma::mem_row_major);
             for (int k = 0; k < 32; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fb;
                 wmma::load_matrix_sync(fa, &s_do_t[0][k], 32);
                 wmma::load_matrix_sync(fb, &s_del_t[0][k], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -1090,8 +1120,8 @@ static void k_gdn_chunk_grads_bwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::load_matrix_sync(acc, &s_dM[0][0], 16, wmma::mem_row_major);
             for (int k = 0; k < 32; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fb;
                 wmma::load_matrix_sync(fa, &s_z_t[0][k], 32);
                 wmma::load_matrix_sync(fb, &s_del_t[0][k], 32);
                 wmma::mma_sync(acc, fa, fb, acc);
@@ -1104,9 +1134,9 @@ static void k_gdn_chunk_grads_bwd(
             int j = idx & 15;
             float sa = 0.0f, sm = 0.0f;
             for (int lv = 0; lv < 32; lv++) {
-                float delv = __half2float(s_del_t[j][lv]);
-                sa = fmaf(__half2float(s_do_t[i][lv]), delv, sa);
-                sm = fmaf(__half2float(s_z_t[i][lv]),  delv, sm);
+                float delv = gdn_to_float<WmmaT>(s_del_t[j][lv]);
+                sa = fmaf(gdn_to_float<WmmaT>(s_do_t[i][lv]), delv, sa);
+                sm = fmaf(gdn_to_float<WmmaT>(s_z_t[i][lv]),  delv, sm);
             }
             s_dA[i][j] += sa;
             s_dM[i][j] += sm;
@@ -1121,8 +1151,8 @@ static void k_gdn_chunk_grads_bwd(
             wmma::load_matrix_sync(aq, &s_dq[0][d_off], 128, wmma::mem_row_major);
             wmma::load_matrix_sync(ak, &s_dk[0][d_off], 128, wmma::mem_row_major);
             for (int k = 0; k < 32; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fdo, fz;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fs;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fdo, fz;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fs;
                 wmma::load_matrix_sync(fdo, &s_do_t[0][k], 32);
                 wmma::load_matrix_sync(fz,  &s_z_t[0][k],  32);
                 wmma::load_matrix_sync(fs,  &s_S_tile[d_off][k], 32);
@@ -1138,9 +1168,9 @@ static void k_gdn_chunk_grads_bwd(
             int d = idx % D16;
             float sq = 0.0f, sk = 0.0f;
             for (int lv = 0; lv < 32; lv++) {
-                float sv = __half2float(s_S_tile[d][lv]);
-                sq = fmaf(__half2float(s_do_t[i][lv]), sv, sq);
-                sk = fmaf(__half2float(s_z_t[i][lv]),  sv, sk);
+                float sv = gdn_to_float<WmmaT>(s_S_tile[d][lv]);
+                sq = fmaf(gdn_to_float<WmmaT>(s_do_t[i][lv]), sv, sq);
+                sk = fmaf(gdn_to_float<WmmaT>(s_z_t[i][lv]),  sv, sk);
             }
             s_dq[i][d] += sq;
             s_dk[i][d] += sk;
@@ -1155,7 +1185,7 @@ static void k_gdn_chunk_grads_bwd(
             if (i < L) {
                 for (int d = 0; d < D; d++) {
                     ks = fmaf(K_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d],
-                              __half2float(s_S_tile[d][lv]), ks);
+                              gdn_to_float<WmmaT>(s_S_tile[d][lv]), ks);
                 }
             }
             s_ks[i][lv] = ks;
@@ -1189,7 +1219,7 @@ static void k_gdn_chunk_grads_bwd(
             int d  = idx >> 5;
             int lv = idx & 31;
             int vd = v_off + lv;
-            s_S_tile[d][lv] = __float2half((vd < D16) ? dS_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)vd] : 0.0f);
+            s_S_tile[d][lv] = gdn_from_float<WmmaT>((vd < D16) ? dS_chk[base_dd + (size_t)d * (size_t)D16 + (size_t)vd] : 0.0f);
         }
         __syncthreads();
 
@@ -1199,8 +1229,8 @@ static void k_gdn_chunk_grads_bwd(
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> akt;
             wmma::load_matrix_sync(akt, &s_dkt[0][d_off], 128, wmma::mem_row_major);
             for (int k = 0; k < 32; k += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fdel;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fds;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fdel;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fds;
                 wmma::load_matrix_sync(fdel, &s_del_t[0][k], 32);
                 wmma::load_matrix_sync(fds,  &s_S_tile[d_off][k], 32);
                 wmma::mma_sync(akt, fdel, fds, akt);
@@ -1213,7 +1243,7 @@ static void k_gdn_chunk_grads_bwd(
             int d = idx % D16;
             float skt = 0.0f;
             for (int lv = 0; lv < 32; lv++) {
-                skt = fmaf(__half2float(s_del_t[i][lv]), __half2float(s_S_tile[d][lv]), skt);
+                skt = fmaf(gdn_to_float<WmmaT>(s_del_t[i][lv]), gdn_to_float<WmmaT>(s_S_tile[d][lv]), skt);
             }
             s_dkt[i][d] += skt;
         }
@@ -1420,6 +1450,10 @@ void tkm_gdn_chunk_wy_fwd(
     int use_ext_gates, int training_enabled,
     int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream)
 {
+    if (D <= 0 || D > 128 || T_len <= 0 || B <= 0 || H <= 0 || !wy_ws) {
+        fprintf(stderr, "[TKM GDN Error] Invalid chunk-WY fwd dimensions (B=%d T=%d H=%d D=%d; max D=128).\n", B, T_len, H, D);
+        return;
+    }
     int NC  = (T_len + TKM_GDN_C - 1) / TKM_GDN_C;
     int D16 = ((D + 15) / 16) * 16;
     int BHC = B * H * NC;
@@ -1438,15 +1472,24 @@ void tkm_gdn_chunk_wy_fwd(
         B, T_len, H, D, D16, NC, is_bf16);
 
     dim3 grid_prop(B * H, n_vblks);
-    k_gdn_chunk_state_prop_fwd<<<grid_prop, 128, 0, stream>>>(
-        p.K_hat, p.W_buf, p.U_buf, p.G_buf, p.P_buf,
-        p.Delta_buf, p.S_chk,
-        B, H, D16, NC);
-
     dim3 grid_out(BHC, n_vblks);
-    k_gdn_chunk_output_fwd<<<grid_out, 128, 0, stream>>>(
-        p.Q_hat, p.K_hat, p.Delta_buf, p.G_buf, p.P_buf, p.S_chk,
-        Out_h, B, T_len, H, D, D16, NC, is_bf16);
+    if (is_bf16) {
+        k_gdn_chunk_state_prop_fwd<__nv_bfloat16><<<grid_prop, 128, 0, stream>>>(
+            p.K_hat, p.W_buf, p.U_buf, p.G_buf, p.P_buf,
+            p.Delta_buf, p.S_chk,
+            B, H, D16, NC);
+        k_gdn_chunk_output_fwd<__nv_bfloat16><<<grid_out, 128, 0, stream>>>(
+            p.Q_hat, p.K_hat, p.Delta_buf, p.G_buf, p.P_buf, p.S_chk,
+            Out_h, B, T_len, H, D, D16, NC, is_bf16);
+    } else {
+        k_gdn_chunk_state_prop_fwd<__half><<<grid_prop, 128, 0, stream>>>(
+            p.K_hat, p.W_buf, p.U_buf, p.G_buf, p.P_buf,
+            p.Delta_buf, p.S_chk,
+            B, H, D16, NC);
+        k_gdn_chunk_output_fwd<__half><<<grid_out, 128, 0, stream>>>(
+            p.Q_hat, p.K_hat, p.Delta_buf, p.G_buf, p.P_buf, p.S_chk,
+            Out_h, B, T_len, H, D, D16, NC, is_bf16);
+    }
 }
 
 void tkm_gdn_chunk_wy_bwd(
@@ -1455,6 +1498,10 @@ void tkm_gdn_chunk_wy_bwd(
     float *wy_ws, int use_ext_gates,
     int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream)
 {
+    if (D <= 0 || D > 128 || T_len <= 0 || B <= 0 || H <= 0 || !wy_ws) {
+        fprintf(stderr, "[TKM GDN Error] Invalid chunk-WY bwd dimensions (B=%d T=%d H=%d D=%d; max D=128).\n", B, T_len, H, D);
+        return;
+    }
     int NC  = (T_len + TKM_GDN_C - 1) / TKM_GDN_C;
     int D16 = ((D + 15) / 16) * 16;
     int BHC = B * H * NC;
@@ -1463,19 +1510,35 @@ void tkm_gdn_chunk_wy_bwd(
     TkmGdnWyPtrs p = gdn_wy_unpack(wy_ws, B, T_len, H, D, 1);
 
     dim3 grid_prop(B * H, n_vblks);
-    k_gdn_chunk_dS_prop_bwd<<<grid_prop, 128, 0, stream>>>(
-        p.Q_hat, p.K_hat, p.W_buf, p.G_buf, p.P_buf, p.T_buf, p.beta_buf,
-        dOut_h, p.dDelta_buf, p.Z_buf, p.dS_chk, dQKV_h,
-        B, T_len, H, D, D16, NC, is_bf16);
-
-    k_gdn_chunk_grads_bwd<<<BHC, 128, 0, stream>>>(
-        QKV_h, dOut_h,
-        p.Q_hat, p.K_hat, p.V_buf, p.Delta_buf, p.Z_buf,
-        p.G_buf, p.P_buf, p.gamma_buf, p.beta_buf, p.S_chk, p.dS_chk,
-        dQKV_h,
-        use_ext_gates ? NULL : dBA_h,
-        use_ext_gates ? NULL : db_ba,
-        use_ext_gates ? p.dgamma_buf : NULL,
-        use_ext_gates ? p.dbeta_buf  : NULL,
-        B, T_len, H, D, D16, NC, is_bf16);
+    if (is_bf16) {
+        k_gdn_chunk_dS_prop_bwd<__nv_bfloat16><<<grid_prop, 128, 0, stream>>>(
+            p.Q_hat, p.K_hat, p.W_buf, p.G_buf, p.P_buf, p.T_buf, p.beta_buf,
+            dOut_h, p.dDelta_buf, p.Z_buf, p.dS_chk, dQKV_h,
+            B, T_len, H, D, D16, NC, is_bf16);
+        k_gdn_chunk_grads_bwd<__nv_bfloat16><<<BHC, 128, 0, stream>>>(
+            QKV_h, dOut_h,
+            p.Q_hat, p.K_hat, p.V_buf, p.Delta_buf, p.Z_buf,
+            p.G_buf, p.P_buf, p.gamma_buf, p.beta_buf, p.S_chk, p.dS_chk,
+            dQKV_h,
+            use_ext_gates ? NULL : dBA_h,
+            use_ext_gates ? NULL : db_ba,
+            use_ext_gates ? p.dgamma_buf : NULL,
+            use_ext_gates ? p.dbeta_buf  : NULL,
+            B, T_len, H, D, D16, NC, is_bf16);
+    } else {
+        k_gdn_chunk_dS_prop_bwd<__half><<<grid_prop, 128, 0, stream>>>(
+            p.Q_hat, p.K_hat, p.W_buf, p.G_buf, p.P_buf, p.T_buf, p.beta_buf,
+            dOut_h, p.dDelta_buf, p.Z_buf, p.dS_chk, dQKV_h,
+            B, T_len, H, D, D16, NC, is_bf16);
+        k_gdn_chunk_grads_bwd<__half><<<BHC, 128, 0, stream>>>(
+            QKV_h, dOut_h,
+            p.Q_hat, p.K_hat, p.V_buf, p.Delta_buf, p.Z_buf,
+            p.G_buf, p.P_buf, p.gamma_buf, p.beta_buf, p.S_chk, p.dS_chk,
+            dQKV_h,
+            use_ext_gates ? NULL : dBA_h,
+            use_ext_gates ? NULL : db_ba,
+            use_ext_gates ? p.dgamma_buf : NULL,
+            use_ext_gates ? p.dbeta_buf  : NULL,
+            B, T_len, H, D, D16, NC, is_bf16);
+    }
 }

@@ -23,6 +23,16 @@
 #endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+
+size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
+void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
+                          __half *Out_h, float *wy_ws, int use_ext_gates, int training_enabled,
+                          int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
+void tkm_gdn_chunk_wy_bwd(const __half *QKV_h, const __half *dOut_h,
+                          __half *dQKV_h, __half *dBA_h, float *db_ba,
+                          float *wy_ws, int use_ext_gates,
+                          int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
 
 extern "C" int tkm_audit_check_runtime_pointers(const TkmRuntime *rt);
 extern "C" int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
@@ -6227,7 +6237,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
 
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.2.1\"")) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.2.2\"")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }
@@ -7511,6 +7521,126 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
         }
         if (!ok) fails++;
         if (verbose || !ok) printf("  [L1.22d GatedDeltaNet Chunk-wise WY Parallel Tensor Core (Built-in + BF16 + Hooks)] %s\n", ok ? "PASS" : "FAIL");
+    }
+
+    /* L1.22e: v14.2.2 Full-Audit Hardening Regression
+     *         (BF16 resident dataset encoding + BF16 GDN Chunk-WY >65504 dynamic range) */
+    {
+        int ok = 1;
+        int sm_maj = 0;
+        cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0);
+        if (sm_maj >= 8) {
+            /* 1. BF16 resident dataset training parity */
+            const char *bf16_ds_dsl =
+                "dtype: bf16\n"
+                "input: 1x1x16\n"
+                "flow:\n"
+                "  h: FC(32) -> SiLU -> FC(4) -> SoftmaxCE\n";
+            TkmGraph g; tkm_graph_init(&g); char errbuf[256] = {0};
+            if (!tkm_parse_dsl_safe(&g, bf16_ds_dsl, 8, errbuf, sizeof(errbuf)) ||
+                !tkm_optimize_and_bind_safe(&g, errbuf, sizeof(errbuf))) {
+                fprintf(stderr, "  [FAIL] L1.22e BF16 resident dataset parse/opt failed: %s\n", errbuf);
+                ok = 0;
+            } else {
+                tkm_plan_memory_ex(&g, 1);
+                char *csrc = tkm_codegen_cuda_string_ex(&g, 1);
+                TkmRuntime *rt = csrc ? tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee) : NULL;
+                free(csrc);
+                if (!rt) {
+                    fprintf(stderr, "  [FAIL] L1.22e BF16 resident dataset ignite failed\n");
+                    ok = 0;
+                } else {
+                    const size_t n_samp = 32;
+                    float   *h_x = (float*)malloc(n_samp * 16 * sizeof(float));
+                    uint8_t *h_y = (uint8_t*)malloc(n_samp * sizeof(uint8_t));
+                    uint32_t ord[32];
+                    for (size_t s = 0; s < n_samp; s++) {
+                        ord[s] = (uint32_t)s;
+                        uint8_t cls = (uint8_t)(s & 3u);
+                        h_y[s] = cls;
+                        for (int c = 0; c < 16; c++) {
+                            h_x[s * 16 + (size_t)c] = ((c & 3) == (int)cls) ? 1.5f : -0.3f;
+                        }
+                    }
+                    TkmDataset *ds = tkm_dataset_create(rt, h_x, h_y, n_samp);
+                    if (!ds || !tkm_dataset_is_resident(ds)) {
+                        fprintf(stderr, "  [FAIL] L1.22e BF16 dataset was not created as resident\n");
+                        ok = 0;
+                    } else {
+                        float l0 = 0.0f, l1 = 0.0f;
+                        int r0 = tkm_runtime_train_epoch(rt, ds, ord, 3e-2f, 1.0f, 0, 8, 0, &l0);
+                        int r1 = tkm_runtime_train_epoch(rt, ds, ord, 3e-2f, 1.0f, 4, 8, 0, &l1);
+                        if (!r0 || !r1 || !isfinite(l0) || !isfinite(l1) || !(l1 < l0)) {
+                            fprintf(stderr, "  [FAIL] L1.22e BF16 resident dataset loss failed: r=(%d,%d) %.5f -> %.5f\n",
+                                    r0, r1, l0, l1);
+                            ok = 0;
+                        }
+                    }
+                    if (ds) tkm_dataset_free(ds);
+                    free(h_x); free(h_y);
+                    tkm_runtime_free(rt);
+                }
+                tkm_graph_free(&g);
+            }
+
+            /* 2. BF16 GDN Chunk-WY high-dynamic-range (>65504, overflows FP16 WMMA) */
+            if (ok) {
+                int B = 1, T = 32, H = 2, D = 32;
+                int inner = H * D;
+                size_t qkv_n = (size_t)B * (size_t)T * (size_t)(3 * inner);
+                size_t ba_n  = (size_t)B * (size_t)T * (size_t)(2 * H);
+                size_t out_n = (size_t)B * (size_t)T * (size_t)inner;
+                __nv_bfloat16 *h_qkv  = (__nv_bfloat16*)malloc(qkv_n * sizeof(__nv_bfloat16));
+                __nv_bfloat16 *h_ba   = (__nv_bfloat16*)malloc(ba_n  * sizeof(__nv_bfloat16));
+                __nv_bfloat16 *h_dout = (__nv_bfloat16*)malloc(out_n * sizeof(__nv_bfloat16));
+                __nv_bfloat16 *h_out  = (__nv_bfloat16*)malloc(out_n * sizeof(__nv_bfloat16));
+                __nv_bfloat16 *h_dqkv = (__nv_bfloat16*)malloc(qkv_n * sizeof(__nv_bfloat16));
+                for (size_t i = 0; i < qkv_n; i++) {
+                    int lane_c = (int)(i % (size_t)(3 * inner));
+                    float v = (lane_c >= 2 * inner) ? (90000.0f * (0.5f + 0.5f * sinf((float)i * 0.13f)))
+                                                    : (0.4f * cosf((float)i * 0.17f));
+                    h_qkv[i] = __float2bfloat16(v);
+                }
+                for (size_t i = 0; i < ba_n; i++)  h_ba[i]   = __float2bfloat16(0.2f * sinf((float)i * 0.11f));
+                for (size_t i = 0; i < out_n; i++) h_dout[i] = __float2bfloat16(80000.0f * cosf((float)i * 0.09f));
+
+                __half *d_qkv = NULL, *d_ba = NULL, *d_out = NULL, *d_dout = NULL, *d_dqkv = NULL, *d_dba = NULL;
+                float *d_wy = NULL, *d_db = NULL;
+                size_t wy_b = tkm_gdn_wy_workspace_bytes(B, T, H, D, 1);
+                cudaMalloc(&d_qkv,  qkv_n * sizeof(__half));
+                cudaMalloc(&d_ba,   ba_n  * sizeof(__half));
+                cudaMalloc(&d_out,  out_n * sizeof(__half));
+                cudaMalloc(&d_dout, out_n * sizeof(__half));
+                cudaMalloc(&d_dqkv, qkv_n * sizeof(__half));
+                cudaMalloc(&d_dba,  ba_n  * sizeof(__half));
+                cudaMalloc(&d_db,   (size_t)(2 * H) * sizeof(float));
+                cudaMalloc(&d_wy,   wy_b);
+                cudaMemset(d_db, 0, (size_t)(2 * H) * sizeof(float));
+                cudaMemset(d_wy, 0, wy_b);
+                cudaMemcpy(d_qkv,  h_qkv,  qkv_n * sizeof(__half), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_ba,   h_ba,   ba_n  * sizeof(__half), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_dout, h_dout, out_n * sizeof(__half), cudaMemcpyHostToDevice);
+
+                tkm_gdn_chunk_wy_fwd(d_qkv, d_ba, NULL, d_out, d_wy, 0, 1, B, T, H, D, 1, 0);
+                tkm_gdn_chunk_wy_bwd(d_qkv, d_dout, d_dqkv, d_dba, d_db, d_wy, 0, B, T, H, D, 1, 0);
+                cudaDeviceSynchronize();
+                cudaMemcpy(h_out,  d_out,  out_n * sizeof(__half), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_dqkv, d_dqkv, qkv_n * sizeof(__half), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < out_n && ok; i++) {
+                    float v = __bfloat162float(h_out[i]);
+                    if (!isfinite(v)) { fprintf(stderr, "  [FAIL] L1.22e BF16 GDN WY fwd non-finite at %zu: %f\n", i, v); ok = 0; }
+                }
+                for (size_t i = 0; i < qkv_n && ok; i++) {
+                    float v = __bfloat162float(h_dqkv[i]);
+                    if (!isfinite(v)) { fprintf(stderr, "  [FAIL] L1.22e BF16 GDN WY bwd non-finite at %zu: %f\n", i, v); ok = 0; }
+                }
+                cudaFree(d_qkv); cudaFree(d_ba); cudaFree(d_out); cudaFree(d_dout);
+                cudaFree(d_dqkv); cudaFree(d_dba); cudaFree(d_db); cudaFree(d_wy);
+                free(h_qkv); free(h_ba); free(h_dout); free(h_out); free(h_dqkv);
+            }
+        }
+        if (!ok) fails++;
+        if (verbose || !ok) printf("  [L1.22e v14.2.2 Full-Audit Hardening (BF16 Resident Dataset + BF16 GDN WY)] %s\n", ok ? "PASS" : "FAIL");
     }
 
     return fails;

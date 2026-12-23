@@ -675,7 +675,10 @@ static int parse_model_object(TkmTokenizer *tok, JsonScan *c,
                     if (c->p >= c->end || *c->p != ':') { free(v_arr); free(m_arr); return 0; }
                     c->p++;
                     int64_t tid = 0;
-                    if (!js_parse_i64(c, &tid) || soff == SIZE_MAX) { free(v_arr); free(m_arr); return 0; }
+                    if (!js_parse_i64(c, &tid) || soff == SIZE_MAX ||
+                        tid < 0 || tid > (int64_t)INT32_MAX || slen > (size_t)UINT32_MAX) {
+                        free(v_arr); free(m_arr); return 0;
+                    }
                     if (v_cnt >= v_cap) {
                         v_cap *= 2;
                         RawVocabPair *nv = (RawVocabPair*)realloc(v_arr, v_cap * sizeof(RawVocabPair));
