@@ -203,11 +203,11 @@ void k_gqa_flash_attn_tc_bwd_dq(const ActT * __restrict__ Q_ptr,
 
 /* =========================================================================
    v14.3.0 Ampere+ (sm_80+) FlashAttention-2 Backward dQ: mma.sync.m16n8k16 + ldmatrix
-   Tile: Br=64, Bc=64 (processed in two 32-col sub-tiles), 4 warps (128 threads), zero atomics.
-   Dynamic SMEM: s_q + s_do + s_k + s_v = 32 KB (HD=64) / 64 KB (HD=128).
+   Tile: Br=64, Bc=32, 4 warps (128 threads), zero atomics.
+   Dynamic SMEM: s_q(64) + s_do(64) + s_k(32) + s_v(32) = 24 KB (HD=64) / 48 KB (HD=128).
    ========================================================================= */
 template<int HEAD_DIM, typename ActT = __half>
-__global__ __launch_bounds__(128, 1)
+__global__ __launch_bounds__(128, (HEAD_DIM == 64) ? 3 : 2)
 void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
                                    const ActT * __restrict__ K_ptr,
                                    const ActT * __restrict__ V_ptr,
@@ -221,7 +221,8 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
                                    int win_2d, int grid_w) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     constexpr int D_TILES = HEAD_DIM / 8;
-    constexpr int TILE_ELEMS = 64 * HEAD_DIM;
+    constexpr int TILE64_ELEMS = 64 * HEAD_DIM;
+    constexpr int TILE32_ELEMS = 32 * HEAD_DIM;
     const int q_h     = blockIdx.x % Q_H;
     const int b       = blockIdx.x / Q_H;
     const int q_blk   = blockIdx.y;
@@ -239,9 +240,9 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
     ActT *s_q  = reinterpret_cast<ActT*>(smem_raw);
-    ActT *s_do = s_q  + TILE_ELEMS;
-    ActT *s_k  = s_do + TILE_ELEMS;
-    ActT *s_v  = s_k  + TILE_ELEMS;
+    ActT *s_do = s_q  + TILE64_ELEMS;
+    ActT *s_k  = s_do + TILE64_ELEMS;
+    ActT *s_v  = s_k  + TILE32_ELEMS;
 
     const ActT *b_q    = Q_ptr  + (size_t)b * Seq * q_row_stride  + q_h * HEAD_DIM;
     const ActT *b_k    = K_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
@@ -270,23 +271,40 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
     const float lse0 = (q_pos0 < Seq) ? save_lse[lse_base + (size_t)q_pos0] : 0.0f;
     const float lse1 = (q_pos1 < Seq) ? save_lse[lse_base + (size_t)q_pos1] : 0.0f;
 
+    const bool use_vec_o = use_cp_do && (((uintptr_t)b_out & 15u) == 0u);
     float d0_part = 0.0f, d1_part = 0.0f;
     if (q_pos0 < Seq) {
         const ActT *o0  = b_out  + (size_t)q_pos0 * out_stride;
         const ActT *do0 = b_dout + (size_t)q_pos0 * out_stride;
-        #pragma unroll
-        for (int c = tig * 2; c < HEAD_DIM; c += 8) {
-            d0_part += tkm_to_float<ActT>(o0[c])     * tkm_to_float<ActT>(do0[c])
-                     + tkm_to_float<ActT>(o0[c + 1]) * tkm_to_float<ActT>(do0[c + 1]);
+        if (use_vec_o) {
+            #pragma unroll
+            for (int c = tig * 8; c < HEAD_DIM; c += 32) {
+                d0_part += tkm_fa2_dot8_u4<ActT>(*reinterpret_cast<const uint4*>(&o0[c]),
+                                                 *reinterpret_cast<const uint4*>(&do0[c]));
+            }
+        } else {
+            #pragma unroll
+            for (int c = tig * 2; c < HEAD_DIM; c += 8) {
+                d0_part += tkm_to_float<ActT>(o0[c])     * tkm_to_float<ActT>(do0[c])
+                         + tkm_to_float<ActT>(o0[c + 1]) * tkm_to_float<ActT>(do0[c + 1]);
+            }
         }
     }
     if (q_pos1 < Seq) {
         const ActT *o1  = b_out  + (size_t)q_pos1 * out_stride;
         const ActT *do1 = b_dout + (size_t)q_pos1 * out_stride;
-        #pragma unroll
-        for (int c = tig * 2; c < HEAD_DIM; c += 8) {
-            d1_part += tkm_to_float<ActT>(o1[c])     * tkm_to_float<ActT>(do1[c])
-                     + tkm_to_float<ActT>(o1[c + 1]) * tkm_to_float<ActT>(do1[c + 1]);
+        if (use_vec_o) {
+            #pragma unroll
+            for (int c = tig * 8; c < HEAD_DIM; c += 32) {
+                d1_part += tkm_fa2_dot8_u4<ActT>(*reinterpret_cast<const uint4*>(&o1[c]),
+                                                 *reinterpret_cast<const uint4*>(&do1[c]));
+            }
+        } else {
+            #pragma unroll
+            for (int c = tig * 2; c < HEAD_DIM; c += 8) {
+                d1_part += tkm_to_float<ActT>(o1[c])     * tkm_to_float<ActT>(do1[c])
+                         + tkm_to_float<ActT>(o1[c + 1]) * tkm_to_float<ActT>(do1[c + 1]);
+            }
         }
     }
     d0_part += __shfl_xor_sync(0xffffffffu, d0_part, 1);
@@ -304,25 +322,23 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
     __syncthreads();
 
     const int kv_end = causal ? (((q_blk + 1) * 64 < Seq) ? ((q_blk + 1) * 64) : Seq) : Seq;
-    const int num_tiles = (kv_end + 63) >> 6;
+    const int num_tiles = (kv_end + 31) >> 5;
 
     for (int t = 0; t < num_tiles; t++) {
-        const int kv_base = t * 64;
+        const int kv_base = t * 32;
         if (use_cp_kv) {
-            tkm_fa2_load_tile64_async<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_base, Seq, tid);
-            tkm_fa2_load_tile64_async<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_base, Seq, tid);
+            tkm_fa2_load_tile32_async<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_base, Seq, tid);
+            tkm_fa2_load_tile32_async<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_base, Seq, tid);
             tkm_cp_async_commit();
             tkm_cp_async_wait<0>();
         } else {
-            tkm_fa2_load_tile64_sync<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_base, Seq, tid);
-            tkm_fa2_load_tile64_sync<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_base, Seq, tid);
+            tkm_fa2_load_tile32_sync<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_base, Seq, tid);
+            tkm_fa2_load_tile32_sync<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_base, Seq, tid);
         }
         __syncthreads();
 
-        /* Process Bc=64 in two 32-column sub-tiles to keep register pressure low */
-        #pragma unroll
-        for (int sub = 0; sub < 2; sub++) {
-            const int sub_off = sub * 32;
+        /* Process Bc=32 tile directly (keeps SMEM <= 48 KB at HD=128 for 2+ CTAs/SM) */
+        {
             float s_sub[4][4], dp_sub[4][4];
             #pragma unroll
             for (int nt = 0; nt < 4; nt++) {
@@ -337,8 +353,8 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
                 #pragma unroll
                 for (int nt = 0; nt < 4; nt += 2) {
                     uint32_t bk0, bk1, bk2, bk3, bv0, bv1, bv2, bv3;
-                    tkm_ld_bt_16x16<HEAD_DIM>(bk0, bk1, bk2, bk3, s_k, sub_off + nt * 8, ks, lane);
-                    tkm_ld_bt_16x16<HEAD_DIM>(bv0, bv1, bv2, bv3, s_v, sub_off + nt * 8, ks, lane);
+                    tkm_ld_bt_16x16<HEAD_DIM>(bk0, bk1, bk2, bk3, s_k, nt * 8, ks, lane);
+                    tkm_ld_bt_16x16<HEAD_DIM>(bv0, bv1, bv2, bv3, s_v, nt * 8, ks, lane);
                     tkm_mma_m16n8k16<ActT>(s_sub[nt][0],     s_sub[nt][1],     s_sub[nt][2],     s_sub[nt][3],     aq0,  aq1,  aq2,  aq3,  bk0, bk1);
                     tkm_mma_m16n8k16<ActT>(s_sub[nt + 1][0], s_sub[nt + 1][1], s_sub[nt + 1][2], s_sub[nt + 1][3], aq0,  aq1,  aq2,  aq3,  bk2, bk3);
                     tkm_mma_m16n8k16<ActT>(dp_sub[nt][0],     dp_sub[nt][1],     dp_sub[nt][2],     dp_sub[nt][3],     ado0, ado1, ado2, ado3, bv0, bv1);
@@ -354,7 +370,7 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
                 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     const int nt = k * 2 + h;
-                    const int kc0 = kv_base + sub_off + nt * 8 + tig * 2;
+                    const int kc0 = kv_base + nt * 8 + tig * 2;
                     const int kc1 = kc0 + 1;
 
                     auto eval_ds = [&](int qp, int kp, float s_val, float dp_val, float lse_v, float D_v) -> float {
@@ -384,7 +400,7 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
                 #pragma unroll
                 for (int d = 0; d < D_TILES; d += 2) {
                     uint32_t bk0, bk1, bk2, bk3;
-                    tkm_ld_b_trans_16x16<HEAD_DIM>(bk0, bk1, bk2, bk3, s_k, sub_off + k * 16, d * 8, lane);
+                    tkm_ld_b_trans_16x16<HEAD_DIM>(bk0, bk1, bk2, bk3, s_k, k * 16, d * 8, lane);
                     tkm_mma_m16n8k16<ActT>(dq_reg[d][0], dq_reg[d][1], dq_reg[d][2], dq_reg[d][3],
                                            ds_reg[k][0], ds_reg[k][1], ds_reg[k][2], ds_reg[k][3], bk0, bk1);
                     tkm_mma_m16n8k16<ActT>(dq_reg[d + 1][0], dq_reg[d + 1][1], dq_reg[d + 1][2], dq_reg[d + 1][3],
@@ -428,7 +444,7 @@ static void tkm_launch_mma64_bwd_dq_inst(const ActT *Q_p, const ActT *K_p, const
                                          int q_stride, int kv_stride, float sc,
                                          int causal, float softcap, int window,
                                          int win_2d, int grid_w) {
-    constexpr size_t SMEM_BYTES = 4 * 64 * (size_t)HEAD_DIM * sizeof(ActT);
+    constexpr size_t SMEM_BYTES = 192 * (size_t)HEAD_DIM * sizeof(ActT);
     if (SMEM_BYTES > 49152) {
         static unsigned int attr_dev_mask = 0;
         int cur_dev = 0;
