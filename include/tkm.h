@@ -946,6 +946,16 @@ TKM_API int         tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards
                                              float *h_out_concat, int rows,
                                              const int *shard_cols, int total_cols);
 
+/* GPU-Accelerated Whisper Log-Mel Spectrogram Frontend (v14.3.0)
+ * pcm_16k: mono 16 kHz float32 samples in [-1, 1];
+ * out_mel_tm: caller-allocated row-major [n_frames_target, n_mels] float32 buffer.
+ * Returns 1 on success, 0 on failure (caller may fall back to CPU tkm_audio_whisper_log_mel). */
+TKM_API int         tkm_gpu_whisper_log_mel(const float *pcm_16k,
+                                            size_t num_samples,
+                                            int n_mels,
+                                            int n_frames_target,
+                                            float *out_mel_tm);
+
 #ifdef __cplusplus
 }
 #endif

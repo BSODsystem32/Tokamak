@@ -294,7 +294,7 @@ $LibCSrcs = @(
 $LibCuSrcs = @(
     "src\tkm_flash_attn_bwd_dkv.cu", "src\tkm_flash_attn_bwd_dq.cu",
     "src\tkm_flash_attn_fwd.cu", "src\tkm_kv_kernels.cu",
-    "src\tkm_gdn_chunk.cu",
+    "src\tkm_gdn_chunk.cu", "src\tkm_audio_gpu.cu",
     "src\tkm_gpu.cu", "src\tkm_nvrtc.cu", "src\tkm_quant_moe_kernels.cu",
     "src\tkm_kv_infer.cu", "src\tkm_paged_kv.cu", "src\tkm_diffusion.cu",
     "src\tkm_lora_moe_audit.cu", "src\tkm_multigpu.cu"

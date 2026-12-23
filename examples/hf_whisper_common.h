@@ -644,10 +644,17 @@ static int hf_whisper_transcribe_audio(
         seg.samples     = wav_use->samples + s_off;
 
         double t0 = hf_now_ms();
-        float *mel_tm = NULL;
-        int n_frames  = 0;
-        if (!tkm_audio_whisper_log_mel(&seg, ctx->cfg.num_mel_bins, total_frames_30s, &mel_tm, &n_frames)) {
-            free(active_mask); tkm_audio_free(&mono16); return 0;
+        float *mel_tm = (float*)malloc((size_t)total_frames_30s * (size_t)ctx->cfg.num_mel_bins * sizeof(float));
+        int n_frames  = total_frames_30s;
+        int mel_ok    = (mel_tm != NULL) &&
+                        tkm_gpu_whisper_log_mel(seg.samples, seg.num_samples,
+                                                ctx->cfg.num_mel_bins, total_frames_30s, mel_tm);
+        if (!mel_ok) {
+            free(mel_tm);
+            mel_tm = NULL;
+            if (!tkm_audio_whisper_log_mel(&seg, ctx->cfg.num_mel_bins, total_frames_30s, &mel_tm, &n_frames)) {
+                free(active_mask); tkm_audio_free(&mono16); return 0;
+            }
         }
         sum_mel_ms += (hf_now_ms() - t0);
 
