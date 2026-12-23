@@ -143,6 +143,93 @@ void k_w4a16_gemv_hw_fwd_h(const __half * __restrict__ X,
     if (lane == 0) Y[n] = __float2half(acc);
 }
 
+/* v14.3.0: 100% Coalesced Quarter-Warp (8 threads/row = 128B/tx) W4A16 GEMV.
+ * Exact 8-lane shuffle mask guarantees zero divergence on odd/tail N_out. */
+__global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_qw_fwd_h(const __half * __restrict__ X,
+                           const uint32_t * __restrict__ W_q4,
+                           const __half * __restrict__ scales,
+                           const uint8_t * __restrict__ zeros,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size) {
+    if (d_active_rows && *d_active_rows <= 0) return;
+    int qw_id = (int)threadIdx.x >> 3; /* 0..31 (32 output rows per CTA) */
+    int lane  = (int)threadIdx.x & 7;  /* 0..7 (8 * 16B = 128B coalesced line) */
+    int n     = (int)blockIdx.x * 32 + qw_id;
+    if (n >= N_out) return;
+
+    int K32 = K >> 5;
+    int g_shift = __ffs(group_size) - 1;
+    int ng = K >> g_shift;
+    const uint4   *w_u4  = reinterpret_cast<const uint4*>(W_q4 + (size_t)n * (size_t)(K >> 3));
+    const float4  *x_f4  = reinterpret_cast<const float4*>(X);
+    const __half  *s_row = scales + (size_t)n * (size_t)ng;
+    const uint8_t *z_row = zeros  + (size_t)n * (size_t)ng;
+
+    float acc = 0.0f;
+    for (int k32 = lane; k32 < K32; k32 += 8) {
+        uint4 pq4 = __ldg(&w_u4[k32]);
+        int g = (k32 << 5) >> g_shift;
+        float s = __half2float(__ldg(&s_row[g]));
+        float z = (float)__ldg(&z_row[g]);
+        __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+        int x_idx = k32 << 2;
+        float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+        acc = fmaf(d, s, acc);
+    }
+    unsigned int shfl_mask = 0xffu << (threadIdx.x & 24);
+    acc += __shfl_xor_sync(shfl_mask, acc, 4);
+    acc += __shfl_xor_sync(shfl_mask, acc, 2);
+    acc += __shfl_xor_sync(shfl_mask, acc, 1);
+    if (lane == 0) Y[n] = __float2half(acc);
+}
+
+/* v14.3.0: 100% Coalesced 128-thread (4 warps/CTA) W4A16 GEMV for large-K / moderate-N layers. */
+__global__ __launch_bounds__(128, 8)
+void k_w4a16_gemv_w128_fwd_h(const __half * __restrict__ X,
+                                const uint32_t * __restrict__ W_q4,
+                                const __half * __restrict__ scales,
+                                const uint8_t * __restrict__ zeros,
+                                __half * __restrict__ Y,
+                                const int32_t * __restrict__ d_active_rows,
+                                int K, int N_out, int group_size) {
+    if (d_active_rows && *d_active_rows <= 0) return;
+    int warp_id = (int)threadIdx.x >> 5; /* 0..3 (4 warps = 4 output rows per CTA) */
+    int lane    = (int)threadIdx.x & 31; /* 0..31 (32 * 16B = 512B coalesced) */
+    int n       = (int)blockIdx.x * 4 + warp_id;
+    if (n >= N_out) return;
+
+    int K32 = K >> 5;
+    int g_shift = __ffs(group_size) - 1;
+    int ng = K >> g_shift;
+    const uint4   *w_u4  = reinterpret_cast<const uint4*>(W_q4 + (size_t)n * (size_t)(K >> 3));
+    const float4  *x_f4  = reinterpret_cast<const float4*>(X);
+    const __half  *s_row = scales + (size_t)n * (size_t)ng;
+    const uint8_t *z_row = zeros  + (size_t)n * (size_t)ng;
+
+    float acc = 0.0f;
+    for (int k32 = lane; k32 < K32; k32 += 32) {
+        uint4 pq4 = __ldg(&w_u4[k32]);
+        int g = (k32 << 5) >> g_shift;
+        float s = __half2float(__ldg(&s_row[g]));
+        float z = (float)__ldg(&z_row[g]);
+        __half2 bias_h2 = __half2half2(__float2half(1024.0f + z));
+        int x_idx = k32 << 2;
+        float d = tkm_w4_dot8_f4(pq4.x, __ldg(&x_f4[x_idx + 0]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.y, __ldg(&x_f4[x_idx + 1]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.z, __ldg(&x_f4[x_idx + 2]), bias_h2)
+                + tkm_w4_dot8_f4(pq4.w, __ldg(&x_f4[x_idx + 3]), bias_h2);
+        acc = fmaf(d, s, acc);
+    }
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    if (lane == 0) Y[n] = __float2half(acc);
+}
+
 __global__ __launch_bounds__(256, 4)
 void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
                         const uint32_t * __restrict__ W_q4,

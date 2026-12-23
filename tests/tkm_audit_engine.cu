@@ -42,6 +42,41 @@ extern "C" int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h
 extern "C" int tkm_audit_gdn_wy_vs_recur(int B, int T, int H, int D,
                                          float *max_out_err, float *max_dqkv_err,
                                          float *max_dba_err, float *max_db_err);
+__global__ void k_w4a16_init_default(uint32_t * __restrict__ q4,
+                                     __half * __restrict__ scales,
+                                     uint8_t * __restrict__ zeros,
+                                     int K, int N, int group_size, float init_scale);
+__global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_hw_fwd_h(const __half * __restrict__ X,
+                           const uint32_t * __restrict__ W_q4,
+                           const __half * __restrict__ scales,
+                           const uint8_t * __restrict__ zeros,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size);
+__global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_qw_fwd_h(const __half * __restrict__ X,
+                           const uint32_t * __restrict__ W_q4,
+                           const __half * __restrict__ scales,
+                           const uint8_t * __restrict__ zeros,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size);
+__global__ __launch_bounds__(128, 8)
+void k_w4a16_gemv_w128_fwd_h(const __half * __restrict__ X,
+                                const uint32_t * __restrict__ W_q4,
+                                const __half * __restrict__ scales,
+                                const uint8_t * __restrict__ zeros,
+                                __half * __restrict__ Y,
+                                const int32_t * __restrict__ d_active_rows,
+                                int K, int N_out, int group_size);
+__global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
+                        const uint32_t * __restrict__ W_q4,
+                        const __half * __restrict__ scales,
+                        const uint8_t * __restrict__ zeros,
+                        __half * __restrict__ Y,
+                        int rows, int K, int N_out, int group_size);
 
 /* =========================================================================
    Shared Diff Statistics & Bridge Implementations
@@ -7767,6 +7802,166 @@ static int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+
+    /* L1.23b: W4A16 Split-K (down_proj) + Shared-X 2-Row GEMV (lm_head) correctness & perf */
+    {
+        int ok = 1;
+        const int gs = 128;
+
+        /* Part 1: 128-thread Group-Hoisted GEMV (K=4864/8960, N=896/1536 + odd N=897) vs baseline */
+        struct { int K; int N; } g2_cases[] = {
+            { 4864, 896  },
+            { 8960, 1536 },
+            { 4864, 897  }
+        };
+        for (int c = 0; c < 3 && ok; c++) {
+            int K = g2_cases[c].K, N = g2_cases[c].N;
+            size_t n_words = (size_t)N * (size_t)(K / 8);
+            size_t n_grp   = (size_t)N * (size_t)(K / gs);
+            __half *d_x = NULL, *d_y_ref = NULL, *d_y_new = NULL, *d_sc = NULL;
+            uint32_t *d_q4 = NULL; uint8_t *d_zp = NULL; int32_t *d_act = NULL;
+            cudaMalloc(&d_x, (size_t)K * sizeof(__half));
+            cudaMalloc(&d_q4, n_words * sizeof(uint32_t));
+            cudaMalloc(&d_sc, n_grp * sizeof(__half));
+            cudaMalloc(&d_zp, n_grp * sizeof(uint8_t));
+            cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half));
+            cudaMalloc(&d_y_new, (size_t)N * sizeof(__half));
+            cudaMalloc(&d_act, sizeof(int32_t));
+
+            __half *h_x = (__half*)malloc((size_t)K * sizeof(__half));
+            __half *h_ref = (__half*)malloc((size_t)N * sizeof(__half));
+            __half *h_new = (__half*)malloc((size_t)N * sizeof(__half));
+            for (int i = 0; i < K; i++) h_x[i] = __float2half(0.25f * sinf((float)i * 0.037f));
+            int32_t one = 1;
+            cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice);
+            k_w4a16_init_default<<<256, 256>>>(d_q4, d_sc, d_zp, K, N, gs, 0.02f);
+
+            dim3 g_ref((N + 7) / 8, 1);
+            k_w4a16_gemv_fwd_h<<<g_ref, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, 1, K, N, gs);
+            k_w4a16_gemv_w128_fwd_h<<<(N + 3) / 4, 128>>>(d_x, d_q4, d_sc, d_zp, d_y_new, d_act, K, N, gs);
+            cudaDeviceSynchronize();
+
+            cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_new, d_y_new, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost);
+            float max_err = 0.0f;
+            for (int i = 0; i < N; i++) {
+                float a = __half2float(h_ref[i]), b = __half2float(h_new[i]);
+                float d = fabsf(a - b);
+                if (!isfinite(b) || d > max_err) max_err = isfinite(b) ? d : 999.0f;
+            }
+            if (max_err > 1e-2f) {
+                fprintf(stderr, "  [FAIL] L1.23b W128-G2 (%dx%d) max_err=%.5g\n", K, N, max_err);
+                ok = 0;
+            }
+            if (verbose && c < 2) {
+                cudaEvent_t e0, e1, e2;
+                cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+                const int iters = 60;
+                cudaEventRecord(e0);
+                for (int it = 0; it < iters; it++)
+                    k_w4a16_gemv_fwd_h<<<g_ref, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, 1, K, N, gs);
+                cudaEventRecord(e1);
+                for (int it = 0; it < iters; it++)
+                    k_w4a16_gemv_w128_fwd_h<<<(N + 3) / 4, 128>>>(d_x, d_q4, d_sc, d_zp, d_y_new, d_act, K, N, gs);
+                cudaEventRecord(e2);
+                cudaEventSynchronize(e2);
+                float t_ref = 0.0f, t_new = 0.0f;
+                cudaEventElapsedTime(&t_ref, e0, e1);
+                cudaEventElapsedTime(&t_new, e1, e2);
+                printf("    L1.23b W128 down_proj (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
+                       K, N, t_ref * 1000.0f / iters, t_new * 1000.0f / iters,
+                       (t_new > 0.0f) ? (t_ref / t_new) : 0.0f, max_err);
+                cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+            }
+            cudaFree(d_x); cudaFree(d_q4); cudaFree(d_sc); cudaFree(d_zp);
+            cudaFree(d_y_ref); cudaFree(d_y_new); cudaFree(d_act);
+            free(h_x); free(h_ref); free(h_new);
+        }
+
+        /* Part 2: Quarter-Warp G2 GEMV (lm_head 896/1536 x 151936 + gate_up 896x9728 + odd N=16385) */
+        struct { int K; int N; } qw_cases[] = {
+            { 896,  151936 },
+            { 1536, 151936 },
+            { 896,  9728   },
+            { 896,  16385  }
+        };
+        for (int c = 0; c < 4 && ok; c++) {
+            int K = qw_cases[c].K, N = qw_cases[c].N;
+            size_t n_words = (size_t)N * (size_t)(K / 8);
+            size_t n_grp   = (size_t)N * (size_t)(K / gs);
+            __half *d_x = NULL, *d_y_ref = NULL, *d_y_qw = NULL, *d_sc = NULL;
+            uint32_t *d_q4 = NULL; uint8_t *d_zp = NULL; int32_t *d_act = NULL;
+            cudaMalloc(&d_x, (size_t)K * sizeof(__half));
+            cudaMalloc(&d_q4, n_words * sizeof(uint32_t));
+            cudaMalloc(&d_sc, n_grp * sizeof(__half));
+            cudaMalloc(&d_zp, n_grp * sizeof(uint8_t));
+            cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half));
+            cudaMalloc(&d_y_qw, (size_t)N * sizeof(__half));
+            cudaMalloc(&d_act, sizeof(int32_t));
+
+            __half *h_x = (__half*)malloc((size_t)K * sizeof(__half));
+            __half *h_ref = (__half*)malloc((size_t)N * sizeof(__half));
+            __half *h_qw = (__half*)malloc((size_t)N * sizeof(__half));
+            for (int i = 0; i < K; i++) h_x[i] = __float2half(0.3f * cosf((float)i * 0.051f));
+            int32_t one = 1;
+            cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice);
+            k_w4a16_init_default<<<512, 256>>>(d_q4, d_sc, d_zp, K, N, gs, 0.02f);
+
+            k_w4a16_gemv_hw_fwd_h<<<(N + 15) / 16, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, d_act, K, N, gs);
+            k_w4a16_gemv_qw_fwd_h<<<(N + 31) / 32, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_qw, d_act, K, N, gs);
+            cudaDeviceSynchronize();
+
+            cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_qw,  d_y_qw,  (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost);
+            float max_err = 0.0f;
+            for (int i = 0; i < N; i++) {
+                float a = __half2float(h_ref[i]), b = __half2float(h_qw[i]);
+                float d = fabsf(a - b);
+                if (!isfinite(b) || d > max_err) max_err = isfinite(b) ? d : 999.0f;
+            }
+            if (max_err > 1e-2f) {
+                fprintf(stderr, "  [FAIL] L1.23b QW (%dx%d) max_err=%.5g\n", K, N, max_err);
+                ok = 0;
+            }
+            if (verbose && c < 3) {
+                cudaEvent_t e0, e1, e2;
+                cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+                const int iters = 40;
+                cudaEventRecord(e0);
+                for (int it = 0; it < iters; it++)
+                    k_w4a16_gemv_hw_fwd_h<<<(N + 15) / 16, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, d_act, K, N, gs);
+                cudaEventRecord(e1);
+                for (int it = 0; it < iters; it++)
+                    k_w4a16_gemv_qw_fwd_h<<<(N + 31) / 32, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_qw, d_act, K, N, gs);
+                cudaEventRecord(e2);
+                cudaEventSynchronize(e2);
+                float t_ref = 0.0f, t_qw = 0.0f;
+                cudaEventElapsedTime(&t_ref, e0, e1);
+                cudaEventElapsedTime(&t_qw, e1, e2);
+                printf("    L1.23b QW (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
+                       K, N, t_ref * 1000.0f / iters, t_qw * 1000.0f / iters,
+                       (t_qw > 0.0f) ? (t_ref / t_qw) : 0.0f, max_err);
+                cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+            }
+            cudaFree(d_x); cudaFree(d_q4); cudaFree(d_sc); cudaFree(d_zp);
+            cudaFree(d_y_ref); cudaFree(d_y_qw); cudaFree(d_act);
+            free(h_x); free(h_ref); free(h_qw);
+        }
+
+        if (!ok) fails++;
+        if (verbose || !ok) {
+            printf("  [L1.23b v14.3.0 W4A16 Quarter-Warp & W128 Decode GEMV] %s\n", ok ? "PASS" : "FAIL");
+        }
+    }
+
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 1 (LATEST): v13.0–v14.3 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
@@ -7777,6 +7972,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
+    fails += test_1_23b_v14_3_w4a16_splitk_lmhead(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -7813,6 +8009,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_21_v14_programmable_hooks(strict_ieee, verbose);
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
+    fails += test_1_23b_v14_3_w4a16_splitk_lmhead(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

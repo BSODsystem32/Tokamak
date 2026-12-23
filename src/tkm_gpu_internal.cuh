@@ -783,6 +783,22 @@ void k_w4a16_gemv_hw_fwd_h(const __half * __restrict__ X,
                            const int32_t * __restrict__ d_active_rows,
                            int K, int N_out, int group_size);
 __global__ __launch_bounds__(256, 4)
+void k_w4a16_gemv_qw_fwd_h(const __half * __restrict__ X,
+                           const uint32_t * __restrict__ W_q4,
+                           const __half * __restrict__ scales,
+                           const uint8_t * __restrict__ zeros,
+                           __half * __restrict__ Y,
+                           const int32_t * __restrict__ d_active_rows,
+                           int K, int N_out, int group_size);
+__global__ __launch_bounds__(128, 8)
+void k_w4a16_gemv_w128_fwd_h(const __half * __restrict__ X,
+                                const uint32_t * __restrict__ W_q4,
+                                const __half * __restrict__ scales,
+                                const uint8_t * __restrict__ zeros,
+                                __half * __restrict__ Y,
+                                const int32_t * __restrict__ d_active_rows,
+                                int K, int N_out, int group_size);
+__global__ __launch_bounds__(256, 4)
 void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
                         const uint32_t * __restrict__ W_q4,
                         const __half * __restrict__ scales,

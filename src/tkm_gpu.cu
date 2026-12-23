@@ -2528,6 +2528,44 @@ cleanup:
     return ok;
 }
 
+static void tkm_dispatch_w4a16_gemv_row1(TkmRuntime *rt,
+                                         const void *in_ptr,
+                                         const uint32_t *d_q4,
+                                         const __half *d_sc,
+                                         const uint8_t *d_zp,
+                                         void *out_ptr,
+                                         const int32_t *d_active_rows,
+                                         int K, int N_out, int gs) {
+    int pow2_gs = (gs >= 32 && (gs & (gs - 1)) == 0);
+    int k32_ok  = ((K & 31) == 0 && pow2_gs);
+    if (k32_ok && K < 2048 && N_out >= 1024) {
+        k_w4a16_gemv_qw_fwd_h<<<(N_out + 31) / 32, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr,
+            d_active_rows, K, N_out, gs);
+        return;
+    }
+    if (k32_ok && K >= 2048) {
+        k_w4a16_gemv_w128_fwd_h<<<(N_out + 3) / 4, 128, 0, rt->stream>>>(
+            (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr,
+            d_active_rows, K, N_out, gs);
+        return;
+    }
+    if (k32_ok && K < 2048) {
+        k_w4a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr,
+            d_active_rows, K, N_out, gs);
+    } else if (!d_active_rows) {
+        dim3 g4((N_out + 7) / 8, 1);
+        k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr,
+            1, K, N_out, gs);
+    } else {
+        k_w4a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr,
+            d_active_rows, 1, K, N_out, gs);
+    }
+}
+
 void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
                                          int rows, const int32_t *d_active_rows,
                                          const void *in_ptr, void *out_ptr) {
@@ -2536,16 +2574,9 @@ void tkm_gpu_exec_fc_or_quant_lora_fwd_ex(TkmRuntime *rt, int nid, const TkmNode
     int epilogue_applied = 0;
     if (st->quant_type == TKM_QUANT_W4A16) {
         int gs = st->quant_group_size;
-        int w4_hw_ok = ((K & 31) == 0 && K < 2048 && gs >= 32 && (gs & (gs - 1)) == 0);
-        if (rows == 1 && w4_hw_ok) {
-            k_w4a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
-                (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                (__half*)out_ptr, d_active_rows, K, N_out, gs);
-        } else if (rows == 1 && !d_active_rows) {
-            dim3 g4((N_out + 7) / 8, 1);
-            k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
-                (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
-                (__half*)out_ptr, 1, K, N_out, gs);
+        if (rows == 1) {
+            tkm_dispatch_w4a16_gemv_row1(rt, in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
+                                         out_ptr, d_active_rows, K, N_out, gs);
         } else if (rows <= 8) {
             k_w4a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, st->d_W_q4, st->d_W_qscales, st->d_W_qzeros,
@@ -2690,14 +2721,9 @@ static void exec_raw_quant_proj_fwd(TkmRuntime *rt, int quant_type, int gs,
                                     int rows, const int32_t *d_active_rows,
                                     int K, int N_out, const void *in_ptr, void *out_ptr) {
     if (quant_type == TKM_QUANT_W4A16) {
-        int w4_hw_ok = ((K & 31) == 0 && K < 2048 && gs >= 32 && (gs & (gs - 1)) == 0);
-        if (rows == 1 && w4_hw_ok) {
-            k_w4a16_gemv_hw_fwd_h<<<(N_out + 15) / 16, 256, 0, rt->stream>>>(
-                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, d_active_rows, K, N_out, gs);
-        } else if (rows == 1 && !d_active_rows) {
-            dim3 g4((N_out + 7) / 8, 1);
-            k_w4a16_gemv_fwd_h<<<g4, 256, 0, rt->stream>>>(
-                (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, 1, K, N_out, gs);
+        if (rows == 1) {
+            tkm_dispatch_w4a16_gemv_row1(rt, in_ptr, d_q4, d_sc, d_zp,
+                                         out_ptr, d_active_rows, K, N_out, gs);
         } else if (rows <= 8) {
             k_w4a16_multirow_gemv_fwd_h<<<(N_out + 7) / 8, 256, 0, rt->stream>>>(
                 (const __half*)in_ptr, d_q4, d_sc, d_zp, (__half*)out_ptr, d_active_rows, rows, K, N_out, gs);
