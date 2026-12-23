@@ -75,13 +75,13 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 | Model | Configuration | Prefill (`tok/s`) | Decode (`tok/s`) | Decode (`ms/tok`) | Speedup vs FP16 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Qwen2.5-0.5B-Instruct** (494M, 24L, `v14.1.2`) | `FP16 + FP16 KV` | 1,786.6 | 185.5 tok/s | 5.39 ms | 1.00x |
-| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W8A16 + FP16 KV` | 1,073.3 | **275.7 tok/s** | **3.63 ms** | **1.49x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W8A16 + FP16 KV` | 1,073.3 | 275.7 tok/s | 3.63 ms | 1.49x |
 | **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + FP16 KV` | **3,245.3** | **333.1 tok/s** | **3.00 ms** | **1.80x** (`+73.8%` Prefill vs `v14.3.0`) |
 | **Qwen2.5-0.5B-Instruct** (`v14.3.1`) | `W4A16 + INT8 KV` | **3,243.6** | **318.1 tok/s** | **3.14 ms** | **1.71x** (`+81.6%` Prefill vs `v14.3.0`) |
-| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + FP16 KV` | 1,867.6 | **326.9 tok/s** | **3.06 ms** | **1.76x** |
-| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + INT8 KV` | 1,786.5 | **308.0 tok/s** | **3.25 ms** | **1.66x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + FP16 KV` | 1,867.6 | 326.9 tok/s | 3.06 ms | 1.76x |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + INT8 KV` | 1,786.5 | 308.0 tok/s | 3.25 ms | 1.66x |
 | **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + FP16 KV` | 1,785.4 | 249.1 tok/s | 4.01 ms | 1.34x |
-| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + INT8 KV` | **2,007.6** | 270.9 tok/s | 3.69 ms | 1.46x |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + INT8 KV` | 2,007.6 | 270.9 tok/s | 3.69 ms | 1.46x |
 | **Qwen2.5-1.5B-Instruct** (1.54B, 28L) | `FP16 + FP16 KV` | **2,463.2** | 68.6 tok/s | 14.58 ms | 1.00x |
 | **Qwen2.5-1.5B-Instruct** | `W8A16 + FP16 KV` | 536.1 | 112.6 tok/s | 8.88 ms | 1.64x |
 | **Qwen2.5-1.5B-Instruct** | `W4A16 + FP16 KV` | 1,070.3 | 125.8 tok/s | 7.95 ms | 1.83x |
@@ -100,7 +100,7 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 | :--- | :--- | ---: | ---: | :--- |
 | **Baseline** | C code refactoring (64 tok) | 111.9 tok/s | 1.00x | 572.2 ms |
 | **N-gram Prompt Lookup (`--spec-ngram 5`)** | C code refactoring (64 tok) | **165.4 tok/s** | **1.48x** | **0 extra VRAM**, `54.2%` accepted (`2.37 tok/step`), bit-exact output |
-| **Draft-Target (`Qwen3-0.6B` -> `1.7B`, `k=5`)** | Open-ended QA | 63.4 tok/s | 0.60x | `35.1%` accepted (`2.67 tok/step`); both models are 28L deep (`199` vs `106 tok/s` = 1.88x ratio), so Draft-Target is best suited to larger target/draft ratios (e.g., 7B+ target with 0.5B draft) |
+| **Draft-Target (`Qwen3-0.6B` -> `1.7B`, `k=5`)** | Open-ended QA | 63.4 tok/s | 0.60x (vs 106.0) | `35.1%` accepted (`2.67 tok/step`); both models are 28L deep (`199` vs `106 tok/s` = 1.88x ratio), so Draft-Target is best suited to larger target/draft ratios (e.g., 7B+ target with 0.5B draft) |
 
 ### 5.3 Speech-to-Text ASR (`openai/whisper-tiny`, `jfk.wav` 11.00 s 16 kHz)
 
@@ -111,6 +111,8 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 | **W4A16** (`v14.3.0`, GPU Mel + FA2 `mma64`) | **1.79 ms** | **9.24 ms** | **93.23 ms (`236.0 tok/s`)** | **104.26 ms** | **`0.0095x`** | **105.5x** |
 | **FP16** (`v14.2.1`, CPU Mel + `12+12x cuBLASLt`) | 49.84 ms | 18.73 ms | 114.45 ms (`201.0 tok/s`) | 183.01 ms | `0.0166x` | 60.1x |
 | **W8A16** (`v14.2.1`, CPU Mel) | 48.45 ms | 13.18 ms | 91.02 ms (`252.7 tok/s`) | 152.64 ms | `0.0139x` | 72.1x |
+
+> Note (`v14.3.1`): Fused single-pass GPU Mel further cuts cold-start `jfk.wav` Mel latency to **`1.80 / 1.78 / 1.72 ms`** (`FP16 / W8A16 / W4A16`) and warm 30s 128-bin `L1.23a` Mel to **`0.810 ms`** (`6.33x` kernel speedup; see Section 7.8).
 
 ### 5.4 Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)
 
@@ -227,7 +229,7 @@ End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cu
 | **`decay=MambaDecay` Hook (Long Seq)** | `B=8, T=256` | `H=4, D=64` | — | **5.911 ms/step** (`1,354 samp/s`) | — |
 | **Built-in `GatedDeltaNet` (Long Seq, `D=128`)** | `B=8, T=256` | `H=2, D=128` | — | **6.357 ms/step** (`1,258 samp/s`) | — |
 
-*\*Compared against v14.1.2 `NT=64` / `NT=128` recurrence baselines from Section 7.3.*
+*\*Compared against v14.1.2 `NT=64` / `NT=128` `GatedDeltaNet` Hook (`MambaDecay + LinearGLA`) recurrence baselines from Section 7.3.*
 
 ### 7.6 v14.2.1 `cuBLASLt` Epilogue Fusion & Ampere `cp.async` Hook Benchmarks (`RTX 3060 Laptop sm_86`)
 
@@ -256,7 +258,6 @@ End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cu
 | **4L `GQA` Training (`1x128x512, d=64, B=16`)** | 9.349 ms/step | **5.959 ms/step** | **1.57x** | `2,685.1 samples/s` (`+68.8%` vs `v14.1.2` `10.060 ms`) |
 | **4L `GQA` Training (`1x256x512, d=128, B=8`)** | 10.864 ms/step | **6.800 ms/step** | **1.60x** | `1,176.4 samples/s` (`mma64` + `ldmatrix` + XOR swizzle) |
 | **`tkm bench` `Exotic-LLaMA (4L GQA+QKNorm+RoPE)`** | 55.543 ms/step | **41.211 ms/step** | **1.35x** | `776.5 samples/s` (`+43.3%` vs `v14.1.2` `59.050 ms`) |
-
 
 ### 7.8 v14.3.1 `ncu` & SASS-Guided Kernel Micro-Benchmarks (`RTX 3060 Laptop sm_86`, 0 Local Spills)
 

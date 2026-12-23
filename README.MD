@@ -94,7 +94,7 @@ Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6
 | **Qwen3-1.7B** (HF, QK-Norm) | `W4A16 + INT8 KV` + `--spec-ngram 5` | **165.4 tok/s** (`1.48x` lossless) | **0 extra VRAM**, bit-exact output |
 | **SmolLM2-135M** (Paged KV) | `--paged-kv --max-batch 8` | **1,671.1 tok/s** (`5.62x` vs B=1) | CoW prefix sharing across 256 KV pages |
 | **Whisper-Tiny ASR** (`11s` WAV, `v14.3.1`) | `W4A16` Fused GPU Mel + FA2 `mma64` | **104.26 ms total (`105.5x` RT)** | **0.81 ms** 30s 128-bin GPU Mel (**~59x** vs CPU, 6.33x kernel) |
-| **FA2 `mma.sync` 64×64** (`v14.3.1`) | `HD64/128` FP16 & BF16 (`L1.23c`) | **2.91x–3.59x** Fwd+Bwd vs WMMA | **3.07x–3.16x** zero-`atomicAdd` Bwd (`<= 48.25 KB` SMEM) |
+| **FA2 `mma.sync` 64×64** (`v14.3.1`) | `HD64/128` FP16 & BF16 (`L1.23c`) | **2.91x–3.59x** Fwd+Bwd vs WMMA | **2.84x–3.16x** zero-`atomicAdd` Bwd (`<= 48.25 KB` SMEM) |
 | **Online SoftmaxCE & GradNorm** (`v14.3.1`) | `V=32000` Chunked Head + `37.2M` AdamW | **12.52x** (`51.4 us`) / **2.34x** (`503 us`) | 128-bit `uint4`/`float4`, **66.9% / 88.8%** DRAM, 0 spills |
 | **Programmable Hooks** | `GQA` (`SigmoidAttn`) / `Twin-FC` (`SwiGLUMod`) / `GDN` (`NT=32`) | **`+7.0%`** / **`-1.9%`** / **`+8.6%`** vs built-in | Full symbolic autograd + FlashAttention-2 / 1-warp JIT |
 | **16L BF16 Transformer Train** | `checkpoint: true` (`B=16, S=256`) | **25,296 tok/s** (`AdamW` Graph) | **164.1 MB** Arena (**`-86.5%`** vs 1.22 GB) |
