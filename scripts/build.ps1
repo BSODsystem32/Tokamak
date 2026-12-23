@@ -272,7 +272,7 @@ function Invoke-ParallelJobs {
 
 # --- Header dependency groups ---
 $HdrCoreC   = @("include\tkm.h", "src\tkm_formula.h")
-$HdrCoreCu  = @("include\tkm.h", "src\tkm_formula.h", "src\tkm_gpu_internal.cuh", "src\tkm_sampling_helpers.cuh", "src\tkm_v11_kernels.cuh", "src\tkm_v12_kernels.cuh")
+$HdrCoreCu  = @("include\tkm.h", "src\tkm_formula.h", "src\tkm_gpu_internal.cuh", "src\tkm_fa2_mma.cuh", "src\tkm_sampling_helpers.cuh", "src\tkm_v11_kernels.cuh", "src\tkm_v12_kernels.cuh")
 $HdrStudio  = @("include\tkm.h", "src\tkm_formula.h", "src\tkm_studio.h", "src\tkm_studio_ui.h")
 $HdrMain    = @("include\tkm.h", "src\tkm_studio.h")
 $HdrAllInc  = @("include\tkm.h", "include\tkm_tokenizer.h", "include\tkm_grammar.h", "include\tkm_image.h", "include\tkm_audio.h")

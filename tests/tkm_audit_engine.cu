@@ -42,6 +42,13 @@ extern "C" int tkm_st_write_hook_weights(TkmRuntime *rt, int nid, const float *h
 extern "C" int tkm_audit_gdn_wy_vs_recur(int B, int T, int H, int D,
                                          float *max_out_err, float *max_dqkv_err,
                                          float *max_dba_err, float *max_db_err);
+extern "C" int tkm_audit_fa2_direct_fwd_bwd(
+    int mode_mask, int use_mma64, int is_bf16,
+    const __half *Q_p, const __half *K_p, const __half *V_p,
+    __half *O_p, const __half *dO_p, float *lse_p,
+    __half *dQ_p, __half *dK_p, __half *dV_p,
+    int B, int Seq, int Q_H, int KV_H, int HD,
+    int causal, float softcap, int window, int win_2d, int grid_w);
 __global__ void k_w4a16_init_default(uint32_t * __restrict__ q4,
                                      __half * __restrict__ scales,
                                      uint8_t * __restrict__ zeros,
@@ -7962,6 +7969,225 @@ static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+    int maj = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    if (maj < 8) {
+        if (verbose) printf("  [L1.23c v14.3.0 FA2 mma.sync 64x64] SKIP (sm_%d < sm_80)\n", maj * 10);
+        return 0;
+    }
+
+    struct Fa2Case {
+        const char *name;
+        int B, Seq, Q_H, KV_H, HD, is_bf16, causal, window, win_2d, grid_w;
+    };
+    const Fa2Case cases[] = {
+        { "HD64  FP16 causal GQA Seq=100",     1, 100, 8, 2,  64, 0, 1,  0, 0,  0 },
+        { "HD64  BF16 non-causal Seq=37",      2,  37, 4, 4,  64, 1, 0,  0, 0,  0 },
+        { "HD128 FP16 causal GQA Seq=257",     1, 257, 8, 2, 128, 0, 1,  0, 0,  0 },
+        { "HD128 BF16 causal softcap Seq=130", 1, 130, 4, 2, 128, 1, 1,  0, 0,  0 },
+        { "HD64  FP16 sliding_win=32 Seq=96",  1,  96, 4, 2,  64, 0, 1, 32, 0,  0 },
+        { "HD128 FP16 win2d=4 grid=16 Seq=64", 1,  64, 4, 4, 128, 0, 0,  0, 4, 16 },
+    };
+    const float softcaps[] = { 0.0f, 0.0f, 0.0f, 30.0f, 0.0f, 0.0f };
+
+    int ok = 1;
+    for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ci++) {
+        const Fa2Case &tc = cases[ci];
+        const float softcap = softcaps[ci];
+        const int q_stride  = tc.Q_H  * tc.HD;
+        const int kv_stride = tc.KV_H * tc.HD;
+        const size_t q_elems   = (size_t)tc.B * tc.Seq * q_stride;
+        const size_t kv_elems  = (size_t)tc.B * tc.Seq * kv_stride;
+        const size_t lse_elems = (size_t)tc.B * tc.Q_H * tc.Seq;
+        const float sc = 1.0f / sqrtf((float)tc.HD);
+
+        uint16_t *h_q   = (uint16_t*)malloc(q_elems  * 2);
+        uint16_t *h_k   = (uint16_t*)malloc(kv_elems * 2);
+        uint16_t *h_v   = (uint16_t*)malloc(kv_elems * 2);
+        uint16_t *h_do  = (uint16_t*)malloc(q_elems  * 2);
+        uint16_t *h_init_q  = (uint16_t*)malloc(q_elems  * 2);
+        uint16_t *h_init_kv = (uint16_t*)malloc(kv_elems * 2);
+
+        auto pack_f = [&](float v) -> uint16_t {
+            if (tc.is_bf16) { __nv_bfloat16 b = __float2bfloat16(v); return *(const uint16_t*)&b; }
+            __half h = __float2half(v); return *(const uint16_t*)&h;
+        };
+        auto unpack_f = [&](uint16_t u) -> float {
+            if (tc.is_bf16) { __nv_bfloat16 b; memcpy(&b, &u, 2); return __bfloat162float(b); }
+            __half h; memcpy(&h, &u, 2); return __half2float(h);
+        };
+
+        for (size_t i = 0; i < q_elems; i++) {
+            h_q[i]      = pack_f(0.4f * sinf((float)(i * 7 + ci * 13) * 0.013f));
+            h_do[i]     = pack_f(0.3f * cosf((float)(i * 5 + ci * 17) * 0.017f));
+            h_init_q[i] = pack_f(0.05f * sinf((float)(i * 3 + 1) * 0.011f));
+        }
+        for (size_t i = 0; i < kv_elems; i++) {
+            h_k[i]       = pack_f(0.4f * cosf((float)(i * 11 + ci * 19) * 0.011f));
+            h_v[i]       = pack_f(0.4f * sinf((float)(i * 13 + ci * 23) * 0.019f));
+            h_init_kv[i] = pack_f(0.05f * cosf((float)(i * 7 + 2) * 0.013f));
+        }
+
+        __half *d_q = NULL, *d_k = NULL, *d_v = NULL, *d_do = NULL;
+        __half *d_o_ref = NULL, *d_o_mma = NULL;
+        __half *d_dq_ref = NULL, *d_dq_mma = NULL;
+        __half *d_dk_ref = NULL, *d_dk_mma = NULL;
+        __half *d_dv_ref = NULL, *d_dv_mma = NULL;
+        float  *d_lse_ref = NULL, *d_lse_mma = NULL;
+        cudaMalloc(&d_q,       q_elems * 2);  cudaMalloc(&d_k,       kv_elems * 2);
+        cudaMalloc(&d_v,       kv_elems * 2); cudaMalloc(&d_do,      q_elems * 2);
+        cudaMalloc(&d_o_ref,   q_elems * 2);  cudaMalloc(&d_o_mma,   q_elems * 2);
+        cudaMalloc(&d_dq_ref,  q_elems * 2);  cudaMalloc(&d_dq_mma,  q_elems * 2);
+        cudaMalloc(&d_dk_ref,  kv_elems * 2); cudaMalloc(&d_dk_mma,  kv_elems * 2);
+        cudaMalloc(&d_dv_ref,  kv_elems * 2); cudaMalloc(&d_dv_mma,  kv_elems * 2);
+        cudaMalloc(&d_lse_ref, lse_elems * 4); cudaMalloc(&d_lse_mma, lse_elems * 4);
+
+        cudaMemcpy(d_q,      h_q,       q_elems * 2,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_k,      h_k,       kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v,      h_v,       kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_do,     h_do,      q_elems * 2,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dq_ref, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dq_mma, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dk_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dk_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dv_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dv_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice);
+
+        /* Reference: WMMA 32x16 (use_mma64=0) */
+        tkm_audit_fa2_direct_fwd_bwd(7, 0, tc.is_bf16, d_q, d_k, d_v, d_o_ref, d_do, d_lse_ref,
+                                     d_dq_ref, d_dk_ref, d_dv_ref,
+                                     tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD,
+                                     tc.causal, softcap, tc.window, tc.win_2d, tc.grid_w);
+
+        /* Candidate: mma.sync 64x64 (use_mma64=1) */
+        tkm_audit_fa2_direct_fwd_bwd(7, 1, tc.is_bf16, d_q, d_k, d_v, d_o_mma, d_do, d_lse_mma,
+                                     d_dq_mma, d_dk_mma, d_dv_mma,
+                                     tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD,
+                                     tc.causal, softcap, tc.window, tc.win_2d, tc.grid_w);
+
+        cudaError_t cerr = cudaDeviceSynchronize();
+        if (cerr != cudaSuccess) {
+            fprintf(stderr, "  [FAIL] L1.23c case %s CUDA error: %s\n", tc.name, cudaGetErrorString(cerr));
+            ok = 0;
+        }
+
+        auto max_diff_u16 = [&](const __half *da, const __half *db, size_t n) -> float {
+            uint16_t *ha = (uint16_t*)malloc(n * 2), *hb = (uint16_t*)malloc(n * 2);
+            cudaMemcpy(ha, da, n * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hb, db, n * 2, cudaMemcpyDeviceToHost);
+            float md = 0.0f;
+            for (size_t i = 0; i < n; i++) {
+                float d = fabsf(unpack_f(ha[i]) - unpack_f(hb[i]));
+                if (isnan(d) || isinf(d)) { md = 1e9f; break; }
+                if (d > md) md = d;
+            }
+            free(ha); free(hb);
+            return md;
+        };
+        float *h_lse_a = (float*)malloc(lse_elems * 4), *h_lse_b = (float*)malloc(lse_elems * 4);
+        cudaMemcpy(h_lse_a, d_lse_ref, lse_elems * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_lse_b, d_lse_mma, lse_elems * 4, cudaMemcpyDeviceToHost);
+        float err_lse = 0.0f;
+        for (size_t i = 0; i < lse_elems; i++) {
+            float d = fabsf(h_lse_a[i] - h_lse_b[i]);
+            if (isnan(d) || isinf(d)) { err_lse = 1e9f; break; }
+            if (d > err_lse) err_lse = d;
+        }
+        free(h_lse_a); free(h_lse_b);
+
+        float err_o  = max_diff_u16(d_o_ref,  d_o_mma,  q_elems);
+        float err_dq = max_diff_u16(d_dq_ref, d_dq_mma, q_elems);
+        float err_dk = max_diff_u16(d_dk_ref, d_dk_mma, kv_elems);
+        float err_dv = max_diff_u16(d_dv_ref, d_dv_mma, kv_elems);
+        float tol = tc.is_bf16 ? 2.5e-2f : 5.0e-3f;
+        if (err_o > tol || err_lse > 5e-3f || err_dq > tol || err_dk > tol || err_dv > tol) {
+            fprintf(stderr, "  [FAIL] L1.23c %s err: O=%.4e LSE=%.4e dQ=%.4e dK=%.4e dV=%.4e (tol=%.2e)\n",
+                    tc.name, err_o, err_lse, err_dq, err_dk, err_dv, tol);
+            ok = 0;
+        } else if (verbose) {
+            printf("    [L1.23c] %-36s max_err: O=%.2e LSE=%.2e dQ=%.2e dK=%.2e dV=%.2e\n",
+                   tc.name, err_o, err_lse, err_dq, err_dk, err_dv);
+        }
+
+        cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_do);
+        cudaFree(d_o_ref); cudaFree(d_o_mma); cudaFree(d_dq_ref); cudaFree(d_dq_mma);
+        cudaFree(d_dk_ref); cudaFree(d_dk_mma); cudaFree(d_dv_ref); cudaFree(d_dv_mma);
+        cudaFree(d_lse_ref); cudaFree(d_lse_mma);
+        free(h_q); free(h_k); free(h_v); free(h_do); free(h_init_q); free(h_init_kv);
+    }
+
+    /* Throughput microbenchmark: mma64 vs WMMA 32x16 */
+    if (ok && verbose) {
+        struct BenchCfg { const char *name; int B, Seq, Q_H, KV_H, HD, is_bf16; };
+        const BenchCfg cfgs[] = {
+            { "B2 S512  H12/4 HD64  FP16", 2,  512, 12, 4,  64, 0 },
+            { "B2 S512  H12/4 HD128 FP16", 2,  512, 12, 4, 128, 0 },
+            { "B2 S1024 H8/2  HD128 BF16", 2, 1024,  8, 2, 128, 1 },
+        };
+        for (int bi = 0; bi < (int)(sizeof(cfgs) / sizeof(cfgs[0])); bi++) {
+            const BenchCfg &bc = cfgs[bi];
+            const int qs = bc.Q_H * bc.HD, kvs = bc.KV_H * bc.HD;
+            const size_t qe = (size_t)bc.B * bc.Seq * qs, kve = (size_t)bc.B * bc.Seq * kvs;
+            const size_t le = (size_t)bc.B * bc.Q_H * bc.Seq;
+            const float sc = 1.0f / sqrtf((float)bc.HD);
+
+            __half *dq = NULL, *dk = NULL, *dv = NULL, *do_ = NULL, *o_ = NULL;
+            __half *ddq = NULL, *ddk = NULL, *ddv = NULL;
+            float *dlse = NULL;
+            cudaMalloc(&dq, qe * 2); cudaMalloc(&dk, kve * 2); cudaMalloc(&dv, kve * 2);
+            cudaMalloc(&do_, qe * 2); cudaMalloc(&o_, qe * 2);
+            cudaMalloc(&ddq, qe * 2); cudaMalloc(&ddk, kve * 2); cudaMalloc(&ddv, kve * 2);
+            cudaMalloc(&dlse, le * 4);
+            cudaMemset(dq, 0, qe * 2); cudaMemset(dk, 0, kve * 2); cudaMemset(dv, 0, kve * 2);
+            cudaMemset(do_, 0, qe * 2); cudaMemset(o_, 0, qe * 2);
+            cudaMemset(ddq, 0, qe * 2); cudaMemset(ddk, 0, kve * 2); cudaMemset(ddv, 0, kve * 2);
+
+            cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+            const int iters = 20;
+
+            auto time_path = [&](int use_mma, float &ms_fwd, float &ms_bwd) {
+                for (int w = 0; w < 3; w++) {
+                    tkm_audit_fa2_direct_fwd_bwd(7, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
+                                                 bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0);
+                }
+                cudaDeviceSynchronize();
+                cudaEventRecord(e0);
+                for (int it = 0; it < iters; it++)
+                    tkm_audit_fa2_direct_fwd_bwd(1, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
+                                                 bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0);
+                cudaEventRecord(e1); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms_fwd, e0, e1); ms_fwd /= (float)iters;
+
+                cudaEventRecord(e0);
+                for (int it = 0; it < iters; it++)
+                    tkm_audit_fa2_direct_fwd_bwd(6, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
+                                                 bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0);
+                cudaEventRecord(e1); cudaEventSynchronize(e1);
+                cudaEventElapsedTime(&ms_bwd, e0, e1); ms_bwd /= (float)iters;
+            };
+
+            float wf = 0, wb = 0, mf = 0, mb = 0;
+            time_path(0, wf, wb);
+            time_path(1, mf, mb);
+            printf("    [L1.23c Bench] %s | Fwd: %.3f -> %.3f ms (%.2fx) | Bwd: %.3f -> %.3f ms (%.2fx) | Total: %.2fx\n",
+                   bc.name, wf, mf, wf / mf, wb, mb, wb / mb, (wf + wb) / (mf + mb));
+
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_); cudaFree(o_);
+            cudaFree(ddq); cudaFree(ddk); cudaFree(ddv); cudaFree(dlse);
+        }
+    }
+
+    if (!ok) fails++;
+    if (verbose || !ok) {
+        printf("  [L1.23c v14.3.0 FA2 mma.sync.m16n8k16 + ldmatrix 64x64] %s\n", ok ? "PASS" : "FAIL");
+    }
+    return fails;
+}
+
 extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     printf("  LAYER 1 (LATEST): v13.0–v14.3 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
@@ -7973,6 +8199,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
     fails += test_1_23b_v14_3_w4a16_splitk_lmhead(strict_ieee, verbose);
+    fails += test_1_23c_v14_3_fa2_mma64(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
@@ -8010,6 +8237,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += test_1_22_v14_2_perf_kernels(strict_ieee, verbose);
     fails += test_1_23_v14_3_deep_perf(strict_ieee, verbose);
     fails += test_1_23b_v14_3_w4a16_splitk_lmhead(strict_ieee, verbose);
+    fails += test_1_23c_v14_3_fa2_mma64(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 1 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");
