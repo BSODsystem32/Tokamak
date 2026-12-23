@@ -85,7 +85,7 @@ A **zero-dependency pure-C HTTP Web Studio** embedded directly inside `tkm.exe` 
 * **Native Mixed Precision & Multi-GPU**: `FP16`, `BF16` (`sm_80+`), `FP8` (`E4M3FN`/`E5M2` with `sm_89+` `cublasLt` Tensor Cores), `W8A16`/`W4A16` (AutoAWQ/AutoGPTQ/GGUF), `INT8`/`INT4` KV-Cache, Activation Checkpointing (**-86.5% Arena VRAM**), plus single-node Pipeline & Tensor Parallelism.
 * **First-Principles Mathematical Verification**: Decoupled two-tier audit suite (`tkm_audit`) comparing GPU kernels against a self-verified FP64 reference (**4th-order Richardson FD $< 10^{-9}$**), directional finite-difference `tkm numcheck`, and **0 errors** across `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
 * **Zero-Python End-to-End Inference, Alignment & Serving**: Standalone pure-C binaries for HuggingFace `.safetensors` & `.gguf` LLMs, Multimodal VLMs, Whisper ASR, Diffusion (`DiT`/`UNet`/`SD 1.5` + Feathered Tiled VAE), `QLoRA` / `DPO` / `SimPO` / Online `GRPO` alignment, and an OpenAI-compatible HTTP/SSE server (`tkm_serve`) with Block-Table Paged KV-Cache & Byte-Trie JSON Schema decoding.
-* **Embeddable Pure-C SDK**: Include a single header (`include/tkm.h`) with plain host pointers—no CUDA headers required in host code.
+* **Embeddable Pure-C SDK & Zero Runtime Lock-In**: Include a single header (`include/tkm.h`) with plain host pointers—no CUDA headers required in host code—or export standalone generated `.cu` kernels alongside a static Arena memory-map JSON (topological lifetimes & exact byte offsets) directly via the pure-C ABI.
 
 ---
 
@@ -112,7 +112,9 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture
 
 ## ⚡ 60-Second Quick Start
 
-### 1. Build
+> **No compiler? Skip straight to Step 2:** Download prebuilt binaries from **[GitHub Releases](https://github.com/BSODsystem32/Tokamak/releases/latest)** — Windows (`tkm-windows-x64.zip`) bundles CUDA runtime DLLs (no CUDA Toolkit install needed) and Linux (`tkm-linux-x64.tar.gz`) is ~22 MB; unzip and run `tkm studio --open` immediately.
+
+### 1. Build (Optional, from Source)
 **Windows (MSVC x64 + CUDA 11.6–13.x — Parallel & Incremental):**
 ```cmd
 build.bat          # Full incremental build (tkm.exe, tkm.dll, tkm_static.lib, examples, tkm_audit.exe)
