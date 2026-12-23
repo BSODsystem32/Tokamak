@@ -18,7 +18,15 @@ jobs:
   build-release-artifacts:
     name: Build & Verify Release Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
+    env:
+      RELEASE_ARCH: >-
+        -gencode arch=compute_75,code=sm_75
+        -gencode arch=compute_80,code=sm_80
+        -gencode arch=compute_86,code=sm_86
+        -gencode arch=compute_89,code=sm_89
+        -gencode arch=compute_90,code=sm_90
+        -gencode arch=compute_90,code=compute_90
     strategy:
       fail-fast: true
       matrix:
@@ -53,6 +61,7 @@ jobs:
         run: |
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
+          export ARCH="$RELEASE_ARCH"
           make -j
           make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
           test -f tkm
@@ -102,6 +111,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: |
+          set "ARCH=%RELEASE_ARCH%"
           call build.bat
           if %ERRORLEVEL% neq 0 exit /b 1
           if not exist tkm.exe exit /b 1
