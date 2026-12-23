@@ -491,11 +491,17 @@ static void tkm_launch_mma64_bwd_dkv_inst(const ActT *Q_p, const ActT *K_p, cons
                                           int win_2d, int grid_w) {
     constexpr size_t SMEM_BYTES = 4 * 64 * (size_t)HEAD_DIM * sizeof(ActT) + 128 * sizeof(float);
     if (SMEM_BYTES > 49152) {
-        static int attr_set = 0;
-        if (!attr_set) {
-            cudaFuncSetAttribute(k_gqa_flash_attn_mma64_bwd_dkv<HEAD_DIM, ActT>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BYTES);
-            attr_set = 1;
+        static unsigned int attr_dev_mask = 0;
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess) {
+            unsigned int bit = (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+            if (!bit || !(attr_dev_mask & bit)) {
+                if (cudaFuncSetAttribute(k_gqa_flash_attn_mma64_bwd_dkv<HEAD_DIM, ActT>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)SMEM_BYTES) == cudaSuccess && bit) {
+                    attr_dev_mask |= bit;
+                }
+            }
         }
     }
     k_gqa_flash_attn_mma64_bwd_dkv<HEAD_DIM, ActT><<<grid64, 128, SMEM_BYTES, stream>>>(

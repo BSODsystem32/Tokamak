@@ -16,13 +16,13 @@ tkm.exe bench
 =========================================================================================
  Architecture                       | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s
 ------------------------------------+-------+--------+------------------+---------+----------
- ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     10 |  59.72 MB (67.5%) |   6.514 |   78594.4
- ConvNeXt-Vision + DyT + xATLU      |   256 |     10 |  69.29 MB (72.9%) |   8.800 |   29092.0
- SIREN-PINN Periodic Field Net      |  1024 |     12 |  12.29 MB (72.3%) |   1.136 |  901482.5
- Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     48 | 520.31 MB (30.8%) |  55.543 |     576.1
+ ResNet-CNN + 7-Op Aug + SwiGLU     |   512 |     10 |  59.72 MB (67.5%) |   6.720 |   76187.6
+ ConvNeXt-Vision + DyT + xATLU      |   256 |     10 |  69.29 MB (72.9%) |   8.977 |   28515.9
+ SIREN-PINN Periodic Field Net      |  1024 |     12 |  12.29 MB (72.3%) |   1.133 |  903649.8
+ Exotic-LLaMA (4L GQA+QKNorm+RoPE)  |    32 |     48 | 520.31 MB (30.8%) |  41.211 |     776.5
 =========================================================================================
 ```
-*(Re-verified on **v14.2.1**, CUDA 13.3, RTX 3060 Laptop GPU `sm_86`; `Exotic-LLaMA` improved `+6.3%` over `v14.1.2` `59.050 ms/step` via FA2 `cp.async` double-buffering + `cuBLASLt` epilogue fusion.)*
+*(Re-verified on **v14.3.0**, CUDA 13.3, RTX 3060 Laptop GPU `sm_86`; `Exotic-LLaMA` improved **`+34.8%`** over `v14.2.1` `55.543 ms/step` and **`+43.3%`** over `v14.1.2` `59.050 ms/step` via Ampere `mma.sync.m16n8k16` + `ldmatrix` `64×64` FlashAttention-2.)*
 
 ---
 
@@ -76,8 +76,10 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Qwen2.5-0.5B-Instruct** (494M, 24L, `v14.1.2`) | `FP16 + FP16 KV` | 1,786.6 | 185.5 tok/s | 5.39 ms | 1.00x |
 | **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W8A16 + FP16 KV` | 1,073.3 | **275.7 tok/s** | **3.63 ms** | **1.49x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + FP16 KV` | 1,867.6 | **326.9 tok/s** | **3.06 ms** | **1.76x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.3.0`) | `W4A16 + INT8 KV` | 1,786.5 | **308.0 tok/s** | **3.25 ms** | **1.66x** |
 | **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + FP16 KV` | 1,785.4 | 249.1 tok/s | 4.01 ms | 1.34x |
-| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + INT8 KV` | **2,007.6** | **270.9 tok/s** | **3.69 ms** | **1.46x** |
+| **Qwen2.5-0.5B-Instruct** (`v14.1.2`) | `W4A16 + INT8 KV` | **2,007.6** | 270.9 tok/s | 3.69 ms | 1.46x |
 | **Qwen2.5-1.5B-Instruct** (1.54B, 28L) | `FP16 + FP16 KV` | **2,463.2** | 68.6 tok/s | 14.58 ms | 1.00x |
 | **Qwen2.5-1.5B-Instruct** | `W8A16 + FP16 KV` | 536.1 | 112.6 tok/s | 8.88 ms | 1.64x |
 | **Qwen2.5-1.5B-Instruct** | `W4A16 + FP16 KV` | 1,070.3 | 125.8 tok/s | 7.95 ms | 1.83x |
@@ -102,9 +104,11 @@ End-to-end runs on official HuggingFace `.safetensors` checkpoints directly via 
 
 | Precision | Mel | Encoder | Decoder (`tok/s`) | Total | RTF | Real-Time Speed |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP16** (`v14.2.1`, `12+12x cuBLASLt`) | 49.84 ms | **18.73 ms** | **114.45 ms (`201.0 tok/s`)** | **183.01 ms** | **`0.0166x`** | **60.1x** |
-| **W8A16** (`v14.2.1`) | 48.45 ms | **13.18 ms** | **91.02 ms (`252.7 tok/s`)** | **152.64 ms** | **`0.0139x`** | **72.1x** |
-| **W4A16** (`v14.1.2`) | 47.88 ms | 14.72 ms | 89.71 ms (`245.2 tok/s`) | 152.31 ms | `0.0138x` | **72.2x** |
+| **FP16** (`v14.3.0`, GPU Mel + FA2 `mma64`) | **2.07 ms** | **15.15 ms** | **107.74 ms (`213.5 tok/s`)** | **124.96 ms** | **`0.0114x`** | **88.0x** |
+| **W8A16** (`v14.3.0`, GPU Mel + FA2 `mma64`) | **2.01 ms** | **9.87 ms** | 104.24 ms (`220.6 tok/s`) | **116.12 ms** | **`0.0106x`** | **94.7x** |
+| **W4A16** (`v14.3.0`, GPU Mel + FA2 `mma64`) | **1.79 ms** | **9.24 ms** | **93.23 ms (`236.0 tok/s`)** | **104.26 ms** | **`0.0095x`** | **105.5x** |
+| **FP16** (`v14.2.1`, CPU Mel + `12+12x cuBLASLt`) | 49.84 ms | 18.73 ms | 114.45 ms (`201.0 tok/s`) | 183.01 ms | `0.0166x` | 60.1x |
+| **W8A16** (`v14.2.1`, CPU Mel) | 48.45 ms | 13.18 ms | 91.02 ms (`252.7 tok/s`) | 152.64 ms | `0.0139x` | 72.1x |
 
 ### 5.4 Diffusion Text-to-Image (`stable-diffusion-v1-5`, 20-step DPM++, CFG 7.5, `--low-vram`)
 
@@ -234,3 +238,19 @@ End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cu
 | **4L `GQA` + `attn_norm=SigmoidAttn`** (`1x128x512`, `d=64`, `B=16`) | `4 -> 1` + Hook JIT `cp.async` | 38.08 MB | **8.920 ms** | **1,793.8 samp/s** | Faster than built-in Softmax (`-4.6%`) |
 | **4L `GQA` + `AlibiSoftCap` + `CausalWin`** (`1x128x512`, `d=64`, `B=16`) | `4 -> 1` + Dual-Hook JIT `cp.async` | 38.08 MB | **8.847 ms** | **1,808.5 samp/s** | Faster than built-in Softmax (`-5.4%`) via early-stop |
 | **4L `GQA` Built-in FA2 `cp.async`** (`1x256x512`, `d=128`, `B=8`) | `4 -> 1` PlasmaGroup (`75%` dedup) | 42.08 MB | **10.864 ms** | 736.4 samp/s | `HD=128` 2-stage double-buffering (`<= 43.1 KB` SMEM) |
+
+### 7.7 v14.3.0 GPU Whisper Mel, W4A16 Coalesced GEMV & Ampere `mma.sync` 64×64 FA2 (`RTX 3060 Laptop sm_86`)
+
+| Workload (`v14.3.0`) | Previous (`v14.2.x`) | `v14.3.0` | Speedup | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Whisper Log-Mel (30s, 128-bin)** (`L1.23a`) | ~48.0 ms (CPU) | **2.46 ms** | **~19.5x** | Stockham 400-pt RFFT + Slaney Mel + `atomicMax` on GPU |
+| **W4A16 `lm_head` (`1536×151936`, `L1.23b`)** | Half-Warp GEMV | **291 GB/s** | **1.15x** | 8-thread Quarter-Warp 128B coalesced (`86.6%` of 336 GB/s peak) |
+| **W4A16 `lm_head` (`896×151936`, `L1.23b`)** | Half-Warp GEMV | Quarter-Warp | **1.12x** | Canonical `[N_out, K/8]` layout, CUDA Graph safe |
+| **`Qwen2.5-0.5B-Instruct` (`W4A16 + FP16 KV`)** | 249.1 tok/s (`v14.1.2`) | **326.9 tok/s** | **1.31x** | `3.06 ms/tok` (**`1.76x`** vs FP16 `185.5 tok/s`) |
+| **`Qwen2.5-0.5B-Instruct` (`W4A16 + INT8 KV`)** | 270.9 tok/s (`v14.1.2`) | **308.0 tok/s** | **1.14x** | `3.25 ms/tok` (**`1.66x`** vs FP16 `185.5 tok/s`) |
+| **FA2 Kernel (`B=2, S=512, 12Q/4KV, d=64, FP16`)** (`L1.23c`) | WMMA `32×16` | **`mma.sync` `64×64`** | **2.04x** | Fwd **`3.41x`**, Bwd **`1.79x`** (zero `atomicAdd`) |
+| **FA2 Kernel (`B=2, S=512, 12Q/4KV, d=128, FP16`)** (`L1.23c`) | WMMA `32×16` | **`mma.sync` `64×64`** | **2.44x** | Fwd **`5.74x`**, Bwd **`1.96x`** (zero `atomicAdd`) |
+| **FA2 Kernel (`B=2, S=1024, 8Q/2KV, d=128, BF16`)** (`L1.23c`) | WMMA `32×16` | **`mma.sync` `64×64`** | **2.49x** | Fwd **`5.07x`**, Bwd **`2.04x`** (zero `atomicAdd`) |
+| **4L `GQA` Training (`1x128x512, d=64, B=16`)** | 9.349 ms/step | **5.959 ms/step** | **1.57x** | `2,685.1 samples/s` (`+68.8%` vs `v14.1.2` `10.060 ms`) |
+| **4L `GQA` Training (`1x256x512, d=128, B=8`)** | 10.864 ms/step | **6.800 ms/step** | **1.60x** | `1,176.4 samples/s` (`mma64` + `ldmatrix` + XOR swizzle) |
+| **`tkm bench` `Exotic-LLaMA (4L GQA+QKNorm+RoPE)`** | 55.543 ms/step | **41.211 ms/step** | **1.35x** | `776.5 samples/s` (`+43.3%` vs `v14.1.2` `59.050 ms`) |
