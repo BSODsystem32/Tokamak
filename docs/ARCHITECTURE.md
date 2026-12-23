@@ -217,15 +217,17 @@ tkm/
 │   ├── tkm_grammar.c           # Standalone Pure-C EBNF Pushdown Automaton & JSON Schema Compiler
 │   ├── tkm_image.c             # Standalone Pure-C PNG/JPEG/BMP/PPM Decoder & VLM Preprocessor
 │   ├── tkm_audio.c             # Standalone Pure-C WAV Decoder, Sinc Resampler & Slaney Mel Frontend
+│   ├── tkm_audio_gpu.cu        # GPU Stockham 400-pt RFFT & Slaney Log-Mel Frontend (tkm_gpu_whisper_log_mel)
+│   ├── tkm_fa2_mma.cuh         # Ampere+ (sm_80+) Inline PTX mma.sync.m16n8k16 & ldmatrix FA2 Primitives
 │   ├── tkm_gpu_internal.cuh    # Shared Zero-RDC GPU Runtime Structs & Cross-TU Kernel Prototypes
 │   ├── tkm_sampling_helpers.cuh # Shared Device Top-K / Top-P CDF & Grammar Bitmask Helpers
 │   ├── tkm_v11_kernels.cuh     # Conv1D, CrossGQA, GatedDeltaNet SSM & Positional Kernels
 │   ├── tkm_v12_kernels.cuh     # TimeEmbed, GroupNorm, AdaLN, Spatial Attn & MSELoss Kernels
 │   ├── tkm_nvrtc.cu            # NVRTC Compiler, Persistent SHA-256 CUBIN/PTX Disk Cache & PTX Audit
 │   ├── tkm_quant_moe_kernels.cu # WMMA W4A16/W8A16/FP8 Quantized GEMMs & Token-Grouped Sparse MoE
-│   ├── tkm_flash_attn_fwd.cu   # FlashAttention-2 Tensor Core (WMMA) Forward Kernels (FP16/BF16)
-│   ├── tkm_flash_attn_bwd_dq.cu # FlashAttention-2 Tensor Core (WMMA) Backward dQ Kernels (FP16/BF16)
-│   ├── tkm_flash_attn_bwd_dkv.cu # FlashAttention-2 Tensor Core (WMMA) Backward dK/dV Kernels (FP16/BF16)
+│   ├── tkm_flash_attn_fwd.cu   # FlashAttention-2 Tensor Core (mma.sync 64x64 + WMMA) Forward Kernels (FP16/BF16)
+│   ├── tkm_flash_attn_bwd_dq.cu # FlashAttention-2 Tensor Core (mma.sync 64x64 + WMMA) Backward dQ Kernels (FP16/BF16)
+│   ├── tkm_flash_attn_bwd_dkv.cu # FlashAttention-2 Tensor Core (mma.sync 64x64 + WMMA) Backward dK/dV Kernels (FP16/BF16)
 │   ├── tkm_kv_kernels.cu       # Dense KV-Cache & FlashDecoding Split-KV Kernels (FP16/Q8/Q4)
 │   ├── tkm_gdn_chunk.cu        # GatedDeltaNet Chunk-wise WY Parallel Tensor Core Engine (FP16/BF16)
 │   ├── tkm_gpu.cu              # Core CUDA Graph Runtime, Dynamic Optimizer, GradAccum & LR Scheduler
@@ -277,6 +279,6 @@ tkm/
 │   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
 ├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, clean, rebuild)
 ├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.2.0)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.3.0)
 └── README.md
 ```

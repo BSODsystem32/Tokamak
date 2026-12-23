@@ -2,6 +2,21 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.3.0 highlights
+
+Minor performance release delivering **3 high-impact GPU kernel & frontend upgrades** across Whisper ASR, W4A16 LLM decode, and Ampere+ FlashAttention-2 training:
+
+* **Track 1 — GPU Whisper Log-Mel Spectrogram Frontend (`src/tkm_audio_gpu.cu`, `include/tkm.h`, `examples/hf_whisper_common.h`)**:
+  * Added `tkm_gpu_whisper_log_mel` C ABI (14-unit CUDA split) implementing fused 400-point Stockham radix-`4×4×5×5` RFFT + center reflect-padding + Slaney mel filterbank projection + ordered-int `atomicMax` global log-scale normalization with persistent process-level GPU cache and seamless fallback to pure-C `src/tkm_audio.c`.
+  * Accelerates 30s 128-bin Whisper Log-Mel from `~48 ms` (CPU) to **`2.46 ms` (~19.5×)**, and slashes `openai/whisper-tiny` (`jfk.wav` 11.0s) Mel latency from `47.88–49.84 ms` to **`1.79–2.07 ms` (24×)** — pushing end-to-end Whisper ASR to **`104.26 ms` (`W4A16`, `RTF=0.0095x`, `105.5×` real-time)** and **`124.96 ms` (`FP16`, `88.0×` real-time)**.
+* **Track 2 — W4A16 Quarter-Warp Coalesced `lm_head` & 128-Thread `down_proj` Decode GEMV (`src/tkm_quant_moe_kernels.cu`, `src/tkm_gpu.cu`)**:
+  * Added 8-thread Quarter-Warp `k_w4a16_gemv_qw_fwd_h` (128-byte coalesced `uint4` loads, exact 8-lane shuffle mask `0xffu << (threadIdx.x & 24)`) for wide-`N_out` projections (`lm_head`, `gate_up`) and 128-thread `k_w4a16_gemv_w128_fwd_h` for large-`K` projections (`down_proj`), unified under `tkm_dispatch_w4a16_gemv_row1()` with canonical `[N_out, K/8]` layout (zero loader changes, CUDA Graph safe).
+  * Achieves **`1.15×`** speedup on `1536×151936` `lm_head` (**`291 GB/s`** effective DRAM bandwidth on 336 GB/s RTX 3060 Laptop) and **`1.12×`** on `896×151936`, accelerating end-to-end `Qwen2.5-0.5B-Instruct` decode to **`326.9 tok/s`** (`W4A16 + FP16 KV`, **`+31.2%`** over `v14.1.2` `249.1 tok/s`, **`1.76×`** vs FP16) and **`308.0 tok/s`** (`W4A16 + INT8 KV`).
+* **Track 3 — Ampere+ (`sm_80+`) FlashAttention-2 `mma.sync.m16n8k16` + `ldmatrix` + `64×64` Tile (`src/tkm_fa2_mma.cuh`, `src/tkm_flash_attn_{fwd,bwd_dq,bwd_dkv}.cu`)**:
+  * New inline PTX `mma.sync.aligned.m16n8k16` + `ldmatrix.sync.aligned.m8n8.x4` + XOR-swizzled `cp.async` double-buffered `64×64` tile kernels for `HEAD_DIM ∈ {64, 128}` (`FP16` & `BF16`) with per-device dynamic SMEM attribute caching (`attr_dev_mask`), preserving dual-kernel zero-`atomicAdd` deterministic backward and retaining existing WMMA `32×16` fallback for `HD=80/96`, `sm_75`, and JIT Hooked FA2.
+  * Delivers **`2.04×–2.49×`** kernel-level Fwd+Bwd speedup (`3.41×–5.74×` Fwd, `1.79×–2.04×` Bwd), accelerating end-to-end `tkm bench` `Exotic-LLaMA (4L GQA+QKNorm+RoPE)` from `55.543 ms` to **`41.211 ms/step` (`+34.8%`)** and 4L `GQA` training from `9.349 -> 5.959 ms/step` (`d=64`, **`1.57×`**) and `10.864 -> 6.800 ms/step` (`d=128`, **`1.60×`**).
+  * Verified zero errors/hazards across `L1.23a`–`L1.23c` and full `tkm_audit --all` with all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`).
+
 ## v14.2.2 highlights
 
 Comprehensive **full-codebase security, memory-safety, and numerical hardening** patch across CUDA kernels, GPU runtime, Multi-GPU, GGUF/Safetensors/Tokenizer parsers, and C core:
