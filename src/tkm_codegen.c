@@ -19,28 +19,55 @@ typedef struct {
     char  *buf;
     size_t len;
     size_t cap;
+    int    oom;
 } StrBuf;
 
 static void sb_init(StrBuf *sb) {
     sb->cap = 16384;
     sb->len = 0;
+    sb->oom = 0;
     sb->buf = (char*)malloc(sb->cap);
-    sb->buf[0] = '\0';
+    if (sb->buf) {
+        sb->buf[0] = '\0';
+    } else {
+        sb->cap = 0;
+        sb->oom = 1;
+    }
 }
 
 static void sb_printf(StrBuf *sb, const char *fmt, ...) {
+    if (!sb || sb->oom || !sb->buf) return;
     va_list ap;
     va_start(ap, fmt);
     int need = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    while (sb->len + (size_t)need + 1 > sb->cap) {
-        sb->cap *= 2;
-        sb->buf = (char*)realloc(sb->buf, sb->cap);
+    if (need < 0) {
+        sb->oom = 1;
+        return;
+    }
+    size_t un = (size_t)need;
+    if (un > SIZE_MAX - sb->len - 1) {
+        sb->oom = 1;
+        return;
+    }
+    while (sb->len + un + 1 > sb->cap) {
+        if (sb->cap > SIZE_MAX / 2) {
+            sb->oom = 1;
+            return;
+        }
+        size_t ncap = sb->cap * 2;
+        char *nb = (char*)realloc(sb->buf, ncap);
+        if (!nb) {
+            sb->oom = 1;
+            return;
+        }
+        sb->buf = nb;
+        sb->cap = ncap;
     }
     va_start(ap, fmt);
-    vsnprintf(sb->buf + sb->len, (size_t)need + 1, fmt, ap);
+    vsnprintf(sb->buf + sb->len, un + 1, fmt, ap);
     va_end(ap);
-    sb->len += (size_t)need;
+    sb->len += un;
 }
 
 static void emit_compute_rope_pos(StrBuf *sb, const TkmNode *n, int slot, int seq_len, int hd_override, const char *indent) {

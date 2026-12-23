@@ -1417,12 +1417,14 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
         char *s = jcur_parse_str(c);
         if (!s) return NULL;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) { free(s); return NULL; }
         v->kind = JVAL_STR; v->sval = s;
         return v;
     }
     if (ch == '{') {
         c->p++;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_OBJ;
         jcur_ws(c);
         if (c->p < c->end && *c->p == '}') { c->p++; return v; }
@@ -1437,8 +1439,11 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
             JVal *fv = jcur_parse_val(c, depth + 1);
             if (!fv) { free(k); jval_free(v); return NULL; }
             if (v->n_kvs >= cap) {
-                cap = cap ? cap * 2 : 8;
-                v->kvs = (JKV*)realloc(v->kvs, (size_t)cap * sizeof(JKV));
+                int ncap = cap ? cap * 2 : 8;
+                JKV *nkvs = (JKV*)realloc(v->kvs, (size_t)ncap * sizeof(JKV));
+                if (!nkvs) { free(k); jval_free(fv); jval_free(v); return NULL; }
+                v->kvs = nkvs;
+                cap = ncap;
             }
             v->kvs[v->n_kvs].key = k;
             v->kvs[v->n_kvs].val = fv;
@@ -1454,6 +1459,7 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
     if (ch == '[') {
         c->p++;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_ARR;
         jcur_ws(c);
         if (c->p < c->end && *c->p == ']') { c->p++; return v; }
@@ -1462,8 +1468,11 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
             JVal *iv = jcur_parse_val(c, depth + 1);
             if (!iv) { jval_free(v); return NULL; }
             if (v->n_items >= cap) {
-                cap = cap ? cap * 2 : 8;
-                v->items = (JVal**)realloc(v->items, (size_t)cap * sizeof(JVal*));
+                int ncap = cap ? cap * 2 : 8;
+                JVal **nitems = (JVal**)realloc(v->items, (size_t)ncap * sizeof(JVal*));
+                if (!nitems) { jval_free(iv); jval_free(v); return NULL; }
+                v->items = nitems;
+                cap = ncap;
             }
             v->items[v->n_items++] = iv;
             jcur_ws(c);
@@ -1477,18 +1486,21 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
     if (c->p + 4 <= c->end && !memcmp(c->p, "true", 4)) {
         c->p += 4;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_BOOL; v->bval = 1;
         return v;
     }
     if (c->p + 5 <= c->end && !memcmp(c->p, "false", 5)) {
         c->p += 5;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_BOOL; v->bval = 0;
         return v;
     }
     if (c->p + 4 <= c->end && !memcmp(c->p, "null", 4)) {
         c->p += 4;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_NULL;
         return v;
     }
@@ -1499,9 +1511,11 @@ static JVal *jcur_parse_val(JCur *c, int depth) {
         if (!endp || endp == st || endp > c->end) return NULL;
         c->p = endp;
         JVal *v = (JVal*)calloc(1, sizeof(JVal));
+        if (!v) return NULL;
         v->kind = JVAL_NUM; v->dval = d;
         size_t nl = (size_t)(endp - st);
         v->raw_num = (char*)malloc(nl + 1);
+        if (!v->raw_num) { free(v); return NULL; }
         memcpy(v->raw_num, st, nl);
         v->raw_num[nl] = '\0';
         return v;

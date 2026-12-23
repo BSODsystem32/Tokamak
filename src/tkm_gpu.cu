@@ -1648,8 +1648,8 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
             CUDA_CHECK(cudaMalloc(&st->d_gdn_dba,  (size_t)max_r * (size_t)(2 * H)     * sizeof(__half)));
             CUDA_CHECK(cudaMalloc(&st->d_gdn_do,   (size_t)max_r * (size_t)inner       * sizeof(__half)));
         }
-        /* v14.2.0: Pre-allocate Chunk-wise WY workspace (CUDA Graph safe) for T >= 32 without custom state_update= */
-        if (n->W >= 32 && !TKM_HAS_HOOK(n->ssm_state_spec_id)) {
+        /* v14.2.0: Pre-allocate Chunk-wise WY workspace (CUDA Graph safe) for T >= 32, D <= 128 without custom state_update= */
+        if (n->W >= 32 && D > 0 && D <= 128 && !TKM_HAS_HOOK(n->ssm_state_spec_id)) {
             size_t wy_bytes = tkm_gdn_wy_workspace_bytes(rt->graph.batch_size, n->W, H, D, rt->training_enabled);
             CUDA_CHECK(cudaMalloc(&st->d_gdn_wy_ws, wy_bytes));
             CUDA_CHECK(cudaMemset(st->d_gdn_wy_ws, 0, wy_bytes));
@@ -3162,6 +3162,7 @@ void tkm_gpu_exec_gdn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
     }
 
     int use_wy = (!stateful && !spec_mode && !d_active_rows && T_run == T_cap && T_cap >= 32 &&
+                  D > 0 && D <= 128 &&
                   !TKM_HAS_HOOK(n->ssm_state_spec_id) && st->d_gdn_wy_ws != NULL);
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
 
@@ -3302,7 +3303,7 @@ static void exec_gdn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run,
     if (st->d_dbias && !accum_param) {
         CUDA_CHECK(cudaMemsetAsync(st->d_dbias, 0, (size_t)(2 * H) * sizeof(float), rt->stream));
     }
-    int use_wy = (T >= 32 && !TKM_HAS_HOOK(n->ssm_state_spec_id) && st->d_gdn_wy_ws != NULL);
+    int use_wy = (T >= 32 && D > 0 && D <= 128 && !TKM_HAS_HOOK(n->ssm_state_spec_id) && st->d_gdn_wy_ws != NULL);
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (use_wy) {
         int use_ext_gates = (st->jit_gdn_gate_bwd != NULL) ? 1 : 0;
@@ -3466,6 +3467,12 @@ void tkm_gpu_exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(rt->stream, &cap_st);
     int is_capturing = (cap_st != cudaStreamCaptureStatusNone);
+
+    if (E <= 0 || E > 256 || K_top <= 0 || K_top > E) {
+        fprintf(stderr, "[TKM MoE Error] Node #%d (%s) invalid MoE config (E=%d, K_top=%d; supported: 1 <= K_top <= E <= 256).\n",
+                nid, n->tag, E, K_top);
+        exit(1);
+    }
 
     int blk_r = (rows + 7) / 8;
     if (blk_r < 1) blk_r = 1;
@@ -5658,7 +5665,8 @@ TkmDataset *tkm_dataset_create(TkmRuntime *rt, const float *h_images,
     ds->num_samples = num_samples;
     ds->sample_elems = (size_t)rt->graph.nodes[0].H * rt->graph.nodes[0].W * rt->graph.nodes[0].C;
 
-    if (num_samples > SIZE_MAX / ds->sample_elems ||
+    if (ds->sample_elems == 0 ||
+        num_samples > SIZE_MAX / ds->sample_elems ||
         num_samples * ds->sample_elems > (size_t)INT_MAX) {
         free(ds);
         return NULL;
@@ -5671,10 +5679,17 @@ TkmDataset *tkm_dataset_create(TkmRuntime *rt, const float *h_images,
     ds->resident = fp16_bytes <= free_vram / 2;
 
     if (ds->resident) {
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         __half *h_images_h = (__half*)malloc(num_samples * ds->sample_elems * sizeof(__half));
         if (!h_images_h) { tkm_dataset_free(ds); return NULL; }
-        for (size_t i = 0; i < num_samples * ds->sample_elems; i++)
-            h_images_h[i] = __float2half(h_images[i]);
+        if (is_bf16) {
+            __nv_bfloat16 *h_bf16 = (__nv_bfloat16*)h_images_h;
+            for (size_t i = 0; i < num_samples * ds->sample_elems; i++)
+                h_bf16[i] = __float2bfloat16(h_images[i]);
+        } else {
+            for (size_t i = 0; i < num_samples * ds->sample_elems; i++)
+                h_images_h[i] = __float2half(h_images[i]);
+        }
         CUDA_CHECK(cudaMalloc(&ds->d_images_h, num_samples * ds->sample_elems * sizeof(__half)));
         CUDA_CHECK(cudaMalloc(&ds->d_labels_u8, num_samples * sizeof(uint8_t)));
         CUDA_CHECK(cudaMalloc(&ds->d_order, num_samples * sizeof(uint32_t)));

@@ -119,6 +119,8 @@ extern "C" TkmPipelineEngine *tkm_pipeline_create(TkmRuntime **stages, int num_s
                 }
                 if (pe == cudaSuccess) {
                     pipe->use_p2p[i] = 1;
+                } else {
+                    (void)cudaGetLastError();
                 }
             }
             if (!pipe->use_p2p[i]) {
@@ -214,13 +216,15 @@ extern "C" size_t tkm_pipeline_forward(TkmPipelineEngine *pipe,
     int staged = 0;
 
     {
-        int in_elems = s0->graph.batch_size * s0->graph.nodes[0].H * s0->graph.nodes[0].W * s0->graph.nodes[0].C;
+        size_t in_elems = (size_t)s0->graph.batch_size * (size_t)s0->graph.nodes[0].H *
+                          (size_t)s0->graph.nodes[0].W * (size_t)s0->graph.nodes[0].C;
+        if (in_elems == 0 || in_elems > (size_t)INT_MAX) goto cleanup;
         int is_bf16 = (s0->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         MG_CUDA_OK(cudaSetDevice(s0->device_id));
-        MG_CUDA_OK(cudaMemcpyAsync(s0->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
+        MG_CUDA_OK(cudaMemcpyAsync(s0->d_input_f32, h_input, in_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, s0->stream));
-        k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, s0->stream>>>(
-            s0->d_input_f32, (__half*)(s0->d_arena + s0->graph.nodes[0].out_offset), in_elems, is_bf16);
+        k_f32_to_f16<<<(int)((in_elems + 255) / 256), 256, 0, s0->stream>>>(
+            s0->d_input_f32, (__half*)(s0->d_arena + s0->graph.nodes[0].out_offset), (int)in_elems, is_bf16);
         staged = 1;
     }
 
@@ -313,12 +317,14 @@ extern "C" int tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
         TkmRuntime *rt = shards[s];
         MG_CUDA_OK(cudaSetDevice(rt->device_id));
         MG_CUDA_OK(cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming));
-        int in_elems = rt->graph.batch_size * rt->graph.nodes[0].H * rt->graph.nodes[0].W * rt->graph.nodes[0].C;
+        size_t in_elems = (size_t)rt->graph.batch_size * (size_t)rt->graph.nodes[0].H *
+                          (size_t)rt->graph.nodes[0].W * (size_t)rt->graph.nodes[0].C;
+        if (in_elems == 0 || in_elems > (size_t)INT_MAX) goto cleanup;
         int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_inputs[s], (size_t)in_elems * sizeof(float),
+        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_inputs[s], in_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, rt->stream));
-        k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems, is_bf16);
+        k_f32_to_f16<<<(int)((in_elems + 255) / 256), 256, 0, rt->stream>>>(
+            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), (int)in_elems, is_bf16);
         tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
         MG_CUDA_OK(cudaEventRecord(ev[s], rt->stream));
     }
@@ -433,14 +439,16 @@ extern "C" int tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
     for (int s = 0; s < num_shards; s++) {
         TkmRuntime *rt = shards[s];
         size_t s_elems = (size_t)rows * (size_t)shard_cols[s];
-        int in_elems = rt->graph.batch_size * rt->graph.nodes[0].H * rt->graph.nodes[0].W * rt->graph.nodes[0].C;
+        size_t in_elems = (size_t)rt->graph.batch_size * (size_t)rt->graph.nodes[0].H *
+                          (size_t)rt->graph.nodes[0].W * (size_t)rt->graph.nodes[0].C;
+        if (in_elems == 0 || in_elems > (size_t)INT_MAX || s_elems > (size_t)INT_MAX) goto cleanup;
         int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         MG_CUDA_OK(cudaSetDevice(rt->device_id));
         MG_CUDA_OK(cudaMalloc(&d_out_f32[s], s_elems * sizeof(float)));
-        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float),
+        MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, h_input, in_elems * sizeof(float),
                                    cudaMemcpyHostToDevice, rt->stream));
-        k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems, is_bf16);
+        k_f32_to_f16<<<(int)((in_elems + 255) / 256), 256, 0, rt->stream>>>(
+            rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), (int)in_elems, is_bf16);
         tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
         k_f16_to_f32<<<(int)((s_elems + 255) / 256), 256, 0, rt->stream>>>(
             (const __half*)(rt->d_arena + rt->graph.nodes[out_nids[s]].out_offset),
