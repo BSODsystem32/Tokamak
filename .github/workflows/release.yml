@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install CUDA 12.6 on Linux
         if: runner.os == 'Linux'
@@ -178,13 +178,13 @@ jobs:
           tar -a -c -f tkm-sdk-windows-x64.zip -C dist-sdk *
 
       - name: Upload Artifact to Workflow
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
 
       - name: Upload Static SDK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.sdk_artifact_name }}
           path: ${{ matrix.sdk_artifact_name }}
@@ -199,25 +199,25 @@ jobs:
       attestations: write
     steps:
       - name: Download Windows Package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: tkm-windows-x64.zip
           path: release-assets
 
       - name: Download Linux Package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: tkm-linux-x64.tar.gz
           path: release-assets
 
       - name: Download Windows Static SDK
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: tkm-sdk-windows-x64.zip
           path: release-assets
 
       - name: Download Linux Static SDK
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: tkm-sdk-linux-x64.tar.gz
           path: release-assets
@@ -233,7 +233,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release-assets/tkm-windows-x64.zip
@@ -242,7 +242,7 @@ jobs:
             release-assets/tkm-sdk-linux-x64.tar.gz
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |
