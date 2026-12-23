@@ -279,6 +279,6 @@ tkm/
 │   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
 ├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, clean, rebuild)
 ├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.3.0)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.3.1)
 └── README.md
 ```
