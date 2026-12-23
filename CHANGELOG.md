@@ -2,6 +2,29 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.3.1 highlights
+
+Two-round **Nsight Compute (`ncu`) & SASS-guided cross-architecture performance patch** (PR #65 + PR #66) delivering major kernel-level speedups across LLM training, FlashAttention-2, GatedDeltaNet, Whisper GPU Mel, and W4A16 Prefill — zero GPU-overfitted magic numbers, **0 local spills**, full `sm_75`–`sm_120` & CUDA 12.6/13.3 compatibility:
+
+* **Vectorized 2-Pass Online SoftmaxCE (`src/tkm_quant_moe_kernels.cu`, `src/tkm_gpu.cu`, `src/tkm_gpu_internal.cuh`)**:
+  * Added 1-CTA-per-row templated `k_softmax_loss_cta_fwd_bwd_t<ActT>` (`__half` / `__nv_bfloat16`) for `cols >= 256` with 128-bit `uint4` loads/stores, 2-pass online softmax (eliminates an entire DRAM read pass and 32K `expf` loop), empty-lane NaN-safe merge guard, hoisted `inv_sum * inv_rows * lscale`, and in-register `lbl` subtraction.
+  * Accelerates chunked `vocab=32000` SoftmaxCE from `32.84 ms` (`643.9 us/call`, `7.1%` DRAM) to **`2.62 ms` (`51.4 us/call`, `66.9%` DRAM) — `12.52x` speedup**.
+* **Vectorized Multi-Tensor Grad Norm (`src/tkm_gpu.cu`)**:
+  * Rewrote `k_opt_reduce_grad_norm` with contiguous per-CTA global slices (1 binary search per CTA), 128-bit `float4` `__ldg` loads, raw `isfinite` checks, and FP32 accumulation flushed to `double` every 16× `float4` (64 floats), accelerating 37.2M-param grad norm from `1,174.4 us` (`37.8%` DRAM) to **`502.9 us` (`88.8%` DRAM) — `2.34x` speedup**.
+* **Fused Single-Pass Whisper GPU Log-Mel (`src/tkm_audio_gpu.cu`)**:
+  * Fused `k_whisper_stft_power` + `k_whisper_mel_log10_max` in shared memory (eliminating 2.4 MB `d_pwr` GMEM round-trip) and precomputed non-zero Slaney filterbank spans (`int2 *d_fb_span`) to skip ~97% zero weights.
+  * Cuts 30s 128-bin GPU Mel kernel from `705.9 us` to **`111.6 us` (`6.33x`)** and end-to-end `L1.23a` (incl. H2D+D2H) from `2.46 ms` to **`0.810 ms` (`3.0x` vs `v14.3.0`, `~59x` vs CPU)**.
+* **FlashAttention-2 `mma.sync` 64×64 Backward Tile & Occupancy (`src/tkm_fa2_mma.cuh`, `src/tkm_flash_attn_{fwd,bwd_dq,bwd_dkv}.cu`)**:
+  * Shrunk K/V tiles in `bwd_dq` and Q/dO tiles in `bwd_dkv` to native `32×HEAD_DIM` (`HD=128` SMEM `66–67 KB -> 48–48.25 KB`, unlocking 2–4 CTAs/SM across `sm_80`–`sm_120`), vectorized `O·dO` with `uint4`, and set spill-free `__launch_bounds__`.
+  * Accelerates `bwd_dq` by **`1.22x–1.69x`** and `bwd_dkv` by **`1.28x–1.61x`**, pushing `L1.23c` Fwd+Bwd speedup over WMMA `32×16` to **`2.91x`** (`HD64 FP16`), **`3.54x`** (`HD128 FP16`), and **`3.59x`** (`HD128 BF16`) with Bwd at **`2.84x–3.16x`**.
+* **GatedDeltaNet Chunk-wise WY & Programmable JIT (`src/tkm_gdn_chunk.cu`, `src/tkm_codegen.c`)**:
+  * `k_gdn_chunk_grads_bwd`: WMMA `KS_tile`, 128-thread parallel reductions, cached `K_hat` in SMEM (**`1.55x–1.79x`** across `D=32..128`).
+  * `state_prop_fwd` (`1.40x–1.57x`), `dS_prop_bwd` (`1.11x–1.20x`, eliminated duplicate GMEM `Q_hat`/`K_hat` reads), `wy_prep_fwd` (`1.12x`, WMMA `K@K^T` + FP32 `float4` `W`/`U`).
+  * Programmable GDN JIT Backward (`tkm_codegen.c`): dead `u_raw`/`du_j` pruning, SMEM `s_ds[D][D]`, `D == NT` guard elision, register-resident chunk replay, and 4× interleaved `SHFL.BFLY` (**`1.53x`**, `131.0 -> 85.4 us`).
+* **W4A16 Prefill WMMA GEMM `K_TILE=32` (`src/tkm_quant_moe_kernels.cu`)**:
+  * Upgraded `k_w4a16_wmma_gemm_fwd_h` to `K_TILE=32`, 1-per-thread `uint4` `X` loads, and single `scale`/`zero` read per `K_TILE=32` for `(group_size & 31) == 0` (**`1.59x`**, `63.5 -> 39.9 us`).
+* **Verification**: Full `tkm_audit --latest -v` **0 failures** and `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) **0 errors / 0 hazards**.
+
 ## v14.3.0 highlights
 
 Minor performance release delivering **3 high-impact GPU kernel & frontend upgrades** across Whisper ASR, W4A16 LLM decode, and Ampere+ FlashAttention-2 training:

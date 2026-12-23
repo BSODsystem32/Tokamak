@@ -254,3 +254,24 @@ End-to-end 4-Layer `GatedDeltaNet` (`d_model=256`, `Fwd+Bwd+SGD` in a single `cu
 | **4L `GQA` Training (`1x128x512, d=64, B=16`)** | 9.349 ms/step | **5.959 ms/step** | **1.57x** | `2,685.1 samples/s` (`+68.8%` vs `v14.1.2` `10.060 ms`) |
 | **4L `GQA` Training (`1x256x512, d=128, B=8`)** | 10.864 ms/step | **6.800 ms/step** | **1.60x** | `1,176.4 samples/s` (`mma64` + `ldmatrix` + XOR swizzle) |
 | **`tkm bench` `Exotic-LLaMA (4L GQA+QKNorm+RoPE)`** | 55.543 ms/step | **41.211 ms/step** | **1.35x** | `776.5 samples/s` (`+43.3%` vs `v14.1.2` `59.050 ms`) |
+
+
+### 7.8 v14.3.1 `ncu` & SASS-Guided Kernel Micro-Benchmarks (`RTX 3060 Laptop sm_86`, 0 Local Spills)
+
+Locked-clock Nsight Compute (`ncu`) before/after measurements across PR #65 and PR #66:
+
+| Kernel / Workload (`v14.3.1`) | `v14.3.0` | `v14.3.1` | Speedup | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Online SoftmaxCE (`V=32000`, 51 chunks)** | 32,838.7 us (643.9 us) | **2,623.6 us (51.4 us)** | **12.52x** | 1 CTA/row + `uint4` + 2-pass online; DRAM `7.1% -> 66.9%` |
+| **Whisper GPU Log-Mel Kernel (`30s, 128-bin`)** | 705.9 us | **111.6 us** | **6.33x** | Fused STFT+Mel in SMEM + sparse `d_fb_span` |
+| **Whisper GPU Log-Mel End-to-End (`L1.23a`, incl. H2D+D2H)** | 2.46 ms | **0.810 ms** | **3.04x** | **`~59x`** vs CPU `~48 ms`; `err80=1.11e-5`, `err128=5.32e-5` |
+| **Multi-Tensor Grad Norm (`37.2M` params)** | 1,174.4 us | **502.9 us** | **2.34x** | Contiguous CTA slice + `float4` + 64-float FP64 flush; DRAM `88.8%` |
+| **FA2 `mma64` Bwd `dQ` (`HD64 / HD128 FP16`, `B2 S512`)** | 196.9 / 451.6 us | **160.8 / 267.0 us** | **1.22x / 1.69x** | Native `32×HD` K/V tiles (`<= 48 KB` SMEM) |
+| **FA2 `mma64` Bwd `dKV` (`HD64 / HD128 FP16`, `B2 S512`)** | 357.9 / 652.3 us | **279.4 / 404.5 us** | **1.28x / 1.61x** | Native `32×HD` Q/dO tiles + `uint4` `O·dO` |
+| **FA2 `mma64` `L1.23c` vs WMMA (`HD64 / HD128 FP16 / HD128 BF16`)** | 2.04x / 2.44x / 2.49x | **2.91x / 3.54x / 3.59x** | — | Bwd vs WMMA jumped to **`2.84x / 3.07x / 3.16x`** |
+| **GDN Chunk WY `grads_bwd` (`D=32 / 48 / 64 / 128`)** | 45.6 / 61.7 / 81.7 / 180.2 us | **29.3 / 39.8 / 46.2 / 100.6 us** | **1.55x–1.79x** | WMMA `KS_tile` + 128-thread reductions + cached `K_hat` |
+| **GDN Chunk WY `state_prop_fwd` (`FP16 / BF16`)** | 21.3 / 21.7 us | **13.6 / 15.5 us** | **1.57x / 1.40x** | 128-bit `float4` vectorized GMEM loads/stores |
+| **GDN Chunk WY `dS_prop_bwd` (`FP16 / BF16`)** | 32.5 / 33.2 us | **27.1 / 30.0 us** | **1.20x / 1.11x** | Eliminated duplicate `Q_hat`/`K_hat` GMEM reads |
+| **GDN Chunk WY `wy_prep_fwd`** | 18.1 us | **16.1 us** | **1.12x** | WMMA `K@K^T` + full-FP32 `float4` `W`/`U` |
+| **GDN Programmable JIT Backward (`SSM.tkm`, `B=32`)** | 131.0 us | **85.4 us** | **1.53x** | Dead `du_j` pruning + SMEM `s_ds` + `D==NT` elision |
+| **W4A16 Prefill WMMA GEMM (`L1.22a`)** | 63.5 us | **39.9 us** | **1.59x** | `K_TILE=32` + 1-per-thread `uint4` `X` + single `scale`/`zero` |
