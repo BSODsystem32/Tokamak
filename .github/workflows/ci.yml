@@ -30,7 +30,7 @@ jobs:
 
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # ================= Linux Workflow =================
       - name: Install CUDA 12.6 on Linux
@@ -265,7 +265,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build & Execute Full GPU + Sanitizer Suite
         shell: bash
