@@ -454,6 +454,10 @@ static TkmRuntime *hf_diff_load_clip_text(const char *pipe_dir, const HfDiffusio
     int has_tm_prefix = hf_diff_st_has_tensor(st_dir, "text_model.embeddings.token_embedding.weight");
     const char *pfx = has_tm_prefix ? "text_model." : "";
 
+    if (cfg->text_layers <= 0 || cfg->text_layers > 256) {
+        tkm_runtime_free(rt);
+        return NULL;
+    }
     size_t max_e = (size_t)cfg->text_layers * 20u + 16u;
     size_t acap  = max_e * 192u, aoff = 0;
     HfWeightMap wm = {0};

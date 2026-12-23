@@ -371,7 +371,8 @@ static void ql_inspect_checkpoint(const char *model_dir, QlHfCfg *cfg) {
             for (int k = 0; k < 7; k++) {
                 char rel[512] = "";
                 json_get_str(ij, ks[k], rel, sizeof(rel), "");
-                if (!rel[0]) continue;
+                if (!rel[0] || strstr(rel, "..") != NULL ||
+                    strchr(rel, '/') != NULL || strchr(rel, '\\') != NULL || strchr(rel, ':') != NULL) continue;
                 int dup = 0;
                 for (int v = 0; v < nv; v++) if (!strcmp(vis[v], rel)) { dup = 1; break; }
                 if (dup) continue;
@@ -417,9 +418,16 @@ static void add_pair(QlWeightMap *m, size_t *off, size_t cap,
     m->count++;
 }
 
+static size_t ql_sn_adv(size_t pos, size_t cap, int n) {
+    if (n <= 0 || cap == 0 || pos >= cap) return (cap > 0) ? (cap - 1) : 0;
+    size_t rem = cap - 1 - pos;
+    return pos + (((size_t)n < rem) ? (size_t)n : rem);
+}
+
 static QlWeightMap build_ql_weight_map(const QlHfCfg *cfg) {
     QlWeightMap m;
     memset(&m, 0, sizeof(m));
+    if (!cfg || cfg->num_hidden_layers <= 0 || cfg->num_hidden_layers > 512) return m;
     size_t max_e = (size_t)cfg->num_hidden_layers * 20 + 8;
     size_t cap   = max_e * 224;
     m.entries    = (TkmSafetensorMapEntry*)calloc(max_e, sizeof(TkmSafetensorMapEntry));
@@ -538,6 +546,7 @@ static int ql_is_gguf_path(const char *path) {
 static QlWeightMap build_ql_gguf_map(const QlHfCfg *cfg) {
     QlWeightMap m;
     memset(&m, 0, sizeof(m));
+    if (!cfg || cfg->num_hidden_layers <= 0 || cfg->num_hidden_layers > 512) return m;
     size_t max_entries = 8 + (size_t)cfg->num_hidden_layers * 18;
     size_t cap = max_entries * 144;
     m.entries = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
@@ -695,11 +704,22 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
         return 1;
     }
 
+    if (cfg.num_hidden_layers <= 0 || cfg.num_hidden_layers > 512) {
+        fprintf(stderr, "[Error] Invalid num_hidden_layers=%d.\n", cfg.num_hidden_layers);
+        free(corpus_ids);
+        tkm_tokenizer_free(tok);
+        return 1;
+    }
     int q_dim  = cfg.num_attention_heads * cfg.head_dim;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     const char *qb = cfg.qkv_bias ? "true" : "false";
     size_t dsl_cap = (size_t)cfg.num_hidden_layers * 768 + 8192;
     char *dsl = (char*)malloc(dsl_cap);
+    if (!dsl) {
+        free(corpus_ids);
+        tkm_tokenizer_free(tok);
+        return 1;
+    }
     const char *q_str = (cfg.quant_mode == TKM_QUANT_W8A16) ? "w8a16" :
                         (cfg.quant_mode == TKM_QUANT_NONE ? "fp16" : "w4a16");
     char emb_spec[128];
@@ -721,7 +741,7 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
     else if (cfg.kv_quant_mode == TKM_KV_INT4) snprintf(kv_line, sizeof(kv_line), "kv_quant: int4\n");
     const char *act_name = cfg.is_gemma2 ? "GELU" : "SiLU";
     int heterogeneous = (cfg.is_gemma2 && cfg.sliding_window > 0);
-    size_t dp = (size_t)snprintf(dsl, dsl_cap,
+    size_t dp = ql_sn_adv(0, dsl_cap, snprintf(dsl, dsl_cap,
         "input: tokens %d\n"
         "prng: pcg32\n"
         "quant: %s(group=%d)\n"
@@ -730,18 +750,18 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
         "optimizer: adamw(grad_clip=1.0, loss_scale=1.0)\n"
         "flow:\n"
         "  embed: %s%s\n",
-        seq_len, q_str, cfg.quant_group_size, kv_line, lora_r, lora_alpha, emb_spec, emb_scale_str);
+        seq_len, q_str, cfg.quant_group_size, kv_line, lora_r, lora_alpha, emb_spec, emb_scale_str));
     int loop_n = heterogeneous ? cfg.num_hidden_layers : 1;
     for (int l = 0; l < loop_n; l++) {
         char gqa_extra[96] = "";
         size_t gx = 0;
-        if (cfg.attn_softcap > 0.0f) gx += (size_t)snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", softcap=%.6g", cfg.attn_softcap);
+        if (cfg.attn_softcap > 0.0f) gx = ql_sn_adv(gx, sizeof(gqa_extra), snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", softcap=%.6g", cfg.attn_softcap));
         int lw = (cfg.is_gemma2 && (l % 2) != 0) ? 0 : cfg.sliding_window;
         if (lw > 0) snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", window=%d", lw);
         char lh[64];
         if (heterogeneous) snprintf(lh, sizeof(lh), "  layer_%d: {\n", l);
         else               snprintf(lh, sizeof(lh), "  layer x %d: {\n", cfg.num_hidden_layers);
-        dp += (size_t)snprintf(dsl + dp, dsl_cap - dp,
+        dp = ql_sn_adv(dp, dsl_cap, snprintf(dsl + dp, dsl_cap - dp,
             "%s"
             "    attn: {\n"
             "      branch: RMSNorm(%.8g) -> {\n"
@@ -766,7 +786,7 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
             cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, gqa_extra,
             cfg.hidden_size,
             cfg.rms_norm_eps,
-            cfg.intermediate_size, act_name, cfg.intermediate_size, cfg.hidden_size);
+            cfg.intermediate_size, act_name, cfg.intermediate_size, cfg.hidden_size));
     }
     char hcap[48] = "";
     if (cfg.final_softcap > 0.0f) snprintf(hcap, sizeof(hcap), " -> SoftCap(%.6g)", cfg.final_softcap);
