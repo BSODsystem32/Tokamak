@@ -526,8 +526,22 @@ static void hf_inspect_safetensors_dir(const char *model_dir, HfModelConfig *cfg
                 if (n_vis < 8) snprintf(visited[n_vis++], 512, "%s", shard_rel);
                 char shard_full[1024];
                 snprintf(shard_full, sizeof(shard_full), "%s/%s", model_dir, shard_rel);
+#ifndef _WIN32
+                char *base_real = realpath(model_dir, NULL);
+                char *shard_real = realpath(shard_full, NULL);
+                if (base_real && shard_real) {
+                    size_t base_len = strlen(base_real);
+                    if (strncmp(shard_real, base_real, base_len) == 0 && shard_real[base_len] == '/') {
+                        hf_inspect_single_st_hdr(shard_real, cfg, &saw_lm_head, &emb_off, emb_shard,
+                                                 &head_off, head_shard, &saw_layer0, &saw_qbias);
+                    }
+                }
+                free(base_real);
+                free(shard_real);
+#else
                 hf_inspect_single_st_hdr(shard_full, cfg, &saw_lm_head, &emb_off, emb_shard,
                                          &head_off, head_shard, &saw_layer0, &saw_qbias);
+#endif
             }
             free(idx_json);
         }

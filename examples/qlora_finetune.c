@@ -378,7 +378,20 @@ static void ql_inspect_checkpoint(const char *model_dir, QlHfCfg *cfg) {
                 if (dup) continue;
                 if (nv < 8) snprintf(vis[nv++], 512, "%s", rel);
                 char sf[1024]; snprintf(sf, sizeof(sf), "%s/%s", model_dir, rel);
+#ifndef _WIN32
+                char *base_real = realpath(model_dir, NULL);
+                char *sf_real = realpath(sf, NULL);
+                if (base_real && sf_real) {
+                    size_t base_len = strlen(base_real);
+                    if (strncmp(sf_real, base_real, base_len) == 0 && sf_real[base_len] == '/') {
+                        ql_inspect_st_hdr(sf_real, cfg, &saw_head, &emb_off, emb_sh, &head_off, head_sh, &saw_l0, &saw_qbias);
+                    }
+                }
+                free(base_real);
+                free(sf_real);
+#else
                 ql_inspect_st_hdr(sf, cfg, &saw_head, &emb_off, emb_sh, &head_off, head_sh, &saw_l0, &saw_qbias);
+#endif
             }
             free(ij);
         }
@@ -427,9 +440,12 @@ static size_t ql_sn_adv(size_t pos, size_t cap, int n) {
 static QlWeightMap build_ql_weight_map(const QlHfCfg *cfg) {
     QlWeightMap m;
     memset(&m, 0, sizeof(m));
-    if (!cfg || cfg->num_hidden_layers <= 0 || cfg->num_hidden_layers > 512) return m;
-    size_t max_e = (size_t)cfg->num_hidden_layers * 20 + 8;
-    size_t cap   = max_e * 224;
+    if (!cfg) return m;
+    int n_layers = cfg->num_hidden_layers;
+    if (n_layers <= 0 || n_layers > 512) return m;
+    size_t max_e = (size_t)n_layers * 20u + 8u;
+    size_t cap   = max_e * 224u;
+    if (max_e > 16384u || cap > (4u << 20)) return m;
     m.entries    = (TkmSafetensorMapEntry*)calloc(max_e, sizeof(TkmSafetensorMapEntry));
     m.str_arena  = (char*)malloc(cap);
     size_t off = 0;
@@ -546,9 +562,12 @@ static int ql_is_gguf_path(const char *path) {
 static QlWeightMap build_ql_gguf_map(const QlHfCfg *cfg) {
     QlWeightMap m;
     memset(&m, 0, sizeof(m));
-    if (!cfg || cfg->num_hidden_layers <= 0 || cfg->num_hidden_layers > 512) return m;
-    size_t max_entries = 8 + (size_t)cfg->num_hidden_layers * 18;
-    size_t cap = max_entries * 144;
+    if (!cfg) return m;
+    int n_layers = cfg->num_hidden_layers;
+    if (n_layers <= 0 || n_layers > 512) return m;
+    size_t max_entries = 8u + (size_t)n_layers * 18u;
+    size_t cap = max_entries * 144u;
+    if (max_entries > 16384u || cap > (4u << 20)) return m;
     m.entries = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(cap);
     size_t off = 0;
@@ -704,8 +723,9 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
         return 1;
     }
 
-    if (cfg.num_hidden_layers <= 0 || cfg.num_hidden_layers > 512) {
-        fprintf(stderr, "[Error] Invalid num_hidden_layers=%d.\n", cfg.num_hidden_layers);
+    int n_layers_cfg = cfg.num_hidden_layers;
+    if (n_layers_cfg <= 0 || n_layers_cfg > 512) {
+        fprintf(stderr, "[Error] Invalid num_hidden_layers=%d.\n", n_layers_cfg);
         free(corpus_ids);
         tkm_tokenizer_free(tok);
         return 1;
@@ -713,7 +733,8 @@ static int run_hf_qlora(const char *model_dir, const char *text_arg, const char 
     int q_dim  = cfg.num_attention_heads * cfg.head_dim;
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     const char *qb = cfg.qkv_bias ? "true" : "false";
-    size_t dsl_cap = (size_t)cfg.num_hidden_layers * 768 + 8192;
+    size_t dsl_cap = (size_t)n_layers_cfg * 768u + 8192u;
+    if (dsl_cap > (1u << 20)) dsl_cap = (1u << 20);
     char *dsl = (char*)malloc(dsl_cap);
     if (!dsl) {
         free(corpus_ids);

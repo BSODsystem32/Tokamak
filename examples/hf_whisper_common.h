@@ -300,9 +300,12 @@ static char *hf_synthesize_whisper_decoder_dsl(const HfWhisperConfig *wcfg, int 
 static HfWeightMap hf_build_whisper_encoder_map(const HfWhisperConfig *wcfg, int is_gguf) {
     HfWeightMap m;
     memset(&m, 0, sizeof(m));
-    if (!wcfg || wcfg->encoder_layers <= 0 || wcfg->encoder_layers > 256) return m;
-    size_t max_entries = (size_t)wcfg->encoder_layers * 24 + 16;
-    size_t arena_cap   = max_entries * 192;
+    if (!wcfg) return m;
+    int n_layers = wcfg->encoder_layers;
+    if (n_layers <= 0 || n_layers > 256) return m;
+    size_t max_entries = (size_t)n_layers * 24u + 16u;
+    size_t arena_cap   = max_entries * 192u;
+    if (max_entries > 8192u || arena_cap > (2u << 20)) return m;
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(arena_cap);
     size_t off  = 0;
@@ -387,9 +390,12 @@ static HfWeightMap hf_build_whisper_encoder_map(const HfWhisperConfig *wcfg, int
 static HfWeightMap hf_build_whisper_decoder_map(const HfWhisperConfig *wcfg, int is_gguf) {
     HfWeightMap m;
     memset(&m, 0, sizeof(m));
-    if (!wcfg || wcfg->decoder_layers <= 0 || wcfg->decoder_layers > 256) return m;
-    size_t max_entries = (size_t)wcfg->decoder_layers * 32 + 16;
-    size_t arena_cap   = max_entries * 208;
+    if (!wcfg) return m;
+    int n_layers = wcfg->decoder_layers;
+    if (n_layers <= 0 || n_layers > 256) return m;
+    size_t max_entries = (size_t)n_layers * 32u + 16u;
+    size_t arena_cap   = max_entries * 208u;
+    if (max_entries > 16384u || arena_cap > (4u << 20)) return m;
     m.entries   = (TkmSafetensorMapEntry*)calloc(max_entries, sizeof(TkmSafetensorMapEntry));
     m.str_arena = (char*)malloc(arena_cap);
     size_t off  = 0;
@@ -565,13 +571,19 @@ static int hf_whisper_init(const char *model_path, const char *quant_cli,
     if (!eok || !dok) { hf_whisper_free(out_ctx); return 0; }
 
     /* Pre-bind dummy cross-context size so decode CUDA Graph captures static max_source_positions */
-    if (out_ctx->cfg.max_source_positions <= 0 || out_ctx->cfg.max_source_positions > 16384 ||
-        out_ctx->cfg.d_model <= 0 || out_ctx->cfg.d_model > 16384) {
+    int max_src = out_ctx->cfg.max_source_positions;
+    int d_mod   = out_ctx->cfg.d_model;
+    if (max_src <= 0 || max_src > 16384 || d_mod <= 0 || d_mod > 16384) {
         hf_whisper_free(out_ctx);
         return 0;
     }
-    out_ctx->enc_hidden_elems = (size_t)out_ctx->cfg.max_source_positions * (size_t)out_ctx->cfg.d_model;
-    out_ctx->enc_hidden_buf   = (float*)calloc(out_ctx->enc_hidden_elems, sizeof(float));
+    size_t hidden_elems = (size_t)max_src * (size_t)d_mod;
+    if (hidden_elems == 0 || hidden_elems > (size_t)(256u << 20)) {
+        hf_whisper_free(out_ctx);
+        return 0;
+    }
+    out_ctx->enc_hidden_elems = hidden_elems;
+    out_ctx->enc_hidden_buf   = (float*)calloc(hidden_elems, sizeof(float));
     if (!out_ctx->enc_hidden_buf ||
         !tkm_runtime_set_cross_context(out_ctx->dec_rt, out_ctx->enc_hidden_buf,
                                        out_ctx->cfg.max_source_positions, out_ctx->cfg.d_model) ||

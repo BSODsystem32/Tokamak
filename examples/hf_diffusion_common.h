@@ -454,12 +454,17 @@ static TkmRuntime *hf_diff_load_clip_text(const char *pipe_dir, const HfDiffusio
     int has_tm_prefix = hf_diff_st_has_tensor(st_dir, "text_model.embeddings.token_embedding.weight");
     const char *pfx = has_tm_prefix ? "text_model." : "";
 
-    if (cfg->text_layers <= 0 || cfg->text_layers > 256) {
+    int n_layers = cfg->text_layers;
+    if (n_layers <= 0 || n_layers > 256) {
         tkm_runtime_free(rt);
         return NULL;
     }
-    size_t max_e = (size_t)cfg->text_layers * 20u + 16u;
+    size_t max_e = (size_t)n_layers * 20u + 16u;
     size_t acap  = max_e * 192u, aoff = 0;
+    if (max_e > 8192u || acap > (2u << 20)) {
+        tkm_runtime_free(rt);
+        return NULL;
+    }
     HfWeightMap wm = {0};
     wm.entries   = (TkmSafetensorMapEntry*)calloc(max_e, sizeof(TkmSafetensorMapEntry));
     wm.str_arena = (char*)malloc(acap);
