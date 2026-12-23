@@ -1,0 +1,54 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+============================================
+
+Tokamak itself (source code and compiled Tokamak binaries/libraries such as
+tkm, libtkm / tkm.dll, tkm_static.lib / libtkm.a, and example executables)
+is licensed under the Mozilla Public License, Version 2.0 (MPL-2.0). See the
+accompanying LICENSE file for the full MPL-2.0 license text.
+
+Under MPL-2.0 Section 3.3 ("Distribution of a Larger Work"), the prebuilt
+release archives combine Tokamak with separate third-party proprietary binary
+components listed below. Those third-party files are NOT Covered Software
+under MPL-2.0 and remain governed solely by their respective license terms.
+
+----------------------------------------------------------------------------
+1. NVIDIA CUDA Toolkit Redistributable Binaries
+----------------------------------------------------------------------------
+
+Copyright (c) NVIDIA Corporation. All rights reserved.
+
+Bundled files:
+  - Windows runtime & SDK archives (tkm-windows-x64.zip, tkm-sdk-windows-x64.zip):
+      cudart64_*.dll
+      nvrtc64_*.dll
+      nvrtc-builtins64_*.dll
+      cublas64_*.dll
+      cublasLt64_*.dll
+      cudart.lib, nvrtc.lib, cuda.lib, cublas.lib, cublasLt.lib (SDK only)
+
+  - Linux SDK archive (tkm-sdk-linux-x64.tar.gz):
+      libcudart.so*
+      libnvrtc.so*
+      libnvrtc-builtins.so*
+      libcublas.so*
+      libcublasLt.so*
+      libcuda.so (driver stub)
+
+License:
+  These files are redistributed in binary form pursuant to the NVIDIA CUDA
+  Toolkit End User License Agreement (EULA), Attachment A ("Redistributable
+  Software").
+
+  Full license text:
+    https://docs.nvidia.com/cuda/eula/index.html
+
+  Key terms:
+  - These NVIDIA binaries are proprietary software owned by NVIDIA Corporation
+    and are NOT licensed under MPL-2.0.
+  - They are provided solely in binary form for use with this application;
+    reverse engineering, decompilation, disassembly, or modification is
+    prohibited except as expressly permitted by applicable law or the EULA.
+  - NVIDIA Corporation and its licensors retain all intellectual property
+    rights to the redistributed components.
+  - THESE COMPONENTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED.
