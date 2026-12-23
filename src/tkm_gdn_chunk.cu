@@ -1177,7 +1177,39 @@ static void k_gdn_chunk_grads_bwd(
         }
 #endif
 
-        /* Compute KS_tile = K_hat @ S_tile (16 x D16 @ D16 x 32 -> 16 x 32) for dG_R and d_beta_R */
+        /* Compute KS_tile = K_hat @ S_tile (16 x D16 @ D16 x 32 -> 16 x 32) for dG_R and d_beta_R.
+         * Reuse dead s_do_t[16][32] to stage K_hat tiles and run on Tensor Cores (2 warps). */
+        __syncthreads();
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> aks;
+            if (wid < 2) wmma::fill_fragment(aks, 0.0f);
+            for (int d_off = 0; d_off < D16; d_off += 32) {
+                for (int idx = tid; idx < 512; idx += 128) {
+                    int i  = idx >> 5;
+                    int ld = idx & 31;
+                    int dd = d_off + ld;
+                    float kv = (i < L && dd < D) ? K_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)dd] : 0.0f;
+                    s_do_t[i][ld] = gdn_from_float<WmmaT>(kv);
+                }
+                __syncthreads();
+                if (wid < 2) {
+                    int v_col = wid * 16;
+                    for (int dk = 0; dk < 32 && (d_off + dk) < D16; dk += 16) {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fk;
+                        wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fs;
+                        wmma::load_matrix_sync(fk, &s_do_t[0][dk], 32);
+                        wmma::load_matrix_sync(fs, &s_S_tile[d_off + dk][v_col], 32);
+                        wmma::mma_sync(aks, fk, fs, aks);
+                    }
+                }
+                __syncthreads();
+            }
+            if (wid < 2) {
+                wmma::store_matrix_sync(&s_ks[0][wid * 16], aks, 32, wmma::mem_row_major);
+            }
+        }
+#else
         for (int idx = tid; idx < 512; idx += 128) {
             int i  = idx >> 5;
             int lv = idx & 31;
@@ -1190,25 +1222,36 @@ static void k_gdn_chunk_grads_bwd(
             }
             s_ks[i][lv] = ks;
         }
+#endif
         __syncthreads();
 
-        /* Reduce dG_R[i] -= beta[i] * dot(Z[i], KS[i]) and dbeta_R[i] += dot(Z[i], V[i] - G[i]*KS[i]) */
-        if (tid < 16) {
-            int i = tid;
+        /* Reduce dG_R[i] -= beta[i] * dot(Z[i], KS[i]) and dbeta_R[i] += dot(Z[i], V[i] - G[i]*KS[i])
+         * across all 128 threads (8 threads per row). */
+        {
+            int i   = tid >> 3;
+            int sub = tid & 7;
+            float dg_part = 0.0f, db_part = 0.0f;
             if (i < L) {
-                float gi = s_G[i], bi = s_beta[i];
-                float dg_part = 0.0f, db_part = 0.0f;
-                for (int lv = 0; lv < 32; lv++) {
+                float gi = s_G[i];
+                for (int lv = sub; lv < 32; lv += 8) {
                     int vd = v_off + lv;
                     if (vd < D) {
-                        float zv = Z_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd];
-                        float vv = V_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd];
+                        float zv  = Z_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd];
+                        float vv  = V_buf[base_cd + (size_t)i * (size_t)D16 + (size_t)vd];
                         float ksv = s_ks[i][lv];
                         dg_part = fmaf(zv, ksv, dg_part);
                         db_part = fmaf(zv, vv - gi * ksv, db_part);
                     }
                 }
-                s_dG[i]    -= bi * dg_part;
+            }
+            dg_part += __shfl_xor_sync(0xffffffffu, dg_part, 4);
+            dg_part += __shfl_xor_sync(0xffffffffu, dg_part, 2);
+            dg_part += __shfl_xor_sync(0xffffffffu, dg_part, 1);
+            db_part += __shfl_xor_sync(0xffffffffu, db_part, 4);
+            db_part += __shfl_xor_sync(0xffffffffu, db_part, 2);
+            db_part += __shfl_xor_sync(0xffffffffu, db_part, 1);
+            if (sub == 0 && i < L) {
+                s_dG[i]    -= s_beta[i] * dg_part;
                 s_dbeta[i] += db_part;
             }
         }
@@ -1258,26 +1301,44 @@ static void k_gdn_chunk_grads_bwd(
     }
     __syncthreads();
 
-    /* 2. Finalize dG_O, dP_state, and scale s_dq (by G[i]), s_dk (by -beta[i]*G[i] + P[15][i]*dkt) */
-    if (tid < 16) {
-        int i = tid;
+    /* Cache K_hat (16 x D16 float <= 8 KB) into dead s_S_tile[128][32] (8 KB) */
+    float *s_khat = reinterpret_cast<float*>(&s_S_tile[0][0]);
+    for (int idx = tid; idx < cd_elems; idx += 128) {
+        s_khat[idx] = K_hat[base_cd + (size_t)idx];
+    }
+    __syncthreads();
+
+    /* 2. Finalize dG_O and dP_state across all 128 threads (8 threads per row) */
+    {
+        int i   = tid >> 3;
+        int sub = tid & 7;
         float dg_o = 0.0f, dp_st = 0.0f;
         if (i < L) {
-            for (int d = 0; d < D; d++) {
+            for (int d = sub; d < D; d += 8) {
                 float qv = Q_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d];
-                float kv = K_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d];
+                float kv = s_khat[i * D16 + d];
                 dg_o  = fmaf(s_dq[i][d],  qv, dg_o);
                 dp_st = fmaf(s_dkt[i][d], kv, dp_st);
             }
-            s_dG[i] += dg_o;
-            s_dP[15][i] += dp_st;
         }
-        if (i == 15) s_dG[15] += s_dG_next;
+        dg_o  += __shfl_xor_sync(0xffffffffu, dg_o,  4);
+        dg_o  += __shfl_xor_sync(0xffffffffu, dg_o,  2);
+        dg_o  += __shfl_xor_sync(0xffffffffu, dg_o,  1);
+        dp_st += __shfl_xor_sync(0xffffffffu, dp_st, 4);
+        dp_st += __shfl_xor_sync(0xffffffffu, dp_st, 2);
+        dp_st += __shfl_xor_sync(0xffffffffu, dp_st, 1);
+        if (sub == 0) {
+            if (i < L) {
+                s_dG[i]     += dg_o;
+                s_dP[15][i] += dp_st;
+            }
+            if (i == 15) s_dG[15] += s_dG_next;
+        }
     }
     __syncthreads();
 
     /* Negate s_dM (since dM = -Z @ Delta^T) and restrict dA to i>=j, dM to i>j;
-     * also compute dP_A, dP_M, and dbeta_M */
+     * compute dP_A, dP_M, and stash dbeta_M terms in dead s_ks[16][16] (zero duplicate KK dot!) */
     for (int idx = tid; idx < 256; idx += 128) {
         int i = idx >> 4;
         int j = idx & 15;
@@ -1285,36 +1346,33 @@ static void k_gdn_chunk_grads_bwd(
         float dm = (i > j  && i < L) ? (-s_dM[i][j]) : 0.0f;
         s_dA[i][j] = da;
         s_dM[i][j] = dm;
+        float db_term = 0.0f;
         if (i > j && i < L) {
             float qk = 0.0f, kk = 0.0f;
             for (int d = 0; d < D; d++) {
-                float kj = K_hat[base_cd + (size_t)j * (size_t)D16 + (size_t)d];
+                float kj = s_khat[j * D16 + d];
                 qk = fmaf(Q_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d], kj, qk);
-                kk = fmaf(K_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d], kj, kk);
+                kk = fmaf(s_khat[i * D16 + d], kj, kk);
             }
             s_dP[i][j] += da * qk + dm * s_beta[i] * kk;
+            db_term = dm * s_P[i][j] * kk;
         }
+        s_ks[i][j] = db_term;
     }
     __syncthreads();
 
-    /* Accumulate dbeta_M[i] = sum_{j<i} dM[i][j] * P[i][j] * (k_i . k_j) */
-    if (tid < 16) {
-        int i = tid;
-        if (i < L) {
-            float db_m = 0.0f;
-            for (int j = 0; j < i; j++) {
-                float kk = 0.0f;
-                for (int d = 0; d < D; d++) {
-                    kk = fmaf(K_hat[base_cd + (size_t)i * (size_t)D16 + (size_t)d],
-                              K_hat[base_cd + (size_t)j * (size_t)D16 + (size_t)d], kk);
-                }
-                db_m = fmaf(s_dM[i][j] * s_P[i][j], kk, db_m);
-            }
-            s_dbeta[i] += db_m;
-        }
+    /* Reduce dbeta_M[i] = sum_{j<i} s_ks[i][j] across all 128 threads (8 threads per row) */
+    {
+        int i   = tid >> 3;
+        int sub = tid & 7;
+        float db_m = (i < L) ? (s_ks[i][sub] + s_ks[i][sub + 8]) : 0.0f;
+        db_m += __shfl_xor_sync(0xffffffffu, db_m, 4);
+        db_m += __shfl_xor_sync(0xffffffffu, db_m, 2);
+        db_m += __shfl_xor_sync(0xffffffffu, db_m, 1);
+        if (sub == 0 && i < L) s_dbeta[i] += db_m;
     }
 
-    /* 3. Assemble full dQ_hat and dK_hat */
+    /* 3. Assemble full dQ_hat and dK_hat (reading cached K_hat from SMEM) */
     for (int idx = tid; idx < cd_elems; idx += 128) {
         int i = idx / D16;
         int d = idx % D16;
@@ -1325,7 +1383,7 @@ static void k_gdn_chunk_grads_bwd(
             /* dQ_A[i] += sum_{j <= i} (dA[i][j] * P[i][j]) * K[j] */
             for (int j = 0; j <= i; j++) {
                 float w = s_dA[i][j] * s_P[i][j];
-                dq_h = fmaf(w, K_hat[base_cd + (size_t)j * (size_t)D16 + (size_t)d], dq_h);
+                dq_h = fmaf(w, s_khat[j * D16 + d], dq_h);
             }
             /* dK_A[i] += sum_{r >= i} (dA[r][i] * P[r][i]) * Q[r] */
             for (int r = i; r < L; r++) {
@@ -1336,11 +1394,11 @@ static void k_gdn_chunk_grads_bwd(
             float bi = s_beta[i];
             for (int j = 0; j < i; j++) {
                 float w = s_dM[i][j] * bi * s_P[i][j];
-                dk_h = fmaf(w, K_hat[base_cd + (size_t)j * (size_t)D16 + (size_t)d], dk_h);
+                dk_h = fmaf(w, s_khat[j * D16 + d], dk_h);
             }
             for (int r = i + 1; r < L; r++) {
                 float w = s_dM[r][i] * s_beta[r] * s_P[r][i];
-                dk_h = fmaf(w, K_hat[base_cd + (size_t)r * (size_t)D16 + (size_t)d], dk_h);
+                dk_h = fmaf(w, s_khat[r * D16 + d], dk_h);
             }
             s_dq[i][d] = dq_h;
             s_dk[i][d] = dk_h;

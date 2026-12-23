@@ -173,6 +173,66 @@ static __device__ __forceinline__ void tkm_fa2_load_tile64_sync(
     }
 }
 
+/* Load a [32 x HEAD_DIM] tile from GMEM into swizzled SMEM using 128 threads (16B cp.async).
+   Requires 16B-aligned src and (row_stride % 8) == 0. Caller calls tkm_cp_async_commit(). */
+template<int HEAD_DIM, typename ActT>
+static __device__ __forceinline__ void tkm_fa2_load_tile32_async(
+    ActT *smem, const ActT *gmem, int row_stride, int row_base, int Seq, int tid) {
+    constexpr int TOTAL_CHUNKS = (32 * HEAD_DIM) / 8; /* 256 for HD=64, 512 for HD=128 */
+    constexpr int CHUNKS_PER_ROW = HEAD_DIM / 8;      /* 8 for HD=64, 16 for HD=128 */
+    #pragma unroll
+    for (int idx = tid; idx < TOTAL_CHUNKS; idx += 128) {
+        int r = idx / CHUNKS_PER_ROW;
+        int c = (idx % CHUNKS_PER_ROW) << 3;
+        int g_r = row_base + r;
+        ActT *dst = &smem[tkm_fa2_swiz<HEAD_DIM>(r, c)];
+        if (g_r < Seq) {
+            tkm_cp_async_cg_16(dst, &gmem[(size_t)g_r * row_stride + c]);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+/* Synchronous fallback loader for [32 x HEAD_DIM] into swizzled SMEM (handles unaligned strides). */
+template<int HEAD_DIM, typename ActT>
+static __device__ __forceinline__ void tkm_fa2_load_tile32_sync(
+    ActT *smem, const ActT *gmem, int row_stride, int row_base, int Seq, int tid) {
+    constexpr int TOTAL_CHUNKS = (32 * HEAD_DIM) / 8;
+    constexpr int CHUNKS_PER_ROW = HEAD_DIM / 8;
+    const bool aligned16 = (((uintptr_t)gmem & 15u) == 0u) && ((row_stride & 7) == 0);
+    for (int idx = tid; idx < TOTAL_CHUNKS; idx += 128) {
+        int r = idx / CHUNKS_PER_ROW;
+        int c = (idx % CHUNKS_PER_ROW) << 3;
+        int g_r = row_base + r;
+        ActT *dst = &smem[tkm_fa2_swiz<HEAD_DIM>(r, c)];
+        if (g_r < Seq) {
+            const ActT *src = &gmem[(size_t)g_r * row_stride + c];
+            if (aligned16) {
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 8; k++) dst[k] = src[k];
+            }
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
+/* Vectorized 8-element FP16/BF16 dot product from two 16-byte uint4 loads */
+template<typename ActT>
+static __device__ __forceinline__ float tkm_fa2_dot8_u4(uint4 a, uint4 b) {
+    const ActT *pa = reinterpret_cast<const ActT*>(&a);
+    const ActT *pb = reinterpret_cast<const ActT*>(&b);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        acc = fmaf(tkm_to_float<ActT>(pa[k]), tkm_to_float<ActT>(pb[k]), acc);
+    }
+    return acc;
+}
+
 /* Inline masking helper shared by Fwd, Bwd dQ, and Bwd dKV */
 static __device__ __forceinline__ bool tkm_fa2_is_masked(
     int q_pos, int key_pos, int Seq, int causal, int window, int win_2d, int grid_w) {

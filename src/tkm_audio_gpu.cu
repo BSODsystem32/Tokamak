@@ -86,20 +86,27 @@ static __device__ __forceinline__ void stockham_stage_400_gpu(
     }
 }
 
-/* Kernel 1: Center reflect padding (200) + Hann window + 400-pt Stockham RFFT -> power[n_frames, 201] */
+/* Kernel 1 (Fused): Center reflect padding (200) + Hann window + 400-pt Stockham RFFT
+   + Sparse Slaney Mel projection + log10 + global max reduction (zero d_pwr GMEM traffic) */
 __global__ __launch_bounds__(128, 4)
-static void k_whisper_stft_power(
+static void k_whisper_stft_mel_log10_max(
     const float * __restrict__ d_pcm,
     size_t wav_len,
     size_t target_samples,
     const float * __restrict__ d_w_re,
     const float * __restrict__ d_w_im,
     const float * __restrict__ d_hann,
-    float * __restrict__ d_pwr,
-    int n_frames) {
+    const float * __restrict__ d_fb,
+    const int2  * __restrict__ d_fb_span,
+    float * __restrict__ d_mel,
+    int   * __restrict__ d_max_bits,
+    int n_frames,
+    int n_mels) {
     int t = (int)blockIdx.x;
     if (t >= n_frames) return;
-    int tid = (int)threadIdx.x;
+    int tid  = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid  = tid >> 5;
 
     __shared__ float re0[400];
     __shared__ float im0[400];
@@ -138,45 +145,21 @@ static void k_whisper_stft_power(
     stockham_stage_400_gpu(re1, im1, re0, im0, d_w_re, d_w_im, 5, 80, tid);
     __syncthreads();
 
-    float *out_row = d_pwr + (size_t)t * 201u;
+    /* Power spectrum stays in SMEM (re1[0..200]); zero global d_pwr round-trip */
     for (int k = tid; k <= 200; k += 128) {
         float rr = re0[k], ii = im0[k];
-        out_row[k] = rr * rr + ii * ii;
-    }
-}
-
-/* Kernel 2: Slaney Mel projection + log10 + global max reduction */
-__global__ __launch_bounds__(128, 4)
-static void k_whisper_mel_log10_max(
-    const float * __restrict__ d_pwr,
-    const float * __restrict__ d_fb,
-    float * __restrict__ d_mel,
-    int * __restrict__ d_max_bits,
-    int n_frames,
-    int n_mels) {
-    int t = (int)blockIdx.x;
-    if (t >= n_frames) return;
-    int tid  = (int)threadIdx.x;
-    int lane = tid & 31;
-    int wid  = tid >> 5;
-
-    __shared__ float s_pwr[201];
-    __shared__ float s_red[4];
-
-    const float *pwr_row = d_pwr + (size_t)t * 201u;
-    for (int k = tid; k <= 200; k += 128) {
-        s_pwr[k] = __ldg(&pwr_row[k]);
+        re1[k] = rr * rr + ii * ii;
     }
     __syncthreads();
 
     float local_max = -1e30f;
     float *mel_row = d_mel + (size_t)t * (size_t)n_mels;
     for (int m = tid; m < n_mels; m += 128) {
+        int2 sp = __ldg(&d_fb_span[m]);
         const float *f_m = d_fb + (size_t)m * 201u;
         float e = 0.0f;
-        #pragma unroll 4
-        for (int k = 0; k <= 200; k++) {
-            e = fmaf(__ldg(&f_m[k]), s_pwr[k], e);
+        for (int k = sp.x; k <= sp.y; k++) {
+            e = fmaf(__ldg(&f_m[k]), re1[k], e);
         }
         if (e < 1e-10f) e = 1e-10f;
         float lv = log10f(e);
@@ -189,11 +172,11 @@ static void k_whisper_mel_log10_max(
         float other = __shfl_xor_sync(0xffffffffu, local_max, mask);
         if (other > local_max) local_max = other;
     }
-    if (lane == 0) s_red[wid] = local_max;
+    if (lane == 0) im1[wid] = local_max;
     __syncthreads();
 
     if (wid == 0) {
-        float v = (lane < 4) ? s_red[lane] : -1e30f;
+        float v = (lane < 4) ? im1[lane] : -1e30f;
         float o2 = __shfl_xor_sync(0xffffffffu, v, 2); if (o2 > v) v = o2;
         float o1 = __shfl_xor_sync(0xffffffffu, v, 1); if (o1 > v) v = o1;
         if (lane == 0) {
@@ -238,7 +221,7 @@ static double gpu_slaney_mel_to_hz(double mel) {
     return min_log_hz * exp(logstep * (mel - min_log_mel));
 }
 
-static void build_slaney_mel_fb_host(int n_mels, float *out_fb) {
+static void build_slaney_mel_fb_host(int n_mels, float *out_fb, int2 *out_span) {
     const int sample_rate = 16000;
     const int n_fft = 400;
     const int n_freqs = 201;
@@ -255,14 +238,21 @@ static void build_slaney_mel_fb_host(int n_mels, float *out_fb) {
         double d_up   = f_right  - f_center;
         double enorm  = 2.0 / (f_right - f_left);
         float *row = out_fb + (size_t)m * (size_t)n_freqs;
+        int k_lo = n_freqs, k_hi = -1;
         for (int k = 0; k < n_freqs; k++) {
             double fk = (double)k * (double)sample_rate / (double)n_fft;
             double lower = (d_down > 0.0) ? ((fk - f_left) / d_down) : 0.0;
             double upper = (d_up   > 0.0) ? ((f_right - fk) / d_up)  : 0.0;
             double w = (lower < upper) ? lower : upper;
             if (w < 0.0) w = 0.0;
-            row[k] = (float)(w * enorm);
+            float fw = (float)(w * enorm);
+            row[k] = fw;
+            if (fw != 0.0f) {
+                if (k < k_lo) k_lo = k;
+                if (k > k_hi) k_hi = k;
+            }
         }
+        out_span[m] = make_int2(k_lo, k_hi);
     }
 }
 
@@ -272,11 +262,10 @@ struct TkmAudioGpuCache {
     float *d_w_im      = NULL;
     float *d_hann      = NULL;
     float *d_fb        = NULL;
+    int2  *d_fb_span   = NULL;
     int    fb_n_mels   = 0;
     float *d_pcm       = NULL;
     size_t pcm_cap     = 0;
-    float *d_pwr       = NULL;
-    size_t pwr_cap     = 0;
     float *d_mel       = NULL;
     size_t mel_cap     = 0;
     int   *d_max_bits  = NULL;
@@ -286,11 +275,11 @@ struct TkmAudioGpuCache {
         if (d_w_im)     { cudaFree(d_w_im);     d_w_im = NULL; }
         if (d_hann)     { cudaFree(d_hann);     d_hann = NULL; }
         if (d_fb)       { cudaFree(d_fb);       d_fb = NULL; }
+        if (d_fb_span)  { cudaFree(d_fb_span);  d_fb_span = NULL; }
         if (d_pcm)      { cudaFree(d_pcm);      d_pcm = NULL; }
-        if (d_pwr)      { cudaFree(d_pwr);      d_pwr = NULL; }
         if (d_mel)      { cudaFree(d_mel);      d_mel = NULL; }
         if (d_max_bits) { cudaFree(d_max_bits); d_max_bits = NULL; }
-        fb_n_mels = 0; pcm_cap = 0; pwr_cap = 0; mel_cap = 0;
+        fb_n_mels = 0; pcm_cap = 0; mel_cap = 0;
         device_id = -1;
     }
 };
@@ -325,20 +314,30 @@ static int ensure_audio_gpu_tables(int cur_dev, int n_mels) {
             return 0;
         }
     }
-    if (g_audio_gpu.fb_n_mels != n_mels || !g_audio_gpu.d_fb) {
-        if (g_audio_gpu.d_fb) { cudaFree(g_audio_gpu.d_fb); g_audio_gpu.d_fb = NULL; }
+    if (g_audio_gpu.fb_n_mels != n_mels || !g_audio_gpu.d_fb || !g_audio_gpu.d_fb_span) {
+        if (g_audio_gpu.d_fb)      { cudaFree(g_audio_gpu.d_fb);      g_audio_gpu.d_fb = NULL; }
+        if (g_audio_gpu.d_fb_span) { cudaFree(g_audio_gpu.d_fb_span); g_audio_gpu.d_fb_span = NULL; }
         g_audio_gpu.fb_n_mels = 0;
         size_t fb_elems = (size_t)n_mels * 201u;
-        float *h_fb = (float*)malloc(fb_elems * sizeof(float));
-        if (!h_fb) return 0;
-        build_slaney_mel_fb_host(n_mels, h_fb);
+        float *h_fb   = (float*)malloc(fb_elems * sizeof(float));
+        int2  *h_span = (int2*)malloc((size_t)n_mels * sizeof(int2));
+        if (!h_fb || !h_span) { free(h_fb); free(h_span); return 0; }
+        build_slaney_mel_fb_host(n_mels, h_fb, h_span);
         cudaError_t e1 = cudaMalloc(&g_audio_gpu.d_fb, fb_elems * sizeof(float));
         cudaError_t e2 = (e1 == cudaSuccess)
-            ? cudaMemcpy(g_audio_gpu.d_fb, h_fb, fb_elems * sizeof(float), cudaMemcpyHostToDevice)
+            ? cudaMalloc(&g_audio_gpu.d_fb_span, (size_t)n_mels * sizeof(int2))
             : e1;
+        cudaError_t e3 = (e2 == cudaSuccess)
+            ? cudaMemcpy(g_audio_gpu.d_fb, h_fb, fb_elems * sizeof(float), cudaMemcpyHostToDevice)
+            : e2;
+        cudaError_t e4 = (e3 == cudaSuccess)
+            ? cudaMemcpy(g_audio_gpu.d_fb_span, h_span, (size_t)n_mels * sizeof(int2), cudaMemcpyHostToDevice)
+            : e3;
         free(h_fb);
-        if (e2 != cudaSuccess) {
-            if (g_audio_gpu.d_fb) { cudaFree(g_audio_gpu.d_fb); g_audio_gpu.d_fb = NULL; }
+        free(h_span);
+        if (e4 != cudaSuccess) {
+            if (g_audio_gpu.d_fb)      { cudaFree(g_audio_gpu.d_fb);      g_audio_gpu.d_fb = NULL; }
+            if (g_audio_gpu.d_fb_span) { cudaFree(g_audio_gpu.d_fb_span); g_audio_gpu.d_fb_span = NULL; }
             return 0;
         }
         g_audio_gpu.fb_n_mels = n_mels;
@@ -366,7 +365,6 @@ extern "C" TKM_API int tkm_gpu_whisper_log_mel(
     size_t target_samples = (size_t)n_frames_target * 160u;
     if (target_samples < 400u) target_samples = 400u;
     size_t copy_n   = (num_samples < target_samples) ? num_samples : target_samples;
-    size_t pwr_need = (size_t)n_frames_target * 201u;
     size_t mel_need = (size_t)n_frames_target * (size_t)n_mels;
 
     std::lock_guard<std::mutex> lk(g_audio_gpu_mtx);
@@ -376,11 +374,6 @@ extern "C" TKM_API int tkm_gpu_whisper_log_mel(
         if (g_audio_gpu.d_pcm) { cudaFree(g_audio_gpu.d_pcm); g_audio_gpu.d_pcm = NULL; g_audio_gpu.pcm_cap = 0; }
         if (cudaMalloc(&g_audio_gpu.d_pcm, copy_n * sizeof(float)) != cudaSuccess) return 0;
         g_audio_gpu.pcm_cap = copy_n;
-    }
-    if (pwr_need > g_audio_gpu.pwr_cap) {
-        if (g_audio_gpu.d_pwr) { cudaFree(g_audio_gpu.d_pwr); g_audio_gpu.d_pwr = NULL; g_audio_gpu.pwr_cap = 0; }
-        if (cudaMalloc(&g_audio_gpu.d_pwr, pwr_need * sizeof(float)) != cudaSuccess) return 0;
-        g_audio_gpu.pwr_cap = pwr_need;
     }
     if (mel_need > g_audio_gpu.mel_cap) {
         if (g_audio_gpu.d_mel) { cudaFree(g_audio_gpu.d_mel); g_audio_gpu.d_mel = NULL; g_audio_gpu.mel_cap = 0; }
@@ -399,13 +392,11 @@ extern "C" TKM_API int tkm_gpu_whisper_log_mel(
     if (cudaMemcpy(g_audio_gpu.d_max_bits, &init_bits, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess)
         return 0;
 
-    k_whisper_stft_power<<<(unsigned int)n_frames_target, 128>>>(
+    k_whisper_stft_mel_log10_max<<<(unsigned int)n_frames_target, 128>>>(
         g_audio_gpu.d_pcm, copy_n, target_samples,
         g_audio_gpu.d_w_re, g_audio_gpu.d_w_im, g_audio_gpu.d_hann,
-        g_audio_gpu.d_pwr, n_frames_target);
-
-    k_whisper_mel_log10_max<<<(unsigned int)n_frames_target, 128>>>(
-        g_audio_gpu.d_pwr, g_audio_gpu.d_fb, g_audio_gpu.d_mel, g_audio_gpu.d_max_bits,
+        g_audio_gpu.d_fb, g_audio_gpu.d_fb_span,
+        g_audio_gpu.d_mel, g_audio_gpu.d_max_bits,
         n_frames_target, n_mels);
 
     unsigned int norm_blocks = (unsigned int)((mel_need + 255u) / 256u);

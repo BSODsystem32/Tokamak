@@ -2676,6 +2676,31 @@ static void emit_ssm_state_eval(StrBuf *sb, const TkmOpSpec *spec, const char *e
     if (code) { sb_printf(sb, "%s\n", code); free(code); }
 }
 
+static int expr_is_zero_literal(const char *s) {
+    if (!s) return 1;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '(') s++;
+    if (*s == '+' || *s == '-') s++;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || v != 0.0) return 0;
+    if (*end == 'f' || *end == 'F') end++;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r' || *end == ')') end++;
+    return (*end == '\0');
+}
+
+static int expr_uses_ident(const char *expr, const char *ident) {
+    if (!expr || !ident || !ident[0]) return 0;
+    size_t n = strlen(ident);
+    for (const char *p = expr; *p; p++) {
+        if (strncmp(p, ident, n) == 0) {
+            int prev_ok = (p == expr) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+            int next_ok = !(isalnum((unsigned char)p[n]) || p[n] == '_');
+            if (prev_ok && next_ok) return 1;
+        }
+    }
+    return 0;
+}
+
 static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backward) {
     unsigned int emitted_helpers = 0;
     for (int nid = 0; nid < g->num_nodes; nid++) {
@@ -2687,7 +2712,12 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
         int NT = (D <= 32) ? 32 : ((D <= 64) ? 64 : 128);
         int NW = NT / 32;
         int min_blks = 256 / NT;
+        int full_nt = (D == NT);
+        int use_smem_ds = (D <= 64); /* D=32: 4 KB, D=64: 16 KB (0 bank conflict); D>64 stays local */
         const char *sync_stmt = (NW == 1) ? "__syncwarp();" : "__syncthreads();";
+        const char *if_tid    = full_nt ? "" : "if (tid < D) ";
+        const char *and_tid   = full_nt ? "" : " && tid < D";
+        const char *ds_at     = use_smem_ds ? "s_ds[i][tid]" : "ds_col[i]";
 
         if (NW == 1 && !(emitted_helpers & 1u)) {
             emitted_helpers |= 1u;
@@ -2766,6 +2796,13 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
         char *dst_dg = sp_state ? diff_hook_spec_wrt(sp_state, "g") : NULL;
         char *dst_db = sp_state ? diff_hook_spec_wrt(sp_state, "b") : NULL;
 
+        int state_uses_u_fwd = sp_state ? expr_uses_ident(sp_state->fwd_expr, "u") : 1;
+        int state_needs_du   = sp_state ? !expr_is_zero_literal(dst_du) : 1;
+        int state_uses_u_bwd = state_uses_u_fwd || state_needs_du ||
+                               (sp_state && (expr_uses_ident(dst_ds, "u") || expr_uses_ident(dst_dk, "u") ||
+                                             expr_uses_ident(dst_dv, "u") || expr_uses_ident(dst_dg, "u") ||
+                                             expr_uses_ident(dst_db, "u")));
+
         sb_printf(sb, "// --- v14.0.0 Programmable GatedDeltaNet JIT (node #%d, D=%d, NT=%d) ---\n", nid, D, NT);
 
         /* ---- Forward Kernel ---- */
@@ -2793,34 +2830,44 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             "    size_t head_state_elems = (size_t)D * (size_t)D;\n"
             "    float *st_ptr = state_inout ? (state_inout + ((size_t)slot_b * (size_t)H + (size_t)h) * head_state_elems) : 0;\n"
             "    float s_col[%d];\n"
-            "    for (int i = 0; i < D; i++) s_col[i] = (load_state && st_ptr && tid < D) ? st_ptr[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
+            "    for (int i = 0; i < D; i++) s_col[i] = (load_state && st_ptr%s) ? st_ptr[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
             "    int inner = H * D; float inv_sqrt_d = rsqrtf((float)D);\n"
             "    float bias_beta = b_ba ? b_ba[h] : -1.0f; float bias_alpha = b_ba ? b_ba[H + h] : 2.0f;\n"
             "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
             "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
             "    int num_chk = (T_cap + 15) / 16;\n"
             "    for (int t = 0; t < act_t; t++) {\n"
-            "        if (chk_states && (t & 15) == 0 && tid < D) {\n"
+            "        if (chk_states && (t & 15) == 0%s) {\n"
             "            int chk_idx = t / 16;\n"
             "            float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk_idx) * (size_t)H + (size_t)h) * head_state_elems;\n"
             "            for (int i = 0; i < D; i++) cp[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];\n"
             "        }\n"
             "        size_t row = (size_t)b * (size_t)T_cap + (size_t)t;\n"
-            "        const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n"
-            "        float qv = (tid < D) ? __half2float(__ldg(&qkv_r[h * D + tid])) : 0.0f;\n"
-            "        float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
-            "        float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
+            "        const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n",
+            D, and_tid,
+            sp_decay ? sp_decay->default_fval : 1.0f,
+            sp_beta  ? sp_beta->default_fval  : 1.0f,
+            and_tid);
+        if (full_nt) {
+            sb_printf(sb,
+                "        float qv = __half2float(__ldg(&qkv_r[h * D + tid]));\n"
+                "        float kv = __half2float(__ldg(&qkv_r[inner + h * D + tid]));\n"
+                "        float vv = __half2float(__ldg(&qkv_r[2 * inner + h * D + tid]));\n");
+        } else {
+            sb_printf(sb,
+                "        float qv = (tid < D) ? __half2float(__ldg(&qkv_r[h * D + tid])) : 0.0f;\n"
+                "        float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
+                "        float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n");
+        }
+        sb_printf(sb,
             "        float q_sq = %s(qv * qv%s);\n"
             "        float k_sq = %s(kv * kv%s);\n"
             "        float rq = rsqrtf(q_sq + 1e-6f); float rk = rsqrtf(k_sq + 1e-6f);\n"
-            "        if (tid < D) { s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
+            "        %s{ s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
             "        %s\n"
             "        float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
             "        float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
-            D,
-            sp_decay ? sp_decay->default_fval : 1.0f,
-            sp_beta  ? sp_beta->default_fval  : 1.0f,
-            red_fn, red_arg, red_fn, red_arg, sync_stmt);
+            red_fn, red_arg, red_fn, red_arg, if_tid, sync_stmt);
 
         if (sp_beta) {
             sb_printf(sb, "        float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -2837,11 +2884,15 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             sb_printf(sb, "        float gamma = tkm_sigmoidf(raw_a);\n");
         }
 
-        sb_printf(sb,
-            "        if (tid < D) {\n"
-            "            float u_raw = 0.0f;\n"
-            "            for (int i = 0; i < D; i++) u_raw = fmaf(s_col[i], s_k[i], u_raw);\n"
-            "            float o_val = 0.0f;\n");
+        sb_printf(sb, "        %s{\n", if_tid);
+        if (state_uses_u_fwd) {
+            sb_printf(sb,
+                "            float u_raw = 0.0f;\n"
+                "            for (int i = 0; i < D; i++) u_raw = fmaf(s_col[i], s_k[i], u_raw);\n");
+        } else {
+            sb_printf(sb, "            float u_raw = 0.0f; (void)u_raw;\n");
+        }
+        sb_printf(sb, "            float o_val = 0.0f;\n");
         if (sp_state) {
             sb_printf(sb, "            { const float fval = %.6ff; (void)fval;\n"
                           "            for (int i = 0; i < D; i++) {\n"
@@ -2869,10 +2920,10 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             "        }\n"
             "        %s\n"
             "    }\n"
-            "    if (st_ptr && !spec_states_out && tid < D) {\n"
+            "    if (st_ptr && !spec_states_out%s) {\n"
             "        for (int i = 0; i < D; i++) st_ptr[(size_t)i * (size_t)D + (size_t)tid] = s_col[i];\n"
             "    }\n"
-            "}\n\n", sync_stmt);
+            "}\n\n", sync_stmt, and_tid);
 
         /* ---- Backward 16-Step Checkpointed Adjoint Kernel ---- */
         if (include_backward) {
@@ -2890,16 +2941,24 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 NT, min_blks, nid, D);
             if (NW == 1) {
                 sb_printf(sb,
-                    "    __shared__ float s_q[%d]; __shared__ float s_k[%d];\n"
-                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
-                    "    int tid = threadIdx.x;\n", D, D);
+                    "    __shared__ float s_q[%d]; __shared__ float s_k[%d];\n", D, D);
             } else {
                 sb_printf(sb,
                     "    __shared__ float s_q[%d]; __shared__ float s_k[%d]; __shared__ float s_red[%d];\n"
-                    "    __shared__ float s_dq[%d][%d]; __shared__ float s_dk[%d][%d];\n"
-                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
-                    "    int tid = threadIdx.x; int lane = tid & 31; int wid = tid >> 5;\n",
+                    "    __shared__ float s_dq[%d][%d]; __shared__ float s_dk[%d][%d];\n",
                     D, D, NW, NW, D, NW, D);
+            }
+            if (use_smem_ds) {
+                sb_printf(sb, "    __shared__ float s_ds[%d][%d];\n", D, D);
+            }
+            if (NW == 1) {
+                sb_printf(sb,
+                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
+                    "    int tid = threadIdx.x;\n");
+            } else {
+                sb_printf(sb,
+                    "    int bh = blockIdx.x; int b = bh / H; int h = bh %% H;\n"
+                    "    int tid = threadIdx.x; int lane = tid & 31; int wid = tid >> 5;\n");
             }
             sb_printf(sb,
                 "    if (b >= B) return;\n"
@@ -2908,30 +2967,57 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
                 "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
                 "    int num_chk = (T + 15) / 16;\n"
-                "    size_t head_state_elems = (size_t)D * (size_t)D;\n"
-                "    float ds_col[%d]; for (int i = 0; i < D; i++) ds_col[i] = 0.0f;\n"
+                "    size_t head_state_elems = (size_t)D * (size_t)D;\n",
+                sp_decay ? sp_decay->default_fval : 1.0f,
+                sp_beta  ? sp_beta->default_fval  : 1.0f);
+            if (use_smem_ds) {
+                sb_printf(sb, "    %sfor (int i = 0; i < D; i++) s_ds[i][tid] = 0.0f;\n", if_tid);
+            } else {
+                sb_printf(sb, "    float ds_col[%d]; for (int i = 0; i < D; i++) ds_col[i] = 0.0f;\n", D);
+            }
+            sb_printf(sb,
                 "    float db_beta_acc = 0.0f, db_alpha_acc = 0.0f, dw_dec_acc = 0.0f, dw_bet_acc = 0.0f;\n"
                 "    float *my_ws = chunk_ws + (size_t)bh * 16 * head_state_elems;\n"
                 "    for (int chk = num_chk - 1; chk >= 0; chk--) {\n"
                 "        int t_start = chk * 16; int t_end = t_start + 16; if (t_end > T) t_end = T; int c_len = t_end - t_start;\n"
                 "        {\n"
-                "            const float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk) * (size_t)H + (size_t)h) * head_state_elems;\n"
-                "            if (tid < D) for (int i = 0; i < D; i++) my_ws[(size_t)i * (size_t)D + (size_t)tid] = cp[(size_t)i * (size_t)D + (size_t)tid];\n"
-                "            %s\n"
-                "            for (int tl = 0; tl < c_len - 1; tl++) {\n"
-                "                int t = t_start + tl; size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
-                "                const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n"
-                "                float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
-                "                float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
+                "            const float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk) * (size_t)H + (size_t)h) * head_state_elems;\n");
+            const int reg_replay = (D <= 32);
+            if (reg_replay) {
+                sb_printf(sb,
+                    "            float s_r[%d];\n"
+                    "            %sfor (int i = 0; i < D; i++) { float v0 = cp[(size_t)i * (size_t)D + (size_t)tid]; s_r[i] = v0; my_ws[(size_t)i * (size_t)D + (size_t)tid] = v0; }\n"
+                    "            %s\n"
+                    "            for (int tl = 0; tl < c_len - 1; tl++) {\n"
+                    "                int t = t_start + tl; size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
+                    "                const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n",
+                    D, if_tid, sync_stmt);
+            } else {
+                sb_printf(sb,
+                    "            %sfor (int i = 0; i < D; i++) my_ws[(size_t)i * (size_t)D + (size_t)tid] = cp[(size_t)i * (size_t)D + (size_t)tid];\n"
+                    "            %s\n"
+                    "            for (int tl = 0; tl < c_len - 1; tl++) {\n"
+                    "                int t = t_start + tl; size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
+                    "                const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n",
+                    if_tid, sync_stmt);
+            }
+            if (full_nt) {
+                sb_printf(sb,
+                    "                float kv = __half2float(__ldg(&qkv_r[inner + h * D + tid]));\n"
+                    "                float vv = __half2float(__ldg(&qkv_r[2 * inner + h * D + tid]));\n");
+            } else {
+                sb_printf(sb,
+                    "                float kv = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
+                    "                float vv = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n");
+            }
+            sb_printf(sb,
                 "                float k_sq = %s(kv * kv%s);\n"
                 "                float rk = rsqrtf(k_sq + 1e-6f);\n"
-                "                if (tid < D) s_k[tid] = kv * rk;\n"
+                "                %ss_k[tid] = kv * rk;\n"
                 "                %s\n"
                 "                float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
                 "                float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
-                sp_decay ? sp_decay->default_fval : 1.0f,
-                sp_beta  ? sp_beta->default_fval  : 1.0f,
-                D, sync_stmt, red_fn, red_arg, sync_stmt);
+                red_fn, red_arg, if_tid, sync_stmt);
 
             if (sp_beta) {
                 sb_printf(sb, "                float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -2949,27 +3035,40 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             }
 
             sb_printf(sb,
-                "                if (tid < D) {\n"
-                "                    const float *prev_s = my_ws + (size_t)tl * head_state_elems;\n"
-                "                    float       *next_s = my_ws + (size_t)(tl + 1) * head_state_elems;\n"
-                "                    float u_raw = 0.0f;\n"
-                "                    for (int i = 0; i < D; i++) u_raw = fmaf(prev_s[(size_t)i * (size_t)D + (size_t)tid], s_k[i], u_raw);\n");
+                "                %s{\n"
+                "                    %s"
+                "                    float       *next_s = my_ws + (size_t)(tl + 1) * head_state_elems;\n",
+                if_tid,
+                reg_replay ? "" : "const float *prev_s = my_ws + (size_t)tl * head_state_elems;\n");
+            if (state_uses_u_fwd) {
+                sb_printf(sb,
+                    "                    float u_raw = 0.0f;\n"
+                    "                    for (int i = 0; i < D; i++) u_raw = fmaf(%s, s_k[i], u_raw);\n",
+                    reg_replay ? "s_r[i]" : "prev_s[(size_t)i * (size_t)D + (size_t)tid]");
+            } else {
+                sb_printf(sb, "                    float u_raw = 0.0f; (void)u_raw;\n");
+            }
             if (sp_state) {
                 sb_printf(sb, "                    { const float fval = %.6ff; (void)fval;\n"
                               "                    for (int i = 0; i < D; i++) {\n"
-                              "                        float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid]; float ki = s_k[i]; float ns = 0.0f;\n",
-                              sp_state->default_fval);
+                              "                        float sp = %s; float ki = s_k[i]; float ns = 0.0f;\n",
+                              sp_state->default_fval,
+                              reg_replay ? "s_r[i]" : "prev_s[(size_t)i * (size_t)D + (size_t)tid]");
                 emit_ssm_state_eval(sb, sp_state, sp_state->fwd_expr, "ns", "=",
                                     "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
-                sb_printf(sb, "                        next_s[(size_t)i * (size_t)D + (size_t)tid] = ns;\n"
-                              "                    } }\n");
+                sb_printf(sb, "                        %snext_s[(size_t)i * (size_t)D + (size_t)tid] = ns;\n"
+                              "                    } }\n",
+                              reg_replay ? "s_r[i] = ns; " : "");
             } else {
                 sb_printf(sb,
                     "                    float delta = beta * (vv - gamma * u_raw);\n"
                     "                    for (int i = 0; i < D; i++) {\n"
-                    "                        float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];\n"
-                    "                        next_s[(size_t)i * (size_t)D + (size_t)tid] = fmaf(gamma, sp, s_k[i] * delta);\n"
-                    "                    }\n");
+                    "                        float sp = %s;\n"
+                    "                        float ns = fmaf(gamma, sp, s_k[i] * delta);\n"
+                    "                        %snext_s[(size_t)i * (size_t)D + (size_t)tid] = ns;\n"
+                    "                    }\n",
+                    reg_replay ? "s_r[i]" : "prev_s[(size_t)i * (size_t)D + (size_t)tid]",
+                    reg_replay ? "s_r[i] = ns; " : "");
             }
             sb_printf(sb,
                 "                }\n"
@@ -2978,19 +3077,30 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "        }\n"
                 "        for (int tl = c_len - 1; tl >= 0; tl--) {\n"
                 "            int t = t_start + tl; size_t row = (size_t)b * (size_t)T + (size_t)t;\n"
-                "            const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n"
-                "            float qv  = (tid < D) ? __half2float(__ldg(&qkv_r[h * D + tid])) : 0.0f;\n"
-                "            float kv  = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
-                "            float vv  = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
-                "            float doj = (tid < D) ? __half2float(__ldg(&dOut_h[row * (size_t)inner + (size_t)(h * D + tid)])) : 0.0f;\n"
+                "            const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);\n",
+                sync_stmt);
+            if (full_nt) {
+                sb_printf(sb,
+                    "            float qv  = __half2float(__ldg(&qkv_r[h * D + tid]));\n"
+                    "            float kv  = __half2float(__ldg(&qkv_r[inner + h * D + tid]));\n"
+                    "            float vv  = __half2float(__ldg(&qkv_r[2 * inner + h * D + tid]));\n"
+                    "            float doj = __half2float(__ldg(&dOut_h[row * (size_t)inner + (size_t)(h * D + tid)]));\n");
+            } else {
+                sb_printf(sb,
+                    "            float qv  = (tid < D) ? __half2float(__ldg(&qkv_r[h * D + tid])) : 0.0f;\n"
+                    "            float kv  = (tid < D) ? __half2float(__ldg(&qkv_r[inner + h * D + tid])) : 0.0f;\n"
+                    "            float vv  = (tid < D) ? __half2float(__ldg(&qkv_r[2 * inner + h * D + tid])) : 0.0f;\n"
+                    "            float doj = (tid < D) ? __half2float(__ldg(&dOut_h[row * (size_t)inner + (size_t)(h * D + tid)])) : 0.0f;\n");
+            }
+            sb_printf(sb,
                 "            float q_sq = %s(qv * qv%s);\n"
                 "            float k_sq = %s(kv * kv%s);\n"
                 "            float rq = rsqrtf(q_sq + 1e-6f); float rk = rsqrtf(k_sq + 1e-6f);\n"
-                "            if (tid < D) { s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
+                "            %s{ s_q[tid] = qv * rq * inv_sqrt_d; s_k[tid] = kv * rk; }\n"
                 "            %s\n"
                 "            float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
                 "            float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n",
-                sync_stmt, red_fn, red_arg, red_fn, red_arg, sync_stmt);
+                red_fn, red_arg, red_fn, red_arg, if_tid, sync_stmt);
 
             if (sp_beta) {
                 sb_printf(sb, "            float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
@@ -3013,28 +3123,137 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             }
 
             if (sp_state) {
+                if (state_uses_u_bwd) {
+                    sb_printf(sb,
+                        "            float u_raw = 0.0f;\n"
+                        "            %sfor (int i = 0; i < D; i++) u_raw = fmaf(prev_s[(size_t)i * (size_t)D + (size_t)tid], s_k[i], u_raw);\n",
+                        if_tid);
+                } else {
+                    sb_printf(sb, "            float u_raw = 0.0f; (void)u_raw;\n");
+                }
+                if (state_needs_du) {
+                    sb_printf(sb,
+                        "            float du_j = 0.0f, dv_j = 0.0f, dbeta_part = 0.0f, dgamma_part = 0.0f;\n"
+                        "            { const float fval = %.6ff; (void)fval;\n"
+                        "            %s{\n"
+                        "                for (int i = 0; i < D; i++) {\n"
+                        "                    float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid]; float ki = s_k[i];\n"
+                        "                    float g_ij = %s + s_q[i] * doj;\n"
+                        "                    float df_du = 0.0f;\n",
+                        sp_state->default_fval, if_tid, ds_at);
+                    emit_ssm_state_eval(sb, sp_state, dst_du, "df_du", "=",
+                                        "sp", "ki", "vv", "u_raw", "gamma", "beta", "                    ");
+                    sb_printf(sb,
+                        "                    du_j = fmaf(g_ij, df_du, du_j);\n"
+                        "                }\n"
+                        "            }\n");
+                } else {
+                    sb_printf(sb,
+                        "            float dv_j = 0.0f, dbeta_part = 0.0f, dgamma_part = 0.0f;\n"
+                        "            { const float fval = %.6ff; (void)fval;\n",
+                        sp_state->default_fval);
+                }
+                if ((D & 3) == 0) {
+                    /* 4x interleaved warp-shuffle pipelining: hides 20-cycle MIO SHFL latency */
+                    sb_printf(sb, "            for (int i = 0; i < D; i += 4) {\n"
+                                  "                float dq_p0, dq_p1, dq_p2, dq_p3;\n"
+                                  "                float dk_p0, dk_p1, dk_p2, dk_p3;\n");
+                    for (int u = 0; u < 4; u++) {
+                        char ds_u[32];
+                        snprintf(ds_u, sizeof(ds_u), use_smem_ds ? "s_ds[i+%d][tid]" : "ds_col[i+%d]", u);
+                        sb_printf(sb, "                {\n");
+                        if (full_nt) {
+                            sb_printf(sb,
+                                "                    float sp = prev_s[(size_t)(i+%d) * (size_t)D + (size_t)tid];\n"
+                                "                    float ki = s_k[i+%d];\n"
+                                "                    float g_ij = %s + s_q[i+%d] * doj;\n",
+                                u, u, ds_u, u);
+                        } else {
+                            sb_printf(sb,
+                                "                    float sp = (tid < D) ? prev_s[(size_t)(i+%d) * (size_t)D + (size_t)tid] : 0.0f;\n"
+                                "                    float ki = s_k[i+%d];\n"
+                                "                    float g_ij = (tid < D) ? (%s + s_q[i+%d] * doj) : 0.0f;\n",
+                                u, u, ds_u, u);
+                        }
+                        sb_printf(sb,
+                            "                    float st_ij = 0.0f, df_ds = 0.0f, df_dk = 0.0f, df_dv = 0.0f, df_dg = 0.0f, df_db = 0.0f;\n"
+                            "                    %s{\n", if_tid);
+                        emit_ssm_state_eval(sb, sp_state, sp_state->fwd_expr, "st_ij", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        emit_ssm_state_eval(sb, sp_state, dst_ds, "df_ds", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        emit_ssm_state_eval(sb, sp_state, dst_dk, "df_dk", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        emit_ssm_state_eval(sb, sp_state, dst_dv, "df_dv", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        emit_ssm_state_eval(sb, sp_state, dst_dg, "df_dg", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        emit_ssm_state_eval(sb, sp_state, dst_db, "df_db", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                        ");
+                        sb_printf(sb,
+                            "                        dv_j        = fmaf(g_ij, df_dv, dv_j);\n"
+                            "                        dgamma_part = fmaf(g_ij, df_dg, dgamma_part);\n"
+                            "                        dbeta_part  = fmaf(g_ij, df_db, dbeta_part);\n");
+                        if (state_needs_du) {
+                            sb_printf(sb, "                        %s = fmaf(du_j, ki, g_ij * df_ds);\n                    }\n", ds_u);
+                        } else {
+                            sb_printf(sb, "                        %s = g_ij * df_ds;\n                    }\n", ds_u);
+                        }
+                        if (full_nt) {
+                            sb_printf(sb, "                    dq_p%d = st_ij * doj;\n", u);
+                            if (state_needs_du)
+                                sb_printf(sb, "                    dk_p%d = fmaf(du_j, sp, g_ij * df_dk);\n", u);
+                            else
+                                sb_printf(sb, "                    dk_p%d = g_ij * df_dk;\n", u);
+                        } else {
+                            sb_printf(sb, "                    dq_p%d = (tid < D) ? (st_ij * doj) : 0.0f;\n", u);
+                            if (state_needs_du)
+                                sb_printf(sb, "                    dk_p%d = (tid < D) ? fmaf(du_j, sp, g_ij * df_dk) : 0.0f;\n", u);
+                            else
+                                sb_printf(sb, "                    dk_p%d = (tid < D) ? (g_ij * df_dk) : 0.0f;\n", u);
+                        }
+                        sb_printf(sb, "                }\n");
+                    }
+                    sb_printf(sb,
+                        "                #pragma unroll\n"
+                        "                for (int sh = 16; sh >= 1; sh >>= 1) {\n"
+                        "                    dq_p0 += __shfl_xor_sync(0xffffffffu, dq_p0, sh);\n"
+                        "                    dk_p0 += __shfl_xor_sync(0xffffffffu, dk_p0, sh);\n"
+                        "                    dq_p1 += __shfl_xor_sync(0xffffffffu, dq_p1, sh);\n"
+                        "                    dk_p1 += __shfl_xor_sync(0xffffffffu, dk_p1, sh);\n"
+                        "                    dq_p2 += __shfl_xor_sync(0xffffffffu, dq_p2, sh);\n"
+                        "                    dk_p2 += __shfl_xor_sync(0xffffffffu, dk_p2, sh);\n"
+                        "                    dq_p3 += __shfl_xor_sync(0xffffffffu, dq_p3, sh);\n"
+                        "                    dk_p3 += __shfl_xor_sync(0xffffffffu, dk_p3, sh);\n"
+                        "                }\n");
+                    if (NW == 1) {
+                        sb_printf(sb,
+                            "                if (tid == i + 0) { dq_hat = dq_p0; dk_hat = dk_p0; }\n"
+                            "                if (tid == i + 1) { dq_hat = dq_p1; dk_hat = dk_p1; }\n"
+                            "                if (tid == i + 2) { dq_hat = dq_p2; dk_hat = dk_p2; }\n"
+                            "                if (tid == i + 3) { dq_hat = dq_p3; dk_hat = dk_p3; }\n");
+                    } else {
+                        sb_printf(sb,
+                            "                if (lane == 0) {\n"
+                            "                    s_dq[wid][i+0] = dq_p0; s_dk[wid][i+0] = dk_p0;\n"
+                            "                    s_dq[wid][i+1] = dq_p1; s_dk[wid][i+1] = dk_p1;\n"
+                            "                    s_dq[wid][i+2] = dq_p2; s_dk[wid][i+2] = dk_p2;\n"
+                            "                    s_dq[wid][i+3] = dq_p3; s_dk[wid][i+3] = dk_p3;\n"
+                            "                }\n");
+                    }
+                    sb_printf(sb, "            } }\n");
+                } else {
+                sb_printf(sb, "            for (int i = 0; i < D; i++) {\n");
+                if (full_nt) {
+                    sb_printf(sb,
+                        "                float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];\n"
+                        "                float ki = s_k[i];\n"
+                        "                float g_ij = %s + s_q[i] * doj;\n",
+                        ds_at);
+                } else {
+                    sb_printf(sb,
+                        "                float sp = (tid < D) ? prev_s[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
+                        "                float ki = s_k[i];\n"
+                        "                float g_ij = (tid < D) ? (%s + s_q[i] * doj) : 0.0f;\n",
+                        ds_at);
+                }
                 sb_printf(sb,
-                    "            float u_raw = 0.0f;\n"
-                    "            if (tid < D) for (int i = 0; i < D; i++) u_raw = fmaf(prev_s[(size_t)i * (size_t)D + (size_t)tid], s_k[i], u_raw);\n"
-                    "            float du_j = 0.0f, dv_j = 0.0f, dbeta_part = 0.0f, dgamma_part = 0.0f;\n"
-                    "            { const float fval = %.6ff; (void)fval;\n"
-                    "            if (tid < D) {\n"
-                    "                for (int i = 0; i < D; i++) {\n"
-                    "                    float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid]; float ki = s_k[i];\n"
-                    "                    float g_ij = ds_col[i] + s_q[i] * doj;\n"
-                    "                    float df_du = 0.0f;\n", sp_state->default_fval);
-                emit_ssm_state_eval(sb, sp_state, dst_du, "df_du", "=",
-                                    "sp", "ki", "vv", "u_raw", "gamma", "beta", "                    ");
-                sb_printf(sb,
-                    "                    du_j = fmaf(g_ij, df_du, du_j);\n"
-                    "                }\n"
-                    "            }\n"
-                    "            for (int i = 0; i < D; i++) {\n"
-                    "                float sp = (tid < D) ? prev_s[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
-                    "                float ki = s_k[i];\n"
-                    "                float g_ij = (tid < D) ? (ds_col[i] + s_q[i] * doj) : 0.0f;\n"
                     "                float st_ij = 0.0f, df_ds = 0.0f, df_dk = 0.0f, df_dv = 0.0f, df_dg = 0.0f, df_db = 0.0f;\n"
-                    "                if (tid < D) {\n");
+                    "                %s{\n", if_tid);
                 emit_ssm_state_eval(sb, sp_state, sp_state->fwd_expr, "st_ij", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                    ");
                 emit_ssm_state_eval(sb, sp_state, dst_ds, "df_ds", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                    ");
                 emit_ssm_state_eval(sb, sp_state, dst_dk, "df_dk", "=", "sp", "ki", "vv", "u_raw", "gamma", "beta", "                    ");
@@ -3044,11 +3263,26 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 sb_printf(sb,
                     "                    dv_j        = fmaf(g_ij, df_dv, dv_j);\n"
                     "                    dgamma_part = fmaf(g_ij, df_dg, dgamma_part);\n"
-                    "                    dbeta_part  = fmaf(g_ij, df_db, dbeta_part);\n"
-                    "                    ds_col[i]   = fmaf(du_j, ki, g_ij * df_ds);\n"
-                    "                }\n"
-                    "                float dq_p = (tid < D) ? (st_ij * doj) : 0.0f;\n"
-                    "                float dk_p = (tid < D) ? fmaf(du_j, sp, g_ij * df_dk) : 0.0f;\n"
+                    "                    dbeta_part  = fmaf(g_ij, df_db, dbeta_part);\n");
+                if (state_needs_du) {
+                    sb_printf(sb, "                    %s = fmaf(du_j, ki, g_ij * df_ds);\n                }\n", ds_at);
+                } else {
+                    sb_printf(sb, "                    %s = g_ij * df_ds;\n                }\n", ds_at);
+                }
+                if (full_nt) {
+                    sb_printf(sb, "                float dq_p = st_ij * doj;\n");
+                    if (state_needs_du)
+                        sb_printf(sb, "                float dk_p = fmaf(du_j, sp, g_ij * df_dk);\n");
+                    else
+                        sb_printf(sb, "                float dk_p = g_ij * df_dk;\n");
+                } else {
+                    sb_printf(sb, "                float dq_p = (tid < D) ? (st_ij * doj) : 0.0f;\n");
+                    if (state_needs_du)
+                        sb_printf(sb, "                float dk_p = (tid < D) ? fmaf(du_j, sp, g_ij * df_dk) : 0.0f;\n");
+                    else
+                        sb_printf(sb, "                float dk_p = (tid < D) ? (g_ij * df_dk) : 0.0f;\n");
+                }
+                sb_printf(sb,
                     "                for (int sh = 16; sh >= 1; sh >>= 1) {\n"
                     "                    dq_p += __shfl_xor_sync(0xffffffffu, dq_p, sh);\n"
                     "                    dk_p += __shfl_xor_sync(0xffffffffu, dk_p, sh);\n"
@@ -3057,31 +3291,54 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     "            } }\n",
                     (NW == 1) ? "if (tid == i) { dq_hat = dq_p; dk_hat = dk_p; }"
                               : "if (lane == 0) { s_dq[wid][i] = dq_p; s_dk[wid][i] = dk_p; }");
+                }
             } else {
                 sb_printf(sb,
                     "            float u_j = 0.0f, ddelta_j = 0.0f;\n"
-                    "            if (tid < D) {\n"
+                    "            %s{\n"
                     "                for (int i = 0; i < D; i++) {\n"
                     "                    float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];\n"
                     "                    u_j = fmaf(sp, s_k[i], u_j);\n"
-                    "                    float g_ij = ds_col[i] + s_q[i] * doj;\n"
+                    "                    float g_ij = %s + s_q[i] * doj;\n"
                     "                    ddelta_j = fmaf(g_ij, s_k[i], ddelta_j);\n"
                     "                }\n"
                     "                u_j *= gamma;\n"
-                    "            }\n"
-                    "            float delta_j = (tid < D) ? (beta * (vv - u_j)) : 0.0f;\n"
-                    "            float dv_j = (tid < D) ? (beta * ddelta_j) : 0.0f;\n"
-                    "            float du_j = (tid < D) ? (-beta * ddelta_j) : 0.0f;\n"
-                    "            float dbeta_part = (tid < D) ? (ddelta_j * (vv - u_j)) : 0.0f;\n"
-                    "            float dgamma_part = 0.0f;\n"
-                    "            for (int i = 0; i < D; i++) {\n"
-                    "                float sp = (tid < D) ? prev_s[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
-                    "                float st_ij = fmaf(gamma, sp, s_k[i] * delta_j);\n"
-                    "                float g_ij = (tid < D) ? (ds_col[i] + s_q[i] * doj) : 0.0f;\n"
-                    "                float m_ij = fmaf(s_k[i], du_j, g_ij);\n"
-                    "                if (tid < D) { dgamma_part = fmaf(sp, m_ij, dgamma_part); ds_col[i] = gamma * m_ij; }\n"
-                    "                float dq_p = (tid < D) ? (st_ij * doj) : 0.0f;\n"
-                    "                float dk_p = (tid < D) ? fmaf(gamma * sp, du_j, g_ij * delta_j) : 0.0f;\n"
+                    "            }\n",
+                    if_tid, ds_at);
+                if (full_nt) {
+                    sb_printf(sb,
+                        "            float delta_j = beta * (vv - u_j);\n"
+                        "            float dv_j = beta * ddelta_j;\n"
+                        "            float du_j = -beta * ddelta_j;\n"
+                        "            float dbeta_part = ddelta_j * (vv - u_j);\n"
+                        "            float dgamma_part = 0.0f;\n"
+                        "            for (int i = 0; i < D; i++) {\n"
+                        "                float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid];\n"
+                        "                float st_ij = fmaf(gamma, sp, s_k[i] * delta_j);\n"
+                        "                float g_ij = %s + s_q[i] * doj;\n"
+                        "                float m_ij = fmaf(s_k[i], du_j, g_ij);\n"
+                        "                dgamma_part = fmaf(sp, m_ij, dgamma_part); %s = gamma * m_ij;\n"
+                        "                float dq_p = st_ij * doj;\n"
+                        "                float dk_p = fmaf(gamma * sp, du_j, g_ij * delta_j);\n",
+                        ds_at, ds_at);
+                } else {
+                    sb_printf(sb,
+                        "            float delta_j = (tid < D) ? (beta * (vv - u_j)) : 0.0f;\n"
+                        "            float dv_j = (tid < D) ? (beta * ddelta_j) : 0.0f;\n"
+                        "            float du_j = (tid < D) ? (-beta * ddelta_j) : 0.0f;\n"
+                        "            float dbeta_part = (tid < D) ? (ddelta_j * (vv - u_j)) : 0.0f;\n"
+                        "            float dgamma_part = 0.0f;\n"
+                        "            for (int i = 0; i < D; i++) {\n"
+                        "                float sp = (tid < D) ? prev_s[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
+                        "                float st_ij = fmaf(gamma, sp, s_k[i] * delta_j);\n"
+                        "                float g_ij = (tid < D) ? (%s + s_q[i] * doj) : 0.0f;\n"
+                        "                float m_ij = fmaf(s_k[i], du_j, g_ij);\n"
+                        "                if (tid < D) { dgamma_part = fmaf(sp, m_ij, dgamma_part); %s = gamma * m_ij; }\n"
+                        "                float dq_p = (tid < D) ? (st_ij * doj) : 0.0f;\n"
+                        "                float dk_p = (tid < D) ? fmaf(gamma * sp, du_j, g_ij * delta_j) : 0.0f;\n",
+                        ds_at, ds_at);
+                }
+                sb_printf(sb,
                     "                for (int sh = 16; sh >= 1; sh >>= 1) {\n"
                     "                    dq_p += __shfl_xor_sync(0xffffffffu, dq_p, sh);\n"
                     "                    dk_p += __shfl_xor_sync(0xffffffffu, dk_p, sh);\n"
@@ -3125,19 +3382,31 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             }
 
             if (NW == 2) {
-                sb_printf(sb,
-                    "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid]) : 0.0f;\n"
-                    "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid]) : 0.0f;\n");
+                if (full_nt) {
+                    sb_printf(sb,
+                        "            float dq_hat = s_dq[0][tid] + s_dq[1][tid];\n"
+                        "            float dk_hat = s_dk[0][tid] + s_dk[1][tid];\n");
+                } else {
+                    sb_printf(sb,
+                        "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid]) : 0.0f;\n"
+                        "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid]) : 0.0f;\n");
+                }
             } else if (NW == 4) {
-                sb_printf(sb,
-                    "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid] + s_dq[2][tid] + s_dq[3][tid]) : 0.0f;\n"
-                    "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid] + s_dk[2][tid] + s_dk[3][tid]) : 0.0f;\n");
+                if (full_nt) {
+                    sb_printf(sb,
+                        "            float dq_hat = s_dq[0][tid] + s_dq[1][tid] + s_dq[2][tid] + s_dq[3][tid];\n"
+                        "            float dk_hat = s_dk[0][tid] + s_dk[1][tid] + s_dk[2][tid] + s_dk[3][tid];\n");
+                } else {
+                    sb_printf(sb,
+                        "            float dq_hat = (tid < D) ? (s_dq[0][tid] + s_dq[1][tid] + s_dq[2][tid] + s_dq[3][tid]) : 0.0f;\n"
+                        "            float dk_hat = (tid < D) ? (s_dk[0][tid] + s_dk[1][tid] + s_dk[2][tid] + s_dk[3][tid]) : 0.0f;\n");
+                }
             }
             sb_printf(sb,
                 "            float tdq = (rq * inv_sqrt_d) * dq_hat; float tdk = rk * dk_hat;\n"
                 "            float q_dot_tdq = %s(qv * tdq%s);\n"
                 "            float k_dot_tdk = %s(kv * tdk%s);\n"
-                "            if (tid < D) {\n"
+                "            %s{\n"
                 "                float dq_final = tdq - (rq * rq) * q_dot_tdq * qv;\n"
                 "                float dk_final = tdk - (rk * rk) * k_dot_tdk * kv;\n"
                 "                __half *dqkv_r = dQKV_h + row * (size_t)(3 * inner);\n"
@@ -3160,7 +3429,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "    }\n"
                 "}\n"
                 "#endif\n\n",
-                red_fn, red_arg, red_fn, red_arg, sync_stmt);
+                red_fn, red_arg, red_fn, red_arg, if_tid, sync_stmt);
         }
 
         /* v14.2.0: Lightweight pointwise gate kernels for Chunk-wise WY path (decay=/beta= hooks without state_update=) */
