@@ -142,7 +142,7 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
         size_t cap = (size_t)vcfg->vision_layers * 512 + 4096;
         char *dsl = (char*)malloc(cap);
         if (!dsl) return NULL;
-        size_t pos = (size_t)snprintf(dsl, cap,
+        size_t pos = hf_sn_adv(0, cap, snprintf(dsl, cap,
             "# Auto-synthesized Qwen2.5-VL ViT by Tokamak v10.0.0 (%dx%d, %dL)\n"
             "input: %dx%dx%d\n"
             "prng: pcg32\n\n"
@@ -150,13 +150,13 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
             "  patch: Conv(c=%d, k=%d, s=%d, p=0, bias=false)\n",
             ih, iw, vcfg->vision_layers,
             ih, iw, vcfg->num_channels,
-            vcfg->vision_hidden, vcfg->patch_size, vcfg->patch_size);
+            vcfg->vision_hidden, vcfg->patch_size, vcfg->patch_size));
         for (int l = 0; l < vcfg->vision_layers; l++) {
             char win_str[48] = "";
             if (win_p > 0 && !qwen2vl_is_fullatt(vcfg, l)) {
                 snprintf(win_str, sizeof(win_str), ", window_2d=%d", win_p);
             }
-            pos += (size_t)snprintf(dsl + pos, cap - pos,
+            pos = hf_sn_adv(pos, cap, snprintf(dsl + pos, cap - pos,
                 "  enc_%d: {\n"
                 "    attn: {\n"
                 "      branch: RMSNorm(%.8g) -> {\n"
@@ -179,7 +179,7 @@ static char *hf_synthesize_vision_tkm_dsl(const HfVisionConfig *vcfg) {
                 vcfg->vision_heads, vcfg->vision_heads, vcfg->vision_head_dim, win_str,
                 vcfg->vision_hidden,
                 vcfg->layer_norm_eps,
-                vcfg->vision_interm, vcfg->vision_interm, vcfg->vision_hidden);
+                vcfg->vision_interm, vcfg->vision_interm, vcfg->vision_hidden));
         }
         snprintf(dsl + pos, cap - pos,
             "  norm: RMSNorm(%.8g)\n"
@@ -804,12 +804,12 @@ static size_t hf_vlm_format_image_tag(const HfVisionConfig *vcfg, int rows, int 
     size_t w = 0;
     if (vcfg->is_qwen2vl) {
         int nvis = (rows > 0 && cols > 0) ? (rows * cols) : vcfg->image_seq_len;
-        w += (size_t)snprintf(out_buf + w, out_cap - w, "<|vision_start|>");
+        w = hf_sn_adv(w, out_cap, snprintf(out_buf + w, out_cap - w, "<|vision_start|>"));
         for (int k = 0; k < nvis && w + 16 < out_cap; k++) {
             memcpy(out_buf + w, "<|image_pad|>", 13);
             w += 13;
         }
-        w += (size_t)snprintf(out_buf + w, out_cap - w, "<|vision_end|>");
+        w = hf_sn_adv(w, out_cap, snprintf(out_buf + w, out_cap - w, "<|vision_end|>"));
         out_buf[w] = '\0';
         return w;
     }
@@ -817,7 +817,7 @@ static size_t hf_vlm_format_image_tag(const HfVisionConfig *vcfg, int rows, int 
     if (rows > 0 && cols > 0) {
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
-                w += (size_t)snprintf(out_buf + w, out_cap - w, "<fake_token_around_image><row_%d_col_%d>", r + 1, c + 1);
+                w = hf_sn_adv(w, out_cap, snprintf(out_buf + w, out_cap - w, "<fake_token_around_image><row_%d_col_%d>", r + 1, c + 1));
                 for (int k = 0; k < seq_len && w + 8 < out_cap; k++) {
                     memcpy(out_buf + w, "<image>", 7); w += 7;
                 }
@@ -826,11 +826,11 @@ static size_t hf_vlm_format_image_tag(const HfVisionConfig *vcfg, int rows, int 
         }
         if (w + 2 < out_cap) out_buf[w++] = '\n';
     }
-    w += (size_t)snprintf(out_buf + w, out_cap - w, "<fake_token_around_image><global-img>");
+    w = hf_sn_adv(w, out_cap, snprintf(out_buf + w, out_cap - w, "<fake_token_around_image><global-img>"));
     for (int k = 0; k < seq_len && w + 8 < out_cap; k++) {
         memcpy(out_buf + w, "<image>", 7); w += 7;
     }
-    w += (size_t)snprintf(out_buf + w, out_cap - w, "<fake_token_around_image>");
+    w = hf_sn_adv(w, out_cap, snprintf(out_buf + w, out_cap - w, "<fake_token_around_image>"));
     out_buf[w] = '\0';
     return w;
 }

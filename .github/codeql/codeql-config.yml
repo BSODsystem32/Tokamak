@@ -1,0 +1,10 @@
+name: "Tokamak CodeQL Config"
+
+queries:
+  - uses: security-extended
+
+query-filters:
+  # Standard C fopen(..., "wb") for model checkpoints / media output relies on
+  # process umask and is not a world-writable vulnerability on CLI tools.
+  - exclude:
+      id: cpp/world-writable-file-creation

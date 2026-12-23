@@ -1186,7 +1186,8 @@ static int write_export_safetensors(const char *path, ExportTensor *exports, siz
     size_t hdr_cap = 1024 + cnt * 280;
     char *hdr = (char*)malloc(hdr_cap);
     if (!hdr) return 0;
-    size_t hlen = (size_t)snprintf(hdr, hdr_cap, "{\"__metadata__\":{\"format\":\"%s\"}", fmt ? fmt : "tokamak_v7");
+    int wn = snprintf(hdr, hdr_cap, "{\"__metadata__\":{\"format\":\"%s\"}", fmt ? fmt : "tokamak_v7");
+    size_t hlen = (wn > 0 && (size_t)wn < hdr_cap) ? (size_t)wn : (hdr_cap - 1);
 
     for (size_t i = 0; i < cnt; i++) {
         ExportTensor *e = &exports[i];
@@ -1199,10 +1200,14 @@ static int write_export_safetensors(const char *path, ExportTensor *exports, siz
         size_t slen = 0;
         shape_buf[slen++] = '[';
         for (int d = 0; d < e->ndims; d++) {
-            slen += (size_t)snprintf(shape_buf + slen, sizeof(shape_buf) - slen,
-                                     "%s%lld", d > 0 ? "," : "", (long long)e->shape[d]);
+            int sn = snprintf(shape_buf + slen, sizeof(shape_buf) - slen,
+                              "%s%lld", d > 0 ? "," : "", (long long)e->shape[d]);
+            if (sn > 0) {
+                size_t rem = sizeof(shape_buf) - 1 - slen;
+                slen += ((size_t)sn < rem) ? (size_t)sn : rem;
+            }
         }
-        shape_buf[slen++] = ']';
+        if (slen + 1 < sizeof(shape_buf)) shape_buf[slen++] = ']';
         shape_buf[slen] = '\0';
 
         if (hlen + 512 > hdr_cap) {
@@ -1211,11 +1216,21 @@ static int write_export_safetensors(const char *path, ExportTensor *exports, siz
             if (!nh) { free(hdr); return 0; }
             hdr = nh;
         }
-        hlen += (size_t)snprintf(hdr + hlen, hdr_cap - hlen,
-                                 ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%llu,%llu]}",
-                                 e->name, e->dtype_str, shape_buf,
-                                 (unsigned long long)e->byte_begin,
-                                 (unsigned long long)e->byte_end);
+        int en = snprintf(hdr + hlen, hdr_cap - hlen,
+                          ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%llu,%llu]}",
+                          e->name, e->dtype_str, shape_buf,
+                          (unsigned long long)e->byte_begin,
+                          (unsigned long long)e->byte_end);
+        if (en > 0) {
+            size_t rem = hdr_cap - 1 - hlen;
+            hlen += ((size_t)en < rem) ? (size_t)en : rem;
+        }
+    }
+    if (hlen + 16 > hdr_cap) {
+        hdr_cap += 32;
+        char *nh = (char*)realloc(hdr, hdr_cap);
+        if (!nh) { free(hdr); return 0; }
+        hdr = nh;
     }
     hdr[hlen++] = '}';
     while ((hlen & 7u) != 0) hdr[hlen++] = ' ';

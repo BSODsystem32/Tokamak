@@ -518,7 +518,8 @@ static void hf_inspect_safetensors_dir(const char *model_dir, HfModelConfig *cfg
             for (int k = 0; k < 7; k++) {
                 char shard_rel[512] = "";
                 hf_json_get_str(idx_json, idx_k[k], shard_rel, sizeof(shard_rel), "");
-                if (!shard_rel[0]) continue;
+                if (!shard_rel[0] || strstr(shard_rel, "..") != NULL ||
+                    strchr(shard_rel, '/') != NULL || strchr(shard_rel, '\\') != NULL || strchr(shard_rel, ':') != NULL) continue;
                 int dup = 0;
                 for (int v = 0; v < n_vis; v++) if (!strcmp(visited[v], shard_rel)) { dup = 1; break; }
                 if (dup) continue;
@@ -550,6 +551,12 @@ static void hf_inspect_safetensors_dir(const char *model_dir, HfModelConfig *cfg
         if (fe) fclose(fe);
         if (fh) fclose(fh);
     }
+}
+
+static size_t hf_sn_adv(size_t pos, size_t cap, int n) {
+    if (n <= 0 || cap == 0 || pos >= cap) return (cap > 0) ? (cap - 1) : 0;
+    size_t rem = cap - 1 - pos;
+    return pos + (((size_t)n < rem) ? (size_t)n : rem);
 }
 
 static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_seq) {
@@ -615,7 +622,7 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
 
     const char *act_name = cfg->is_gemma2 ? "GELU" : "SiLU";
     int heterogeneous_layers = (cfg->is_gemma2 && cfg->sliding_window > 0);
-    size_t pos = (size_t)snprintf(dsl, cap,
+    size_t pos = hf_sn_adv(0, cap, snprintf(dsl, cap,
         "# Auto-synthesized by Tokamak v7.2.0 (%s: %dL, H=%d, V=%d)\n"
         "input: tokens %d\n"
         "prng: pcg32\n"
@@ -623,14 +630,14 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
         "flow:\n"
         "  embed: %s%s\n\n",
         cfg->model_type, cfg->num_hidden_layers, cfg->hidden_size, cfg->vocab_size,
-        prefill_chunk_seq, quant_line, kv_line, lora_line, emb_spec, emb_scale_str);
+        prefill_chunk_seq, quant_line, kv_line, lora_line, emb_spec, emb_scale_str));
 
     int loop_n = heterogeneous_layers ? cfg->num_hidden_layers : 1;
     for (int l = 0; l < loop_n; l++) {
         char gqa_extra[96] = "";
         size_t gx = 0;
         if (cfg->attn_softcap > 0.0f) {
-            gx += (size_t)snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", softcap=%.6g", cfg->attn_softcap);
+            gx = hf_sn_adv(gx, sizeof(gqa_extra), snprintf(gqa_extra + gx, sizeof(gqa_extra) - gx, ", softcap=%.6g", cfg->attn_softcap));
         }
         int layer_win = cfg->sliding_window;
         if (cfg->is_gemma2 && (l % 2) != 0) layer_win = 0;
@@ -643,17 +650,17 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
         if (cfg->num_experts > 1) {
             int moe_d = cfg->moe_intermediate_size > 0 ? cfg->moe_intermediate_size : cfg->intermediate_size;
             char moe_extra[128] = "";
-            int mx = 0;
+            size_t mx = 0;
             if (cfg->shared_expert_intermediate_size > 0) {
-                mx += snprintf(moe_extra + mx, sizeof(moe_extra) - (size_t)mx,
+                mx = hf_sn_adv(mx, sizeof(moe_extra), snprintf(moe_extra + mx, sizeof(moe_extra) - mx,
                                ", shared_interm=%d, shared_gate=%s",
                                cfg->shared_expert_intermediate_size,
-                               cfg->has_shared_expert_gate ? "true" : "false");
+                               cfg->has_shared_expert_gate ? "true" : "false"));
             }
             if (cfg->moe_host_offload) {
-                snprintf(moe_extra + mx, sizeof(moe_extra) - (size_t)mx, ", offload=host");
+                snprintf(moe_extra + mx, sizeof(moe_extra) - mx, ", offload=host");
             }
-            pos += (size_t)snprintf(dsl + pos, cap - pos,
+            pos = hf_sn_adv(pos, cap, snprintf(dsl + pos, cap - pos,
                 "%s"
                 "    attn: {\n"
                 "      branch: RMSNorm(%.8g) -> {\n"
@@ -677,9 +684,9 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
                 cfg->hidden_size, o_b,
                 cfg->rms_norm_eps,
                 cfg->num_experts, cfg->num_experts_per_tok > 0 ? cfg->num_experts_per_tok : 2,
-                moe_d, cfg->norm_topk_prob ? "true" : "false", moe_extra);
+                moe_d, cfg->norm_topk_prob ? "true" : "false", moe_extra));
         } else {
-            pos += (size_t)snprintf(dsl + pos, cap - pos,
+            pos = hf_sn_adv(pos, cap, snprintf(dsl + pos, cap - pos,
                 "%s"
                 "    attn: {\n"
                 "      branch: RMSNorm(%.8g) -> {\n"
@@ -707,7 +714,7 @@ static char *hf_synthesize_tkm_dsl(const HfModelConfig *cfg, int prefill_chunk_s
                 cfg->rms_norm_eps,
                 cfg->intermediate_size, mlp_b, act_name,
                 cfg->intermediate_size, mlp_b,
-                cfg->hidden_size, mlp_b);
+                cfg->hidden_size, mlp_b));
         }
     }
 
