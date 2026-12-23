@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Copyright (c) 2026 BSODsystem32
 
-/* src/tkm_flash_attn_bwd_dkv.cu -- FlashAttention-2 Tensor Core (WMMA) Backward dK/dV Kernels & Dispatcher */
-#include "tkm_gpu_internal.cuh"
+/* src/tkm_flash_attn_bwd_dkv.cu -- FlashAttention-2 Tensor Core (WMMA + sm_80 mma.sync) Backward dK/dV Kernels & Dispatcher */
+#include "tkm_fa2_mma.cuh"
 /* Pass 2 of GQA FlashAttention-2 Backward: KV-Centric Exact dK & dV with Cross-Group Reduction (Zero Atomics) */
 template<int HEAD_DIM, typename ActT = __half>
 __global__ __launch_bounds__(64, 4)
@@ -241,6 +241,268 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     }
 }
 
+/* =========================================================================
+   v14.3.0 Ampere+ (sm_80+) FlashAttention-2 Backward dK/dV: mma.sync.m16n8k16 + ldmatrix
+   Tile: Bc=64, Br=64 (processed in two 32-row Q sub-tiles), 4 warps (128 threads), zero atomics.
+   Computes S^T = K*Q^T and dP^T = V*dO^T directly in registers so P^T and dS^T require ZERO SMEM transpose!
+   Dynamic SMEM: s_k + s_v + s_q + s_do + s_lse[64] + s_D[64] = 33.3 KB (HD=64) / 66.0 KB (HD=128).
+   ========================================================================= */
+template<int HEAD_DIM, typename ActT = __half>
+__global__ __launch_bounds__(128, 1)
+void k_gqa_flash_attn_mma64_bwd_dkv(const ActT * __restrict__ Q_ptr,
+                                    const ActT * __restrict__ K_ptr,
+                                    const ActT * __restrict__ V_ptr,
+                                    const ActT * __restrict__ out,
+                                    const ActT * __restrict__ dout,
+                                    const float * __restrict__ save_lse,
+                                    ActT * __restrict__ dK_ptr,
+                                    ActT * __restrict__ dV_ptr,
+                                    int B, int Seq, int Q_H, int KV_H,
+                                    int q_row_stride, int kv_row_stride,
+                                    float scale, int causal, float softcap, int window,
+                                    int win_2d, int grid_w) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int D_TILES = HEAD_DIM / 8;
+    constexpr int TILE_ELEMS = 64 * HEAD_DIM;
+    const int kv_h    = blockIdx.x % KV_H;
+    const int b       = blockIdx.x / KV_H;
+    const int kv_blk  = blockIdx.y;
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int gid     = lane >> 2;
+    const int tig     = lane & 3;
+
+    const int group_g      = Q_H / KV_H;
+    const int kv_blk_base  = kv_blk * 64;
+    const int kv_warp_base = kv_blk_base + warp_id * 16;
+    const int out_stride   = Q_H * HEAD_DIM;
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    ActT  *s_k   = reinterpret_cast<ActT*>(smem_raw);
+    ActT  *s_v   = s_k  + TILE_ELEMS;
+    ActT  *s_q   = s_v  + TILE_ELEMS;
+    ActT  *s_do  = s_q  + TILE_ELEMS;
+    float *s_lse = reinterpret_cast<float*>(s_do + TILE_ELEMS);
+    float *s_D   = s_lse + 64;
+
+    const ActT *b_k = K_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
+    const ActT *b_v = V_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
+    ActT       *b_dk = dK_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
+    ActT       *b_dv = dV_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
+
+    const bool use_cp_kv = ((((uintptr_t)b_k | (uintptr_t)b_v) & 15u) == 0u) && ((kv_row_stride & 7) == 0);
+    if (use_cp_kv) {
+        tkm_fa2_load_tile64_async<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_blk_base, Seq, tid);
+        tkm_fa2_load_tile64_async<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_blk_base, Seq, tid);
+        tkm_cp_async_commit();
+        tkm_cp_async_wait<0>();
+    } else {
+        tkm_fa2_load_tile64_sync<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_blk_base, Seq, tid);
+        tkm_fa2_load_tile64_sync<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_blk_base, Seq, tid);
+    }
+
+    float dk_reg[D_TILES][4];
+    float dv_reg[D_TILES][4];
+    #pragma unroll
+    for (int d = 0; d < D_TILES; d++) {
+        dk_reg[d][0] = 0.0f; dk_reg[d][1] = 0.0f; dk_reg[d][2] = 0.0f; dk_reg[d][3] = 0.0f;
+        dv_reg[d][0] = 0.0f; dv_reg[d][1] = 0.0f; dv_reg[d][2] = 0.0f; dv_reg[d][3] = 0.0f;
+    }
+
+    __syncthreads();
+
+    const int k_pos0 = kv_warp_base + gid;
+    const int k_pos1 = kv_warp_base + gid + 8;
+
+    for (int g_idx = 0; g_idx < group_g; g_idx++) {
+        const int q_h = kv_h * group_g + g_idx;
+        const ActT *b_q    = Q_ptr + (size_t)b * Seq * q_row_stride + q_h * HEAD_DIM;
+        const ActT *b_out  = out   + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
+        const ActT *b_dout = dout  + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
+
+        const int q_start = causal ? kv_blk_base : 0;
+        if (q_start >= Seq) continue;
+        const int num_tiles = (Seq - q_start + 63) >> 6;
+        const bool use_cp_q  = (((uintptr_t)b_q & 15u) == 0u) && ((q_row_stride & 7) == 0);
+        const bool use_cp_do = (((uintptr_t)b_dout & 15u) == 0u) && ((out_stride & 7) == 0);
+        const size_t lse_base = ((size_t)b * (size_t)Q_H + (size_t)q_h) * (size_t)Seq;
+
+        for (int t = 0; t < num_tiles; t++) {
+            const int q_tile = q_start + t * 64;
+            if (use_cp_q)  tkm_fa2_load_tile64_async<HEAD_DIM>(s_q,  b_q,    q_row_stride, q_tile, Seq, tid);
+            else           tkm_fa2_load_tile64_sync<HEAD_DIM> (s_q,  b_q,    q_row_stride, q_tile, Seq, tid);
+            if (use_cp_do) tkm_fa2_load_tile64_async<HEAD_DIM>(s_do, b_dout, out_stride,   q_tile, Seq, tid);
+            else           tkm_fa2_load_tile64_sync<HEAD_DIM> (s_do, b_dout, out_stride,   q_tile, Seq, tid);
+            if (use_cp_q || use_cp_do) tkm_cp_async_commit();
+
+            /* Compute s_lse[0..63] and s_D[0..63] using 2 threads per Q row (overlapped with cp.async!) */
+            {
+                const int qr = tid >> 1;
+                const int qh = tid & 1;
+                const int g_r = q_tile + qr;
+                float d_part = 0.0f;
+                if (g_r < Seq) {
+                    const ActT *o_p  = b_out  + (size_t)g_r * out_stride;
+                    const ActT *do_p = b_dout + (size_t)g_r * out_stride;
+                    #pragma unroll
+                    for (int c = qh * 2; c < HEAD_DIM; c += 4) {
+                        d_part += tkm_to_float<ActT>(o_p[c])     * tkm_to_float<ActT>(do_p[c])
+                                + tkm_to_float<ActT>(o_p[c + 1]) * tkm_to_float<ActT>(do_p[c + 1]);
+                    }
+                }
+                d_part += __shfl_xor_sync(0xffffffffu, d_part, 1);
+                if (qh == 0) {
+                    s_lse[qr] = (g_r < Seq) ? save_lse[lse_base + (size_t)g_r] : 0.0f;
+                    s_D[qr]   = d_part;
+                }
+            }
+
+            if (use_cp_q || use_cp_do) tkm_cp_async_wait<0>();
+            __syncthreads();
+
+            /* Process Br=64 in two 32-row Q sub-tiles */
+            #pragma unroll
+            for (int sub = 0; sub < 2; sub++) {
+                const int sub_off = sub * 32;
+                /* S^T = K_warp * Q_sub^T  ([16_kv x 32_q]), dP^T = V_warp * dO_sub^T  ([16_kv x 32_q]) */
+                float st_sub[4][4], dpt_sub[4][4];
+                #pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    st_sub[nt][0] = 0.0f;  st_sub[nt][1] = 0.0f;  st_sub[nt][2] = 0.0f;  st_sub[nt][3] = 0.0f;
+                    dpt_sub[nt][0] = 0.0f; dpt_sub[nt][1] = 0.0f; dpt_sub[nt][2] = 0.0f; dpt_sub[nt][3] = 0.0f;
+                }
+                #pragma unroll
+                for (int ks = 0; ks < HEAD_DIM; ks += 16) {
+                    uint32_t ak0, ak1, ak2, ak3, av0, av1, av2, av3;
+                    tkm_ld_a_16x16<HEAD_DIM>(ak0, ak1, ak2, ak3, s_k, warp_id * 16, ks, lane);
+                    tkm_ld_a_16x16<HEAD_DIM>(av0, av1, av2, av3, s_v, warp_id * 16, ks, lane);
+                    #pragma unroll
+                    for (int nt = 0; nt < 4; nt += 2) {
+                        uint32_t bq0, bq1, bq2, bq3, bdo0, bdo1, bdo2, bdo3;
+                        tkm_ld_bt_16x16<HEAD_DIM>(bq0,  bq1,  bq2,  bq3,  s_q,  sub_off + nt * 8, ks, lane);
+                        tkm_ld_bt_16x16<HEAD_DIM>(bdo0, bdo1, bdo2, bdo3, s_do, sub_off + nt * 8, ks, lane);
+                        tkm_mma_m16n8k16<ActT>(st_sub[nt][0],     st_sub[nt][1],     st_sub[nt][2],     st_sub[nt][3],     ak0, ak1, ak2, ak3, bq0,  bq1);
+                        tkm_mma_m16n8k16<ActT>(st_sub[nt + 1][0], st_sub[nt + 1][1], st_sub[nt + 1][2], st_sub[nt + 1][3], ak0, ak1, ak2, ak3, bq2,  bq3);
+                        tkm_mma_m16n8k16<ActT>(dpt_sub[nt][0],     dpt_sub[nt][1],     dpt_sub[nt][2],     dpt_sub[nt][3],     av0, av1, av2, av3, bdo0, bdo1);
+                        tkm_mma_m16n8k16<ActT>(dpt_sub[nt + 1][0], dpt_sub[nt + 1][1], dpt_sub[nt + 1][2], dpt_sub[nt + 1][3], av0, av1, av2, av3, bdo2, bdo3);
+                    }
+                }
+
+                /* Compute P^T and dS^T directly in registers (no SMEM transpose!) */
+                uint32_t pt_reg[2][4], dst_reg[2][4];
+                #pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    float pv[2][4], dsv[2][4];
+                    #pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        const int nt = k * 2 + h;
+                        const int qr0 = sub_off + nt * 8 + tig * 2;
+                        const int qr1 = qr0 + 1;
+                        const int qp0 = q_tile + qr0;
+                        const int qp1 = q_tile + qr1;
+                        const float lse_q0 = s_lse[qr0], D_q0 = s_D[qr0];
+                        const float lse_q1 = s_lse[qr1], D_q1 = s_D[qr1];
+
+                        auto eval_p_ds = [&](int qp, int kp, float s_val, float dp_val, float lse_v, float D_v,
+                                             float &p_out, float &ds_out) {
+                            if (tkm_fa2_is_masked(qp, kp, Seq, causal, window, win_2d, grid_w)) {
+                                p_out = 0.0f; ds_out = 0.0f; return;
+                            }
+                            float u = s_val * scale;
+                            float t_cap = (softcap > 0.0f) ? tanhf(u / softcap) : 0.0f;
+                            float sc_eff = (softcap > 0.0f) ? (t_cap * softcap) : u;
+                            float p_ij = __expf(sc_eff - lse_v);
+                            float cap_d = (softcap > 0.0f) ? (1.0f - t_cap * t_cap) : 1.0f;
+                            p_out  = p_ij;
+                            ds_out = p_ij * (dp_val - D_v) * cap_d * scale;
+                        };
+
+                        eval_p_ds(qp0, k_pos0, st_sub[nt][0], dpt_sub[nt][0], lse_q0, D_q0, pv[h][0], dsv[h][0]);
+                        eval_p_ds(qp1, k_pos0, st_sub[nt][1], dpt_sub[nt][1], lse_q1, D_q1, pv[h][1], dsv[h][1]);
+                        eval_p_ds(qp0, k_pos1, st_sub[nt][2], dpt_sub[nt][2], lse_q0, D_q0, pv[h][2], dsv[h][2]);
+                        eval_p_ds(qp1, k_pos1, st_sub[nt][3], dpt_sub[nt][3], lse_q1, D_q1, pv[h][3], dsv[h][3]);
+                    }
+                    pt_reg[k][0]  = tkm_pack_f32x2<ActT>(pv[0][0],  pv[0][1]);
+                    pt_reg[k][1]  = tkm_pack_f32x2<ActT>(pv[0][2],  pv[0][3]);
+                    pt_reg[k][2]  = tkm_pack_f32x2<ActT>(pv[1][0],  pv[1][1]);
+                    pt_reg[k][3]  = tkm_pack_f32x2<ActT>(pv[1][2],  pv[1][3]);
+                    dst_reg[k][0] = tkm_pack_f32x2<ActT>(dsv[0][0], dsv[0][1]);
+                    dst_reg[k][1] = tkm_pack_f32x2<ActT>(dsv[0][2], dsv[0][3]);
+                    dst_reg[k][2] = tkm_pack_f32x2<ActT>(dsv[1][0], dsv[1][1]);
+                    dst_reg[k][3] = tkm_pack_f32x2<ActT>(dsv[1][2], dsv[1][3]);
+                }
+
+                /* dK += dS^T * Q_sub, dV += P^T * dO_sub */
+                #pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    #pragma unroll
+                    for (int d = 0; d < D_TILES; d += 2) {
+                        uint32_t bq0, bq1, bq2, bq3, bdo0, bdo1, bdo2, bdo3;
+                        tkm_ld_b_trans_16x16<HEAD_DIM>(bq0,  bq1,  bq2,  bq3,  s_q,  sub_off + k * 16, d * 8, lane);
+                        tkm_ld_b_trans_16x16<HEAD_DIM>(bdo0, bdo1, bdo2, bdo3, s_do, sub_off + k * 16, d * 8, lane);
+                        tkm_mma_m16n8k16<ActT>(dk_reg[d][0],     dk_reg[d][1],     dk_reg[d][2],     dk_reg[d][3],     dst_reg[k][0], dst_reg[k][1], dst_reg[k][2], dst_reg[k][3], bq0,  bq1);
+                        tkm_mma_m16n8k16<ActT>(dk_reg[d + 1][0], dk_reg[d + 1][1], dk_reg[d + 1][2], dk_reg[d + 1][3], dst_reg[k][0], dst_reg[k][1], dst_reg[k][2], dst_reg[k][3], bq2,  bq3);
+                        tkm_mma_m16n8k16<ActT>(dv_reg[d][0],     dv_reg[d][1],     dv_reg[d][2],     dv_reg[d][3],     pt_reg[k][0],  pt_reg[k][1],  pt_reg[k][2],  pt_reg[k][3],  bdo0, bdo1);
+                        tkm_mma_m16n8k16<ActT>(dv_reg[d + 1][0], dv_reg[d + 1][1], dv_reg[d + 1][2], dv_reg[d + 1][3], pt_reg[k][0],  pt_reg[k][1],  pt_reg[k][2],  pt_reg[k][3],  bdo2, bdo3);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Direct register accumulate into dK_ptr & dV_ptr */
+    if (k_pos0 < Seq) {
+        ActT *dk0 = b_dk + (size_t)k_pos0 * kv_row_stride;
+        ActT *dv0 = b_dv + (size_t)k_pos0 * kv_row_stride;
+        #pragma unroll
+        for (int d = 0; d < D_TILES; d++) {
+            int col = d * 8 + tig * 2;
+            *reinterpret_cast<uint32_t*>(&dk0[col]) = tkm_pack_f32x2<ActT>(
+                tkm_to_float<ActT>(dk0[col]) + dk_reg[d][0], tkm_to_float<ActT>(dk0[col + 1]) + dk_reg[d][1]);
+            *reinterpret_cast<uint32_t*>(&dv0[col]) = tkm_pack_f32x2<ActT>(
+                tkm_to_float<ActT>(dv0[col]) + dv_reg[d][0], tkm_to_float<ActT>(dv0[col + 1]) + dv_reg[d][1]);
+        }
+    }
+    if (k_pos1 < Seq) {
+        ActT *dk1 = b_dk + (size_t)k_pos1 * kv_row_stride;
+        ActT *dv1 = b_dv + (size_t)k_pos1 * kv_row_stride;
+        #pragma unroll
+        for (int d = 0; d < D_TILES; d++) {
+            int col = d * 8 + tig * 2;
+            *reinterpret_cast<uint32_t*>(&dk1[col]) = tkm_pack_f32x2<ActT>(
+                tkm_to_float<ActT>(dk1[col]) + dk_reg[d][2], tkm_to_float<ActT>(dk1[col + 1]) + dk_reg[d][3]);
+            *reinterpret_cast<uint32_t*>(&dv1[col]) = tkm_pack_f32x2<ActT>(
+                tkm_to_float<ActT>(dv1[col]) + dv_reg[d][2], tkm_to_float<ActT>(dv1[col + 1]) + dv_reg[d][3]);
+        }
+    }
+#endif
+}
+
+template<int HEAD_DIM, typename ActT>
+static void tkm_launch_mma64_bwd_dkv_inst(const ActT *Q_p, const ActT *K_p, const ActT *V_p,
+                                          const ActT *out_act, const ActT *dout,
+                                          const float *save_lse, ActT *dK_p, ActT *dV_p,
+                                          dim3 grid64, cudaStream_t stream,
+                                          int B, int Seq, int Q_H, int KV_H,
+                                          int q_stride, int kv_stride, float sc,
+                                          int causal, float softcap, int window,
+                                          int win_2d, int grid_w) {
+    constexpr size_t SMEM_BYTES = 4 * 64 * (size_t)HEAD_DIM * sizeof(ActT) + 128 * sizeof(float);
+    if (SMEM_BYTES > 49152) {
+        static int attr_set = 0;
+        if (!attr_set) {
+            cudaFuncSetAttribute(k_gqa_flash_attn_mma64_bwd_dkv<HEAD_DIM, ActT>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BYTES);
+            attr_set = 1;
+        }
+    }
+    k_gqa_flash_attn_mma64_bwd_dkv<HEAD_DIM, ActT><<<grid64, 128, SMEM_BYTES, stream>>>(
+        Q_p, K_p, V_p, out_act, dout, save_lse, dK_p, dV_p,
+        B, Seq, Q_H, KV_H, q_stride, kv_stride, sc, causal, softcap, window, win_2d, grid_w);
+}
+
 int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int nid,
                                          const __half *Q_p, const __half *K_p, const __half *V_p,
                                          const __half *out_act, const __half *dout,
@@ -249,6 +511,40 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
                                          int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128)) {
+        dim3 grid64(grid_kv.x, (unsigned int)((Seq + 63) / 64), 1);
+        if (hd == 64 && is_bf16) {
+            tkm_launch_mma64_bwd_dkv_inst<64, __nv_bfloat16>(
+                (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
+                (const __nv_bfloat16*)out_act, (const __nv_bfloat16*)dout,
+                rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p, grid64, rt->stream,
+                B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
+                n->attn_softcap, n->sliding_window, n->window_2d, n->W);
+            return 1;
+        } else if (hd == 128 && is_bf16) {
+            tkm_launch_mma64_bwd_dkv_inst<128, __nv_bfloat16>(
+                (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
+                (const __nv_bfloat16*)out_act, (const __nv_bfloat16*)dout,
+                rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p, grid64, rt->stream,
+                B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
+                n->attn_softcap, n->sliding_window, n->window_2d, n->W);
+            return 1;
+        } else if (hd == 64) {
+            tkm_launch_mma64_bwd_dkv_inst<64, __half>(
+                Q_p, K_p, V_p, out_act, dout,
+                rt->nstate[nid].d_save_istd, dK_p, dV_p, grid64, rt->stream,
+                B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
+                n->attn_softcap, n->sliding_window, n->window_2d, n->W);
+            return 1;
+        } else {
+            tkm_launch_mma64_bwd_dkv_inst<128, __half>(
+                Q_p, K_p, V_p, out_act, dout,
+                rt->nstate[nid].d_save_istd, dK_p, dV_p, grid64, rt->stream,
+                B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
+                n->attn_softcap, n->sliding_window, n->window_2d, n->W);
+            return 1;
+        }
+    }
     if (hd == 64 && is_bf16) {
         k_gqa_flash_attn_tc_bwd_dkv<64, __nv_bfloat16><<<grid_kv, 64, 0, rt->stream>>>(
             (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
@@ -311,4 +607,37 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
         return 1;
     }
     return 0;
+}
+
+extern "C" int tkm_audit_fa2_direct_fwd_bwd(
+    int mode_mask, int use_mma64, int is_bf16,
+    const __half *Q_p, const __half *K_p, const __half *V_p,
+    __half *O_p, const __half *dO_p, float *lse_p,
+    __half *dQ_p, __half *dK_p, __half *dV_p,
+    int B, int Seq, int Q_H, int KV_H, int HD,
+    int causal, float softcap, int window, int win_2d, int grid_w) {
+    TkmNode node; memset(&node, 0, sizeof(node));
+    node.head_dim = HD; node.q_heads = Q_H; node.kv_heads = KV_H;
+    node.causal = causal; node.attn_softcap = softcap;
+    node.sliding_window = window; node.window_2d = win_2d; node.W = grid_w;
+
+    NodeGpuState nst; memset(&nst, 0, sizeof(nst));
+    nst.d_save_istd = lse_p;
+    TkmRuntime rt; memset(&rt, 0, sizeof(rt));
+    rt.compute_dtype = is_bf16 ? TKM_DTYPE_BF16 : TKM_DTYPE_FP16;
+    rt.sm_arch = use_mma64 ? 86 : 75;
+    rt.stream = 0;
+    rt.nstate = &nst;
+
+    const int q_stride  = Q_H  * HD;
+    const int kv_stride = KV_H * HD;
+    const float sc = 1.0f / sqrtf((float)HD);
+    dim3 gq((unsigned int)(B * Q_H),  (unsigned int)((Seq + 31) / 32), 1);
+    dim3 gkv((unsigned int)(B * KV_H), (unsigned int)((Seq + 31) / 32), 1);
+
+    int ok = 1;
+    if (mode_mask & 1) ok &= tkm_gpu_launch_flash_attn_tc_fwd(&rt, &node, 0, Q_p, K_p, V_p, O_p, gq, B, Seq, q_stride, kv_stride, sc);
+    if (mode_mask & 2) ok &= tkm_gpu_launch_flash_attn_tc_bwd_dq(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dQ_p, gq, B, Seq, q_stride, kv_stride, sc);
+    if (mode_mask & 4) ok &= tkm_gpu_launch_flash_attn_tc_bwd_dkv(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dK_p, dV_p, gkv, B, Seq, q_stride, kv_stride, sc);
+    return ok;
 }

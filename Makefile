@@ -32,6 +32,7 @@ LIB_C_HDRS := include/tkm.h \
 
 LIB_CU_HDRS := $(LIB_C_HDRS) \
                src/tkm_gpu_internal.cuh \
+               src/tkm_fa2_mma.cuh \
                src/tkm_sampling_helpers.cuh \
                src/tkm_v11_kernels.cuh \
                src/tkm_v12_kernels.cuh
