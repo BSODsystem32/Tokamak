@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BSODsystem32
 
 /* src/tkm_fa2_mma.cuh -- Ampere+ (sm_80+) Inline PTX mma.sync.m16n8k16, ldmatrix,
-   and XOR-Swizzled Shared Memory Primitives for 64x64 FlashAttention-2 Kernels. */
+   and XOR-Swizzled Shared Memory Primitives for FlashAttention-2 Kernels (64x64 Fwd, 64x32/32x64 Bwd). */
 #ifndef TKM_FA2_MMA_CUH
 #define TKM_FA2_MMA_CUH
 

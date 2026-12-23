@@ -18,7 +18,7 @@ extern "C" {
  * Supports: x, w, fval, pi, +, -, *, /, unary +/-/!, (),
  * comparisons (<, <=, >, >=, ==, !=, &&, ||),
  * exp, log/ln, log1p, softplus, sqrt, rsqrt, sin, cos, tanh, erf, atan, abs,
- * floor, mod, step, sigmoid, silu, relu, gelu, max, min, pow, clamp, where(cond, a, b).
+ * floor, trunc, mod, step, sigmoid, silu, relu, gelu, max, min, pow, clamp, where(cond, a, b).
  * Returns 1 on success, 0 on parse/domain error. */
 int tkm_formula_eval_f64(const char *expr, double x, double w, double fval, double *out_val);
 

@@ -11,8 +11,7 @@
  *   - Interactive Formula Lab (f(x), f'(x), df/dw curves + Richardson GradCheck + defop export)
  *   - Searchable Operator Registry with Paper Credits
  *
- * Stored as <=3.5KB C string chunks to stay well below MSVC's 16,380-byte
- * string literal limit (C2026) with zero external assets or CDNs.
+ * Stored as split C string literal chunks with zero external assets or CDNs.
  */
 #ifndef TKM_STUDIO_UI_H
 #define TKM_STUDIO_UI_H

@@ -6,7 +6,7 @@
  *   Optional companion module (NOT compiled into libtkm.so / tkm.dll) for:
  *     1. Compiling JSON Schema (OpenAI response_format: json_object / json_schema) or EBNF
  *        grammars into a byte-level pushdown automaton
- *     2. Fast token-bucket + state-LRU bitmask generation aligned with TkmTokenizer IDs
+ *     2. Fast Vocabulary Byte-Trie + 64-entry state-hash LRU bitmask generation aligned with TkmTokenizer IDs
  *     3. Zero-rebuild GPU logits masking via tkm_runtime_set_vocab_bitmask()
  */
 #ifndef TKM_GRAMMAR_H

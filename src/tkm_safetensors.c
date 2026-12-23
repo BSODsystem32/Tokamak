@@ -29,7 +29,7 @@
 #include <unistd.h>
 #endif
 
-/* Internal runtime hooks exported by src/tkm_gpu.cu */
+/* Internal runtime hooks exported by src/tkm_lora_moe_audit.cu */
 const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt);
 int tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
 int tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);
@@ -1130,7 +1130,7 @@ static int gather_fc_slices(const TkmGraph *g, int nid, int out_dim,
 }
 
 /* =========================================================================
-   Lossless Generic .safetensors Exporter (F32 / F16 / I32 / U8)
+   Lossless Generic .safetensors Exporter (F32 / F16 / I32 / I8 / U8)
    ========================================================================= */
 typedef struct {
     char     name[224];

@@ -4,6 +4,7 @@
 //   1. OP_CONV1D (im2col/col2im + grouped/depthwise + causal stateful ring-buffer)
 //   2. OP_CROSS_ATTN (CrossGQA encoder-decoder attention + analytical backward)
 //   3. OP_GATED_DELTANET (Gated Delta Rule linear recurrence + 16-step checkpointed adjoint)
+//   4. Sparse MoE Upgrades (Top-K routing, scatter/gather, shared expert & load balancing)
 
 #ifndef TKM_V11_KERNELS_CUH
 #define TKM_V11_KERNELS_CUH

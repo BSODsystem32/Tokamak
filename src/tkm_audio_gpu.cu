@@ -185,7 +185,7 @@ static void k_whisper_stft_mel_log10_max(
     }
 }
 
-/* Kernel 3: Dynamic range clamp (max - 8.0) and Whisper scaling (v + 4.0) / 4.0 */
+/* Kernel 2: Dynamic range clamp (max - 8.0) and Whisper scaling (v + 4.0) / 4.0 */
 __global__ __launch_bounds__(256, 4)
 static void k_whisper_mel_norm(
     float * __restrict__ d_mel,

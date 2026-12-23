@@ -2,12 +2,12 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm_tokenizer.h -- Standalone Zero-Dependency Pure-C ByteLevel BPE Tokenizer
+ * include/tkm_tokenizer.h -- Standalone Zero-Dependency Pure-C BPE Tokenizer
  *   Optional companion module (NOT compiled into libtkm.so / tkm.dll) for:
- *     1. Direct HuggingFace tokenizer.json parsing (ByteLevel BPE + added_tokens)
- *     2. Lossless UTF-8 ByteLevel encoding & priority-ranked BPE merging
+ *     1. Direct HuggingFace tokenizer.json & .gguf tokenizer parsing (ByteLevel & SentencePiece BPE + added_tokens)
+ *     2. Lossless UTF-8 ByteLevel / SentencePiece encoding & priority-ranked BPE merging
  *     3. Stateful streaming UTF-8 decoding (safe for multi-byte CJK / emoji tokens)
- *     4. ChatML (<|im_start|>) & Llama-3 (<|begin_of_text|>) prompt formatting
+ *     4. ChatML (<|im_start|>), Llama-3 (<|begin_of_text|>), & Idefics3/SmolVLM prompt formatting
  */
 #ifndef TKM_TOKENIZER_H
 #define TKM_TOKENIZER_H

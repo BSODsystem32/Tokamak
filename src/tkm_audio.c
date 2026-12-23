@@ -267,7 +267,7 @@ int tkm_audio_save_wav_file(const char *path, const TkmAudio *audio, int bits_pe
 }
 
 /* =========================================================================
-   2. Anti-Aliased Windowed-Sinc Polyphase Resampler
+   2. Anti-Aliased Blackman Windowed-Sinc Resampler
    ========================================================================= */
 int tkm_audio_resample(const TkmAudio *src, int target_sample_rate, TkmAudio *out_dst) {
     if (!src || !src->samples || src->num_samples == 0 || src->sample_rate <= 0 ||

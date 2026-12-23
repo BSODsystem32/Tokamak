@@ -3,12 +3,13 @@
 
 /*
  * src/tkm_v12_kernels.cuh -- Tokamak v12.0.0 Generative Diffusion & Flow-Matching Kernels
- *   1. Sinusoidal Timestep Embedding & External Conditioning Input/Grad Kernels
- *   2. Spatial GroupNorm (FP32 Two-Pass Centered Variance + Exact Adjoint dX/dgamma/dbeta)
- *   3. Adaptive LayerNorm / RMSNorm (AdaLN-Zero) & Broadcast Add/Mul Kernels
- *   4. Nearest & Half-Pixel Bilinear Upsample2D, Unpatchify (ChannelToSpace) & Channel Concat
- *   5. Generalized Warp-Cooperative Spatial FlashAttention (hd in [8, 512], MAX_CPR = 4, 6, 16)
- *   6. Continuous Target MSELoss & In-VRAM Diffusion Noising / CFG / 4-Solver Step Kernels
+ *   1. Warp & CTA Reduction Helpers
+ *   2. Sinusoidal Timestep Embedding & External Conditioning Input/Grad Kernels
+ *   3. Spatial GroupNorm (FP32 Two-Pass Centered Variance + Exact Adjoint dX/dgamma/dbeta)
+ *   4. Adaptive LayerNorm / RMSNorm (AdaLN-Zero) & Broadcast Add/Mul Kernels
+ *   5. Nearest & Half-Pixel Bilinear Upsample2D, Unpatchify (ChannelToSpace) & Channel Concat
+ *   6. Generalized Warp-Cooperative Spatial FlashAttention (hd in [8, 512], MAX_CPR = 4, 6, 16)
+ *   7. Continuous Target MSELoss Kernel (Diffusion Noising / CFG / Solvers live in src/tkm_diffusion.cu)
  */
 #ifndef TKM_V12_KERNELS_CUH
 #define TKM_V12_KERNELS_CUH
@@ -912,7 +913,7 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
 }
 
 /* =========================================================================
-   7. Continuous Regression MSELoss & In-VRAM Diffusion Noising / Solvers
+   7. Continuous Regression MSELoss Kernel
    ========================================================================= */
 __global__ __launch_bounds__(256, 4)
 void k_v12_mse_loss_fwd_bwd_h(const __half * __restrict__ pred,
