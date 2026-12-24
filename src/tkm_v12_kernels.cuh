@@ -245,6 +245,56 @@ void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
    4. Adaptive LayerNorm / RMSNorm (AdaLN) & Spatial Broadcast Add / Mul
    ========================================================================= */
 __global__ __launch_bounds__(256, 4)
+void k_v12_adaln_fwd_warp_h(const __half * __restrict__ x,
+                            const __half * __restrict__ mod,
+                            __half * __restrict__ y,
+                            float * __restrict__ save_stats,
+                            int B, int S, int C, float eps, int is_rms) {
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r    = blockIdx.x * 8 + wid;
+    int rows = B * S;
+    if (r >= rows) return;
+    int b = r / S;
+
+    const __half *xr   = x   + (size_t)r * (size_t)C;
+    const __half *modb = mod + (size_t)b * (size_t)(2 * C);
+    __half *yr         = y   + (size_t)r * (size_t)C;
+
+    float vx[16];
+    float sx = 0.0f;
+    int k = 0;
+    for (int c = lane; c < C; c += 32, k++) {
+        float v = __half2float(__ldg(&xr[c]));
+        vx[k] = v;
+        sx += v;
+    }
+    float mean = is_rms ? 0.0f : (v12_warp_sum(sx) / (float)C);
+
+    float sq = 0.0f;
+    k = 0;
+    for (int c = lane; c < C; c += 32, k++) {
+        float d = vx[k] - mean;
+        sq = fmaf(d, d, sq);
+    }
+    float var  = v12_warp_sum(sq) / (float)C;
+    float rstd = rsqrtf(fmaxf(var, 0.0f) + eps);
+
+    if (save_stats && lane == 0) {
+        save_stats[r]        = mean;
+        save_stats[rows + r] = rstd;
+    }
+
+    k = 0;
+    for (int c = lane; c < C; c += 32, k++) {
+        float xh    = (vx[k] - mean) * rstd;
+        float shift = __half2float(__ldg(&modb[c]));
+        float scale = __half2float(__ldg(&modb[C + c]));
+        yr[c] = __float2half(fmaf(1.0f + scale, xh, shift));
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
 void k_v12_adaln_fwd_h(const __half * __restrict__ x,
                        const __half * __restrict__ mod,
                        __half * __restrict__ y,
@@ -289,6 +339,49 @@ void k_v12_adaln_fwd_h(const __half * __restrict__ x,
 }
 
 __global__ __launch_bounds__(256, 4)
+void k_v12_adaln_bwd_dx_warp_h(const __half * __restrict__ x,
+                               const __half * __restrict__ mod,
+                               const __half * __restrict__ dy,
+                               const float * __restrict__ save_stats,
+                               __half * __restrict__ dx,
+                               int B, int S, int C, int is_rms) {
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r    = blockIdx.x * 8 + wid;
+    int rows = B * S;
+    if (r >= rows) return;
+    int b = r / S;
+    float mean = __ldg(&save_stats[r]);
+    float rstd = __ldg(&save_stats[rows + r]);
+
+    const __half *xr   = x   + (size_t)r * (size_t)C;
+    const __half *modb = mod + (size_t)b * (size_t)(2 * C);
+    const __half *dyr  = dy  + (size_t)r * (size_t)C;
+    __half *dxr        = dx  + (size_t)r * (size_t)C;
+
+    float vxh[16], vdxh[16];
+    float s1 = 0.0f, s2 = 0.0f;
+    int k = 0;
+    for (int c = lane; c < C; c += 32, k++) {
+        float xh    = (__half2float(__ldg(&xr[c])) - mean) * rstd;
+        float scale = __half2float(__ldg(&modb[C + c]));
+        float dxh   = __half2float(__ldg(&dyr[c])) * (1.0f + scale);
+        vxh[k]  = xh;
+        vdxh[k] = dxh;
+        s1 += dxh;
+        s2  = fmaf(dxh, xh, s2);
+    }
+    float m1 = is_rms ? 0.0f : (v12_warp_sum(s1) / (float)C);
+    float m2 = v12_warp_sum(s2) / (float)C;
+
+    k = 0;
+    for (int c = lane; c < C; c += 32, k++) {
+        float gx = rstd * (vdxh[k] - m1 - vxh[k] * m2);
+        dxr[c]   = __float2half(__half2float(dxr[c]) + gx);
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
 void k_v12_adaln_bwd_dx_h(const __half * __restrict__ x,
                           const __half * __restrict__ mod,
                           const __half * __restrict__ dy,
@@ -328,32 +421,46 @@ void k_v12_adaln_bwd_dx_h(const __half * __restrict__ x,
     }
 }
 
+/* 2D Coalesced Tile Reduction: block=(32, 8), grid=((C+31)/32, B).
+ * Thread (tx, ty) coalesces along C (32 consecutive channels per warp) and reduces along S. */
 __global__ __launch_bounds__(256, 4)
 void k_v12_adaln_bwd_dmod_h(const __half * __restrict__ x,
                             const __half * __restrict__ dy,
                             const float * __restrict__ save_stats,
                             __half * __restrict__ dmod,
                             int B, int S, int C) {
-    __shared__ float s_red[8];
-    int bc = blockIdx.x;
-    if (bc >= B * C) return;
-    int b = bc / C, c = bc % C;
+    __shared__ float s_sh[8][32];
+    __shared__ float s_sc[8][32];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int c  = blockIdx.x * 32 + tx;
+    int b  = blockIdx.y;
+    if (b >= B) return;
     int rows = B * S;
 
     float acc_shift = 0.0f, acc_scale = 0.0f;
-    for (int s = threadIdx.x; s < S; s += 256) {
-        int r = b * S + s;
-        float mean = save_stats[r];
-        float rstd = save_stats[rows + r];
-        size_t off = (size_t)r * (size_t)C + (size_t)c;
-        float xh  = (__half2float(__ldg(&x[off])) - mean) * rstd;
-        float g_y = __half2float(__ldg(&dy[off]));
-        acc_shift += g_y;
-        acc_scale  = fmaf(g_y, xh, acc_scale);
+    if (c < C) {
+        for (int s = ty; s < S; s += 8) {
+            int r = b * S + s;
+            float mean = __ldg(&save_stats[r]);
+            float rstd = __ldg(&save_stats[rows + r]);
+            size_t off = (size_t)r * (size_t)C + (size_t)c;
+            float xh  = (__half2float(__ldg(&x[off])) - mean) * rstd;
+            float g_y = __half2float(__ldg(&dy[off]));
+            acc_shift += g_y;
+            acc_scale  = fmaf(g_y, xh, acc_scale);
+        }
     }
-    float d_sh = v12_cta256_sum(acc_shift, s_red);
-    float d_sc = v12_cta256_sum(acc_scale, s_red);
-    if (threadIdx.x == 0) {
+    s_sh[ty][tx] = acc_shift;
+    s_sc[ty][tx] = acc_scale;
+    __syncthreads();
+    if (ty == 0 && c < C) {
+        float d_sh = 0.0f, d_sc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            d_sh += s_sh[i][tx];
+            d_sc += s_sc[i][tx];
+        }
         __half *dm = dmod + (size_t)b * (size_t)(2 * C);
         dm[c]     = __float2half(__half2float(dm[c])     + d_sh);
         dm[C + c] = __float2half(__half2float(dm[C + c]) + d_sc);
@@ -384,20 +491,31 @@ void k_v12_bcast_add_bwd_da_h(const __half * __restrict__ dout,
     da[idx] = __float2half(__half2float(da[idx]) + __half2float(__ldg(&dout[idx])));
 }
 
+/* 2D Coalesced Tile Reduction: block=(32, 8), grid=((C+31)/32, B). */
 __global__ __launch_bounds__(256, 4)
 void k_v12_bcast_add_bwd_db_h(const __half * __restrict__ dout,
                               __half * __restrict__ db,
                               int B, int S, int C) {
-    __shared__ float s_red[8];
-    int bc = blockIdx.x;
-    if (bc >= B * C) return;
-    int b = bc / C, c = bc % C;
+    __shared__ float s_acc[8][32];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int c  = blockIdx.x * 32 + tx;
+    int b  = blockIdx.y;
+    if (b >= B) return;
     float acc = 0.0f;
-    for (int s = threadIdx.x; s < S; s += 256) {
-        acc += __half2float(__ldg(&dout[((size_t)b * (size_t)S + (size_t)s) * (size_t)C + (size_t)c]));
+    if (c < C) {
+        size_t base = (size_t)b * (size_t)S * (size_t)C + (size_t)c;
+        for (int s = ty; s < S; s += 8) {
+            acc += __half2float(__ldg(&dout[base + (size_t)s * (size_t)C]));
+        }
     }
-    float sum = v12_cta256_sum(acc, s_red);
-    if (threadIdx.x == 0) {
+    s_acc[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0 && c < C) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) sum += s_acc[i][tx];
+        size_t bc = (size_t)b * (size_t)C + (size_t)c;
         db[bc] = __float2half(__half2float(db[bc]) + sum);
     }
 }
@@ -431,22 +549,33 @@ void k_v12_bcast_mul_bwd_da_h(const __half * __restrict__ dout,
     da[idx]  = __float2half(__half2float(da[idx]) + g);
 }
 
+/* 2D Coalesced Tile Reduction: block=(32, 8), grid=((C+31)/32, B). */
 __global__ __launch_bounds__(256, 4)
 void k_v12_bcast_mul_bwd_db_h(const __half * __restrict__ dout,
                               const __half * __restrict__ a,
                               __half * __restrict__ db,
                               int B, int S, int C) {
-    __shared__ float s_red[8];
-    int bc = blockIdx.x;
-    if (bc >= B * C) return;
-    int b = bc / C, c = bc % C;
+    __shared__ float s_acc[8][32];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int c  = blockIdx.x * 32 + tx;
+    int b  = blockIdx.y;
+    if (b >= B) return;
     float acc = 0.0f;
-    for (int s = threadIdx.x; s < S; s += 256) {
-        size_t off = ((size_t)b * (size_t)S + (size_t)s) * (size_t)C + (size_t)c;
-        acc = fmaf(__half2float(__ldg(&dout[off])), __half2float(__ldg(&a[off])), acc);
+    if (c < C) {
+        size_t base = (size_t)b * (size_t)S * (size_t)C + (size_t)c;
+        for (int s = ty; s < S; s += 8) {
+            size_t off = base + (size_t)s * (size_t)C;
+            acc = fmaf(__half2float(__ldg(&dout[off])), __half2float(__ldg(&a[off])), acc);
+        }
     }
-    float sum = v12_cta256_sum(acc, s_red);
-    if (threadIdx.x == 0) {
+    s_acc[ty][tx] = acc;
+    __syncthreads();
+    if (ty == 0 && c < C) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) sum += s_acc[i][tx];
+        size_t bc = (size_t)b * (size_t)C + (size_t)c;
         db[bc] = __float2half(__half2float(db[bc]) + sum);
     }
 }
