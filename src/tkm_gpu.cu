@@ -4283,9 +4283,15 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                 const __half *mod_ptr = (const __half*)(rt->d_arena + g->nodes[n->in1].out_offset);
                 int S = n->H * n->W;
                 float eps = (n->fval > 0.0f) ? n->fval : 1e-6f;
-                k_v12_adaln_fwd_h<<<rows, 256, 0, rt->stream>>>(
-                    (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
-                    st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
+                if (n->C <= 512) {
+                    k_v12_adaln_fwd_warp_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
+                        st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
+                } else {
+                    k_v12_adaln_fwd_h<<<rows, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
+                        st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
+                }
                 break;
             }
             case OP_PIXEL_UNSHUFFLE: {
@@ -4720,13 +4726,23 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 __half *dmod = (__half*)(rt->d_grad_arena + g->nodes[n->in1].grad_offset);
                 int S = n->H * n->W;
                 if (g->nodes[n->in0].cat != CAT_COORD) {
-                    k_v12_adaln_bwd_dx_h<<<rows, 256, 0, rt->stream>>>(
-                        (const __half*)in_act, mod_act, (const __half*)dout,
-                        st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
+                    if (n->C <= 512) {
+                        k_v12_adaln_bwd_dx_warp_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                            (const __half*)in_act, mod_act, (const __half*)dout,
+                            st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
+                    } else {
+                        k_v12_adaln_bwd_dx_h<<<rows, 256, 0, rt->stream>>>(
+                            (const __half*)in_act, mod_act, (const __half*)dout,
+                            st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
+                    }
                 }
-                k_v12_adaln_bwd_dmod_h<<<B * n->C, 256, 0, rt->stream>>>(
-                    (const __half*)in_act, (const __half*)dout,
-                    st->d_save_istd, dmod, B, S, n->C);
+                {
+                    dim3 dmod_grid((n->C + 31) / 32, B);
+                    dim3 dmod_blk(32, 8);
+                    k_v12_adaln_bwd_dmod_h<<<dmod_grid, dmod_blk, 0, rt->stream>>>(
+                        (const __half*)in_act, (const __half*)dout,
+                        st->d_save_istd, dmod, B, S, n->C);
+                }
                 break;
             }
             case OP_PIXEL_UNSHUFFLE: {
@@ -4771,8 +4787,12 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                     k_v12_bcast_add_bwd_da_h<<<(total + 255) / 256, 256, 0, rt->stream>>>(
                         (const __half*)dout, (__half*)din, total);
                 }
-                k_v12_bcast_add_bwd_db_h<<<B * n->C, 256, 0, rt->stream>>>(
-                    (const __half*)dout, db, B, S, n->C);
+                {
+                    dim3 db_grid((n->C + 31) / 32, B);
+                    dim3 db_blk(32, 8);
+                    k_v12_bcast_add_bwd_db_h<<<db_grid, db_blk, 0, rt->stream>>>(
+                        (const __half*)dout, db, B, S, n->C);
+                }
                 break;
             }
             case OP_MUL: {
@@ -4784,8 +4804,12 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                     k_v12_bcast_mul_bwd_da_h<<<(total + 255) / 256, 256, 0, rt->stream>>>(
                         (const __half*)dout, b_act, (__half*)din, B, S, n->C);
                 }
-                k_v12_bcast_mul_bwd_db_h<<<B * n->C, 256, 0, rt->stream>>>(
-                    (const __half*)dout, (const __half*)in_act, db, B, S, n->C);
+                {
+                    dim3 db_grid((n->C + 31) / 32, B);
+                    dim3 db_blk(32, 8);
+                    k_v12_bcast_mul_bwd_db_h<<<db_grid, db_blk, 0, rt->stream>>>(
+                        (const __half*)dout, (const __half*)in_act, db, B, S, n->C);
+                }
                 break;
             }
             case OP_BIAS: {

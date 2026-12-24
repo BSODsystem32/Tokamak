@@ -1461,11 +1461,24 @@ void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
                                   float * __restrict__ dbeta,
                                   int B, int S, int C, int G);
 __global__ __launch_bounds__(256, 4)
+void k_v12_adaln_fwd_warp_h(const __half * __restrict__ x,
+                            const __half * __restrict__ mod,
+                            __half * __restrict__ y,
+                            float * __restrict__ save_stats,
+                            int B, int S, int C, float eps, int is_rms);
+__global__ __launch_bounds__(256, 4)
 void k_v12_adaln_fwd_h(const __half * __restrict__ x,
                        const __half * __restrict__ mod,
                        __half * __restrict__ y,
                        float * __restrict__ save_stats,
                        int B, int S, int C, float eps, int is_rms);
+__global__ __launch_bounds__(256, 4)
+void k_v12_adaln_bwd_dx_warp_h(const __half * __restrict__ x,
+                               const __half * __restrict__ mod,
+                               const __half * __restrict__ dy,
+                               const float * __restrict__ save_stats,
+                               __half * __restrict__ dx,
+                               int B, int S, int C, int is_rms);
 __global__ __launch_bounds__(256, 4)
 void k_v12_adaln_bwd_dx_h(const __half * __restrict__ x,
                           const __half * __restrict__ mod,
