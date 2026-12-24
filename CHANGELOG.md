@@ -2,6 +2,23 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.4.0 highlights
+
+Four-PR **Nsight Systems (`nsys`) & Nsight Compute (`ncu`) cross-architecture performance wave** (PR #74–#77) delivering a **13.0x end-to-end MoE training speedup** and **1.3x–4.7x** kernel speedups across Plasma JIT Norms, DiT AdaLN, and UNet Conv/GroupNorm — zero GPU-overfitted magic numbers, full `sm_75`–`sm_120` & CUDA Graph capture compatibility:
+
+* **Device-Side CUDA-Graph-Safe Grouped WMMA Tensor Core MoE (`src/tkm_quant_moe_kernels.cu`, `src/tkm_gpu.cu`, PR #77)**:
+  * Added device-side Grouped WMMA Tensor Core kernels (`k_moe_grouped_wmma_ab_nn_f16`, `k_moe_grouped_wmma_ab_nt_f16`, `k_moe_grouped_wmma_atb_f32`) plus grouped backward helpers (`k_moe_group_gather_dout_w_h`, `k_moe_grouped_swiglu_bwd_h`, `k_moe_grouped_scatter_dx_h`) reusing existing `d_moe_grp_*` buffers with **zero host sync and zero extra VRAM**.
+  * Eliminates the CUDA Graph capture fallback to scalar MoE loops and upgrades MoE backward `dW_gu`/`dW_down`/`dH`/`dX` to Tensor Cores (`32×32×16` tiles, FP32 accumulation): **42.5x** Fwd GEMMs, **29.6x** Bwd `dW`, **13.9x** Bwd `dH/dX`, slashing end-to-end `tiny_moe_lm.tkm` GPU time from `473.0 ms` to **`36.4 ms` (`13.0x`)**.
+* **Plasma JIT Warp-Per-Row Vec4 Norms & SMEM Epilogue (`src/tkm_codegen.c`, `src/tkm_core.c`, `src/tkm_nvrtc.cu`, PR #74)**:
+  * Added 8-rows/CTA warp-per-row 128-bit `uint4` path for `128 <= C <= 512` (zero inner `__syncthreads()`, bank-conflict-free SMEM backward reduction cutting `atomicAdd` contention by 8x–32x) and adaptive 128/256-thread CTA sizing with hoisted invariant weights for `C > 512`.
+  * Accelerates `tkm_plasma_bwd_g0` by **`2.91x`** (`69.3 -> 23.8 us`) and `tkm_plasma_fwd_g0` by **`1.88x`** (`15.0 -> 8.0 us`, `78–82%` DRAM, `0%` barrier stall).
+* **DiT Warp-Per-Row AdaLN & 2D Coalesced Broadcast Reductions (`src/tkm_v12_kernels.cuh`, `src/tkm_gpu.cu`, PR #75)**:
+  * Added register-cached warp-per-row `k_v12_adaln_fwd_warp_h` (**`4.60x`**, `63.5 -> 13.8 us`) and `k_v12_adaln_bwd_dx_warp_h` (**`3.61x`**, `78.0 -> 21.6 us`, `78.9%` DRAM) for `C <= 512`.
+  * Rewrote `k_v12_adaln_bwd_dmod_h` (**`4.68x`**, `Sec/Req 16.96 -> 1.50`) and `k_v12_bcast_{mul,add}_bwd_db_h` (**`4.19x`**, `Sec/Req 30.01 -> 2.00`) as 2D coalesced `(32, 8)` tile reductions.
+* **UNet 128-Bit Vec4 `im2col`/`col2im` & 2D Split-Reduce GroupNorm (`src/tkm_gpu.cu`, `src/tkm_v12_kernels.cuh`, PR #76)**:
+  * Added `k_im2col_vec4_h` (**`1.33x`**, `87.8%` DRAM) and `k_col2im_vec4_h` (**`2.63x`**, `92.0%` DRAM roofline) with `stride=1/2` zero-division fast paths, plus 2D coalesced split-reduce `k_v12_groupnorm_bwd_params_h` (**`1.66x`**, `Sec/Req 16.48 -> 1.50`, `LG_Throttle 37.2% -> 0%`).
+* **Verification**: Full `tkm_audit.exe` **0 failures** and 4-tool `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) **0 errors / 0 hazards** across all 4 PRs.
+
 ## v14.3.1 highlights
 
 Two-round **Nsight Compute (`ncu`) & SASS-guided cross-architecture performance patch** (PR #65 + PR #66) delivering major kernel-level speedups across LLM training, FlashAttention-2, GatedDeltaNet, Whisper GPU Mel, and W4A16 Prefill — zero GPU-overfitted magic numbers, **0 local spills**, full `sm_75`–`sm_120` & CUDA 12.6/13.3 compatibility:
