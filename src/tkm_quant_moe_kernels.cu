@@ -1398,6 +1398,271 @@ void k_moe_bwd_dw_down(const __half * __restrict__ H_in,
     dW_down[idx] += acc;
 }
 
+/* =========================================================================
+   Device-Side CUDA-Graph-Safe Grouped WMMA Tensor Core MoE Kernels (sm_75+)
+   ========================================================================= */
+template <int TRANS_B>
+static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
+    const __half * __restrict__ A_grp,
+    const __half * __restrict__ B_all,
+    const int32_t * __restrict__ grp_off,
+    __half * __restrict__ C_grp,
+    int E, int N, int K) {
+    __shared__ int s_meta[4];
+    if (threadIdx.x == 0) {
+        int tile_y = (int)blockIdx.y;
+        int acc = 0, found_e = -1, found_r0 = 0, found_me = 0, found_ml = 0;
+        for (int e = 0; e < E; e++) {
+            int r0 = grp_off[e];
+            int me = grp_off[e + 1] - r0;
+            int nt = (me + 31) >> 5;
+            if (tile_y < acc + nt) {
+                found_e  = e;
+                found_r0 = r0;
+                found_me = me;
+                found_ml = (tile_y - acc) << 5;
+                break;
+            }
+            acc += nt;
+        }
+        s_meta[0] = found_e;
+        s_meta[1] = found_r0;
+        s_meta[2] = found_me;
+        s_meta[3] = found_ml;
+    }
+    __syncthreads();
+    int e = s_meta[0];
+    if (e < 0) return;
+    int r0 = s_meta[1], m_e = s_meta[2], m0 = s_meta[3];
+    int n0 = (int)blockIdx.x * 32;
+    if (n0 >= N) return;
+
+    const __half *A_e = A_grp + (size_t)r0 * (size_t)K;
+    const __half *B_e = B_all + (size_t)e * (size_t)K * (size_t)N;
+    __half       *C_e = C_grp + (size_t)r0 * (size_t)N;
+
+    __shared__ union {
+        struct {
+            __half a[32][24];
+            __half b[TRANS_B ? 32 : 16][TRANS_B ? 24 : 40];
+        } ab;
+        float c[32][32];
+    } smem;
+
+    int wid = threadIdx.x >> 5;
+    int wm  = (wid >> 1) * 16;
+    int wn  = (wid & 1) * 16;
+    const __half zero_h = __float2half(0.0f);
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f;
+    wmma::fill_fragment(acc_f, 0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 512; idx += 128) {
+            int r = idx >> 4, c = idx & 15;
+            int gm = m0 + r, gk = k0 + c;
+            smem.ab.a[r][c] = (gm < m_e && gk < K)
+                ? __ldg(&A_e[(size_t)gm * (size_t)K + (size_t)gk]) : zero_h;
+        }
+        if (TRANS_B == 0) {
+            #pragma unroll
+            for (int idx = threadIdx.x; idx < 512; idx += 128) {
+                int r = idx >> 5, c = idx & 31;
+                int gk = k0 + r, gn = n0 + c;
+                smem.ab.b[r][c] = (gk < K && gn < N)
+                    ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gn]) : zero_h;
+            }
+        } else {
+            #pragma unroll
+            for (int idx = threadIdx.x; idx < 512; idx += 128) {
+                int r = idx >> 4, c = idx & 15;
+                int gn = n0 + r, gk = k0 + c;
+                smem.ab.b[r][c] = (gn < N && gk < K)
+                    ? __ldg(&B_e[(size_t)gn * (size_t)K + (size_t)gk]) : zero_h;
+            }
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+        wmma::load_matrix_sync(fa, &smem.ab.a[wm][0], 24);
+        if (TRANS_B == 0) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+            wmma::load_matrix_sync(fb, &smem.ab.b[0][wn], 40);
+            wmma::mma_sync(acc_f, fa, fb, acc_f);
+        } else {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, &smem.ab.b[wn][0], 24);
+            wmma::mma_sync(acc_f, fa, fb, acc_f);
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 32, wmma::mem_row_major);
+    __syncthreads();
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < 1024; idx += 128) {
+        int r = idx >> 5, c = idx & 31;
+        int gm = m0 + r, gn = n0 + c;
+        if (gm < m_e && gn < N) {
+            C_e[(size_t)gm * (size_t)N + (size_t)gn] = __float2half(smem.c[r][c]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_ab_nn_f16(const __half * __restrict__ A_grp,
+                                  const __half * __restrict__ B_all,
+                                  const int32_t * __restrict__ grp_off,
+                                  __half * __restrict__ C_grp,
+                                  int E, int N, int K) {
+    moe_grouped_wmma_ab_impl<0>(A_grp, B_all, grp_off, C_grp, E, N, K);
+}
+
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_ab_nt_f16(const __half * __restrict__ A_grp,
+                                  const __half * __restrict__ B_all,
+                                  const int32_t * __restrict__ grp_off,
+                                  __half * __restrict__ C_grp,
+                                  int E, int N, int K) {
+    moe_grouped_wmma_ab_impl<1>(A_grp, B_all, grp_off, C_grp, E, N, K);
+}
+
+/* dW[e][M, N] += A_grp[e][m_e, M]^T @ B_grp[e][m_e, N], grid=((N+31)/32, (M+31)/32, E), blk=128. */
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
+                                const __half * __restrict__ B_grp,
+                                const int32_t * __restrict__ grp_off,
+                                float * __restrict__ dW_all,
+                                int M, int N) {
+    int e  = (int)blockIdx.z;
+    int m0 = (int)blockIdx.y * 32;
+    int n0 = (int)blockIdx.x * 32;
+    if (m0 >= M || n0 >= N) return;
+
+    int r0  = grp_off[e];
+    int m_e = grp_off[e + 1] - r0;
+    if (m_e <= 0) return;
+
+    const __half *A_e = A_grp + (size_t)r0 * (size_t)M;
+    const __half *B_e = B_grp + (size_t)r0 * (size_t)N;
+    float *dW_e = dW_all + (size_t)e * (size_t)M * (size_t)N;
+
+    __shared__ union {
+        struct {
+            __half a[16][40];
+            __half b[16][40];
+        } ab;
+        float c[32][32];
+    } smem;
+
+    int wid = threadIdx.x >> 5;
+    int wm  = (wid >> 1) * 16;
+    int wn  = (wid & 1) * 16;
+    const __half zero_h = __float2half(0.0f);
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f;
+    wmma::fill_fragment(acc_f, 0.0f);
+
+    for (int k0 = 0; k0 < m_e; k0 += 16) {
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 512; idx += 128) {
+            int r = idx >> 5, c = idx & 31;
+            int gk = k0 + r, gm = m0 + c;
+            smem.ab.a[r][c] = (gk < m_e && gm < M)
+                ? __ldg(&A_e[(size_t)gk * (size_t)M + (size_t)gm]) : zero_h;
+        }
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 512; idx += 128) {
+            int r = idx >> 5, c = idx & 31;
+            int gk = k0 + r, gn = n0 + c;
+            smem.ab.b[r][c] = (gk < m_e && gn < N)
+                ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gn]) : zero_h;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
+        wmma::load_matrix_sync(fa, &smem.ab.a[0][wm], 40);
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+        wmma::load_matrix_sync(fb, &smem.ab.b[0][wn], 40);
+        wmma::mma_sync(acc_f, fa, fb, acc_f);
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 32, wmma::mem_row_major);
+    __syncthreads();
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < 1024; idx += 128) {
+        int r = idx >> 5, c = idx & 31;
+        int gm = m0 + r, gn = n0 + c;
+        if (gm < M && gn < N) {
+            dW_e[(size_t)gm * (size_t)N + (size_t)gn] += smem.c[r][c];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_moe_group_gather_dout_w_h(const __half * __restrict__ dOut,
+                                 const int32_t * __restrict__ grp_rk,
+                                 const float * __restrict__ topk_w,
+                                 __half * __restrict__ grp_dout_w,
+                                 int total_rk, int C, int K_top) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total_rk * C) return;
+    int pos = idx / C;
+    int c   = idx % C;
+    int rk  = grp_rk[pos];
+    int r   = rk / K_top;
+    float w = __ldg(&topk_w[rk]);
+    float dy = __half2float(__ldg(&dOut[(size_t)r * (size_t)C + (size_t)c]));
+    grp_dout_w[idx] = __float2half(w * dy);
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_moe_grouped_swiglu_bwd_h(const __half * __restrict__ grp_dh,
+                                const int32_t * __restrict__ grp_rk,
+                                const float * __restrict__ ungrp_uv,
+                                __half * __restrict__ grp_duv,
+                                int total_rk, int D) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total_rk * D) return;
+    int pos = idx / D;
+    int d   = idx % D;
+    int rk  = grp_rk[pos];
+    float dh = __half2float(__ldg(&grp_dh[idx]));
+    float u  = __ldg(&ungrp_uv[(size_t)rk * (size_t)(2 * D) + (size_t)d]);
+    float v  = __ldg(&ungrp_uv[(size_t)rk * (size_t)(2 * D) + (size_t)(D + d)]);
+    float sig = 1.0f / (1.0f + __expf(-u));
+    float silu_u  = u * sig;
+    float dsilu_u = sig * (1.0f + u * (1.0f - sig));
+    grp_duv[(size_t)pos * (size_t)(2 * D) + (size_t)d]       = __float2half(dh * v * dsilu_u);
+    grp_duv[(size_t)pos * (size_t)(2 * D) + (size_t)(D + d)] = __float2half(dh * silu_u);
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_moe_grouped_scatter_dx_h(const __half * __restrict__ grp_dx,
+                                const int32_t * __restrict__ rk_to_pos,
+                                const __half * __restrict__ W_router,
+                                const float * __restrict__ dg,
+                                __half * __restrict__ dIn,
+                                int rows, int C, int E, int K_top) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= rows * C) return;
+    int r = idx / C;
+    int c = idx % C;
+    float acc = 0.0f;
+    const __half *wr = W_router + (size_t)c * (size_t)E;
+    const float *dgr = dg + (size_t)r * (size_t)E;
+    for (int e = 0; e < E; e++) {
+        acc = fmaf(dgr[e], __half2float(__ldg(&wr[e])), acc);
+    }
+    for (int m = 0; m < K_top; m++) {
+        int pos = rk_to_pos[(size_t)r * (size_t)K_top + (size_t)m];
+        acc += __half2float(__ldg(&grp_dx[(size_t)pos * (size_t)C + (size_t)c]));
+    }
+    dIn[idx] = __float2half(__half2float(dIn[idx]) + acc);
+}
+
 __global__ void k_embedding_w8_fwd_h2(const int32_t * __restrict__ token_ids,
                                       const int8_t * __restrict__ w_q8,
                                       const __half * __restrict__ scales,
