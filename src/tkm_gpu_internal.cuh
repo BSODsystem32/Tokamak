@@ -1308,6 +1308,43 @@ void k_moe_grouped_combine_h(const __half * __restrict__ grp_y,
                              __half * __restrict__ Out,
                              float * __restrict__ out_ye,
                              int rows, int C, int K_top);
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_ab_nn_f16(const __half * __restrict__ A_grp,
+                                  const __half * __restrict__ B_all,
+                                  const int32_t * __restrict__ grp_off,
+                                  __half * __restrict__ C_grp,
+                                  int E, int N, int K);
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_ab_nt_f16(const __half * __restrict__ A_grp,
+                                  const __half * __restrict__ B_all,
+                                  const int32_t * __restrict__ grp_off,
+                                  __half * __restrict__ C_grp,
+                                  int E, int N, int K);
+__global__ __launch_bounds__(128, 4)
+void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
+                                const __half * __restrict__ B_grp,
+                                const int32_t * __restrict__ grp_off,
+                                float * __restrict__ dW_all,
+                                int M, int N);
+__global__ __launch_bounds__(256, 4)
+void k_moe_group_gather_dout_w_h(const __half * __restrict__ dOut,
+                                 const int32_t * __restrict__ grp_rk,
+                                 const float * __restrict__ topk_w,
+                                 __half * __restrict__ grp_dout_w,
+                                 int total_rk, int C, int K_top);
+__global__ __launch_bounds__(256, 4)
+void k_moe_grouped_swiglu_bwd_h(const __half * __restrict__ grp_dh,
+                                const int32_t * __restrict__ grp_rk,
+                                const float * __restrict__ ungrp_uv,
+                                __half * __restrict__ grp_duv,
+                                int total_rk, int D);
+__global__ __launch_bounds__(256, 4)
+void k_moe_grouped_scatter_dx_h(const __half * __restrict__ grp_dx,
+                                const int32_t * __restrict__ rk_to_pos,
+                                const __half * __restrict__ W_router,
+                                const float * __restrict__ dg,
+                                __half * __restrict__ dIn,
+                                int rows, int C, int E, int K_top);
 __global__ __launch_bounds__(256, 4)
 void k_moe_shared_gate_fwd_h(const __half * __restrict__ X,
                              const __half * __restrict__ w_sh_gate,

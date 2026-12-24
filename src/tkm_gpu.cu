@@ -3743,6 +3743,36 @@ void tkm_gpu_exec_moe_fwd_ex(TkmRuntime *rt, int nid, const TkmNode *n,
         }
         if (seen != seen_stack) free(seen);
         if (active_e != active_stack) free(active_e);
+    } else if (rows >= 8 && !d_active_rows && st->quant_type == TKM_QUANT_NONE &&
+               rt->act_cuda_type == CUDA_R_16F && st->lora_r == 0 &&
+               rows <= st->moe_max_rows && st->d_moe_grp_off) {
+        /* Device-side CUDA-Graph-safe Grouped WMMA Tensor Core MoE Forward (zero host sync). */
+        int total_rk = rows * K_top;
+        int max_m_tiles = (total_rk + 31) / 32 + E;
+        const __half *W_gu = st->d_W_h + (size_t)C * (size_t)E;
+        const __half *W_dn = W_gu + (size_t)E * (size_t)C * (size_t)(2 * D);
+        CUDA_CHECK(cudaMemsetAsync(st->d_moe_grp_cnt, 0, (size_t)E * sizeof(int32_t), rt->stream));
+        k_moe_group_hist<<<(total_rk + 255) / 256, 256, 0, rt->stream>>>(st->d_moe_topk_idx, st->d_moe_grp_cnt, total_rk, E);
+        k_moe_group_scan<<<1, 256, 0, rt->stream>>>(st->d_moe_grp_cnt, st->d_moe_grp_off, E);
+        k_moe_group_gather_x<<<total_rk, 256, 0, rt->stream>>>(
+            (const __half*)in_ptr, st->d_moe_topk_idx, st->d_moe_grp_off, st->d_moe_grp_cnt,
+            st->d_moe_grp_rk, st->d_moe_rk_to_pos, st->d_moe_grp_x, rows, C, K_top, E);
+        {
+            dim3 g_gu((2 * D + 31) / 32, max_m_tiles);
+            k_moe_grouped_wmma_ab_nn_f16<<<g_gu, 128, 0, rt->stream>>>(
+                st->d_moe_grp_x, W_gu, st->d_moe_grp_off, st->d_moe_grp_gu, E, 2 * D, C);
+        }
+        k_moe_grouped_swiglu_h<<<(total_rk * D + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_grp_gu, st->d_moe_grp_rk, st->d_moe_grp_h,
+            save_for_bwd ? st->d_moe_h : NULL, save_for_bwd ? st->d_moe_uv : NULL, total_rk, D);
+        {
+            dim3 g_dn((C + 31) / 32, max_m_tiles);
+            k_moe_grouped_wmma_ab_nn_f16<<<g_dn, 128, 0, rt->stream>>>(
+                st->d_moe_grp_h, W_dn, st->d_moe_grp_off, st->d_moe_grp_y, E, C, D);
+        }
+        k_moe_grouped_combine_h<<<(rows * C + 255) / 256, 256, 0, rt->stream>>>(
+            st->d_moe_grp_y, st->d_moe_rk_to_pos, st->d_moe_topk_w,
+            (__half*)out_ptr, save_for_bwd ? st->d_moe_ye : NULL, rows, C, K_top);
     } else if (rows >= 8 && !d_active_rows && !is_capturing && st->lora_r == 0 && rows <= st->moe_max_rows) {
         int total_rk = rows * K_top;
         CUDA_CHECK(cudaMemsetAsync(st->d_moe_grp_cnt, 0, (size_t)E * sizeof(int32_t), rt->stream));
@@ -3959,27 +3989,68 @@ static void exec_moe_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int rows,
             (const __half*)dout, st->d_moe_ye, st->d_moe_probs,
             st->d_moe_topk_idx, st->d_moe_topk_w, st->d_moe_dw_tok, st->d_moe_dg,
             rows, C, E, K_top, n->moe_norm_topk);
-        dim3 grid_duv((D + 7) / 8, rows * K_top);
-        k_moe_bwd_duv_f16<<<grid_duv, 256, 0, rt->stream>>>(
-            (const __half*)dout, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w,
-            st->d_moe_uv, st->d_moe_duv, rows, C, D, K_top);
-        if (has_din) {
-            dim3 grid_dx((C + 7) / 8, rows);
-            k_moe_bwd_dx_f16<<<grid_dx, 256, 0, rt->stream>>>(
-                W_router, W_gu, st->d_moe_topk_idx, st->d_moe_dg, st->d_moe_duv,
-                (__half*)din, rows, C, D, E, K_top);
-        }
-        if (st->d_dW) {
-            float *dW_router = st->d_dW;
-            float *dW_gu     = st->d_dW + router_elems;
-            float *dW_dn     = dW_gu + gu_elems;
-            k_moe_bwd_dw_router<<<(int)((router_elems + 255) / 256), 256, 0, rt->stream>>>(
-                (const __half*)in_act, st->d_moe_dg, dW_router, rows, C, E);
-            k_moe_bwd_dw_gu<<<(int)((gu_elems + 255) / 256), 256, 0, rt->stream>>>(
-                (const __half*)in_act, st->d_moe_topk_idx, st->d_moe_duv, dW_gu, rows, C, D, E, K_top);
-            k_moe_bwd_dw_down<<<(int)((down_elems + 255) / 256), 256, 0, rt->stream>>>(
-                st->d_moe_h, (const __half*)dout, st->d_moe_topk_idx, st->d_moe_topk_w,
-                dW_dn, rows, C, D, E, K_top);
+        if (rows >= 8 && rt->act_cuda_type == CUDA_R_16F &&
+            rows <= st->moe_max_rows && st->d_moe_grp_off) {
+            /* Device-side CUDA-Graph-safe Grouped WMMA Tensor Core MoE Backward (zero host sync). */
+            int total_rk = rows * K_top;
+            int max_m_tiles = (total_rk + 31) / 32 + E;
+            k_moe_group_gather_dout_w_h<<<(total_rk * C + 255) / 256, 256, 0, rt->stream>>>(
+                (const __half*)dout, st->d_moe_grp_rk, st->d_moe_topk_w,
+                st->d_moe_grp_y, total_rk, C, K_top);
+            if (st->d_dW) {
+                float *dW_router = st->d_dW;
+                float *dW_dn     = st->d_dW + router_elems + gu_elems;
+                k_moe_bwd_dw_router<<<(int)((router_elems + 255) / 256), 256, 0, rt->stream>>>(
+                    (const __half*)in_act, st->d_moe_dg, dW_router, rows, C, E);
+                dim3 g_dwdn((C + 31) / 32, (D + 31) / 32, E);
+                k_moe_grouped_wmma_atb_f32<<<g_dwdn, 128, 0, rt->stream>>>(
+                    st->d_moe_grp_h, st->d_moe_grp_y, st->d_moe_grp_off, dW_dn, D, C);
+            }
+            {
+                dim3 g_dh((D + 31) / 32, max_m_tiles);
+                k_moe_grouped_wmma_ab_nt_f16<<<g_dh, 128, 0, rt->stream>>>(
+                    st->d_moe_grp_y, W_dn, st->d_moe_grp_off, st->d_moe_grp_h, E, D, C);
+            }
+            k_moe_grouped_swiglu_bwd_h<<<(total_rk * D + 255) / 256, 256, 0, rt->stream>>>(
+                st->d_moe_grp_h, st->d_moe_grp_rk, st->d_moe_uv,
+                st->d_moe_grp_gu, total_rk, D);
+            if (st->d_dW) {
+                float *dW_gu = st->d_dW + router_elems;
+                dim3 g_dwgu((2 * D + 31) / 32, (C + 31) / 32, E);
+                k_moe_grouped_wmma_atb_f32<<<g_dwgu, 128, 0, rt->stream>>>(
+                    st->d_moe_grp_x, st->d_moe_grp_gu, st->d_moe_grp_off, dW_gu, C, 2 * D);
+            }
+            if (has_din) {
+                dim3 g_dx((C + 31) / 32, max_m_tiles);
+                k_moe_grouped_wmma_ab_nt_f16<<<g_dx, 128, 0, rt->stream>>>(
+                    st->d_moe_grp_gu, W_gu, st->d_moe_grp_off, st->d_moe_grp_x, E, C, 2 * D);
+                k_moe_grouped_scatter_dx_h<<<(rows * C + 255) / 256, 256, 0, rt->stream>>>(
+                    st->d_moe_grp_x, st->d_moe_rk_to_pos, W_router, st->d_moe_dg,
+                    (__half*)din, rows, C, E, K_top);
+            }
+        } else {
+            dim3 grid_duv((D + 7) / 8, rows * K_top);
+            k_moe_bwd_duv_f16<<<grid_duv, 256, 0, rt->stream>>>(
+                (const __half*)dout, W_dn, st->d_moe_topk_idx, st->d_moe_topk_w,
+                st->d_moe_uv, st->d_moe_duv, rows, C, D, K_top);
+            if (has_din) {
+                dim3 grid_dx((C + 7) / 8, rows);
+                k_moe_bwd_dx_f16<<<grid_dx, 256, 0, rt->stream>>>(
+                    W_router, W_gu, st->d_moe_topk_idx, st->d_moe_dg, st->d_moe_duv,
+                    (__half*)din, rows, C, D, E, K_top);
+            }
+            if (st->d_dW) {
+                float *dW_router = st->d_dW;
+                float *dW_gu     = st->d_dW + router_elems;
+                float *dW_dn     = dW_gu + gu_elems;
+                k_moe_bwd_dw_router<<<(int)((router_elems + 255) / 256), 256, 0, rt->stream>>>(
+                    (const __half*)in_act, st->d_moe_dg, dW_router, rows, C, E);
+                k_moe_bwd_dw_gu<<<(int)((gu_elems + 255) / 256), 256, 0, rt->stream>>>(
+                    (const __half*)in_act, st->d_moe_topk_idx, st->d_moe_duv, dW_gu, rows, C, D, E, K_top);
+                k_moe_bwd_dw_down<<<(int)((down_elems + 255) / 256), 256, 0, rt->stream>>>(
+                    st->d_moe_h, (const __half*)dout, st->d_moe_topk_idx, st->d_moe_topk_w,
+                    dW_dn, rows, C, D, E, K_top);
+            }
         }
     } else if (st->lora_r > 0 || st->quant_type != TKM_QUANT_NONE) {
         int r = st->lora_r;
