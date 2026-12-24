@@ -228,6 +228,119 @@ void k_conv1_direct_c1_to_c32_din_h(const __half * __restrict__ dout, const __ha
     din[idx] = __float2half(acc);
 }
 
+/* 128-bit uint4 (8x half) vectorized im2col: 8x fewer threads & index divs, LDG.128/STG.128. */
+__global__ __launch_bounds__(256, 4)
+void k_im2col_vec4_h(const uint4 * __restrict__ in_v4, uint4 * __restrict__ col_v4,
+                     int N, int H_in, int W_in, int C8,
+                     int H_out, int W_out, int k_sz, int stride_hw, int pad) {
+    int total = N * H_out * W_out * C8;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int c8  = idx % C8, rem = idx / C8;
+    int ox  = rem % W_out, tmp = rem / W_out;
+    int oy  = tmp % H_out, n = tmp / H_out;
+    int row = (n * H_out + oy) * W_out + ox;
+    size_t col_stride = (size_t)k_sz * (size_t)k_sz * (size_t)C8;
+    const uint4 *src_n = in_v4 + (size_t)n * (size_t)H_in * (size_t)W_in * (size_t)C8 + c8;
+    uint4 *dst_r = col_v4 + (size_t)row * col_stride + c8;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    int tap = 0;
+    for (int ky = 0; ky < k_sz; ky++) {
+        int iy = oy * stride_hw - pad + ky;
+        int y_ok = ((unsigned)iy < (unsigned)H_in);
+        for (int kx = 0; kx < k_sz; kx++) {
+            int ix = ox * stride_hw - pad + kx;
+            dst_r[(size_t)tap * (size_t)C8] = (y_ok && (unsigned)ix < (unsigned)W_in)
+                ? __ldg(&src_n[((size_t)iy * (size_t)W_in + (size_t)ix) * (size_t)C8])
+                : z4;
+            tap++;
+        }
+    }
+}
+
+/* 128-bit uint4 (8x half) vectorized col2im: fast-path stride_hw==1/2 (zero inner idiv/imod). */
+__global__ __launch_bounds__(256, 4)
+void k_col2im_vec4_h(const uint4 * __restrict__ col_v4, uint4 * __restrict__ din_v4,
+                     int N, int H_in, int W_in, int C8,
+                     int H_out, int W_out, int k_sz, int stride_hw, int pad) {
+    int total = N * H_in * W_in * C8;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int c8 = idx % C8, rem = idx / C8;
+    int ix = rem % W_in, tmp = rem / W_in;
+    int iy = tmp % H_in, n = tmp / H_in;
+    size_t col_stride = (size_t)k_sz * (size_t)k_sz * (size_t)C8;
+
+    union { uint4 u; __half2 h[4]; } cur, pk;
+    cur.u = din_v4[idx];
+    float2 s0 = __half22float2(cur.h[0]), s1 = __half22float2(cur.h[1]);
+    float2 s2 = __half22float2(cur.h[2]), s3 = __half22float2(cur.h[3]);
+
+    if (stride_hw == 1) {
+        for (int ky = 0; ky < k_sz; ky++) {
+            int oy = iy + pad - ky;
+            if ((unsigned)oy >= (unsigned)H_out) continue;
+            int row_y = (n * H_out + oy) * W_out;
+            int tap_y = ky * k_sz;
+            for (int kx = 0; kx < k_sz; kx++) {
+                int ox = ix + pad - kx;
+                if ((unsigned)ox >= (unsigned)W_out) continue;
+                size_t off = (size_t)(row_y + ox) * col_stride + (size_t)(tap_y + kx) * (size_t)C8 + (size_t)c8;
+                pk.u = __ldg(&col_v4[off]);
+                float2 v0 = __half22float2(pk.h[0]), v1 = __half22float2(pk.h[1]);
+                float2 v2 = __half22float2(pk.h[2]), v3 = __half22float2(pk.h[3]);
+                s0.x += v0.x; s0.y += v0.y; s1.x += v1.x; s1.y += v1.y;
+                s2.x += v2.x; s2.y += v2.y; s3.x += v3.x; s3.y += v3.y;
+            }
+        }
+    } else if (stride_hw == 2) {
+        for (int ky = 0; ky < k_sz; ky++) {
+            int nom_y = iy + pad - ky;
+            if (nom_y < 0 || (nom_y & 1) != 0) continue;
+            int oy = nom_y >> 1;
+            if (oy >= H_out) continue;
+            int row_y = (n * H_out + oy) * W_out;
+            int tap_y = ky * k_sz;
+            for (int kx = 0; kx < k_sz; kx++) {
+                int nom_x = ix + pad - kx;
+                if (nom_x < 0 || (nom_x & 1) != 0) continue;
+                int ox = nom_x >> 1;
+                if (ox >= W_out) continue;
+                size_t off = (size_t)(row_y + ox) * col_stride + (size_t)(tap_y + kx) * (size_t)C8 + (size_t)c8;
+                pk.u = __ldg(&col_v4[off]);
+                float2 v0 = __half22float2(pk.h[0]), v1 = __half22float2(pk.h[1]);
+                float2 v2 = __half22float2(pk.h[2]), v3 = __half22float2(pk.h[3]);
+                s0.x += v0.x; s0.y += v0.y; s1.x += v1.x; s1.y += v1.y;
+                s2.x += v2.x; s2.y += v2.y; s3.x += v3.x; s3.y += v3.y;
+            }
+        }
+    } else {
+        for (int ky = 0; ky < k_sz; ky++) {
+            int nom_y = iy + pad - ky;
+            if (nom_y < 0 || (nom_y % stride_hw) != 0) continue;
+            int oy = nom_y / stride_hw;
+            if (oy >= H_out) continue;
+            int row_y = (n * H_out + oy) * W_out;
+            int tap_y = ky * k_sz;
+            for (int kx = 0; kx < k_sz; kx++) {
+                int nom_x = ix + pad - kx;
+                if (nom_x < 0 || (nom_x % stride_hw) != 0) continue;
+                int ox = nom_x / stride_hw;
+                if (ox >= W_out) continue;
+                size_t off = (size_t)(row_y + ox) * col_stride + (size_t)(tap_y + kx) * (size_t)C8 + (size_t)c8;
+                pk.u = __ldg(&col_v4[off]);
+                float2 v0 = __half22float2(pk.h[0]), v1 = __half22float2(pk.h[1]);
+                float2 v2 = __half22float2(pk.h[2]), v3 = __half22float2(pk.h[3]);
+                s0.x += v0.x; s0.y += v0.y; s1.x += v1.x; s1.y += v1.y;
+                s2.x += v2.x; s2.y += v2.y; s3.x += v3.x; s3.y += v3.y;
+            }
+        }
+    }
+    cur.h[0] = __float22half2_rn(s0); cur.h[1] = __float22half2_rn(s1);
+    cur.h[2] = __float22half2_rn(s2); cur.h[3] = __float22half2_rn(s3);
+    din_v4[idx] = cur.u;
+}
+
 __global__ __launch_bounds__(256, 4)
 void k_im2col_general_h(const __half * __restrict__ in, __half * __restrict__ col,
                         int N, int H_in, int W_in, int C_in,
@@ -4409,10 +4522,18 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                     k_conv1_direct_c1_to_c32_fwd_h<<<B, 256, 0, rt->stream>>>(
                         (const __half*)in_ptr, rt->nstate[i].d_W_h, (__half*)out_ptr, B, in0->H, in0->W);
                 } else {
-                    int elems = B * n->H * n->W * in0->C;
-                    k_im2col_general_h<<<(elems + 255) / 256, 256, 0, rt->stream>>>(
-                        (const __half*)in_ptr, rt->d_col_ws, B, in0->H, in0->W, in0->C,
-                        n->H, n->W, kh, st, pad);
+                    if ((in0->C & 7) == 0 && ((((uintptr_t)in_ptr) | ((uintptr_t)rt->d_col_ws)) & 15) == 0) {
+                        int C8 = in0->C >> 3;
+                        int elems_v4 = B * n->H * n->W * C8;
+                        k_im2col_vec4_h<<<(elems_v4 + 255) / 256, 256, 0, rt->stream>>>(
+                            (const uint4*)in_ptr, (uint4*)rt->d_col_ws, B, in0->H, in0->W, C8,
+                            n->H, n->W, kh, st, pad);
+                    } else {
+                        int elems = B * n->H * n->W * in0->C;
+                        k_im2col_general_h<<<(elems + 255) / 256, 256, 0, rt->stream>>>(
+                            (const __half*)in_ptr, rt->d_col_ws, B, in0->H, in0->W, in0->C,
+                            n->H, n->W, kh, st, pad);
+                    }
                     int K = rt->nstate[i].in_dim, N_out = rt->nstate[i].out_dim;
                     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                         N_out, rows, K, rt->d_one,
@@ -4709,9 +4830,17 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                         if (st->d_dbeta)
                             CUDA_CHECK(cudaMemsetAsync(st->d_dbeta, 0, (size_t)n->C * sizeof(float), rt->stream));
                     }
-                    k_v12_groupnorm_bwd_params_h<<<n->C, 256, 0, rt->stream>>>(
-                        (const __half*)in_act, (const __half*)dout, st->d_save_istd,
-                        st->d_dw_vec, st->d_dbeta, B, S, n->C, G);
+                    {
+                        int BS = B * S;
+                        int grid_y = (BS + 63) / 64;
+                        if (grid_y > 16) grid_y = 16;
+                        if (grid_y < 1)  grid_y = 1;
+                        dim3 gn_grid((n->C + 31) / 32, grid_y);
+                        dim3 gn_blk(32, 8);
+                        k_v12_groupnorm_bwd_params_h<<<gn_grid, gn_blk, 0, rt->stream>>>(
+                            (const __half*)in_act, (const __half*)dout, st->d_save_istd,
+                            st->d_dw_vec, st->d_dbeta, B, S, n->C, G);
+                    }
                 }
                 if (g->nodes[n->in0].cat != CAT_COORD) {
                     k_v12_groupnorm_bwd_dx_h<<<B * G, 256, 0, rt->stream>>>(
@@ -4867,10 +4996,18 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 } else {
                     int K = rt->nstate[i].in_dim, N_out = rt->nstate[i].out_dim;
                     if (rt->nstate[i].d_dW) {
-                        int out_col_elems = B * n->H * n->W * in0->C;
-                        k_im2col_general_h<<<(out_col_elems + 255) / 256, 256, 0, rt->stream>>>(
-                            (const __half*)in_act, rt->d_col_ws, B, in0->H, in0->W, in0->C,
-                            n->H, n->W, kh, st, pad);
+                        if ((in0->C & 7) == 0 && ((((uintptr_t)in_act) | ((uintptr_t)rt->d_col_ws)) & 15) == 0) {
+                            int C8 = in0->C >> 3;
+                            int out_col_v4 = B * n->H * n->W * C8;
+                            k_im2col_vec4_h<<<(out_col_v4 + 255) / 256, 256, 0, rt->stream>>>(
+                                (const uint4*)in_act, (uint4*)rt->d_col_ws, B, in0->H, in0->W, C8,
+                                n->H, n->W, kh, st, pad);
+                        } else {
+                            int out_col_elems = B * n->H * n->W * in0->C;
+                            k_im2col_general_h<<<(out_col_elems + 255) / 256, 256, 0, rt->stream>>>(
+                                (const __half*)in_act, rt->d_col_ws, B, in0->H, in0->W, in0->C,
+                                n->H, n->W, kh, st, pad);
+                        }
                         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                             N_out, K, rows, rt->d_one,
                             dout, rt->act_cuda_type, N_out, rt->d_col_ws, rt->act_cuda_type, K,
@@ -4878,15 +5015,23 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     }
                     if (in0->cat != CAT_COORD) {
-                        int in_elems = B * in0->H * in0->W * in0->C;
                         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                             K, rows, N_out, rt->d_one,
                             rt->nstate[i].d_W_h, rt->act_cuda_type, N_out, dout, rt->act_cuda_type, N_out,
                             rt->d_zero, rt->d_col_ws, rt->act_cuda_type, K,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                        k_col2im_general_h<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
-                            rt->d_col_ws, (__half*)din, B, in0->H, in0->W, in0->C,
-                            n->H, n->W, kh, st, pad);
+                        if ((in0->C & 7) == 0 && ((((uintptr_t)rt->d_col_ws) | ((uintptr_t)din)) & 15) == 0) {
+                            int C8 = in0->C >> 3;
+                            int in_v4 = B * in0->H * in0->W * C8;
+                            k_col2im_vec4_h<<<(in_v4 + 255) / 256, 256, 0, rt->stream>>>(
+                                (const uint4*)rt->d_col_ws, (uint4*)din, B, in0->H, in0->W, C8,
+                                n->H, n->W, kh, st, pad);
+                        } else {
+                            int in_elems = B * in0->H * in0->W * in0->C;
+                            k_col2im_general_h<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
+                                rt->d_col_ws, (__half*)din, B, in0->H, in0->W, in0->C,
+                                n->H, n->W, kh, st, pad);
+                        }
                     }
                 }
                 break;

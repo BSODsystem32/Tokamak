@@ -207,6 +207,8 @@ void k_v12_groupnorm_bwd_dx_h(const __half * __restrict__ x,
     }
 }
 
+/* 2D Coalesced Split-Reduce: block=(32, 8), grid=((C+31)/32, grid_y).
+ * Coalesces 32 consecutive channels per warp (Sec/Req ~2) and splits B*S across gridDim.y. */
 __global__ __launch_bounds__(256, 4)
 void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
                                   const __half * __restrict__ dy,
@@ -214,30 +216,43 @@ void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
                                   float * __restrict__ dgamma,
                                   float * __restrict__ dbeta,
                                   int B, int S, int C, int G) {
-    __shared__ float s_red[8];
-    int c = blockIdx.x;
-    if (c >= C) return;
-    int K = C / G;
-    int g = c / K;
+    __shared__ float s_dg[8][32];
+    __shared__ float s_db[8][32];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int c  = blockIdx.x * 32 + tx;
+    int K  = C / G;
+    int g  = (c < C) ? (c / K) : 0;
     int BS = B * S;
+    int bs_stride = gridDim.y * 8;
+    int bs_start  = blockIdx.y * 8 + ty;
 
     float acc_dg = 0.0f, acc_db = 0.0f;
-    for (int bs = threadIdx.x; bs < BS; bs += 256) {
-        int b  = bs / S;
-        int bg = b * G + g;
-        float mean = save_stats[bg];
-        float rstd = save_stats[B * G + bg];
-        size_t off = (size_t)bs * (size_t)C + (size_t)c;
-        float xh = (__half2float(__ldg(&x[off])) - mean) * rstd;
-        float g_y = __half2float(__ldg(&dy[off]));
-        acc_dg = fmaf(g_y, xh, acc_dg);
-        acc_db += g_y;
+    if (c < C) {
+        for (int bs = bs_start; bs < BS; bs += bs_stride) {
+            int b  = bs / S;
+            int bg = b * G + g;
+            float mean = __ldg(&save_stats[bg]);
+            float rstd = __ldg(&save_stats[B * G + bg]);
+            size_t off = (size_t)bs * (size_t)C + (size_t)c;
+            float xh  = (__half2float(__ldg(&x[off])) - mean) * rstd;
+            float g_y = __half2float(__ldg(&dy[off]));
+            acc_dg = fmaf(g_y, xh, acc_dg);
+            acc_db += g_y;
+        }
     }
-    float dg = v12_cta256_sum(acc_dg, s_red);
-    float db = v12_cta256_sum(acc_db, s_red);
-    if (threadIdx.x == 0) {
-        if (dgamma) dgamma[c] += dg;
-        if (dbeta)  dbeta[c]  += db;
+    s_dg[ty][tx] = acc_dg;
+    s_db[ty][tx] = acc_db;
+    __syncthreads();
+    if (ty == 0 && c < C) {
+        float dg = 0.0f, db = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            dg += s_dg[i][tx];
+            db += s_db[i][tx];
+        }
+        if (dgamma) atomicAdd(&dgamma[c], dg);
+        if (dbeta)  atomicAdd(&dbeta[c],  db);
     }
 }
 
