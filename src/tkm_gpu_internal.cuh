@@ -1063,6 +1063,14 @@ __global__ __launch_bounds__(256, 4)
 void k_conv1_direct_c1_to_c32_din_h(const __half * __restrict__ dout, const __half * __restrict__ W_h,
                                     __half * __restrict__ din, int N, int H, int W_dim);
 __global__ __launch_bounds__(256, 4)
+void k_im2col_vec4_h(const uint4 * __restrict__ in_v4, uint4 * __restrict__ col_v4,
+                     int N, int H_in, int W_in, int C8,
+                     int H_out, int W_out, int k_sz, int stride_hw, int pad);
+__global__ __launch_bounds__(256, 4)
+void k_col2im_vec4_h(const uint4 * __restrict__ col_v4, uint4 * __restrict__ din_v4,
+                     int N, int H_in, int W_in, int C8,
+                     int H_out, int W_out, int k_sz, int stride_hw, int pad);
+__global__ __launch_bounds__(256, 4)
 void k_im2col_general_h(const __half * __restrict__ in, __half * __restrict__ col,
                         int N, int H_in, int W_in, int C_in,
                         int H_out, int W_out, int k_sz, int stride_hw, int pad);
