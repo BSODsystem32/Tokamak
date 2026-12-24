@@ -1745,16 +1745,34 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     }
 
     if (cta_norm_mode) {
-        fs->grid_x = rows;
-        bs->grid_x = (rows > 512) ? 512 : rows;
+        int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
+                                       pg->C >= 128 && (pg->C % 8) == 0 &&
+                                       g->nodes[pg->node_ids[0]].cat == CAT_NORM);
+        if (is_standalone_norm_vec4 && pg->C <= 512) {
+            /* Warp-per-row vec4 path: 8 warps = 8 rows per 256-thread CTA, zero inner __syncthreads(). */
+            int g_rows = (rows + 7) / 8;
+            fs->grid_x = g_rows;
+            bs->grid_x = (g_rows > 128) ? 128 : g_rows;
+            fs->block_x = bs->block_x = 256;
+        } else if (is_standalone_norm_vec4) {
+            /* Large-C vec4 path: adaptive 128-thread (512<C<=1024) or 256-thread CTA per row. */
+            int bx = ((pg->C / 8) <= 128) ? 128 : 256;
+            fs->grid_x = rows;
+            bs->grid_x = (rows > 128) ? 128 : rows;
+            fs->block_x = bs->block_x = bx;
+        } else {
+            fs->grid_x = rows;
+            bs->grid_x = (rows > 512) ? 512 : rows;
+            fs->block_x = bs->block_x = 256;
+        }
     } else {
         int rows_per_blk = subwarp_mode ? (256 / C2) : TKM_ROWS_PER_CTA;
         fs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
         bs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
         if (subwarp_mode && bs->grid_x > 256)
             bs->grid_x = 256;
+        fs->block_x = bs->block_x = 256;
     }
-    fs->block_x = bs->block_x = 256;
 
     add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half2* __restrict__", "in_0");
     add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, -1, "__half2* __restrict__",       "out_0");
