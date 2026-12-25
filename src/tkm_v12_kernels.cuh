@@ -965,7 +965,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
 }
 
 template <int MAX_CPR>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 1)
 void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   const __half * __restrict__ K_in,
                                   const __half * __restrict__ V_in,

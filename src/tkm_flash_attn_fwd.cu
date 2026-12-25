@@ -198,7 +198,7 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
    SMEM: s_q + s_k + s_v = 24 KB (HD=64) / 48 KB (HD=128), zero SMEM for S/P/O.
    ========================================================================= */
 template<int HEAD_DIM, typename ActT = __half>
-__global__ __launch_bounds__(128, (HEAD_DIM == 64) ? 4 : 2)
+__global__ __launch_bounds__(128, (HEAD_DIM == 64) ? 3 : 2)
 void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
                                 const ActT * __restrict__ K_ptr,
                                 const ActT * __restrict__ V_ptr,

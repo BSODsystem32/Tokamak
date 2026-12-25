@@ -523,6 +523,7 @@ struct TkmRuntime {
     cudaDataType_t  act_cuda_type;
     int             device_id;
     int             sm_arch;
+    int             sm_count;
     int             training_enabled;
     int             strict_ieee;
     cudaStream_t    stream;
@@ -553,6 +554,7 @@ struct TkmRuntime {
     __half         *d_lora_dtmp_ws;
     size_t          lora_tmp_ws_elems;
     void           *d_cublas_ws;
+    size_t          cublas_ws_bytes;
     float          *d_one, *d_zero;
     int32_t        *d_zero_i32;
     int32_t        *d_mrope_pos;
