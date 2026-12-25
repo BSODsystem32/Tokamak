@@ -4,7 +4,7 @@
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.4.0-blue" alt="Release v14.4.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.4.1-blue" alt="Release v14.4.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
@@ -103,6 +103,7 @@ Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6
 | **FA2 `mma.sync` 64×64** (`v14.3.1`) | `HD64/128` FP16 & BF16 (`L1.23c`) | **2.91x–3.59x** Fwd+Bwd vs WMMA | **2.84x–3.16x** zero-`atomicAdd` Bwd (`<= 48.25 KB` SMEM) |
 | **Online SoftmaxCE & GradNorm** (`v14.3.1`) | `V=32000` Chunked Head + `37.2M` AdamW | **12.52x** (`51.4 us`) / **2.34x** (`503 us`) | 128-bit `uint4`/`float4`, **66.9% / 88.8%** DRAM, 0 spills |
 | **MoE / Plasma / DiT / UNet** (`v14.4.0`) | Grouped WMMA MoE + Warp Norm/AdaLN + `vec4` Conv | **13.0x** MoE / **2.9x–4.7x** Norm & DiT | CUDA-Graph-safe Tensor Core MoE (`473 -> 36.4 ms`), **92% DRAM** `col2im` |
+| **Cross-SM Zero-Spill & MoE `K=32`** (`v14.4.1`) | `K_TILE=32` `uint4` MoE + 2D Conv1D `dW` + Barrett Im2Col | **1.80x** MoE e2e / **1.1x–79x** Conv1D `dW` | Strict `0-spill` across `sm_75`–`sm_120` (`legacy=0`), **1.26x–3.95x** Im2Col |
 | **Programmable Hooks** | `GQA` (`SigmoidAttn`) / `Twin-FC` (`SwiGLUMod`) / `GDN` (`NT=32`) | **`+7.0%`** / **`-1.9%`** / **`+8.6%`** vs built-in | Full symbolic autograd + FlashAttention-2 / 1-warp JIT |
 | **16L BF16 Transformer Train** | `checkpoint: true` (`B=16, S=256`) | **25,296 tok/s** (`AdamW` Graph) | **164.1 MB** Arena (**`-86.5%`** vs 1.22 GB) |
 | **Stable Diffusion 1.5** (1.03B) | `512x512` FP16 Resident (`20` steps) | **25.08 s** end-to-end | Fits in **6 GB VRAM**; `768x768` via Tiled VAE |
@@ -176,7 +177,7 @@ int main(void) {
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contributor workflow, automated CI vs. local GPU gate, zero-spill policy & PR checklist |
 | **[docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md)** | Authoring & contributing formula-defined research operators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.4.0`) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.4.1`) |
 
 ---
 

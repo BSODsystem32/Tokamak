@@ -2,6 +2,25 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.4.1 highlights
+
+Seven-PR **cross-SM portability, strict 7-SM zero-spill enforcement, and non-regressive kernel optimization patch** (PR #80–#86) eliminating every local memory spill across `sm_75`–`sm_120` (`legacy=0`) while accelerating Grouped WMMA MoE, Conv1D `dW`, and general 2D Im2Col:
+
+* **Cross-SM Portability & Sub-Graph ABI Fixes (`src/tkm_codegen.c`, `src/tkm_core.c`, `src/tkm_kv_infer.cu`, `src/tkm_paged_kv.cu`, `src/tkm_v12_kernels.cuh`, `src/tkm_gpu.cu`, PR #80)**:
+  * Synchronized KV / Speculative / Paged-KV sub-graph `PlasmaGroup` launch dimensions (`grid_x`/`block_x`) with `tkm_compute_plasma_group_launch_dims` and switched all 4 sub-graph NVRTC compile paths to `tkm_gpu_compile_nvrtc_module_ex2(rt->strict_ieee, rt->compute_dtype, 1, ...)` (fixing BF16 KV/Paged-KV decode).
+  * Added runtime `rt->sm_count` grid caps and upgraded Hopper+ (`sm_90+`) cuBLAS/cuBLASLt workspace to **32 MB**.
+  * Eliminated Plasma JIT Norm (`13.1 MB -> 0 B`) and templated AdaLN Warp (`6.3–8.4 MB -> 0 B`) local memory spills across `sm_75`–`sm_120`.
+* **Zero-Atomic Grouped / Depthwise Conv1D `dW` (`src/tkm_v11_kernels.cuh`, `src/tkm_gpu.cu`, PR #81)**:
+  * Added 1D CTA (`dw_tot <= 256`) and 2D coalesced `(32, 8)` CTA (`256 < dw_tot <= clamp(sm_count*256, 4096, 20480)`) zero-atomic reduction kernels with padded SMEM (`[8][33]`), delivering **`1.12x–79.3x`** speedup with 100% coalesced sector efficiency and zero cross-SM regressions.
+* **Barrett Fast-Div Output-Coalesced General Im2Col (`src/tkm_v12_kernels.cuh`, `src/tkm_gpu.cu`, PR #82)**:
+  * Added `TkmFastDiv` (32-bit Barrett division) + 1D output-coalesced `k_im2col_general_coalesced_h` for `k_sz > 1 && C_in < 8` across Conv2D Fwd and Bwd `dW` (**`1.26x–3.95x`** speedup across 12 shapes).
+* **One-Command CR Gate & Strict Zero-Spill Enforcement (`scripts/check_spills.{ps1,sh}`, `tests/tkm_audit_guards.cu`, `CONTRIBUTING.md`, `src/tkm_v11_kernels.cuh`, `src/tkm_flash_attn_{fwd,bwd_dkv}.cu`, PR #83–#84)**:
+  * Added `build.bat gate` / `make gate`, static 2D `__shared__` bank-conflict lint, `tkm_audit` targeted filters (`-f`, `--list`, `--sanitizer-fast`, `L1.24`–`L1.26` regression guards), and `CONTRIBUTING.md` / PR template.
+  * Eliminated all remaining legacy register spills in `k_gdn_recur_{fwd,bwd}_d128` (split-column `NT=256`), `k_gqa_flash_attn_tc_bwd_dkv` (SMEM K/V staging), `k_gqa_flash_attn_mma64_fwd<128>` (`sm_100`), and `k_moe_down_combine_fwd_f16` (`sm_120`), removing all gate exemptions (`legacy=0` across all 11 `.cu` files × `sm_75`–`sm_120`).
+* **Grouped WMMA MoE `K_TILE=32`, 128-Bit Vector Loads & Odd-Dim Audit (`src/tkm_quant_moe_kernels.cu`, `tests/tkm_audit_engine.cu`, PR #85–#86)**:
+  * Upgraded `k_moe_grouped_wmma_ab_{nn,nt}_f16` and `k_moe_grouped_wmma_atb_f32` to `K_TILE=32` with 128-bit `uint4` loads/stores (`-87%` global load requests, **`2.22x–2.62x`** kernel speedup, **`1.80x`** end-to-end MoE CUDA Graph training `49.29 -> 27.46 ms/step`), padded epilogue SMEM `c[32][36]` (zero bank conflicts, 0 extra SMEM), and added permanent odd-dimension unaligned MoE Fwd+Bwd FP64 parity test (`L1.12`).
+* **Verification**: `MULTI_SM=1 build.bat gate` PASS (`[0-SPILL]` across all 11 `.cu` files × `sm_75`–`sm_120`, `legacy=0`), 98 registry specs, full `tkm_audit` **0 failures**, and 4-tool `compute-sanitizer` **0 errors / 0 hazards**.
+
 ## v14.4.0 highlights
 
 Four-PR **Nsight Systems (`nsys`) & Nsight Compute (`ncu`) cross-architecture performance wave** (PR #74–#77) delivering a **13.0x end-to-end MoE training speedup** and **1.3x–4.7x** kernel speedups across Plasma JIT Norms, DiT AdaLN, and UNet Conv/GroupNorm — zero GPU-overfitted magic numbers, full `sm_75`–`sm_120` & CUDA Graph capture compatibility:
