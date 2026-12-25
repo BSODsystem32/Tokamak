@@ -1446,7 +1446,7 @@ static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
             __half a[32][40];
             __half b[32][40];
         } ab;
-        float c[32][32];
+        float c[32][36];
     } smem;
 
     const int tid = (int)threadIdx.x;
@@ -1535,7 +1535,7 @@ static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
         __syncthreads();
     }
 
-    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 32, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 36, wmma::mem_row_major);
     __syncthreads();
     const bool c_vec = ((((uintptr_t)C_e) & 15u) == 0u) && ((N & 7) == 0);
     {
@@ -1604,7 +1604,7 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
             __half a[32][40];
             __half b[32][40];
         } ab;
-        float c[32][32];
+        float c[32][36];
     } smem;
 
     const int tid = (int)threadIdx.x;
@@ -1668,7 +1668,7 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
         __syncthreads();
     }
 
-    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 32, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 36, wmma::mem_row_major);
     __syncthreads();
     #pragma unroll
     for (int idx = threadIdx.x; idx < 1024; idx += 128) {
