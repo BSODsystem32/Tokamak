@@ -106,14 +106,15 @@ concise `half2`/`float2` CUDA snippets remain supported as well:
 ---
 
 ## Step 3: Build and Run Multi-Tier Verification
-Rebuild Tokamak (`build.bat` on Windows or `make -j` on Linux) and run all three
-verification gates:
+Rebuild Tokamak (`build.bat core` on Windows or `make -j` on Linux) and run the
+verification gates (or run `build.bat gate` / `make gate` as a single command):
 
 ```cmd
 tkm.exe verify-registry
 tkm.exe list-ops --cited
 tkm.exe numcheck
 tkm_audit.exe --verbose
+tkm_audit.exe --layer1 --strict-ieee
 ```
 
 1. `verify-registry` checks registry completeness, flags, and formula syntax.
@@ -121,5 +122,8 @@ tkm_audit.exe --verbose
    grid steps.
 3. `tkm_audit` automatically includes every registered `OP_USER_FLUID` operator
    in **Stage-A 4th-order Richardson FP64 self-verification** ($< 10^{-9}$
-   relative error) and **Stage-B GPU NVRTC vs. CPU FP64 ground-truth
-   comparison**.
+   relative error), **Stage-B GPU NVRTC vs. CPU FP64 ground-truth comparison**,
+   and **Multi-SM NVRTC SASS zero-spill verification** (`tkm_audit -f spill`).
+   When iterating on a single operator, use `tkm_audit -f math` or
+   `tkm_audit -f spill` for sub-second feedback, then run `build.bat gate` /
+   `make gate` before opening a PR.

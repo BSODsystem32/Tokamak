@@ -63,6 +63,37 @@ static const char *NVRTC_STANDALONE_PRELUDE =
 "__device__ __forceinline__ float tkm_softplusf(float u) {\n"
 "    return log1pf(expf(-fabsf(u))) + fmaxf(u, 0.0f);\n"
 "}\n"
+"#ifdef TKM_USE_BF16\n"
+"__device__ __forceinline__ float __half2float(__half h) {\n"
+"    return __uint_as_float(((uint32_t)h.x) << 16);\n"
+"}\n"
+"__device__ __forceinline__ __half __float2half(float f) {\n"
+"    __half h;\n"
+"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
+"    asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f));\n"
+"#else\n"
+"    uint32_t u = __float_as_uint(f);\n"
+"    if ((u & 0x7FFFFFFFu) > 0x7F800000u) { h.x = (uint16_t)((u >> 16) | 0x0040u); }\n"
+"    else { uint32_t lsb = (u >> 16) & 1u; h.x = (uint16_t)((u + 0x7FFFu + lsb) >> 16); }\n"
+"#endif\n"
+"    return h;\n"
+"}\n"
+"#else\n"
+"__device__ __forceinline__ float __half2float(__half h) {\n"
+"    float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h.x)); return f;\n"
+"}\n"
+"__device__ __forceinline__ __half __float2half(float f) {\n"
+"    __half h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f)); return h;\n"
+"}\n"
+"#endif\n"
+"__device__ __forceinline__ float2 __half22float2(__half2 h) {\n"
+"    __half h0 = {h.x}, h1 = {h.y};\n"
+"    return make_float2(__half2float(h0), __half2float(h1));\n"
+"}\n"
+"__device__ __forceinline__ __half2 __float22half2_rn(float2 f) {\n"
+"    __half h0 = __float2half(f.x), h1 = __float2half(f.y);\n"
+"    __half2 r = {h0.x, h1.x}; return r;\n"
+"}\n"
 "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
 "__device__ __forceinline__ void tkm_mma_m16n8k16_f32(\n"
 "    float &d0, float &d1, float &d2, float &d3,\n"
@@ -202,37 +233,6 @@ static const char *NVRTC_STANDALONE_PRELUDE =
 "    }\n"
 "}\n"
 "#endif\n"
-"#ifdef TKM_USE_BF16\n"
-"__device__ __forceinline__ float __half2float(__half h) {\n"
-"    return __uint_as_float(((uint32_t)h.x) << 16);\n"
-"}\n"
-"__device__ __forceinline__ __half __float2half(float f) {\n"
-"    __half h;\n"
-"#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
-"    asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f));\n"
-"#else\n"
-"    uint32_t u = __float_as_uint(f);\n"
-"    if ((u & 0x7FFFFFFFu) > 0x7F800000u) { h.x = (uint16_t)((u >> 16) | 0x0040u); }\n"
-"    else { uint32_t lsb = (u >> 16) & 1u; h.x = (uint16_t)((u + 0x7FFFu + lsb) >> 16); }\n"
-"#endif\n"
-"    return h;\n"
-"}\n"
-"#else\n"
-"__device__ __forceinline__ float __half2float(__half h) {\n"
-"    float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h.x)); return f;\n"
-"}\n"
-"__device__ __forceinline__ __half __float2half(float f) {\n"
-"    __half h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h.x) : \"f\"(f)); return h;\n"
-"}\n"
-"#endif\n"
-"__device__ __forceinline__ float2 __half22float2(__half2 h) {\n"
-"    __half h0 = {h.x}, h1 = {h.y};\n"
-"    return make_float2(__half2float(h0), __half2float(h1));\n"
-"}\n"
-"__device__ __forceinline__ __half2 __float22half2_rn(float2 f) {\n"
-"    __half h0 = __float2half(f.x), h1 = __float2half(f.y);\n"
-"    __half2 r = {h0.x, h1.x}; return r;\n"
-"}\n"
 "__device__ __forceinline__ __half2 __floats2half2_rn(float fx, float fy) {\n"
 "    return __float22half2_rn(make_float2(fx, fy));\n"
 "}\n"
@@ -893,5 +893,197 @@ extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee)
     nvrtcDestroyProgram(&prog);
     free(full_src);
     return ok;
+}
+
+static long parse_bytes_before_token(const char *line, const char *tok) {
+    const char *p = strstr(line, tok);
+    if (!p) return -1;
+    while (p > line && (p[-1] == ' ' || p[-1] == '\t')) p--;
+    const char *end = p;
+    while (p > line && p[-1] >= '0' && p[-1] <= '9') p--;
+    if (p == end) return -1;
+    return strtol(p, NULL, 10);
+}
+
+static int parse_ptxas_zero_spill_log(const char *log, int arch, int expect_entry,
+                                      char *err_buf, size_t err_cap) {
+    if (!log) return 0;
+    char cur_fn[256];
+    snprintf(cur_fn, sizeof(cur_fn), "<unknown>");
+    int saw_props = 0;
+
+    const char *p = log;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[512];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+
+        const char *ef = strstr(line, "Compiling entry function '");
+        if (ef) {
+            saw_props = 1;
+            ef += strlen("Compiling entry function '");
+            const char *q = strchr(ef, '\'');
+            size_t fl = q ? (size_t)(q - ef) : strlen(ef);
+            if (fl >= sizeof(cur_fn)) fl = sizeof(cur_fn) - 1;
+            memcpy(cur_fn, ef, fl);
+            cur_fn[fl] = '\0';
+        } else {
+            const char *fp = strstr(line, "Function properties for ");
+            if (fp) {
+                saw_props = 1;
+                fp += strlen("Function properties for ");
+                size_t fl = strlen(fp);
+                while (fl > 0 && (fp[fl - 1] == '\r' || fp[fl - 1] == ' ')) fl--;
+                if (fl >= sizeof(cur_fn)) fl = sizeof(cur_fn) - 1;
+                memcpy(cur_fn, fp, fl);
+                cur_fn[fl] = '\0';
+            }
+        }
+        if (strstr(line, "Used ") && strstr(line, "registers")) {
+            saw_props = 1;
+        }
+
+        if (strstr(line, "bytes spill stores") || strstr(line, "bytes spill loads")) {
+            saw_props = 1;
+            long st = parse_bytes_before_token(line, "bytes spill stores");
+            long ld = parse_bytes_before_token(line, "bytes spill loads");
+            if (st > 0 || ld > 0) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "sm_%d kernel '%s' register spill: %ld bytes spill stores, %ld bytes spill loads",
+                             arch, cur_fn, st < 0 ? 0L : st, ld < 0 ? 0L : ld);
+                }
+                return 0;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    (void)expect_entry;
+    (void)saw_props;
+    return 1;
+}
+
+extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
+                                                    int strict_ieee, int check_all_archs,
+                                                    char *err_buf, size_t err_cap) {
+    if (!cuda_src) return 0;
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+    int num_sup = 0;
+    if (nvrtcGetNumSupportedArchs(&num_sup) != NVRTC_SUCCESS || num_sup <= 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "nvrtcGetNumSupportedArchs failed");
+        return 0;
+    }
+    int *sup = (int*)malloc((size_t)num_sup * sizeof(int));
+    if (!sup) return 0;
+    if (nvrtcGetSupportedArchs(sup) != NVRTC_SUCCESS) {
+        free(sup);
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "nvrtcGetSupportedArchs failed");
+        return 0;
+    }
+
+    static const int ALL_CANDS[]  = { 75, 80, 86, 89, 90, 100, 120 };
+    static const int FAST_CANDS[] = { 75, 80, 86, 90, 120 };
+    const int *cands = check_all_archs ? ALL_CANDS : FAST_CANDS;
+    int num_cands = check_all_archs
+        ? (int)(sizeof(ALL_CANDS) / sizeof(ALL_CANDS[0]))
+        : (int)(sizeof(FAST_CANDS) / sizeof(FAST_CANDS[0]));
+
+    int targets[12];
+    int num_targets = 0;
+    int min_arch = is_bf16 ? 80 : 75;
+    for (int i = 0; i < num_cands; i++) {
+        int a = cands[i];
+        if (a < min_arch) continue;
+        for (int j = 0; j < num_sup; j++) {
+            if (sup[j] == a) {
+                targets[num_targets++] = a;
+                break;
+            }
+        }
+    }
+    if (num_targets == 0) {
+        for (int j = num_sup - 1; j >= 0; j--) {
+            if (sup[j] >= min_arch) {
+                targets[num_targets++] = sup[j];
+                break;
+            }
+        }
+    }
+    free(sup);
+    if (num_targets == 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "no supported sm_%d+ arch in NVRTC", min_arch);
+        return 0;
+    }
+
+    const char *dtype_hdr = is_bf16 ? "#define TKM_USE_BF16 1\n" : "";
+    size_t full_len = strlen(dtype_hdr) + strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
+    char *full_src = (char*)malloc(full_len);
+    if (!full_src) return 0;
+    snprintf(full_src, full_len, "%s%s\n%s", dtype_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
+    int has_global = (strstr(cuda_src, "__global__") != NULL) ? 1 : 0;
+
+    for (int t = 0; t < num_targets; t++) {
+        int arch = targets[t];
+        nvrtcProgram prog;
+        if (nvrtcCreateProgram(&prog, full_src, "tkm_zero_spill_audit.cu", 0, NULL, NULL) != NVRTC_SUCCESS) {
+            free(full_src);
+            return 0;
+        }
+        char arch_opt[32];
+        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=sm_%d", arch);
+        const char *opts_fast[]   = { arch_opt, "--ptxas-options=-v", "--use_fast_math", "-std=c++14" };
+        const char *opts_strict[] = { arch_opt, "--ptxas-options=-v", "-std=c++14" };
+        const char **opts = strict_ieee ? opts_strict : opts_fast;
+        int num_opts = strict_ieee ? 3 : 4;
+
+        nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
+        size_t lsz = 0;
+        nvrtcGetProgramLogSize(prog, &lsz);
+        char *log = (char*)malloc(lsz + 1);
+        if (log) {
+            nvrtcGetProgramLog(prog, log);
+            log[lsz] = '\0';
+        }
+        if (res != NVRTC_SUCCESS) {
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap, "sm_%d NVRTC compile failed: %.240s", arch, log ? log : "");
+            }
+            free(log);
+            nvrtcDestroyProgram(&prog);
+            free(full_src);
+            return 0;
+        }
+        size_t cubin_sz = 0;
+        if (nvrtcGetCUBINSize(prog, &cubin_sz) != NVRTC_SUCCESS || cubin_sz <= 64) {
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap, "sm_%d nvrtcGetCUBINSize invalid (%zu)", arch, cubin_sz);
+            }
+            free(log);
+            nvrtcDestroyProgram(&prog);
+            free(full_src);
+            return 0;
+        }
+        int ok = parse_ptxas_zero_spill_log(log ? log : "", arch, has_global, err_buf, err_cap);
+        free(log);
+        nvrtcDestroyProgram(&prog);
+        if (!ok) {
+            free(full_src);
+            return 0;
+        }
+    }
+
+    free(full_src);
+    return 1;
+}
+
+extern "C" int tkm_audit_nvrtc_verify_zero_spill(const char *cuda_src, int strict_ieee,
+                                                 int check_all_archs, char *err_buf, size_t err_cap) {
+    return tkm_audit_nvrtc_verify_zero_spill_ex(cuda_src, 0, strict_ieee, check_all_archs, err_buf, err_cap);
 }
 

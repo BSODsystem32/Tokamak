@@ -216,8 +216,8 @@ void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
                                   float * __restrict__ dgamma,
                                   float * __restrict__ dbeta,
                                   int B, int S, int C, int G) {
-    __shared__ float s_dg[8][32];
-    __shared__ float s_db[8][32];
+    __shared__ float s_dg[8][32]; /* smem-row-only */
+    __shared__ float s_db[8][32]; /* smem-row-only */
     int tx = threadIdx.x;
     int ty = threadIdx.y;
     int c  = blockIdx.x * 32 + tx;
@@ -461,8 +461,8 @@ void k_v12_adaln_bwd_dmod_h(const __half * __restrict__ x,
                             const float * __restrict__ save_stats,
                             __half * __restrict__ dmod,
                             int B, int S, int C) {
-    __shared__ float s_sh[8][32];
-    __shared__ float s_sc[8][32];
+    __shared__ float s_sh[8][32]; /* smem-row-only */
+    __shared__ float s_sc[8][32]; /* smem-row-only */
     int tx = threadIdx.x;
     int ty = threadIdx.y;
     int c  = blockIdx.x * 32 + tx;
@@ -528,7 +528,7 @@ __global__ __launch_bounds__(256, 4)
 void k_v12_bcast_add_bwd_db_h(const __half * __restrict__ dout,
                               __half * __restrict__ db,
                               int B, int S, int C) {
-    __shared__ float s_acc[8][32];
+    __shared__ float s_acc[8][32]; /* smem-row-only */
     int tx = threadIdx.x;
     int ty = threadIdx.y;
     int c  = blockIdx.x * 32 + tx;
@@ -587,7 +587,7 @@ void k_v12_bcast_mul_bwd_db_h(const __half * __restrict__ dout,
                               const __half * __restrict__ a,
                               __half * __restrict__ db,
                               int B, int S, int C) {
-    __shared__ float s_acc[8][32];
+    __shared__ float s_acc[8][32]; /* smem-row-only */
     int tx = threadIdx.x;
     int ty = threadIdx.y;
     int c  = blockIdx.x * 32 + tx;

@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// tests/tkm_audit_guards.cu -- CR Regression Guards (Layer 1.24 - 1.27)
+//
+//   Automated versions of defects that previously slipped past CI and were only caught in
+//   manual code review (PR #74 - #81):
+//     L1.24  Simulated sm_count dispatch sweep (GPU): every SM-aware dispatch threshold
+//            (Grouped Conv1D dW 1D-CTA / 2D-CTA / atomic fallback) is exercised for
+//            sm_count in {20, 30, 80, 132, 192} and compared against the FP64 CPU reference.
+//     L1.25  Multi-arch NVRTC SASS zero-spill matrix (headless): generated PlasmaGroup kernels
+//            for C in {24 .. 8192} x {FP16, BF16} are assembled to real cubins for several
+//            sm_XX targets with `-Xptxas -v`; any spill store/load fails the audit.
+//     L1.26  KV-Cache / Paged-KV sub-graph launch-ABI parity (headless): the decode / prefill
+//            sub-graphs must expose exactly the same PlasmaGroup (grid, block, args) as a graph
+//            rebuilt from scratch by the core compiler for the same (batch, seq_len).
+//     L1.27  Zero-spill gate negative control (headless): a deliberately register-starved
+//            kernel MUST be rejected, proving the gate is not vacuous.
+
+#include "tkm_audit.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdio.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+#include <cuda_runtime.h>
+
+extern "C" int  tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
+                                                     int strict_ieee, int check_all_archs,
+                                                     char *err_buf, size_t err_cap);
+extern "C" int  tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, int logits_nid,
+                                                        int batch_sz, int seq_len,
+                                                        char *err_buf, size_t err_cap);
+
+/* =========================================================================
+   Portable parallel NVRTC zero-spill worker pool
+   (NVRTC is thread-safe as long as no nvrtcProgram is shared between threads)
+   ========================================================================= */
+typedef struct {
+    const char *label;
+    char       *cuda_src;      /* owned by caller */
+    int         is_bf16;
+    int         strict_ieee;
+    int         all_archs;
+    int         expect_fail;   /* negative control */
+    int         ok;            /* result: 1 = zero spill & compiled */
+    char        err[320];
+} TkmSpillJob;
+
+typedef struct {
+    TkmSpillJob *jobs;
+    int          num_jobs;
+    volatile long next;
+} TkmSpillPool;
+
+static void spill_run_one(TkmSpillJob *j) {
+    j->err[0] = '\0';
+    j->ok = tkm_audit_nvrtc_verify_zero_spill_ex(j->cuda_src, j->is_bf16, j->strict_ieee,
+                                                 j->all_archs, j->err, sizeof(j->err));
+}
+
+#ifdef _WIN32
+static unsigned __stdcall spill_worker(void *arg) {
+    TkmSpillPool *p = (TkmSpillPool*)arg;
+    for (;;) {
+        long idx = InterlockedIncrement(&p->next) - 1;
+        if (idx >= p->num_jobs) break;
+        spill_run_one(&p->jobs[idx]);
+    }
+    return 0;
+}
+#else
+static void *spill_worker(void *arg) {
+    TkmSpillPool *p = (TkmSpillPool*)arg;
+    for (;;) {
+        long idx = __sync_fetch_and_add(&p->next, 1);
+        if (idx >= p->num_jobs) break;
+        spill_run_one(&p->jobs[idx]);
+    }
+    return NULL;
+}
+#endif
+
+static void spill_run_parallel(TkmSpillJob *jobs, int n) {
+    if (n <= 0) return;
+    int threads = tkm_audit_jobs();
+    if (threads > n) threads = n;
+    if (threads < 1) threads = 1;
+    TkmSpillPool pool;
+    pool.jobs = jobs;
+    pool.num_jobs = n;
+    pool.next = 0;
+    if (threads == 1) {
+        spill_worker(&pool);
+        return;
+    }
+#ifdef _WIN32
+    HANDLE hs[64];
+    if (threads > 64) threads = 64;
+    for (int t = 0; t < threads; t++)
+        hs[t] = (HANDLE)_beginthreadex(NULL, 0, spill_worker, &pool, 0, NULL);
+    for (int t = 0; t < threads; t++) {
+        if (hs[t]) { WaitForSingleObject(hs[t], INFINITE); CloseHandle(hs[t]); }
+    }
+#else
+    pthread_t ts[64];
+    int started[64] = {0};
+    if (threads > 64) threads = 64;
+    for (int t = 0; t < threads; t++)
+        started[t] = (pthread_create(&ts[t], NULL, spill_worker, &pool) == 0);
+    for (int t = 0; t < threads; t++)
+        if (started[t]) pthread_join(ts[t], NULL);
+#endif
+    /* Safety net: any job a failed thread spawn never picked up runs inline */
+    while (pool.next < n) {
+        long idx = pool.next++;
+        spill_run_one(&jobs[idx]);
+    }
+}
+
+/* =========================================================================
+   L1.25  Multi-arch NVRTC SASS zero-spill matrix (Large-C x FP16/BF16)
+   ========================================================================= */
+static char *guard_codegen_from_dsl(const char *dsl, int batch) {
+    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    if (!g) return NULL;
+    char err[256] = {0};
+    if (!tkm_parse_dsl_safe(g, dsl, batch, err, sizeof(err))) {
+        printf("  [L1.25 DSL parse FAIL] %s\n", err);
+        tkm_graph_free(g);
+        free(g);
+        return NULL;
+    }
+    tkm_optimize_and_bind(g);
+    tkm_plan_memory_ex(g, 1);
+    char *src = tkm_codegen_cuda_string(g);
+    tkm_graph_free(g);
+    free(g);
+    return src;
+}
+
+static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
+    static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
+    enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 4 };
+    TkmSpillJob jobs[NUM_C * NUM_TPL * 2];
+    char labels[NUM_C * NUM_TPL * 2][96];
+    int nj = 0, fails = 0;
+    int all_archs = tkm_audit_all_archs();
+
+    for (int dt = 0; dt < 2; dt++) {
+        const char *dtype = dt ? "bf16" : "fp16";
+        for (int ci = 0; ci < NUM_C; ci++) {
+            int C = Cs[ci];
+            for (int tpl = 0; tpl < NUM_TPL; tpl++) {
+                char dsl[1024];
+                const char *tname = "";
+                switch (tpl) {
+                case 0: /* Standalone norm (Warp-per-row vec4 / Large-C vec4 / scalar CTA) */
+                    tname = "StandaloneNorm";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x6x%d\ndtype: %s\nflow:\n  x: FC(%d) -> RMSNorm(1e-6) -> FC(%d)\n",
+                             C, dtype, C, C);
+                    break;
+                case 1: /* Fused CTA norm + pointwise epilogue chain (multi-norm replay up to C=4096) */
+                    if (C > 4096) continue;
+                    tname = "FusedCtaNormAct";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x5x%d\ndtype: %s\nflow:\n  x: LN -> SiLU -> Softplus -> PReLU(0.25) -> RMSNorm -> GELU\n",
+                             C, dtype);
+                    break;
+                case 2: /* AdaLN modulation (DiT) */
+                    tname = "AdaLN";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x4x%d\ndtype: %s\nflow:\n"
+                             "  temb: @input -> TimeEmbed(32) -> FC(64) -> SiLU -> FC(64)\n"
+                             "  a: { x: @input, mod: @temb -> SiLU -> FC(%d) } -> AdaLN(1e-6) -> GELU\n",
+                             C, dtype, 2 * C);
+                    break;
+                default: /* Twin-branch GLU (horizontal twin FC merge + dual-track epilogue) */
+                    tname = "TwinGLU";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x4x%d\ndtype: %s\nflow:\n"
+                             "  f: RMSNorm -> { g: FC(%d)->SiLU, u: FC(%d) } -> Mul -> FC(%d)\n",
+                             C, dtype, C, C, C);
+                    break;
+                }
+                char *src = guard_codegen_from_dsl(dsl, 2);
+                snprintf(labels[nj], sizeof(labels[nj]), "%s C=%d %s", tname, C, dt ? "BF16" : "FP16");
+                if (!src) {
+                    printf("  [L1.25 Codegen FAIL] %s\n", labels[nj]);
+                    fails++;
+                    continue;
+                }
+                TkmSpillJob *j = &jobs[nj];
+                memset(j, 0, sizeof(*j));
+                j->label = labels[nj];
+                j->cuda_src = src;
+                j->is_bf16 = dt;
+                j->strict_ieee = strict_ieee;
+                j->all_archs = all_archs;
+                nj++;
+            }
+        }
+    }
+
+    double t0 = tkm_audit_now_ms();
+    spill_run_parallel(jobs, nj);
+    double t1 = tkm_audit_now_ms();
+
+    for (int i = 0; i < nj; i++) {
+        if (!jobs[i].ok) {
+            printf("  [L1.25 Zero-Spill FAIL] %-28s | %s\n", jobs[i].label, jobs[i].err);
+            fails++;
+        }
+        free(jobs[i].cuda_src);
+    }
+    if (verbose && fails == 0) {
+        printf("  [L1.25 Multi-Arch NVRTC Zero-Spill PASS] %d kernel modules x %s archs (%.0f ms, %d threads)\n",
+               nj, all_archs ? "all" : "fast", t1 - t0, tkm_audit_jobs());
+    }
+    return fails;
+}
+
+/* =========================================================================
+   L1.27  Zero-spill gate negative control
+   ========================================================================= */
+static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
+    /* 1024 threads x 2 CTAs/SM => <= 32 registers/thread; 64 volatile loads must stay live. */
+    const char *probe =
+        "extern \"C\" __global__ void __launch_bounds__(1024, 2)\n"
+        "tkm_spill_probe(const volatile float* in, float* out, int n) {\n"
+        "    float v[64];\n"
+        "#pragma unroll\n"
+        "    for (int i = 0; i < 64; i++) v[i] = in[threadIdx.x + i * n];\n"
+        "    float acc = 0.f;\n"
+        "#pragma unroll\n"
+        "    for (int i = 0; i < 64; i++) {\n"
+        "#pragma unroll\n"
+        "        for (int j = 0; j < 64; j++) acc = fmaf(v[i], v[(i * 7 + j * 13) & 63], acc);\n"
+        "    }\n"
+        "    out[threadIdx.x] = acc;\n"
+        "}\n";
+    const char *clean =
+        "extern \"C\" __global__ void __launch_bounds__(256)\n"
+        "tkm_clean_probe(const float* __restrict__ in, float* __restrict__ out, int n) {\n"
+        "    int i = blockIdx.x * blockDim.x + threadIdx.x;\n"
+        "    if (i < n) out[i] = in[i] * 2.0f + 1.0f;\n"
+        "}\n";
+    char err_neg[320] = {0}, err_pos[320] = {0};
+    int neg_ok = tkm_audit_nvrtc_verify_zero_spill_ex(probe, 0, strict_ieee, 0, err_neg, sizeof(err_neg));
+    int pos_ok = tkm_audit_nvrtc_verify_zero_spill_ex(clean, 0, strict_ieee, 0, err_pos, sizeof(err_pos));
+    int fails = 0;
+    if (neg_ok || strstr(err_neg, "spill") == NULL) {
+        printf("  [L1.27 Spill Gate Negative Control FAIL] register-starved probe was NOT rejected (err='%s')\n", err_neg);
+        fails++;
+    }
+    if (!pos_ok) {
+        printf("  [L1.27 Spill Gate Positive Control FAIL] trivial kernel rejected: %s\n", err_pos);
+        fails++;
+    }
+    if (verbose && fails == 0) {
+        printf("  [L1.27 Spill Gate Controls PASS] probe rejected -> %s\n", err_neg);
+    }
+    return fails;
+}
+
+/* =========================================================================
+   L1.26  KV-Cache / Paged-KV sub-graph launch ABI parity
+   ========================================================================= */
+static int test_1_26_kv_subgraph_abi_parity(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    static const int Cs[] = { 24, 128, 256, 512, 514, 1024, 4096 };
+    static const int seqs[] = { 1, 5, 16, 33 };
+    int fails = 0, checks = 0;
+    for (int dt = 0; dt < 2; dt++) {
+        for (size_t ci = 0; ci < sizeof(Cs) / sizeof(Cs[0]); ci++) {
+            int C = Cs[ci];
+            char dsl[1536];
+            if (C % 128 == 0) {
+                int qh = C / 64, kvh = (C / 128 > 0) ? C / 128 : 1;
+                snprintf(dsl, sizeof(dsl),
+                         "input: tokens 1x64\ndtype: %s\nflow:\n"
+                         "  emb: Embedding(256, %d)\n"
+                         "  attn: { b: RMSNorm(1e-6) -> { q: FC(%d, bias=false)->QKNorm->RoPE, k: FC(%d, bias=false)->QKNorm->RoPE, v: FC(%d, bias=false) }"
+                         " -> GQA(q=%d, kv=%d, d=64, causal=true) -> FC(%d, bias=false), s: Identity } -> Add\n"
+                         "  ffn: { b: RMSNorm(1e-6) -> { g: FC(%d, bias=false)->SiLU, u: FC(%d, bias=false) } -> Mul -> FC(%d, bias=false), s: Identity } -> Add\n"
+                         "  out: LN -> SiLU -> RMSNorm(1e-6)\n"
+                         "  head: FC(256, tie=emb, bias=false)\n",
+                         dt ? "bf16" : "fp16", C, C, kvh * 64, kvh * 64, qh, kvh, C, 2 * C, 2 * C, C);
+            } else {
+                /* Non-128-multiple widths: pointwise / norm-only trunk (sub-warp + odd-C CTA paths) */
+                snprintf(dsl, sizeof(dsl),
+                         "input: tokens 1x64\ndtype: %s\nflow:\n"
+                         "  emb: Embedding(256, %d)\n"
+                         "  blk: { b: RMSNorm(1e-6) -> FC(%d, bias=false) -> SiLU, s: Identity } -> Add\n"
+                         "  out: LN -> GELU -> RMSNorm(1e-6)\n"
+                         "  head: FC(256, tie=emb, bias=false)\n",
+                         dt ? "bf16" : "fp16", C, C);
+            }
+            TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+            char perr[256] = {0};
+            if (!g || !tkm_parse_dsl_safe(g, dsl, 1, perr, sizeof(perr))) {
+                printf("  [L1.26 DSL parse FAIL] C=%d %s: %s\n", C, dt ? "BF16" : "FP16", perr);
+                if (g) { tkm_graph_free(g); free(g); }
+                fails++;
+                continue;
+            }
+            tkm_optimize_and_bind(g);
+            tkm_plan_memory_ex(g, 0);
+            for (size_t si = 0; si < sizeof(seqs) / sizeof(seqs[0]); si++) {
+                for (int bsz = 1; bsz <= 3; bsz += 2) {
+                    char err[384] = {0};
+                    checks++;
+                    if (!tkm_audit_verify_kv_subgraph_abi_parity(g, -1, bsz, seqs[si], err, sizeof(err))) {
+                        printf("  [L1.26 KV Sub-Graph ABI Parity FAIL] C=%d %s B=%d seq=%d | %s\n",
+                               C, dt ? "BF16" : "FP16", bsz, seqs[si], err);
+                        fails++;
+                    }
+                }
+            }
+            tkm_graph_free(g);
+            free(g);
+        }
+    }
+    if (verbose && fails == 0) {
+        printf("  [L1.26 KV/Paged-KV Sub-Graph ABI Parity PASS] %d (C, dtype, batch, seq) combos\n", checks);
+    }
+    return fails;
+}
+
+/* =========================================================================
+   L1.24  Simulated sm_count dispatch sweep vs FP64 CPU reference (GPU only)
+   ========================================================================= */
+typedef struct {
+    const char *name;
+    int C, groups, k, stride, pad, causal, W, B;
+} TkmConv1dSweepCase;
+
+static int conv1d_sweep_one(const TkmConv1dSweepCase *cs, int strict_ieee, int verbose) {
+    static const int sms[] = { 20, 30, 80, 132, 192 };
+    char dsl[512];
+    if (cs->causal) {
+        snprintf(dsl, sizeof(dsl),
+                 "input: 1x%dx%d\nflow:\n  c: Conv1D(c=%d, k=%d, causal=true, groups=%d, bias=false)\n",
+                 cs->W, cs->C, cs->C, cs->k, cs->groups);
+    } else {
+        snprintf(dsl, sizeof(dsl),
+                 "input: 1x%dx%d\nflow:\n  c: Conv1D(c=%d, k=%d, s=%d, p=%d, groups=%d, bias=false)\n",
+                 cs->W, cs->C, cs->C, cs->k, cs->stride, cs->pad, cs->groups);
+    }
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, cs->B, 1, 1, 1, strict_ieee);
+    if (!rt) {
+        printf("  [L1.24 sm-sweep FAIL] %s: compile failed\n", cs->name);
+        return 1;
+    }
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    int nid = g->num_nodes - 1;
+    while (nid > 0 && g->nodes[nid].dead) nid--;
+    int in_dim = 0, out_dim = 0;
+    tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
+    size_t wn = (size_t)in_dim * (size_t)out_dim;
+    size_t n_in  = (size_t)cs->B * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
+    size_t n_out = (size_t)cs->B * g->nodes[nid].H * g->nodes[nid].W * g->nodes[nid].C;
+    int W_out = g->nodes[nid].W;
+
+    float  *x_f    = (float*)malloc(n_in * sizeof(float));
+    float  *dout_f = (float*)malloc(n_out * sizeof(float));
+    double *x_d    = (double*)malloc(n_in * sizeof(double));
+    double *dout_d = (double*)malloc(n_out * sizeof(double));
+    double *dW_got = (double*)calloc(wn ? wn : 1, sizeof(double));
+    double *dx_got = (double*)malloc(n_in * sizeof(double));
+    for (size_t i = 0; i < n_in; i++)  { x_f[i] = 0.6f * sinf((float)(i + 3) * 0.173f); x_d[i] = x_f[i]; }
+    for (size_t i = 0; i < n_out; i++) { dout_f[i] = 0.4f * cosf((float)(i + 1) * 0.291f); dout_d[i] = dout_f[i]; }
+
+    TkmCpuRef ref;
+    tkm_cpu_ref_init(&ref, g);
+    tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+    tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
+    tkm_cpu_ref_backward(&ref, NULL, dout_d);
+
+    int hw_sm = tkm_audit_get_runtime_sm_count(rt);
+    int fails = 0;
+    double worst_dw = 0.0, worst_dx = 0.0;
+    for (size_t s = 0; s < sizeof(sms) / sizeof(sms[0]); s++) {
+        tkm_audit_set_runtime_sm_count(rt, sms[s]);
+        tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 7u, NULL);
+        tkm_audit_pull_node_grads(rt, nid, dW_got, NULL, NULL, NULL);
+        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, n_in);
+        TkmDiffStats sw, sx;
+        tkm_compute_diff_stats(dW_got, ref.params[nid].dW, wn, &sw);
+        tkm_compute_diff_stats(dx_got, ref.grads[0], n_in, &sx);
+        if (sw.max_abs_err > worst_dw) worst_dw = sw.max_abs_err;
+        if (sx.max_abs_err > worst_dx) worst_dx = sx.max_abs_err;
+        if (!tkm_stats_pass(&sw, 2e-2, 2e-2, 0.9995) || !tkm_stats_pass(&sx, 1e-2, 2e-2, 0.9995)) {
+            printf("  [L1.24 sm-sweep FAIL] %-30s sm=%3d dw_tot=%zu BW=%d | dW abs=%.3e cos=%.6f nan=%d (idx %zu got %.4f ref %.4f) | dx abs=%.3e cos=%.6f\n",
+                   cs->name, sms[s], wn, cs->B * W_out, sw.max_abs_err, sw.cosine_sim, sw.has_nan_or_inf,
+                   sw.worst_idx, sw.worst_got, sw.worst_ref, sx.max_abs_err, sx.cosine_sim);
+            fails++;
+        }
+    }
+    tkm_audit_set_runtime_sm_count(rt, hw_sm);
+    if (tkm_audit_get_runtime_sm_count(rt) != hw_sm) {
+        printf("  [L1.24 sm-sweep FAIL] %s: failed to restore sm_count=%d\n", cs->name, hw_sm);
+        fails++;
+    }
+    if (verbose && fails == 0) {
+        printf("  [L1.24 sm-sweep PASS] %-30s dw_tot=%-6zu BW=%-4d | 5 sm_count levels | worst dW=%.2e dx=%.2e\n",
+               cs->name, wn, cs->B * W_out, worst_dw, worst_dx);
+    }
+    tkm_cpu_ref_free(&ref);
+    free(x_f); free(dout_f); free(x_d); free(dout_d); free(dW_got); free(dx_got);
+    tkm_runtime_free(rt);
+    return fails;
+}
+
+static int test_1_24_sm_count_dispatch_sweep(int strict_ieee, int verbose) {
+    /* dw_tot = k * (C / groups) * C ; BW = B * W_out.
+     * Dispatch: 1D-CTA (dw_tot<=256 && BW>=128) | 2D-CTA (dw_tot<=clamp(sm*256,4096,20480) && BW>=bw_min)
+     *           | atomic fallback. Cases are chosen to straddle each threshold at different sm_count. */
+    static const TkmConv1dSweepCase cases[] = {
+        { "Depthwise 1D-CTA dw=192",      64, 64, 3, 1, 0, 1,  96, 2 },
+        { "Depthwise 1D-CTA odd W=7",     64, 64, 3, 1, 0, 1,   7, 1 },
+        { "Grouped g=6 dw=6144 (5120|..)", 96,  6, 4, 1, 0, 1,  80, 2 },
+        { "Grouped s=2 dw=20480 W_out=150", 128, 4, 5, 2, 2, 0, 300, 1 },
+        { "Grouped odd dw=2166 BW=40",    38,  2, 3, 1, 0, 1,  40, 1 },
+        { "Grouped W_out=1 tail",         64,  8, 3, 2, 1, 0,   2, 3 },
+    };
+    int fails = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        fails += conv1d_sweep_one(&cases[i], strict_ieee, verbose);
+    return fails;
+}
+
+/* =========================================================================
+   L1.28  v13-v14 Headless Guards: Bad-DSL Fail-Fast, defop, Arena JSON
+   ========================================================================= */
+static int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
+    int fails = 0;
+    /* 1. 13+ Invalid DSL shape/config fail-fast guards (no process spawn needed) */
+    static const struct { const char *name; const char *dsl; } bad_cases[] = {
+        { "odd_channel",    "input: 1x1x15\nflow:\n  x: SiLU\n" },
+        { "conv_k0",        "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" },
+        { "aug_after_fc",   "input: 8x8x4\nflow:\n  a: FC(8) -> RandShift(2)\n" },
+        { "tie_missing",    "input: tokens 1x8\nflow:\n  emb: Embedding(64, 32)\n  h: FC(64, tie=missing, bias=false)\n" },
+        { "pixelshuffle",   "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" },
+        { "mrope_sum",      "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" },
+        { "moe_topk",       "input: tokens 1x8\nflow:\n  e: Embedding(32, 64)\n  m: MoE(experts=4, top_k=5, interm=64)\n" },
+        { "rope2d_odd",     "input: 1x5x80\nflow:\n  r: RoPE(mode=2d, d=80)\n" },
+        { "conv1d_groups",  "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" },
+        { "gdn_hd",         "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" },
+        { "crossgqa_qkv",   "input: 1x8x64\nflow:\n  x: CrossGQA(q=3, kv=2, d=32)\n" },
+        { "groupnorm_div",  "input: 8x8x30\nflow:\n  g: GroupNorm(groups=8)\n" },
+        { "pixelunshuffle", "input: 4x4x6\nflow:\n  u: PixelUnshuffle(2)\n" },
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+        TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        char err[256] = {0};
+        int ok = tkm_parse_dsl_safe(g, bad_cases[i].dsl, 1, err, sizeof(err));
+        if (ok) ok = tkm_optimize_and_bind_safe(g, err, sizeof(err));
+        if (ok) {
+            printf("  [L1.28 Bad-DSL Guard FAIL] '%s' was NOT rejected!\n", bad_cases[i].name);
+            fails++;
+        }
+        tkm_graph_free(g);
+        free(g);
+    }
+
+    /* 2. Custom defop AST + graph-scoped isolation + Arena JSON export + NVRTC zero-spill */
+    {
+        const char *defop_dsl =
+            "defop MySwish(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
+            "defop MyParam(x, w) = x * tanh(log1p(exp(w * x)))\n"
+            "input: 1x8x128\n"
+            "flow:\n"
+            "  a: RMSNorm(1e-6) -> { g: FC(256)->MySwish(1.5), u: FC(256)->MyParam(1.0) } -> Mul -> FC(128)\n";
+        TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        char err[320] = {0};
+        if (!tkm_parse_dsl_safe(g, defop_dsl, 2, err, sizeof(err)) ||
+            !tkm_optimize_and_bind_safe(g, err, sizeof(err))) {
+            printf("  [L1.28 defop Headless FAIL] %s\n", err);
+            fails++;
+        } else {
+            tkm_plan_memory_ex(g, 1);
+            char *json = tkm_graph_export_arena_json(g, 1);
+            if (!json || !strstr(json, "\"arena_bytes\"") || !strstr(json, "\"groups\"")) {
+                printf("  [L1.28 Arena JSON FAIL] invalid or empty JSON export\n");
+                fails++;
+            }
+            if (json) tkm_free_string(json);
+
+            char *src = tkm_codegen_cuda_string(g);
+            if (!src || !tkm_audit_nvrtc_verify_zero_spill_ex(src, 0, strict_ieee, 0, err, sizeof(err))) {
+                printf("  [L1.28 defop Zero-Spill FAIL] %s\n", err);
+                fails++;
+            }
+            if (src) tkm_free_string(src);
+        }
+        tkm_graph_free(g);
+        free(g);
+    }
+
+    if (verbose && fails == 0) {
+        printf("  [L1.28 Headless v13-v14 Guards PASS] %zu bad-DSL traps + defop + Arena JSON\n",
+               sizeof(bad_cases) / sizeof(bad_cases[0]));
+    }
+    return fails;
+}
+
+/* =========================================================================
+   L1.24b  Compact High-Density GPU Boundary Suite (--sanitizer-fast)
+   ========================================================================= */
+static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
+    int fails = 0;
+
+    /* 1. Multi-warp SoftmaxMSE / SoftmaxFocal (C=131 odd > 32) + NaN poison propagation */
+    {
+        static const char *losses[] = { "SoftmaxMSE", "SoftmaxFocal(2.0)" };
+        for (int li = 0; li < 2; li++) {
+            char dsl[256];
+            snprintf(dsl, sizeof(dsl),
+                     "input: 1x4x132\nflow:\n  h: FC(131) -> %s\n", losses[li]);
+            TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict_ieee);
+            if (!rt) { printf("  [L1.24b %s compile FAIL]\n", losses[li]); fails++; continue; }
+            float x[2 * 4 * 132];
+            uint8_t lbl[2 * 4];
+            for (int i = 0; i < 2 * 4 * 132; i++) x[i] = 0.2f * sinf((float)(i + 1) * 0.13f);
+            for (int i = 0; i < 8; i++) lbl[i] = (uint8_t)(i * 13 % 131);
+            float loss = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &loss);
+            if (!isfinite(loss)) {
+                printf("  [L1.24b %s FAIL] non-finite loss=%.4f on clean input\n", losses[li], loss);
+                fails++;
+            }
+            /* Inject a single NaN into input: must poison loss (must NOT be silently swallowed) */
+            x[17] = NAN;
+            float nan_loss = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &nan_loss);
+            if (!isnan(nan_loss)) {
+                printf("  [L1.24b %s NaN-Poison FAIL] NaN input produced finite loss=%.6f!\n", losses[li], nan_loss);
+                fails++;
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 2. Activation Checkpointing + GELU_BIAS epilogue backward (memcheck/initcheck guard) */
+    {
+        const char *dsl =
+            "input: 1x8x64\nflow:\n"
+            "  blk x 2: {\n"
+            "    b: RMSNorm(1e-6) -> FC(128) -> GELU -> FC(64)\n"
+            "    s: Identity\n"
+            "  } -> Add\n"
+            "  hd: RMSNorm(1e-6) -> FC(16) -> SoftmaxCE\n";
+        TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        tkm_parse_dsl(g, dsl, 2);
+        tkm_graph_set_checkpointing(g, 1);
+        tkm_optimize_and_bind(g);
+        tkm_plan_memory_ex(g, 1);
+        char *src = tkm_codegen_cuda_string(g);
+        TkmRuntime *rt = tkm_runtime_ignite_ex(g, src, 1, strict_ieee);
+        if (src) tkm_free_string(src);
+        tkm_graph_free(g);
+        free(g);
+        if (!rt) {
+            printf("  [L1.24b Checkpointing+GELU_BIAS FAIL] ignite failed\n");
+            fails++;
+        } else {
+            float x[2 * 8 * 64];
+            uint8_t lbl[2 * 8];
+            for (int i = 0; i < 2 * 8 * 64; i++) x[i] = 0.3f * cosf((float)(i + 1) * 0.19f);
+            for (int i = 0; i < 16; i++) lbl[i] = (uint8_t)(i % 16);
+            float loss = 0.0f;
+            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 3u, &loss);
+            if (!isfinite(loss)) {
+                printf("  [L1.24b Checkpointing+GELU_BIAS FAIL] non-finite loss=%.4f\n", loss);
+                fails++;
+            }
+            tkm_runtime_free(rt);
+        }
+    }
+
+    /* 3. CUDA Graph Capture + Dynamic Replay Bit-Exact Equivalence across v11-v14 ops */
+    {
+        const char *dsl =
+            "input: 1x8x64\n"
+            "optimizer: adamw(wd=0.01, grad_clip=1.0, loss_scale=1.0)\n"
+            "flow:\n"
+            "  c: Conv1D(c=64, k=3, causal=true, groups=8, bias=false) -> SiLU\n"
+            "  g: { b: RMSNorm(1e-6) -> GatedDeltaNet(heads=2, d=32), s: Identity } -> Add\n"
+            "  m: { b: RMSNorm(1e-6) -> MoE(experts=4, top_k=2, interm=64), s: Identity } -> Add\n"
+            "  h: FC(12) -> SoftmaxCE\n";
+        TkmRuntime *rt_graph = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict_ieee);
+        TkmRuntime *rt_eager = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict_ieee);
+        if (!rt_graph || !rt_eager) {
+            printf("  [L1.24b Graph-vs-Eager FAIL] compile failed\n");
+            if (rt_graph) tkm_runtime_free(rt_graph);
+            if (rt_eager) tkm_runtime_free(rt_eager);
+            fails++;
+        } else {
+            /* Sync weights so both runtimes start identical */
+            const TkmGraph *gg = tkm_runtime_get_graph(rt_graph);
+            TkmCpuRef tmp;
+            tkm_cpu_ref_init(&tmp, gg);
+            tkm_cpu_ref_sync_params_from_gpu(&tmp, rt_graph, 0);
+            for (int i = 1; i < gg->num_nodes; i++) {
+                if (!gg->nodes[i].dead) tkm_audit_push_node_params(rt_eager, i, &tmp.params[i]);
+            }
+            tkm_cpu_ref_free(&tmp);
+
+            float x1[2 * 8 * 64], x2[2 * 8 * 64];
+            uint8_t l1[16], l2[16];
+            for (int i = 0; i < 2 * 8 * 64; i++) {
+                x1[i] = 0.25f * sinf((float)(i + 1) * 0.23f);
+                x2[i] = 0.25f * cosf((float)(i + 5) * 0.17f);
+            }
+            for (int i = 0; i < 16; i++) { l1[i] = (uint8_t)(i % 12); l2[i] = (uint8_t)((i * 5 + 3) % 12); }
+
+            /* Step 1 (captures graph) + Step 2 (replays graph with DIFFERENT input/labels/lr) */
+            float lg1 = tkm_runtime_step(rt_graph, x1, l1, 1e-3f);
+            float le1 = tkm_audit_step_eager(rt_eager,   x1, l1, 1e-3f);
+            float lg2 = tkm_runtime_step(rt_graph, x2, l2, 2e-3f);
+            float le2 = tkm_audit_step_eager(rt_eager,   x2, l2, 2e-3f);
+            if (!isfinite(lg1) || !isfinite(lg2) || fabsf(lg1 - le1) > 1e-4f || fabsf(lg2 - le2) > 1e-4f) {
+                printf("  [L1.24b Graph-vs-Eager Replay FAIL] step1=(%.6f vs %.6f) step2=(%.6f vs %.6f)\n",
+                       lg1, le1, lg2, le2);
+                fails++;
+            }
+            tkm_runtime_free(rt_graph);
+            tkm_runtime_free(rt_eager);
+        }
+    }
+
+    if (verbose && fails == 0) {
+        printf("  [L1.24b Sanitizer Boundary Suite PASS] Softmax NaN-poison + Ckpt+GELU + v11-14 Graph Replay\n");
+    }
+    return fails;
+}
+
+/* =========================================================================
+   Public entry points
+   ========================================================================= */
+extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += tkm_audit_run_case("L1.25", "NVRTC multi-arch SASS zero-spill matrix (spill, bf16, large-C)",
+                                test_1_25_nvrtc_multi_arch_zero_spill, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.26", "KV / Paged-KV sub-graph launch ABI parity (kv, abi)",
+                                test_1_26_kv_subgraph_abi_parity, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.27", "Zero-spill gate negative control (spill)",
+                                test_1_27_zero_spill_negative_control, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.28", "v13-v14 Headless bad-DSL, defop & Arena JSON guards (dsl, defop)",
+                                test_1_28_headless_v13_v14_guards, strict_ieee, verbose);
+    return fails;
+}
+
+extern "C" int tkm_run_guard_gpu_audit(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += tkm_audit_run_case("L1.24",  "Simulated sm_count dispatch sweep (conv1d, sm)",
+                                test_1_24_sm_count_dispatch_sweep, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.24b", "High-density sanitizer boundary & graph replay suite (san, nan, graph)",
+                                test_1_24b_sanitizer_boundary_suite, strict_ieee, verbose);
+    return fails;
+}
+
+extern "C" int tkm_run_sanitizer_fast_audit(int strict_ieee, int verbose) {
+    printf("=========================================================================================\n");
+    printf("  SANITIZER-FAST TARGET: HIGH-DENSITY KERNEL BOUNDARIES, SM SWEEP & CUDA GRAPH REPLAY   \n");
+    printf("=========================================================================================\n");
+    int fails = tkm_run_guard_gpu_audit(strict_ieee, verbose);
+    printf("-----------------------------------------------------------------------------------------\n");
+    printf("  Sanitizer-Fast Summary: %d failure(s)\n", fails);
+    printf("=========================================================================================\n\n");
+    return fails;
+}

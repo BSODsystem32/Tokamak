@@ -661,6 +661,18 @@ static inline cudaError_t tkm_graph_instantiate(cudaGraphExec_t *pExec, cudaGrap
 #endif
 }
 
+/* Shared core ABI & sub-graph helpers (src/tkm_core.c, src/tkm_paged_kv.cu, src/tkm_gpu.cu) */
+extern "C" {
+void tkm_core_set_quiet_diag(int quiet);
+void tkm_compute_plasma_group_launch_dims(const TkmGraph *g, const PlasmaGroup *pg,
+                                          int rows, int *out_fwd_grid_x,
+                                          int *out_bwd_grid_x, int *out_block_x);
+void tkm_rebuild_all_group_abis(TkmGraph *g);
+void tkm_build_paged_sub_graph_for_audit(const TkmGraph *src_g, TkmGraph *dst_g,
+                                         int logits_nid, int batch_sz, int seq_len);
+}
+void tkm_gpu_invalidate_step_graphs(TkmRuntime *rt);
+
 /* NVRTC compilation & cache interface (src/tkm_nvrtc.cu) */
 void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
                                   const char *unit_name, CUmodule *out_mod);

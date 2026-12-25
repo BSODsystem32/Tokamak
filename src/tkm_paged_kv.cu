@@ -793,37 +793,17 @@ static void init_sub_graph_for_batch_seq(const TkmGraph *src_g, TkmGraph *dst_g,
     for (int gid = 0; gid < dst_g->num_groups; gid++) {
         PlasmaGroup *pg = &dst_g->groups[gid];
         pg->H = 1; pg->W = seq_len;
-        int rows = batch_sz * seq_len;
-        int C2 = pg->C / 2;
-        int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
-        int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
-        if (cta_norm_mode) {
-            int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
-                                           pg->C >= 128 && (pg->C % 8) == 0 &&
-                                           dst_g->nodes[pg->node_ids[0]].cat == CAT_NORM);
-            if (is_standalone_norm_vec4 && pg->C <= 512) {
-                int g_rows = (rows + 7) / 8;
-                pg->fwd_sig.grid_x = g_rows;
-                pg->bwd_sig.grid_x = (g_rows > 512) ? 512 : g_rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
-            } else if (is_standalone_norm_vec4) {
-                int bx = ((pg->C / 8) <= 128) ? 128 : 256;
-                pg->fwd_sig.grid_x = rows;
-                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
-            } else {
-                pg->fwd_sig.grid_x = rows;
-                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
-            }
-        } else {
-            int rows_per_blk = subwarp_mode ? (256 / C2) : 16;
-            pg->fwd_sig.grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
-            pg->bwd_sig.grid_x = pg->fwd_sig.grid_x;
-            if (subwarp_mode && pg->bwd_sig.grid_x > 256) pg->bwd_sig.grid_x = 256;
-        }
+        int bx = 256;
+        tkm_compute_plasma_group_launch_dims(dst_g, pg, batch_sz * seq_len,
+                                             &pg->fwd_sig.grid_x, &pg->bwd_sig.grid_x, &bx);
+        pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
     }
     tkm_plan_memory_ex(dst_g, 0);
+}
+
+extern "C" void tkm_build_paged_sub_graph_for_audit(const TkmGraph *src_g, TkmGraph *dst_g,
+                                                    int logits_nid, int batch_sz, int seq_len) {
+    init_sub_graph_for_batch_seq(src_g, dst_g, logits_nid, batch_sz, seq_len);
 }
 
 static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,

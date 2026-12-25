@@ -364,36 +364,10 @@ static void init_sub_graph_for_seq(const TkmGraph *src_g, TkmGraph *dst_g, int l
     for (int gid = 0; gid < dst_g->num_groups; gid++) {
         PlasmaGroup *pg = &dst_g->groups[gid];
         pg->H = 1; pg->W = seq_len;
-        int rows = B * seq_len;
-        int C2 = pg->C / 2;
-        int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
-        int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
-        if (cta_norm_mode) {
-            int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
-                                           pg->C >= 128 && (pg->C % 8) == 0 &&
-                                           dst_g->nodes[pg->node_ids[0]].cat == CAT_NORM);
-            if (is_standalone_norm_vec4 && pg->C <= 512) {
-                int g_rows = (rows + 7) / 8;
-                pg->fwd_sig.grid_x = g_rows;
-                pg->bwd_sig.grid_x = (g_rows > 512) ? 512 : g_rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
-            } else if (is_standalone_norm_vec4) {
-                int bx = ((pg->C / 8) <= 128) ? 128 : 256;
-                pg->fwd_sig.grid_x = rows;
-                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
-            } else {
-                pg->fwd_sig.grid_x = rows;
-                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
-                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
-            }
-        } else {
-            int rows_per_blk = subwarp_mode ? (256 / C2) : 16;
-            pg->fwd_sig.grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
-            pg->bwd_sig.grid_x = pg->fwd_sig.grid_x;
-            if (subwarp_mode && pg->bwd_sig.grid_x > 256)
-                pg->bwd_sig.grid_x = 256;
-        }
+        int bx = 256;
+        tkm_compute_plasma_group_launch_dims(dst_g, pg, B * seq_len,
+                                             &pg->fwd_sig.grid_x, &pg->bwd_sig.grid_x, &bx);
+        pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
     }
     tkm_plan_memory_ex(dst_g, 0);
 }
@@ -2104,6 +2078,90 @@ extern "C" int tkm_audit_inspect_kv_spec_graph(TkmRuntime *rt, int *out_num_node
     CUDA_CHECK(cudaGraphGetNodes(rt->kv.spec_cgraph, NULL, &n));
     if (out_num_nodes) *out_num_nodes = (int)n;
     return (n > 0) ? 0 : 1;
+}
+
+static int compare_subgraph_against_core_abi(const TkmGraph *sub_g, const TkmGraph *ref_g,
+                                             int logits_nid, const char *label,
+                                             char *err_buf, size_t err_cap) {
+    if (sub_g->num_groups != ref_g->num_groups) {
+        if (err_buf && err_cap > 0)
+            snprintf(err_buf, err_cap, "%s num_groups mismatch (%d vs %d)",
+                     label, sub_g->num_groups, ref_g->num_groups);
+        return 0;
+    }
+    for (int gid = 0; gid < sub_g->num_groups; gid++) {
+        const PlasmaGroup *a = &sub_g->groups[gid];
+        const PlasmaGroup *b = &ref_g->groups[gid];
+        if (a->out_node_id > logits_nid || sub_g->nodes[a->out_node_id].dead) continue;
+        if (a->fwd_sig.grid_x != b->fwd_sig.grid_x ||
+            a->fwd_sig.block_x != b->fwd_sig.block_x ||
+            a->bwd_sig.grid_x != b->bwd_sig.grid_x ||
+            a->bwd_sig.block_x != b->bwd_sig.block_x ||
+            a->is_vec4_pointwise != b->is_vec4_pointwise ||
+            a->dup_of_group != b->dup_of_group ||
+            strcmp(a->fwd_sig.func_name, b->fwd_sig.func_name) != 0 ||
+            a->fwd_sig.num_args != b->fwd_sig.num_args ||
+            a->bwd_sig.num_args != b->bwd_sig.num_args) {
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, err_cap,
+                         "%s gid=%d (C=%d) ABI mismatch: sub fwd=(%d,%d,args=%d) bwd=(%d,%d) vec4=%d vs core fwd=(%d,%d,args=%d) bwd=(%d,%d) vec4=%d",
+                         label, gid, a->C,
+                         a->fwd_sig.grid_x, a->fwd_sig.block_x, a->fwd_sig.num_args,
+                         a->bwd_sig.grid_x, a->bwd_sig.block_x, a->is_vec4_pointwise,
+                         b->fwd_sig.grid_x, b->fwd_sig.block_x, b->fwd_sig.num_args,
+                         b->bwd_sig.grid_x, b->bwd_sig.block_x, b->is_vec4_pointwise);
+            }
+            return 0;
+        }
+        for (int k = 0; k < a->fwd_sig.num_args; k++) {
+            if (a->fwd_sig.args[k].kind != b->fwd_sig.args[k].kind ||
+                a->fwd_sig.args[k].node_id != b->fwd_sig.args[k].node_id ||
+                strcmp(a->fwd_sig.args[k].c_name, b->fwd_sig.args[k].c_name) != 0) {
+                if (err_buf && err_cap > 0)
+                    snprintf(err_buf, err_cap, "%s gid=%d fwd arg[%d] mismatch", label, gid, k);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+extern "C" int tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, int logits_nid,
+                                                       int batch_sz, int seq_len,
+                                                       char *err_buf, size_t err_cap) {
+    if (!base_g || batch_sz <= 0 || seq_len <= 0) return 0;
+    if (logits_nid < 0 || logits_nid >= base_g->num_nodes) logits_nid = base_g->num_nodes - 1;
+
+    TkmGraph ref_g;
+    memset(&ref_g, 0, sizeof(ref_g));
+    tkm_graph_clone(&ref_g, base_g);
+    ref_g.batch_size = batch_sz;
+    for (int i = logits_nid + 1; i < ref_g.num_nodes; i++) ref_g.nodes[i].dead = 1;
+    for (int i = 0; i < ref_g.num_nodes; i++) { ref_g.nodes[i].H = 1; ref_g.nodes[i].W = seq_len; }
+    for (int gid = 0; gid < ref_g.num_groups; gid++) {
+        ref_g.groups[gid].H = 1;
+        ref_g.groups[gid].W = seq_len;
+    }
+    tkm_rebuild_all_group_abis(&ref_g);
+    tkm_plan_memory_ex(&ref_g, 0);
+
+    int ok = 1;
+    if (batch_sz == base_g->batch_size) {
+        TkmGraph kv_sub;
+        memset(&kv_sub, 0, sizeof(kv_sub));
+        init_sub_graph_for_seq(base_g, &kv_sub, logits_nid, seq_len);
+        ok = compare_subgraph_against_core_abi(&kv_sub, &ref_g, logits_nid, "kv_infer", err_buf, err_cap);
+        tkm_graph_free(&kv_sub);
+    }
+    if (ok) {
+        TkmGraph paged_sub;
+        memset(&paged_sub, 0, sizeof(paged_sub));
+        tkm_build_paged_sub_graph_for_audit(base_g, &paged_sub, logits_nid, batch_sz, seq_len);
+        ok = compare_subgraph_against_core_abi(&paged_sub, &ref_g, logits_nid, "paged_kv", err_buf, err_cap);
+        tkm_graph_free(&paged_sub);
+    }
+    tkm_graph_free(&ref_g);
+    return ok;
 }
 
 /* =========================================================================
