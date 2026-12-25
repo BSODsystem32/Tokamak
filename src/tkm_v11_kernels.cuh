@@ -279,7 +279,7 @@ void k_conv1d_grouped_bwd_dw_2d_h(const __half * __restrict__ X,
         }
     }
 
-    __shared__ float s_red[8][32];
+    __shared__ float s_red[8][33];
     s_red[ty][tx] = acc;
     __syncthreads();
 
