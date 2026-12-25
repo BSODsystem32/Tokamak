@@ -1043,7 +1043,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
     /* --- Backward Kernel: 1 Warp = 1 Row (8 warps/CTA, hoisted weights, zero inner __syncthreads(), SMEM epilogue) --- */
     emit_sig_bounds(sb, &pg->bwd_sig, (k_w >= 2) ? 2 : 4);
     if (f & (RES_PARAM_WEIGHT | RES_PARAM_BETA)) {
-        sb_printf(sb, "    __shared__ float s_acc[8][4][32];\n");
+        sb_printf(sb, "    __shared__ float s_acc[8][4][32];\n"); /* smem-row-only */
     }
     sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n");
@@ -1310,7 +1310,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
     if (!include_backward) return;
     sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
     /* --- Backward Kernel (128-bit uint4/float4 vectorized, Grid-Stride Over Rows, Hoisted Weights) --- */
-    emit_sig_bounds(sb, &pg->bwd_sig, (k_v4 >= 2) ? 2 : 4);
+    emit_sig_bounds(sb, &pg->bwd_sig, (k_v4 >= 4) ? 1 : ((k_v4 >= 2) ? 2 : 4));
     sb_printf(sb, "    __shared__ float s_red[%d];\n", bx / 32);
     sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    const uint4* dout_v4 = (const uint4*)dout_0;\n");

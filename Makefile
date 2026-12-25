@@ -1,9 +1,11 @@
 NVCC   := nvcc
 CC     ?= cc
+CC_LAUNCHER ?=
 CUDA_HOME ?= /usr/local/cuda
 ARCH   ?= -arch=sm_86
+NVCC_FLAGS ?=
 CFLAGS := -O3 -Iinclude -I$(CUDA_HOME)/include
-LDFLAGS := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lnvrtc -lcuda -lcublas -lcublasLt -lm
+LDFLAGS := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lnvrtc -lcuda -lcublas -lcublasLt -lm -lpthread
 
 LIB_C_SRCS := src/tkm_formula.c \
               src/tkm_registry.c \
@@ -87,15 +89,18 @@ build/main.c.o: src/main.c include/tkm.h src/tkm_studio.h
 
 build/%.cu.o: src/%.cu $(LIB_CU_HDRS)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(CFLAGS) -Xcompiler -fPIC $(ARCH) -c $< -o $@
+	$(CC_LAUNCHER) $(NVCC) $(CFLAGS) $(NVCC_FLAGS) -Xcompiler -fPIC $(ARCH) -c $< -o $@
 
 build/tests/%.c.o: tests/%.c $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itests -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -Itests -fPIC -c $< -o $@
 
-build/tests/tkm_audit_engine.cu.o: tests/tkm_audit_engine.cu $(AUDIT_HDRS)
+build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
-	$(NVCC) $(CFLAGS) -Itests -Xcompiler -fPIC $(ARCH) -c $< -o $@
+	$(CC_LAUNCHER) $(NVCC) $(CFLAGS) $(NVCC_FLAGS) -Itests -Xcompiler -fPIC $(ARCH) -c $< -o $@
+
+AUDIT_CU_OBJS := build/tests/tkm_audit_engine.cu.o \
+                 build/tests/tkm_audit_guards.cu.o
 
 libtkm.a: $(LIB_OBJS)
 	$(NVCC) $(ARCH) --lib $(LIB_OBJS) -o libtkm.a
@@ -106,8 +111,8 @@ libtkm.so: $(LIB_OBJS)
 tkm: build/main.c.o build/tkm_studio.c.o libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) build/main.c.o build/tkm_studio.c.o libtkm.a $(LDFLAGS) -o tkm
 
-tkm_audit: libtkm.a $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) build/tests/tkm_audit_engine.cu.o
-	$(NVCC) $(CFLAGS) $(ARCH) $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) build/tests/tkm_audit_engine.cu.o libtkm.a $(LDFLAGS) -o tkm_audit
+tkm_audit: libtkm.a $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) $(AUDIT_CU_OBJS)
+	$(NVCC) $(CFLAGS) $(ARCH) $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) $(AUDIT_CU_OBJS) libtkm.a $(LDFLAGS) -o tkm_audit
 
 mnist_idx: examples/mnist_idx.c include/tkm.h libtkm.so
 	$(CC) -O2 -Iinclude examples/mnist_idx.c -L. -ltkm -Wl,-rpath,'$$ORIGIN' -o mnist_idx
@@ -175,7 +180,56 @@ hf_diffusion: examples/hf_diffusion.c examples/hf_common.h examples/hf_diffusion
 hf_diffusion_static: examples/hf_diffusion.c examples/hf_common.h examples/hf_diffusion_common.h build/tkm_tokenizer.c.o build/tkm_image.c.o include/tkm.h include/tkm_tokenizer.h include/tkm_image.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o libtkm.a $(LDFLAGS) -o hf_diffusion_static
 
-clean:
-	rm -rf build .tkm_cache tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static *.so *.a *.cu.out *.ptx
+DIST_SDK_LDFLAGS := -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$$ORIGIN/lib'
+DIST_SDK_BINS := dist-sdk/mnist_idx_static_sdk dist-sdk/cifar10_bin_static_sdk dist-sdk/hf_llm_chat_static_sdk \
+                 dist-sdk/hf_vlm_chat_static_sdk dist-sdk/hf_whisper_asr_static_sdk dist-sdk/tkm_serve_static_sdk \
+                 dist-sdk/tiny_llm_train_static_sdk dist-sdk/qlora_finetune_static_sdk dist-sdk/align_finetune_static_sdk \
+                 dist-sdk/tiny_diffusion_train_static_sdk dist-sdk/hf_diffusion_static_sdk
 
-.PHONY: all clean tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
+dist-sdk/lib/libtkm.a: libtkm.a
+	@mkdir -p dist-sdk/include dist-sdk/lib
+	cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
+	cp libtkm.a dist-sdk/lib/
+	cp -a $(CUDA_HOME)/lib64/libcudart.so* $(CUDA_HOME)/lib64/libnvrtc*.so* $(CUDA_HOME)/lib64/libcublas*.so* dist-sdk/lib/
+	cp -L $(CUDA_HOME)/lib64/stubs/libcuda.so dist-sdk/lib/
+
+dist-sdk/mnist_idx_static_sdk: examples/mnist_idx.c dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/mnist_idx.c dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/cifar10_bin_static_sdk: examples/cifar10_bin.c dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/cifar10_bin.c dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/hf_llm_chat_static_sdk: examples/hf_llm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/hf_llm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/hf_vlm_chat_static_sdk: examples/hf_vlm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/hf_vlm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/hf_whisper_asr_static_sdk: examples/hf_whisper_asr.c build/tkm_tokenizer.c.o build/tkm_audio.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/hf_whisper_asr.c build/tkm_tokenizer.c.o build/tkm_audio.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/tkm_serve_static_sdk: examples/tkm_serve.c $(EXTRA_OBJS) dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/tkm_serve.c $(EXTRA_OBJS) dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/tiny_llm_train_static_sdk: examples/tiny_llm_train.c build/tkm_tokenizer.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/tiny_llm_train.c build/tkm_tokenizer.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/qlora_finetune_static_sdk: examples/qlora_finetune.c build/tkm_tokenizer.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/qlora_finetune.c build/tkm_tokenizer.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/align_finetune_static_sdk: examples/align_finetune.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/align_finetune.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/tiny_diffusion_train_static_sdk: examples/tiny_diffusion_train.c build/tkm_image.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/tiny_diffusion_train.c build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/hf_diffusion_static_sdk: examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+
+dist-sdk-check: $(DIST_SDK_BINS)
+
+gate: tkm tkm_audit
+	sh scripts/check_spills.sh $(if $(filter 1,$(MULTI_SM)),,--lint-only)
+	./tkm verify-registry
+	./tkm_audit
+	@if command -v compute-sanitizer >/dev/null 2>&1; then \
+		for tool in memcheck initcheck synccheck racecheck; do \
+			echo "[Gate] compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast"; \
+			compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast || exit 1; \
+		done; \
+	fi
+
+clean:
+	rm -rf build dist-sdk .tkm_cache tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static *.so *.a *.cu.out *.ptx
+
+.PHONY: all clean gate dist-sdk-check tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static

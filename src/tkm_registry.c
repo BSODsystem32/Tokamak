@@ -1374,6 +1374,8 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
     return 0;
 }
 
+extern int tkm_core_diag_printf(const char *fmt, ...);
+
 static void apply_twin_branch_rule(TkmGraph *g, int nid) {
     TkmNode *n = &g->nodes[nid];
     int l_fc = -1, r_fc = -1;
@@ -1382,8 +1384,8 @@ static void apply_twin_branch_rule(TkmGraph *g, int nid) {
 
     TkmNode *fc0 = &g->nodes[l_fc];
     int src_in = fc0->in0, half_c = fc0->c_out;
-    fprintf(stderr, "  [Rule Hit: Horizontal Twin-Branch Merge] #%d + #%d -> 1x GEMM(%d) + Dual-Track Kernel\n",
-            l_fc, r_fc, half_c * 2);
+    tkm_core_diag_printf("  [Rule Hit: Horizontal Twin-Branch Merge] #%d + #%d -> 1x GEMM(%d) + Dual-Track Kernel\n",
+                         l_fc, r_fc, half_c * 2);
 
     kill_chain_exclude(g, n->in0, src_in);
     kill_chain_exclude(g, n->in1, src_in);
@@ -1464,8 +1466,8 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
 
     TkmNode *fq = &g->nodes[qf], *fk = &g->nodes[kf], *fv = &g->nodes[vf];
     int tot = fq->c_out + fk->c_out + fv->c_out;
-    fprintf(stderr, "  [Rule Hit: Horizontal 3-Way GQA QKV%s%s Merge] Q(%d)+K(%d)+V(%d) -> 1x GEMM(%d) + Fused QKV-Prep Kernel\n",
-            has_qkn ? "+QKNorm" : "", has_rp ? "+RoPE" : "", fq->c_out, fk->c_out, fv->c_out, tot);
+    tkm_core_diag_printf("  [Rule Hit: Horizontal 3-Way GQA QKV%s%s Merge] Q(%d)+K(%d)+V(%d) -> 1x GEMM(%d) + Fused QKV-Prep Kernel\n",
+                         has_qkn ? "+QKNorm" : "", has_rp ? "+RoPE" : "", fq->c_out, fk->c_out, fv->c_out, tot);
 
     int src_in = fq->in0;
     int q_no_bias = fq->no_bias;
@@ -1565,8 +1567,8 @@ static void apply_scale_fold_rule(TkmGraph *g, int nid) {
     TkmNode *n = &g->nodes[nid];
     TkmNode *prev = &g->nodes[n->in0];
     float combined = prev->fval * n->fval;
-    fprintf(stderr, "  [Rule Hit: Algebraic Scale Fold] #%d(Scale %.3f) * #%d(Scale %.3f) -> Scale(%.4f)\n",
-            prev->id, prev->fval, n->id, n->fval, combined);
+    tkm_core_diag_printf("  [Rule Hit: Algebraic Scale Fold] #%d(Scale %.3f) * #%d(Scale %.3f) -> Scale(%.4f)\n",
+                         prev->id, prev->fval, n->id, n->fval, combined);
     prev->dead = 1;
     n->in0  = prev->in0;
     n->fval = combined;
@@ -1582,7 +1584,7 @@ static int match_noop_elim_rule(const TkmGraph *g, int nid) {
 
 static void apply_noop_elim_rule(TkmGraph *g, int nid) {
     TkmNode *n = &g->nodes[nid];
-    fprintf(stderr, "  [Rule Hit: Dead No-Op Elimination] Bypassed identity operator #%d(%s)\n", n->id, n->tag);
+    tkm_core_diag_printf("  [Rule Hit: Dead No-Op Elimination] Bypassed identity operator #%d(%s)\n", n->id, n->tag);
     int upstream = n->in0;
     n->dead = 1;
     for (int k = nid + 1; k < g->num_nodes; k++) {

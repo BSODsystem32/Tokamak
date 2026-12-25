@@ -1058,7 +1058,7 @@ void k_moe_gu_silu_fwd_w4(const __half * __restrict__ X,
     }
 }
 
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 3)
 void k_moe_down_combine_fwd_f16(const __half * __restrict__ H_in,
                                 const __half * __restrict__ W_down,
                                 const int32_t * __restrict__ topk_idx,
@@ -1788,8 +1788,8 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
 
     float inv_sum = 1.0f / sum;
     float raw_target_prob = expf(tkm_ld_act(&z_row[lbl], is_bf16) - mx) * inv_sum;
-    float target_prob = fmaxf(raw_target_prob, 1e-7f);
-    float one_minus_p = fmaxf(1.0f - raw_target_prob, 0.0f);
+    float target_prob = (raw_target_prob < 1e-7f) ? 1e-7f : raw_target_prob;
+    float one_minus_p = (raw_target_prob > 1.0f) ? 0.0f : (1.0f - raw_target_prob);
     float focal_weight = powf(one_minus_p, gamma);
     float focal_grad_scale = 1.0f;
     if (loss_kind == 1) {
@@ -2121,8 +2121,8 @@ static void k_softmax_loss_cta_fwd_bwd_t(const ActT * __restrict__ logits,
 
     /* Focal (loss_kind == 1) & MSE/Brier (loss_kind == 2) */
     float raw_target_prob = expf(tkm_sm_ld1<ActT>(&z_row[lbl]) - mx) * inv_sum;
-    float target_prob = fmaxf(raw_target_prob, 1e-7f);
-    float one_minus_p = fmaxf(1.0f - raw_target_prob, 0.0f);
+    float target_prob = (raw_target_prob < 1e-7f) ? 1e-7f : raw_target_prob;
+    float one_minus_p = (raw_target_prob > 1.0f) ? 0.0f : (1.0f - raw_target_prob);
     float focal_weight = powf(one_minus_p, gamma);
     float focal_grad_scale = 1.0f;
     if (loss_kind == 1) {

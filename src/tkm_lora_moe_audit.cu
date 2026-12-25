@@ -579,6 +579,31 @@ int tkm_audit_inject_inf_on_next_step(TkmRuntime *rt, int enable) {
     return 1;
 }
 
+int tkm_audit_get_runtime_sm_count(const TkmRuntime *rt) {
+    return rt ? rt->sm_count : 0;
+}
+
+void tkm_audit_set_runtime_sm_count(TkmRuntime *rt, int simulated_sm_count) {
+    if (!rt) return;
+    int next_sm = simulated_sm_count;
+    if (next_sm <= 0) {
+        int hw_sm = 32;
+        if (cudaDeviceGetAttribute(&hw_sm, cudaDevAttrMultiProcessorCount, rt->device_id) != cudaSuccess || hw_sm <= 0)
+            hw_sm = 32;
+        next_sm = hw_sm;
+    }
+    if (rt->sm_count != next_sm) {
+        tkm_gpu_invalidate_step_graphs(rt);
+        if (rt->diff_fwd_captured) {
+            CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+            if (rt->diff_fwd_exec)  { cudaGraphExecDestroy(rt->diff_fwd_exec);  rt->diff_fwd_exec = NULL; }
+            if (rt->diff_fwd_graph) { cudaGraphDestroy(rt->diff_fwd_graph);     rt->diff_fwd_graph = NULL; }
+            rt->diff_fwd_captured = 0;
+        }
+        rt->sm_count = next_sm;
+    }
+}
+
 
 int tkm_st_node_has_params(const TkmRuntime *rt, int nid,
                            int *has_W, int *has_bias, int *has_w_vec, int *has_beta, int *is_aliased_W) {

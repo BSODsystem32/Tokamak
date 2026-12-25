@@ -202,9 +202,9 @@ static void k_gdn_chunk_wy_prep_fwd(
     __shared__ float s_beta[16];
     __shared__ float s_G[16];
     __shared__ float s_bg[16];
-    __shared__ float s_P[16][16];
+    __shared__ float s_P[16][16]; /* smem-ok */
     __shared__ alignas(16) float s_M[16][16];
-    __shared__ float s_T[16][16];
+    __shared__ float s_T[16][16]; /* smem-ok */
 
     int inner = H * D;
     float inv_sqrt_d = rsqrtf((float)D);

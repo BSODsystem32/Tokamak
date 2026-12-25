@@ -12,10 +12,10 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $Root
 
 $Target = $Target.ToLowerInvariant()
-$ValidTargets = @("all", "core", "fast", "tkm", "dll", "audit", "examples", "clean", "rebuild", "help", "-h", "--help")
+$ValidTargets = @("all", "core", "fast", "tkm", "dll", "audit", "examples", "gate", "clean", "rebuild", "help", "-h", "--help")
 if ($ValidTargets -notcontains $Target) {
     Write-Host "[Error] Unknown target '$Target'."
-    Write-Host "Usage: build.bat [all|core|fast|tkm|dll|audit|examples|clean|rebuild]"
+    Write-Host "Usage: build.bat [all|core|fast|tkm|dll|audit|examples|gate|clean|rebuild]"
     exit 1
 }
 
@@ -28,11 +28,13 @@ if ($Target -eq "help" -or $Target -eq "-h" -or $Target -eq "--help") {
     Write-Host "  build.bat dll       Build tkm_static.lib and tkm.dll (+ tkm.lib)"
     Write-Host "  build.bat audit     Build tkm_static.lib and tkm_audit.exe"
     Write-Host "  build.bat examples  Build libs and all 22 C ABI examples (DLL + static)"
+    Write-Host "  build.bat gate      Build core + SMEM lint + tkm_audit + 4-tool compute-sanitizer (--sanitizer-fast)"
     Write-Host "  build.bat clean     Remove build/ cache and generated binaries"
     Write-Host "  build.bat rebuild   Clean build/ cache and build all"
     Write-Host "Env vars:"
     Write-Host "  ARCH=-arch=sm_86    Override CUDA architecture"
     Write-Host "  JOBS=N              Override max parallel compile jobs"
+    Write-Host "  MULTI_SM=1          Also run multi-SM PTXAS zero-spill sweep during 'gate'"
     exit 0
 }
 
@@ -69,7 +71,8 @@ if ($Target -eq "rebuild") {
     $Target = "all"
 }
 
-if ($Target -eq "fast") { $Target = "core" }
+$IsGate = ($Target -eq "gate")
+if ($Target -eq "fast" -or $IsGate) { $Target = "core" }
 
 # --- Environment & Parallelism ---
 $Arch = $env:ARCH
@@ -366,13 +369,19 @@ if ($WantAudit) {
             $script:SkippedCount++
         }
     }
-    $engSrc = "tests\tkm_audit_engine.cu"
-    $engObj = "build\obj\tests\tkm_audit_engine.obj"
-    $AuditObjs += $engObj
-    if (Test-NeedsRebuild -Output $engObj -Inputs (@($engSrc) + $HdrTests)) {
-        $CuJobs += [PSCustomObject]@{ Name = $engSrc; Output = $engObj; Command = "nvcc $NvccCommon -Itests -c `"$engSrc`" -o `"$engObj`"" }
-    } else {
-        $script:SkippedCount++
+    $AuditCuSrcs = @(
+        "tests\tkm_audit_engine.cu",
+        "tests\tkm_audit_guards.cu"
+    )
+    foreach ($engSrc in $AuditCuSrcs) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($engSrc)
+        $engObj = "build\obj\tests\$base.obj"
+        $AuditObjs += $engObj
+        if (Test-NeedsRebuild -Output $engObj -Inputs (@($engSrc) + $HdrTests)) {
+            $CuJobs += [PSCustomObject]@{ Name = $engSrc; Output = $engObj; Command = "nvcc $NvccCommon -Itests -c `"$engSrc`" -o `"$engObj`"" }
+        } else {
+            $script:SkippedCount++
+        }
     }
 }
 
@@ -576,3 +585,46 @@ $swTotal.Stop()
 $totalSec = "{0:N2}s" -f $swTotal.Elapsed.TotalSeconds
 Write-Host ""
 Write-Host "[Success] Target '$Target' completed in $totalSec (built: $($script:CompiledCount), up-to-date: $($script:SkippedCount))."
+
+if ($IsGate) {
+    Write-Host ""
+    Write-Host "========================================================================================="
+    Write-Host "  TOKAMAK ONE-COMMAND CR & SAFETY GATE (Lint + Registry + Audit + 4-Tool Sanitizer)      "
+    Write-Host "========================================================================================="
+    if ($env:MULTI_SM -eq "1") {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\check_spills.ps1"
+    } else {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\check_spills.ps1" -LintOnly
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & .\tkm.exe verify-registry
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & .\tkm_audit.exe
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $sanPath = $null
+    $sanCmd = Get-Command compute-sanitizer.exe -ErrorAction SilentlyContinue
+    if ($sanCmd) {
+        $sanPath = $sanCmd.Source
+    } elseif (Test-Path (Join-Path $CudaPath "compute-sanitizer\compute-sanitizer.exe")) {
+        $sanPath = Join-Path $CudaPath "compute-sanitizer\compute-sanitizer.exe"
+    } elseif (Test-Path (Join-Path $CudaPath "bin\compute-sanitizer.exe")) {
+        $sanPath = Join-Path $CudaPath "bin\compute-sanitizer.exe"
+    }
+    if ($sanPath) {
+        foreach ($tool in @("memcheck", "initcheck", "synccheck", "racecheck")) {
+            Write-Host "[Gate] compute-sanitizer --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast"
+            & $sanPath --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "[Gate FAIL] compute-sanitizer ($tool) detected an error!"
+                exit $LASTEXITCODE
+            }
+        }
+        Write-Host "[Gate PASS] All 4 compute-sanitizer tools (memcheck, initcheck, synccheck, racecheck) passed with 0 errors."
+    } else {
+        Write-Host "[Gate] compute-sanitizer.exe not found; skipped sanitizer phase."
+    }
+    exit 0
+}

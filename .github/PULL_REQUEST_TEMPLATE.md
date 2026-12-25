@@ -11,12 +11,19 @@ Closes #
 - [ ] Security fix
 
 ## Verification
-- [ ] Built cleanly (`make -j` on Linux or `.\build.bat all` on Windows)
-- [ ] Passed `./tkm verify-registry` and `./tkm numcheck --headless`
-- [ ] Passed `./tkm_audit --all` (or targeted test cases listed below)
-- [ ] *(CUDA / Codegen / Graph changes)* Verified zero errors with `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`)
+- [ ] Built cleanly (`make -j` on Linux or `.\build.bat core` / `.\build.bat all` on Windows)
+- [ ] Passed `make gate` (Linux) or `.\build.bat gate` (Windows), or individual checks below:
+  - [ ] `./tkm verify-registry` and `./tkm numcheck`
+  - [ ] Static SMEM lint & Multi-SM zero-spill sweep (`scripts/check_spills.sh` / `scripts/check_spills.ps1`)
+  - [ ] Full `./tkm_audit` (or targeted `-f <case>` listed below)
+- [ ] *(Required for `.cu`/`.cuh`, `src/tkm_codegen.c`, or CUDA Graph PRs — CI runs on CPU-only runners)* Verified zero errors on a local GPU with 4-tool `compute-sanitizer --error-exitcode 1` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) and pasted evidence below
 
-<!-- Optional: paste key benchmark or audit output here -->
+### Local Hardware Verification Evidence
+<!-- Required for CUDA kernel/codegen/graph changes. Include GPU model, CUDA version, tkm_audit summary, and compute-sanitizer result. -->
+- **GPU / CUDA**: <!-- e.g. RTX 3060 (sm_86), CUDA 13.3 -->
+- **Commands & Output**:
+```text
+```
 
 ## AI-Assisted Code Disclosure
 - [ ] No AI tools were used

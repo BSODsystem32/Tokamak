@@ -9,6 +9,10 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -26,7 +30,15 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@v7
 
+      - name: Cache CUDA 12.6 Headers
+        id: cache-cuda-linux
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/cuda-12.6
+          key: cuda-12.6-ubuntu2204-min-v1
+
       - name: Install CUDA 12.6 Headers
+        if: steps.cache-cuda-linux.outputs.cache-hit != 'true'
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb

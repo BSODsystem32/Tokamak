@@ -17,6 +17,7 @@
 
 /* File-local non-fatal error trap used by tkm_parse_dsl_safe / tkm_optimize_and_bind_safe */
 static int      g_core_trap_active = 0;
+static int      g_core_quiet_diag = 0;
 static jmp_buf  g_core_trap_jmp;
 static char     g_core_trap_msg[512];
 static void   (*g_core_trap_cleanup)(void) = NULL;
@@ -61,7 +62,12 @@ void tkm_core_fatal(const char *fmt, ...) {
     exit(1);
 }
 
-static int tkm_core_diag_printf(const char *fmt, ...) {
+void tkm_core_set_quiet_diag(int quiet) {
+    g_core_quiet_diag = quiet ? 1 : 0;
+}
+
+int tkm_core_diag_printf(const char *fmt, ...) {
+    if (g_core_quiet_diag || g_core_trap_active) return 0;
     va_list ap;
     va_start(ap, fmt);
     int n = vfprintf(stderr, fmt, ap);
@@ -1689,6 +1695,51 @@ static void bind_node_bwd_resources(const TkmGraph *g, TkmKernelSig *bs, const T
     }
 }
 
+void tkm_compute_plasma_group_launch_dims(const TkmGraph *g, const PlasmaGroup *pg,
+                                          int rows, int *out_fwd_grid_x,
+                                          int *out_bwd_grid_x, int *out_block_x) {
+    int fg = 1, bg = 1, bx = 256;
+    if (pg->is_coord_group) {
+        fg = bg = g->batch_size;
+        bx = 256;
+    } else {
+        int C2 = pg->C / 2;
+        int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
+        int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
+        if (cta_norm_mode) {
+            int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
+                                           pg->C >= 128 && (pg->C % 8) == 0 &&
+                                           g->nodes[pg->node_ids[0]].cat == CAT_NORM);
+            if (is_standalone_norm_vec4 && pg->C <= 512) {
+                /* Warp-per-row vec4 path: 8 warps = 8 rows per 256-thread CTA, zero inner __syncthreads(). */
+                int g_rows = (rows + 7) / 8;
+                fg = g_rows;
+                bg = (g_rows > 512) ? 512 : g_rows;
+                bx = 256;
+            } else if (is_standalone_norm_vec4) {
+                /* Large-C vec4 path: adaptive 128-thread (512<C<=1024) or 256-thread CTA per row. */
+                bx = ((pg->C / 8) <= 128) ? 128 : 256;
+                fg = rows;
+                bg = (rows > 512) ? 512 : rows;
+            } else {
+                fg = rows;
+                bg = (rows > 512) ? 512 : rows;
+                bx = 256;
+            }
+        } else {
+            int rows_per_blk = subwarp_mode ? (256 / C2) : TKM_ROWS_PER_CTA;
+            fg = (rows + rows_per_blk - 1) / rows_per_blk;
+            bg = fg;
+            if (subwarp_mode && bg > 256)
+                bg = 256;
+            bx = 256;
+        }
+    }
+    if (out_fwd_grid_x) *out_fwd_grid_x = fg;
+    if (out_bwd_grid_x) *out_bwd_grid_x = bg;
+    if (out_block_x)    *out_block_x    = bx;
+}
+
 static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     TkmKernelSig *fs = &pg->fwd_sig, *bs = &pg->bwd_sig;
     memset(fs, 0, sizeof(*fs)); memset(bs, 0, sizeof(*bs));
@@ -1698,8 +1749,9 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     snprintf(bs->func_name, sizeof(bs->func_name), "tkm_plasma_bwd_g%d", pg->id);
 
     if (pg->is_coord_group) {
-        fs->grid_x  = bs->grid_x  = g->batch_size;
-        fs->block_x = bs->block_x = 256;
+        int bx = 256;
+        tkm_compute_plasma_group_launch_dims(g, pg, g->batch_size, &fs->grid_x, &bs->grid_x, &bx);
+        fs->block_x = bs->block_x = bx;
         add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half* __restrict__",   "in_img");
         add_karg(fs, KARG_OUT_MAIN,  pg->out_node_id, -1, "__half* __restrict__",         "out_img");
         add_karg(fs, KARG_STEP_SEED, pg->out_node_id, -1, "const uint32_t* __restrict__", "d_seed");
@@ -1718,7 +1770,6 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
     int rows = g->batch_size * pg->H * pg->W;
     int C2 = pg->C / 2;
     int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
-    int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
 
     /* Check eligibility for 128-bit uint4 (4 x __half2 = 8 x FP16/BF16) vectorized pointwise path.
      * Preconditions guaranteed by Tokamak's memory planner & IR:
@@ -1744,34 +1795,10 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
         pg->is_vec4_pointwise = vec4_ok;
     }
 
-    if (cta_norm_mode) {
-        int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
-                                       pg->C >= 128 && (pg->C % 8) == 0 &&
-                                       g->nodes[pg->node_ids[0]].cat == CAT_NORM);
-        if (is_standalone_norm_vec4 && pg->C <= 512) {
-            /* Warp-per-row vec4 path: 8 warps = 8 rows per 256-thread CTA, zero inner __syncthreads(). */
-            int g_rows = (rows + 7) / 8;
-            fs->grid_x = g_rows;
-            bs->grid_x = (g_rows > 512) ? 512 : g_rows;
-            fs->block_x = bs->block_x = 256;
-        } else if (is_standalone_norm_vec4) {
-            /* Large-C vec4 path: adaptive 128-thread (512<C<=1024) or 256-thread CTA per row. */
-            int bx = ((pg->C / 8) <= 128) ? 128 : 256;
-            fs->grid_x = rows;
-            bs->grid_x = (rows > 512) ? 512 : rows;
-            fs->block_x = bs->block_x = bx;
-        } else {
-            fs->grid_x = rows;
-            bs->grid_x = (rows > 512) ? 512 : rows;
-            fs->block_x = bs->block_x = 256;
-        }
-    } else {
-        int rows_per_blk = subwarp_mode ? (256 / C2) : TKM_ROWS_PER_CTA;
-        fs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
-        bs->grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
-        if (subwarp_mode && bs->grid_x > 256)
-            bs->grid_x = 256;
-        fs->block_x = bs->block_x = 256;
+    {
+        int bx = 256;
+        tkm_compute_plasma_group_launch_dims(g, pg, rows, &fs->grid_x, &bs->grid_x, &bx);
+        fs->block_x = bs->block_x = bx;
     }
 
     add_karg(fs, KARG_IN_MAIN,   pg->anchor_id,   -1, "const __half2* __restrict__", "in_0");
@@ -1868,6 +1895,14 @@ static void tkm_dedup_plasma_groups(TkmGraph *g) {
             }
         }
     }
+}
+
+void tkm_rebuild_all_group_abis(TkmGraph *g) {
+    if (!g) return;
+    for (int gid = 0; gid < g->num_groups; gid++) {
+        build_group_abi(g, &g->groups[gid]);
+    }
+    tkm_dedup_plasma_groups(g);
 }
 
 void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion) {

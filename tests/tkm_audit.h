@@ -61,6 +61,27 @@ int   tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_inspect_kv_spec_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_has_gpu(void);
 int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);
+int   tkm_audit_nvrtc_verify_zero_spill(const char *cuda_src, int strict_ieee,
+                                        int check_all_archs, char *err_buf, size_t err_cap);
+int   tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
+                                           int strict_ieee, int check_all_archs,
+                                           char *err_buf, size_t err_cap);
+int   tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, int logits_nid,
+                                              int batch_sz, int seq_len,
+                                              char *err_buf, size_t err_cap);
+int   tkm_audit_get_runtime_sm_count(const TkmRuntime *rt);
+void  tkm_audit_set_runtime_sm_count(TkmRuntime *rt, int simulated_sm_count);
+void  tkm_core_set_quiet_diag(int quiet);
+
+/* Audit Runner Options & Case Harness (implemented in tests/audit_main.c) */
+typedef int (*TkmAuditCaseFn)(int strict_ieee, int verbose);
+double tkm_audit_now_ms(void);
+int    tkm_audit_jobs(void);
+int    tkm_audit_all_archs(void);
+int    tkm_audit_is_list_mode(void);
+int    tkm_audit_filter_matches(const char *id, const char *desc);
+int    tkm_audit_run_case(const char *id, const char *desc, TkmAuditCaseFn fn,
+                          int strict_ieee, int verbose);
 
 /* v7.0.0 W4A16 & LoRA Audit Hooks (implemented in src/tkm_gpu.cu) */
 int   tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
@@ -118,6 +139,9 @@ int   tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full);
 int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
 int tkm_run_latest_engine_audit(int strict_ieee, int verbose);
 int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);
+int tkm_run_guard_headless_audit(int strict_ieee, int verbose);
+int tkm_run_guard_gpu_audit(int strict_ieee, int verbose);
+int tkm_run_sanitizer_fast_audit(int strict_ieee, int verbose);
 
 /* Layer 2: Multi-Tier Mathematical, Analytical Ground-Truth & Boundary Stress Suite */
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose);
