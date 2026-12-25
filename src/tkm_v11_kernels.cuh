@@ -864,6 +864,155 @@ void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
     }
 }
 
+template <>
+struct TkmGdnWarpOps<256> {
+    static __device__ __forceinline__ float block_sum(float v, float *s_red) {
+        int lane = threadIdx.x & 31;
+        int wid  = threadIdx.x >> 5;
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, m);
+        }
+        if (lane == 0) s_red[wid] = v;
+        __syncthreads();
+        if (wid == 0) {
+            float wsum = (lane < 8) ? s_red[lane] : 0.0f;
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, 4);
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, 2);
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, 1);
+            if (lane == 0) s_red[0] = wsum;
+        }
+        __syncthreads();
+        float total = s_red[0];
+        __syncthreads();
+        return total;
+    }
+    static __device__ __forceinline__ void sync() { __syncthreads(); }
+};
+
+/* Split-column D=128 specialization: 256 threads (2 halves x 128 cols),
+ * 64 state floats per thread -> eliminates 255-reg hardware ceiling spills
+ * across sm_75..sm_120 while doubling CTA parallelism. */
+__global__ __launch_bounds__(256, 1)
+void k_gdn_recur_fwd_d128(const __half * __restrict__ QKV_h,
+                          const __half * __restrict__ BA_h,
+                          const float * __restrict__ b_ba,
+                          __half * __restrict__ Out_h,
+                          float * __restrict__ state_inout,
+                          float * __restrict__ spec_states_out,
+                          float * __restrict__ chk_states,
+                          const int32_t * __restrict__ d_active_rows,
+                          const int32_t * __restrict__ d_seq_slots,
+                          int B, int T_run, int T_cap, int H, int load_state) {
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red[8];
+    __shared__ float s_half[128];
+
+    int bh   = blockIdx.x;
+    int b    = bh / H;
+    int h    = bh % H;
+    int tid  = threadIdx.x;
+    int half = tid >> 7;
+    int col  = tid & 127;
+    int i_base = half * 64;
+    if (b >= B) return;
+
+    int act_t = T_run;
+    if (d_active_rows) {
+        int cand = *d_active_rows;
+        if (cand > 0 && cand < act_t) act_t = cand;
+    }
+
+    int slot_b = d_seq_slots ? d_seq_slots[b] : b;
+    constexpr size_t head_state_elems = 128u * 128u;
+    float *st_ptr = state_inout
+        ? (state_inout + ((size_t)slot_b * (size_t)H + (size_t)h) * head_state_elems)
+        : NULL;
+
+    float s_col[64];
+    #pragma unroll 64
+    for (int i = 0; i < 64; i++) {
+        s_col[i] = (load_state && st_ptr) ? st_ptr[(size_t)(i_base + i) * 128u + (size_t)col] : 0.0f;
+    }
+
+    int inner = H * 128;
+    const float inv_sqrt_d = rsqrtf(128.0f);
+    float bias_beta  = b_ba ? b_ba[h]     : -1.0f;
+    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;
+    int num_chk = (T_cap + TKM_GDN_CHK - 1) / TKM_GDN_CHK;
+
+    for (int t = 0; t < act_t; t++) {
+        if (chk_states && (t & (TKM_GDN_CHK - 1)) == 0) {
+            int chk_idx = t / TKM_GDN_CHK;
+            float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk_idx) * (size_t)H + (size_t)h) * head_state_elems;
+            #pragma unroll 64
+            for (int i = 0; i < 64; i++) cp[(size_t)(i_base + i) * 128u + (size_t)col] = s_col[i];
+        }
+
+        size_t row = (size_t)b * (size_t)T_cap + (size_t)t;
+        const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);
+        float qv = (half == 0) ? __half2float(__ldg(&qkv_r[h * 128 + col])) : 0.0f;
+        float kv = (half == 0) ? __half2float(__ldg(&qkv_r[inner + h * 128 + col])) : 0.0f;
+        float vv = __half2float(__ldg(&qkv_r[2 * inner + h * 128 + col]));
+
+        float q_sq = TkmGdnWarpOps<256>::block_sum(qv * qv, s_red);
+        float k_sq = TkmGdnWarpOps<256>::block_sum(kv * kv, s_red);
+        float rq   = rsqrtf(q_sq + 1e-6f);
+        float rk   = rsqrtf(k_sq + 1e-6f);
+
+        if (half == 0) {
+            s_q[col] = qv * rq * inv_sqrt_d;
+            s_k[col] = kv * rk;
+        }
+        __syncthreads();
+
+        float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;
+        float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;
+        float beta  = 1.0f / (1.0f + __expf(-raw_b));
+        float gamma = 1.0f / (1.0f + __expf(-raw_a));
+
+        float u_part = 0.0f;
+        #pragma unroll 64
+        for (int i = 0; i < 64; i++) {
+            u_part = fmaf(s_col[i], s_k[i_base + i], u_part);
+        }
+        if (half == 1) s_half[col] = u_part;
+        __syncthreads();
+        if (half == 0) s_half[col] = (u_part + s_half[col]) * gamma;
+        __syncthreads();
+        float u = s_half[col];
+        float delta = beta * (vv - u);
+
+        float o_part = 0.0f;
+        #pragma unroll 64
+        for (int i = 0; i < 64; i++) {
+            float ns = fmaf(gamma, s_col[i], s_k[i_base + i] * delta);
+            s_col[i] = ns;
+            o_part = fmaf(ns, s_q[i_base + i], o_part);
+        }
+        __syncthreads();
+        if (half == 1) s_half[col] = o_part;
+        __syncthreads();
+        if (half == 0) {
+            Out_h[row * (size_t)inner + (size_t)(h * 128 + col)] = __float2half(o_part + s_half[col]);
+        }
+        if (spec_states_out) {
+            float *sp = spec_states_out + (((size_t)t * (size_t)B + (size_t)b) * (size_t)H + (size_t)h) * head_state_elems;
+            #pragma unroll 64
+            for (int i = 0; i < 64; i++) sp[(size_t)(i_base + i) * 128u + (size_t)col] = s_col[i];
+        }
+        __syncthreads();
+    }
+
+    if (st_ptr && !spec_states_out) {
+        #pragma unroll 64
+        for (int i = 0; i < 64; i++) {
+            st_ptr[(size_t)(i_base + i) * 128u + (size_t)col] = s_col[i];
+        }
+    }
+}
+
 static inline void launch_gdn_recur_fwd(
     const __half *QKV_h, const __half *BA_h, const float *b_ba, __half *Out_h,
     float *state_inout, float *spec_states_out, float *chk_states,
@@ -878,9 +1027,9 @@ static inline void launch_gdn_recur_fwd(
             QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
             d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
     } else if (D == 128) {
-        k_gdn_recur_fwd<128, 128><<<B * H, 128, 0, stream>>>(
+        k_gdn_recur_fwd_d128<<<B * H, 256, 0, stream>>>(
             QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
-            d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
+            d_active_rows, d_seq_slots, B, T_run, T_cap, H, load_state);
     } else if (D <= 32) {
         k_gdn_recur_fwd<0, 32><<<B * H, 32, 0, stream>>>(
             QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
@@ -1126,6 +1275,220 @@ void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
     }
 }
 
+__global__ __launch_bounds__(256, 1)
+void k_gdn_recur_bwd_d128(const __half * __restrict__ QKV_h,
+                          const __half * __restrict__ BA_h,
+                          const float * __restrict__ b_ba,
+                          const __half * __restrict__ dOut_h,
+                          const float * __restrict__ chk_states,
+                          float * __restrict__ chunk_ws,
+                          __half * __restrict__ dQKV_h,
+                          __half * __restrict__ dBA_h,
+                          float * __restrict__ db_ba,
+                          int B, int T, int H) {
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red[8];
+    __shared__ float s_half_u[128];
+    __shared__ float s_half_dd[128];
+    __shared__ float s_dq[4][129];
+    __shared__ float s_dk[4][129];
+
+    int bh   = blockIdx.x;
+    int b    = bh / H;
+    int h    = bh % H;
+    int tid  = threadIdx.x;
+    int half = tid >> 7;
+    int col  = tid & 127;
+    int i_base = half * 64;
+    int lane = tid & 31;
+    int wid_in_half = (tid >> 5) & 3;
+    if (b >= B) return;
+
+    int inner = H * 128;
+    const float inv_sqrt_d = rsqrtf(128.0f);
+    float bias_beta  = b_ba ? b_ba[h]     : -1.0f;
+    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;
+    int num_chk = (T + TKM_GDN_CHK - 1) / TKM_GDN_CHK;
+    constexpr size_t head_state_elems = 128u * 128u;
+
+    float ds_col[64];
+    #pragma unroll 64
+    for (int i = 0; i < 64; i++) ds_col[i] = 0.0f;
+
+    float db_beta_acc  = 0.0f;
+    float db_alpha_acc = 0.0f;
+    float *my_ws = chunk_ws + (size_t)bh * (size_t)TKM_GDN_CHK * head_state_elems;
+
+    for (int chk = num_chk - 1; chk >= 0; chk--) {
+        int t_start = chk * TKM_GDN_CHK;
+        int t_end   = t_start + TKM_GDN_CHK;
+        if (t_end > T) t_end = T;
+        int c_len = t_end - t_start;
+
+        /* Replay 16-step chunk forward into my_ws[t_loc] = S_{t-1} */
+        {
+            const float *cp = chk_states + (((size_t)b * (size_t)num_chk + (size_t)chk) * (size_t)H + (size_t)h) * head_state_elems;
+            #pragma unroll 4
+            for (int i = 0; i < 64; i++) {
+                my_ws[(size_t)(i_base + i) * 128u + (size_t)col] = cp[(size_t)(i_base + i) * 128u + (size_t)col];
+            }
+            __syncthreads();
+
+            for (int tl = 0; tl < c_len - 1; tl++) {
+                int t = t_start + tl;
+                size_t row = (size_t)b * (size_t)T + (size_t)t;
+                const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);
+                float kv = (half == 0) ? __half2float(__ldg(&qkv_r[inner + h * 128 + col])) : 0.0f;
+                float vv = __half2float(__ldg(&qkv_r[2 * inner + h * 128 + col]));
+                float k_sq = TkmGdnWarpOps<256>::block_sum(kv * kv, s_red);
+                float rk   = rsqrtf(k_sq + 1e-6f);
+                if (half == 0) s_k[col] = kv * rk;
+                __syncthreads();
+
+                float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;
+                float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;
+                float beta  = 1.0f / (1.0f + __expf(-raw_b));
+                float gamma = 1.0f / (1.0f + __expf(-raw_a));
+
+                const float *prev_s = my_ws + (size_t)tl * head_state_elems;
+                float       *next_s = my_ws + (size_t)(tl + 1) * head_state_elems;
+                float u_part = 0.0f;
+                #pragma unroll 4
+                for (int i = 0; i < 64; i++) {
+                    u_part = fmaf(prev_s[(size_t)(i_base + i) * 128u + (size_t)col], s_k[i_base + i], u_part);
+                }
+                if (half == 1) s_half_u[col] = u_part;
+                __syncthreads();
+                if (half == 0) s_half_u[col] = (u_part + s_half_u[col]) * gamma;
+                __syncthreads();
+                float u = s_half_u[col];
+                float delta = beta * (vv - u);
+                #pragma unroll 4
+                for (int i = 0; i < 64; i++) {
+                    float sp = prev_s[(size_t)(i_base + i) * 128u + (size_t)col];
+                    next_s[(size_t)(i_base + i) * 128u + (size_t)col] = fmaf(gamma, sp, s_k[i_base + i] * delta);
+                }
+                __syncthreads();
+            }
+        }
+
+        /* Reverse-time adjoint over t = t_end - 1 .. t_start */
+        for (int tl = c_len - 1; tl >= 0; tl--) {
+            int t = t_start + tl;
+            size_t row = (size_t)b * (size_t)T + (size_t)t;
+            const __half *qkv_r = QKV_h + row * (size_t)(3 * inner);
+            float qv  = (half == 0) ? __half2float(__ldg(&qkv_r[h * 128 + col])) : 0.0f;
+            float kv  = (half == 0) ? __half2float(__ldg(&qkv_r[inner + h * 128 + col])) : 0.0f;
+            float vv  = __half2float(__ldg(&qkv_r[2 * inner + h * 128 + col]));
+            float doj = __half2float(__ldg(&dOut_h[row * (size_t)inner + (size_t)(h * 128 + col)]));
+
+            float q_sq = TkmGdnWarpOps<256>::block_sum(qv * qv, s_red);
+            float k_sq = TkmGdnWarpOps<256>::block_sum(kv * kv, s_red);
+            float rq   = rsqrtf(q_sq + 1e-6f);
+            float rk   = rsqrtf(k_sq + 1e-6f);
+
+            if (half == 0) {
+                s_q[col] = qv * rq * inv_sqrt_d;
+                s_k[col] = kv * rk;
+            }
+            __syncthreads();
+
+            float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;
+            float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;
+            float beta  = 1.0f / (1.0f + __expf(-raw_b));
+            float gamma = 1.0f / (1.0f + __expf(-raw_a));
+
+            const float *prev_s = my_ws + (size_t)tl * head_state_elems;
+            float u_part = 0.0f;
+            float ddelta_part = 0.0f;
+            #pragma unroll 64
+            for (int i = 0; i < 64; i++) {
+                int gi = i_base + i;
+                float sp = prev_s[(size_t)gi * 128u + (size_t)col];
+                u_part = fmaf(sp, s_k[gi], u_part);
+                float g_ij = ds_col[i] + s_q[gi] * doj;
+                ddelta_part = fmaf(g_ij, s_k[gi], ddelta_part);
+            }
+            if (half == 1) {
+                s_half_u[col]  = u_part;
+                s_half_dd[col] = ddelta_part;
+            }
+            __syncthreads();
+            if (half == 0) {
+                s_half_u[col]  = (u_part + s_half_u[col]) * gamma;
+                s_half_dd[col] = ddelta_part + s_half_dd[col];
+            }
+            __syncthreads();
+            float u_j      = s_half_u[col];
+            float ddelta_j = s_half_dd[col];
+
+            float delta_j    = beta * (vv - u_j);
+            float dv_j       = beta * ddelta_j;
+            float du_j       = -beta * ddelta_j;
+            float dbeta_part = (half == 0) ? (ddelta_j * (vv - u_j)) : 0.0f;
+
+            float dgamma_part = 0.0f;
+            #pragma unroll 64
+            for (int i = 0; i < 64; i++) {
+                int gi = i_base + i;
+                float sp    = prev_s[(size_t)gi * 128u + (size_t)col];
+                float st_ij = fmaf(gamma, sp, s_k[gi] * delta_j);
+                float g_ij  = ds_col[i] + s_q[gi] * doj;
+                float m_ij  = fmaf(s_k[gi], du_j, g_ij);
+                dgamma_part = fmaf(sp, m_ij, dgamma_part);
+                ds_col[i]   = gamma * m_ij;
+
+                float dq_p = st_ij * doj;
+                float dk_p = fmaf(gamma * sp, du_j, g_ij * delta_j);
+                #pragma unroll
+                for (int sh = 16; sh >= 1; sh >>= 1) {
+                    dq_p += __shfl_xor_sync(0xffffffffu, dq_p, sh);
+                    dk_p += __shfl_xor_sync(0xffffffffu, dk_p, sh);
+                }
+                if (lane == 0) {
+                    s_dq[wid_in_half][gi] = dq_p;
+                    s_dk[wid_in_half][gi] = dk_p;
+                }
+            }
+            __syncthreads();
+            float dq_hat = (half == 0) ? (s_dq[0][col] + s_dq[1][col] + s_dq[2][col] + s_dq[3][col]) : 0.0f;
+            float dk_hat = (half == 0) ? (s_dk[0][col] + s_dk[1][col] + s_dk[2][col] + s_dk[3][col]) : 0.0f;
+
+            float dbeta  = TkmGdnWarpOps<256>::block_sum(dbeta_part, s_red);
+            float dgamma = TkmGdnWarpOps<256>::block_sum(dgamma_part, s_red);
+            float draw_b = dbeta  * beta  * (1.0f - beta);
+            float draw_a = dgamma * gamma * (1.0f - gamma);
+
+            float tdq = (rq * inv_sqrt_d) * dq_hat;
+            float tdk = rk * dk_hat;
+            float q_dot_tdq = TkmGdnWarpOps<256>::block_sum((half == 0) ? (qv * tdq) : 0.0f, s_red);
+            float k_dot_tdk = TkmGdnWarpOps<256>::block_sum((half == 0) ? (kv * tdk) : 0.0f, s_red);
+
+            if (half == 0) {
+                float dq_final = tdq - (rq * rq) * q_dot_tdq * qv;
+                float dk_final = tdk - (rk * rk) * k_dot_tdk * kv;
+                __half *dqkv_r = dQKV_h + row * (size_t)(3 * inner);
+                dqkv_r[h * 128 + col]             = __float2half(dq_final);
+                dqkv_r[inner + h * 128 + col]     = __float2half(dk_final);
+                dqkv_r[2 * inner + h * 128 + col] = __float2half(dv_j);
+            }
+            if (tid == 0) {
+                dBA_h[row * (size_t)(2 * H) + (size_t)h]         = __float2half(draw_b);
+                dBA_h[row * (size_t)(2 * H) + (size_t)(H + h)]   = __float2half(draw_a);
+                db_beta_acc  += draw_b;
+                db_alpha_acc += draw_a;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (db_ba && tid == 0) {
+        atomicAdd(&db_ba[h],     db_beta_acc);
+        atomicAdd(&db_ba[H + h], db_alpha_acc);
+    }
+}
+
 static inline void launch_gdn_recur_bwd(
     const __half *QKV_h, const __half *BA_h, const float *b_ba, const __half *dOut_h,
     const float *chk_states, float *chunk_ws,
@@ -1138,8 +1501,8 @@ static inline void launch_gdn_recur_bwd(
         k_gdn_recur_bwd<64, 64><<<B * H, 64, 0, stream>>>(
             QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
     } else if (D == 128) {
-        k_gdn_recur_bwd<128, 128><<<B * H, 128, 0, stream>>>(
-            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);
+        k_gdn_recur_bwd_d128<<<B * H, 256, 0, stream>>>(
+            QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H);
     } else if (D <= 32) {
         k_gdn_recur_bwd<0, 32><<<B * H, 32, 0, stream>>>(
             QKV_h, BA_h, b_ba, dOut_h, chk_states, chunk_ws, dQKV_h, dBA_h, db_ba, B, T, H, D);

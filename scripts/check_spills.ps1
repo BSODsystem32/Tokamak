@@ -98,13 +98,9 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $spillFails = 0
 $legacySpills = 0
 
-# Locked baseline of pre-existing spills pending dedicated kernel refactors.
-# NEVER add new kernels here; pass -Strict to enforce zero-exception 0-spill.
+# All legacy kernels have been refactored to 0-spill across sm_75..sm_120.
+# Zero-exception strict enforcement is now the default (-Strict kept for CLI compatibility).
 function Test-LegacySpillAllowed([string]$arch, [string]$fn) {
-    if ($Strict) { return $false }
-    if ($fn -match 'k_gdn_recur_(fwd|bwd)(ILi128ELi128E|@\$0IA@\$0IA@)') { return $true }
-    if ($fn -match 'k_gqa_flash_attn_tc_bwd_dkv') { return $true }
-    if ($arch -eq 'sm_100' -and $fn -match 'k_gqa_flash_attn_mma64_fwd(ILi128E|@\$0IA@)') { return $true }
     return $false
 }
 

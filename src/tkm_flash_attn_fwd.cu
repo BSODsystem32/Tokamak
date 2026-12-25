@@ -380,16 +380,17 @@ void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
         }
 
         /* 3. O += P * V  (P directly from registers, V via ldmatrix.trans) */
-        #pragma unroll
+        #pragma unroll 1
         for (int k = 0; k < 4; k++) {
+            uint32_t pk0 = p_reg[k][0], pk1 = p_reg[k][1], pk2 = p_reg[k][2], pk3 = p_reg[k][3];
             #pragma unroll
             for (int d = 0; d < D_TILES; d += 2) {
                 uint32_t bv0, bv1, bv2, bv3;
                 tkm_ld_b_trans_16x16<HEAD_DIM>(bv0, bv1, bv2, bv3, s_v, k * 16, d * 8, lane);
                 tkm_mma_m16n8k16<ActT>(o_reg[d][0], o_reg[d][1], o_reg[d][2], o_reg[d][3],
-                                       p_reg[k][0], p_reg[k][1], p_reg[k][2], p_reg[k][3], bv0, bv1);
+                                       pk0, pk1, pk2, pk3, bv0, bv1);
                 tkm_mma_m16n8k16<ActT>(o_reg[d + 1][0], o_reg[d + 1][1], o_reg[d + 1][2], o_reg[d + 1][3],
-                                       p_reg[k][0], p_reg[k][1], p_reg[k][2], p_reg[k][3], bv2, bv3);
+                                       pk0, pk1, pk2, pk3, bv2, bv3);
             }
         }
         __syncthreads();
