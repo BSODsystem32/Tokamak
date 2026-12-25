@@ -198,9 +198,9 @@ Tokamak plans activation and gradient memory statically at compile time via `tkm
 
 To prevent kernel indexing, shared-memory, fusion, or CUDA Graph bugs from corrupting or masking mathematical gradient checks, Tokamak separates verification into two independent tiers (`tests/`):
 
-1. **Layer 1 — Zero-Calculus Engine, Memory, Fusion, KV-Cache, Safetensors & CUDA Graph Audit (`tkm_audit_engine.cu`)**:
+1. **Layer 1 — Zero-Calculus Engine, Memory, Fusion, KV-Cache, Safetensors, CUDA Graph & CR Guards (`tkm_audit_engine.cu`, `tkm_audit_guards.cu`)**:
    * Static liveness-overlap disjointness proofs (training & inference), `Register-Only` confinement, kernel ABI binding checks, and in-memory NVRTC PTX compilation checks (including ViT `PosEmbed2D`+`PixelShuffle`, 3D `M-RoPE`, `Conv1D`, `CrossGQA`, `GatedDeltaNet`, and v12 Diffusion `@<scope>` skip-DAG ops `TimeEmbed`/`CondInput`/`GroupNorm`/`AdaLN`/`Unpatchify`/`Upsample2D`/`Concat`/`MSELoss`).
-   * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation ($d = 64$ & $d = 128$), fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), multi-runtime isolation, `FP16`/`INT8`/`INT4` `KV-Cache` prefill+decode vs. eager equivalence, Block-Table Paged KV-Cache (`FP16` & `INT8` ragged `B=3`, CoW prefix block reuse, `fork_seq` tail split, per-sequence bitmask sampling), stateful `GatedDeltaNet` + causal `Conv1D` decode & `spec_exec` rollback, Token-Grouped `MoE` & 2-stream Pinned Host Offload (`FP16`/`W8A16`/`W4A16`), `v11`/`v12` `.safetensors` round-trips (including 1D `.bias[r0:r1]` slicing & `4D [O,I,1,1] <-> 2D [O,I]` bridging), Diffusion multi-solver/CFG consistency, `GroupNorm`/`Odd-Bias`/`step_with_dout` `accum_param=0` zero-grad checks, Multi-Row GEMV, Split-KV Flash-Decoding, `TkmKvSnapshot` `0-ULP` restore, and dynamic loss-scaler Inf injection probes.
+   * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation ($d = 64$ & $d = 128$), fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), multi-runtime isolation, `FP16`/`INT8`/`INT4` `KV-Cache` prefill+decode vs. eager equivalence, Block-Table Paged KV-Cache (`FP16` & `INT8` ragged `B=3`, CoW prefix block reuse, `fork_seq` tail split, per-sequence bitmask sampling), stateful `GatedDeltaNet` + causal `Conv1D` decode & `spec_exec` rollback, Token-Grouped `MoE` & 2-stream Pinned Host Offload (`FP16`/`W8A16`/`W4A16`), `v11`/`v12` `.safetensors` round-trips (including 1D `.bias[r0:r1]` slicing & `4D [O,I,1,1] <-> 2D [O,I]` bridging), Diffusion multi-solver/CFG consistency, `GroupNorm`/`Odd-Bias`/`step_with_dout` `accum_param=0` zero-grad checks, Multi-Row GEMV, Split-KV Flash-Decoding, `TkmKvSnapshot` `0-ULP` restore, dynamic loss-scaler Inf injection probes, and **CR Safety Guards (`tkm_audit_guards.cu`)**: dynamic `sm_count` dispatch sweeps (`20..192`), multi-SM NVRTC SASS zero-spill verification (`-f spill --all-archs`), single-source `PlasmaGroup` launch-dimension ABI parity, KV/Paged-KV sub-graph parity, non-finite/boundary stress probes, and the compact `--sanitizer-fast` target for 4-tool `compute-sanitizer`.
 2. **Layer 2 — Multi-Tier Mathematical, Tokenizer, Grammar, Image & Audio Codec Verification (`tkm_cpu_ref.c`, `tkm_audit_math.c`, `tkm_audit_grammar.c`, `tkm_audit_image.c`, `tkm_audit_audio.c`)**:
    * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 98 registered operator specs (including dynamic evaluation of all formula-defined `OP_USER_FLUID` operators, `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
    * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`, LoRA `dA`/`dB`) verification across `DiT`/`UNet`/`VAE` + `MSELoss` pipelines, external `CrossGQA` (`tkm_runtime_get_cross_context_grads`), `GatedDeltaNet` `W4A16`/`W8A16` QLoRA, `MoE` `W4A16` QLoRA + SharedGate, synthetic `mmproj.gguf` CLIP ViT end-to-end loading/encoding, `.gguf` `0-ULP` `Q4_0`/`Q8_0` + `Q4_K`, multimodal SFT/VLM-DPO, 4,096-vocab `TkmVocabTrie` grammar audit, pure-C PNG (including `tkm_image_save_png_memory` & `tkm_image_from_float_nhwc`)/JPEG/BMP/PPM image audit, and pure-C WAV/Sinc-Resampler/Stockham-RFFT-400/Slaney-Mel audio audit.
@@ -273,6 +273,7 @@ tkm/
 ├── tests/
 │   ├── tkm_audit.h             # Decoupled Layer-1 & Layer-2 verification interface
 │   ├── tkm_audit_engine.cu     # Layer 1: Zero-calculus NVRTC, Paged KV, MoE, SSM, Hook & Graph Audit
+│   ├── tkm_audit_guards.cu     # Layer 1 CR Guards: sm_count sweep, NVRTC zero-spill, ABI parity & --sanitizer-fast
 │   ├── tkm_cpu_ref.c           # Self-verified FP64 reference (4th-order Richardson FD < 1e-9)
 │   ├── tkm_cpu_ref.h           # Self-verified FP64 Reference Header
 │   ├── tkm_audit_math.c        # Layer 2: GPU-vs-FP64, Alignment, VLM, mmproj, CrossGQA, GDN & MoE
@@ -292,9 +293,12 @@ tkm/
 │   └── TRADEMARK.md            # Branding and redistribution policy
 ├── assets/                     # Logo & Tokamak Studio screenshots
 ├── scripts/
-│   └── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def)
-├── build.bat                   # Windows MSVC Build Entrypoint (all, core, tkm, dll, audit, fast, examples, clean, rebuild)
-├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit)
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.3.1)
+│   ├── build.ps1               # Windows Parallel Incremental Build Engine (shared .obj + auto tkm.def + gate)
+│   ├── check_spills.ps1        # Windows Static SMEM Bank-Conflict Lint & Multi-SM PTXAS Zero-Spill Gate
+│   └── check_spills.sh         # POSIX sh Static SMEM Bank-Conflict Lint & Multi-SM PTXAS Zero-Spill Gate
+├── build.bat                   # Windows MSVC Build Entrypoint (all, core, gate, tkm, dll, audit, fast, examples, clean, rebuild)
+├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit, gate)
+├── CONTRIBUTING.md             # Contributor workflow, CI vs. local GPU gate & PR checklist
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.4.0)
 └── README.MD
 ```

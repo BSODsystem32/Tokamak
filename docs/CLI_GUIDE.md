@@ -6,19 +6,36 @@ Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI
 
 ## 1. Verification & Inspection (`tkm_audit`, `numcheck`, `inspect`, `demo`, `studio`)
 
-### Decoupled Two-Tier Audit (`tkm_audit`)
-Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, and `cuGraphKernelNodeGetParams` bindings independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
+### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
+Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
 ```bash
-tkm_audit.exe --verbose          # Run all tiers (-v is an alias for --verbose)
-tkm_audit.exe --layer1           # Run Layer 1 (engine/arena/NVRTC/Graph) only
-tkm_audit.exe --layer2           # Run Layer 2 (FP64/GPU math & codecs) only
-tkm_audit.exe --strict-ieee      # Strict IEEE-754 tolerances
-tkm_audit.exe --latest --verbose # Run latest release feature audits only
-tkm_audit.exe --headless         # Force CPU/NVRTC headless CI mode
+tkm_audit.exe --verbose              # Run all tiers (-v is an alias for --verbose)
+tkm_audit.exe --list                 # List all audit case IDs and tags
+tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
+tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
+tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
+tkm_audit.exe --jobs 8               # Parallel Layer-2 CPU FP64 worker threads (auto-detected by default)
+tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
+tkm_audit.exe --layer2               # Run Layer 2 (FP64/GPU math & codecs) only
+tkm_audit.exe --strict-ieee          # Strict IEEE-754 tolerances
+tkm_audit.exe --latest --verbose     # Run latest release feature audits only
+tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
 On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
+
+For a single-command pre-PR verification (incremental core build, static 2D `__shared__` bank-conflict lint, `tkm verify-registry`, full `tkm_audit`, and 4-tool `compute-sanitizer --error-exitcode 1` on `--sanitizer-fast`), run:
+
+```bash
+# Linux (add MULTI_SM=1 to also run the cross-arch .cu PTXAS zero-spill sweep)
+make gate
+sh scripts/check_spills.sh           # Static SMEM lint + Multi-SM .cu zero-spill sweep (--strict for zero-exception)
+
+# Windows (set $env:MULTI_SM="1" to also run the 7-SM .cu PTXAS zero-spill sweep)
+.\build.bat gate
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_spills.ps1
+```
 
 ### Finite-Difference Calculus Check (`numcheck`)
 Mathematically audits analytical CUDA gradients against coherent directional finite-difference secant limits on exact FP16 steps:
