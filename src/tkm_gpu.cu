@@ -341,6 +341,27 @@ void k_col2im_vec4_h(const uint4 * __restrict__ col_v4, uint4 * __restrict__ din
     din_v4[idx] = cur.u;
 }
 
+static inline TkmFastDiv tkm_make_fastdiv(uint32_t d) {
+    TkmFastDiv f;
+    f.d = d;
+    if (d <= 1u) {
+        f.mul = 0u;
+        f.shift = 0u;
+        return f;
+    }
+    uint32_t l = 0;
+    while ((1ULL << l) < (uint64_t)d) l++;
+    uint32_t s = l - 1u;
+    uint64_t m = ((1ULL << (32u + s)) + (uint64_t)d - 1ULL) / (uint64_t)d;
+    f.mul = (uint32_t)m;
+    f.shift = s;
+    return f;
+}
+
+__device__ __forceinline__ uint32_t tkm_fast_div(uint32_t x, TkmFastDiv f) {
+    return (f.d == 1u) ? x : (__umulhi(x, f.mul) >> f.shift);
+}
+
 __global__ __launch_bounds__(256, 4)
 void k_im2col_general_h(const __half * __restrict__ in, __half * __restrict__ col,
                         int N, int H_in, int W_in, int C_in,
@@ -365,6 +386,65 @@ void k_im2col_general_h(const __half * __restrict__ in, __half * __restrict__ co
                 : __float2half(0.0f);
             tap++;
         }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_im2col_general_coalesced_h(const __half * __restrict__ in, __half * __restrict__ col,
+                                  int N, int H_in, int W_in, int C_in,
+                                  int H_out, int W_out, int k_sz, int stride_hw, int pad,
+                                  TkmFastDiv fd_Kcol, TkmFastDiv fd_Wout, TkmFastDiv fd_Hout,
+                                  TkmFastDiv fd_Cin, TkmFastDiv fd_ksz, uint32_t total) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    uint32_t row   = tkm_fast_div(idx, fd_Kcol);
+    uint32_t col_k = idx - row * fd_Kcol.d;
+
+    uint32_t tmp = tkm_fast_div(row, fd_Wout);
+    uint32_t ox  = row - tmp * fd_Wout.d;
+    uint32_t n   = tkm_fast_div(tmp, fd_Hout);
+    uint32_t oy  = tmp - n * fd_Hout.d;
+
+    uint32_t tap = tkm_fast_div(col_k, fd_Cin);
+    uint32_t c   = col_k - tap * fd_Cin.d;
+    uint32_t ky  = tkm_fast_div(tap, fd_ksz);
+    uint32_t kx  = tap - ky * fd_ksz.d;
+
+    int iy = (int)oy * stride_hw - pad + (int)ky;
+    int ix = (int)ox * stride_hw - pad + (int)kx;
+
+    col[idx] = (iy >= 0 && iy < H_in && ix >= 0 && ix < W_in)
+        ? __ldg(&in[(((size_t)n * (size_t)H_in + (size_t)iy) * (size_t)W_in + (size_t)ix) * (size_t)C_in + (size_t)c])
+        : __float2half(0.0f);
+}
+
+static inline void tkm_launch_im2col_general_h(
+    const __half *in, __half *col,
+    int N, int H_in, int W_in, int C_in,
+    int H_out, int W_out, int k_sz, int stride_hw, int pad,
+    cudaStream_t stream) {
+    int rows = N * H_out * W_out;
+    if (rows <= 0 || C_in <= 0 || k_sz <= 0) return;
+    uint64_t K_col = (uint64_t)k_sz * (uint64_t)k_sz * (uint64_t)C_in;
+    uint64_t total_col = (uint64_t)rows * K_col;
+    /* Output-coalesced zero-division path eliminates strided store amplification
+     * and SM under-utilization for small-channel (C_in < 8: RGB/RGBA/Latent/Gray)
+     * Conv2D / ViT patch-embed shapes across all SM counts. */
+    if (k_sz > 1 && C_in < 8 && total_col <= 0x7fffffffULL) {
+        TkmFastDiv fd_Kcol = tkm_make_fastdiv((uint32_t)K_col);
+        TkmFastDiv fd_Wout = tkm_make_fastdiv((uint32_t)W_out);
+        TkmFastDiv fd_Hout = tkm_make_fastdiv((uint32_t)H_out);
+        TkmFastDiv fd_Cin  = tkm_make_fastdiv((uint32_t)C_in);
+        TkmFastDiv fd_ksz  = tkm_make_fastdiv((uint32_t)k_sz);
+        uint32_t tot32 = (uint32_t)total_col;
+        k_im2col_general_coalesced_h<<<(tot32 + 255u) / 256u, 256, 0, stream>>>(
+            in, col, N, H_in, W_in, C_in, H_out, W_out, k_sz, stride_hw, pad,
+            fd_Kcol, fd_Wout, fd_Hout, fd_Cin, fd_ksz, tot32);
+    } else {
+        int elems = rows * C_in;
+        k_im2col_general_h<<<(elems + 255) / 256, 256, 0, stream>>>(
+            in, col, N, H_in, W_in, C_in, H_out, W_out, k_sz, stride_hw, pad);
     }
 }
 
@@ -4629,10 +4709,9 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                             (const uint4*)in_ptr, (uint4*)rt->d_col_ws, B, in0->H, in0->W, C8,
                             n->H, n->W, kh, st, pad);
                     } else {
-                        int elems = B * n->H * n->W * in0->C;
-                        k_im2col_general_h<<<(elems + 255) / 256, 256, 0, rt->stream>>>(
+                        tkm_launch_im2col_general_h(
                             (const __half*)in_ptr, rt->d_col_ws, B, in0->H, in0->W, in0->C,
-                            n->H, n->W, kh, st, pad);
+                            n->H, n->W, kh, st, pad, rt->stream);
                     }
                     int K = rt->nstate[i].in_dim, N_out = rt->nstate[i].out_dim;
                     CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -5113,10 +5192,9 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                                 (const uint4*)in_act, (uint4*)rt->d_col_ws, B, in0->H, in0->W, C8,
                                 n->H, n->W, kh, st, pad);
                         } else {
-                            int out_col_elems = B * n->H * n->W * in0->C;
-                            k_im2col_general_h<<<(out_col_elems + 255) / 256, 256, 0, rt->stream>>>(
+                            tkm_launch_im2col_general_h(
                                 (const __half*)in_act, rt->d_col_ws, B, in0->H, in0->W, in0->C,
-                                n->H, n->W, kh, st, pad);
+                                n->H, n->W, kh, st, pad, rt->stream);
                         }
                         CUBLAS_CHECK(cublasGemmEx(rt->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                             N_out, K, rows, rt->d_one,
