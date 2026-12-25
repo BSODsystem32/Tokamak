@@ -66,6 +66,7 @@ Because GitHub CI cannot execute CUDA kernels on real hardware, **PRs that modif
 - **Keep PRs small and focused**: One feature, kernel optimization, or bug fix per PR. Do not mix unrelated formatting or refactoring churn into functional changes.
 - **Add regression coverage**: Include unit/audit tests (`tests/tkm_audit_engine.cu` or `tests/tkm_audit_guards.cu`) covering new behavior or bug fixes.
 - **No binary or weight bloat**: Never commit model weights, datasets, or build artifacts (`.exe`, `.o`, `.lib`, `.dll`, `.so`).
+- **Version-bump PR title format**: Any PR that changes the project version number must prefix its title with `major(vM.m.p)`, `minor(vM.m.p)`, or `patch(vM.m.p)` followed by `, <type>(<scope>): <Title>` (e.g., `patch(v14.4.1), chore(release): bump version to v14.4.1` or `minor(v14.5.0), feat(moe): ...`).
 - **Keep docs in sync**: Update `docs/` and `CHANGELOG.md` if you change public CLI flags, DSL syntax, or C ABI signatures.
 - **Respect maintainer bandwidth**: Ensure all required CI checks are green and your PR template checklist is filled out before requesting review. Draft PRs are welcome for early design feedback—mark them as **Draft** until ready.
 
