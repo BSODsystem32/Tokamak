@@ -1459,7 +1459,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     const char *idx_suf = (k_vec > 1) ? "[k]" : "";
 
     /* --- Forward Kernel (1 CTA = 1 Row, Full Cross-Warp & Cross-Chunk Reduction) --- */
-    emit_sig(sb, &pg->fwd_sig);
+    emit_sig_bounds(sb, &pg->fwd_sig, (k_vec >= 8) ? 2 : 4);
     sb_printf(sb, "    __shared__ float s_red[8];\n");
     sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
     sb_printf(sb, "    int row = blockIdx.x;\n");
@@ -1585,7 +1585,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     if (!include_backward) return;
     sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
     /* --- Backward Kernel (Grid-Stride Over Rows, 1 CTA = 1 Row per Iteration) --- */
-    emit_sig(sb, &pg->bwd_sig);
+    emit_sig_bounds(sb, &pg->bwd_sig, (k_vec >= 4) ? 2 : 4);
     sb_printf(sb, "    __shared__ float s_red[8];\n");
     sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
     for (int i = 0; i < pg->bwd_sig.num_args; i++) {
