@@ -259,7 +259,8 @@ void k_v12_groupnorm_bwd_params_h(const __half * __restrict__ x,
 /* =========================================================================
    4. Adaptive LayerNorm / RMSNorm (AdaLN) & Spatial Broadcast Add / Mul
    ========================================================================= */
-__global__ __launch_bounds__(256, 4)
+template <int MAX_K>
+__global__ __launch_bounds__(256, (MAX_K >= 16) ? 2 : 4)
 void k_v12_adaln_fwd_warp_h(const __half * __restrict__ x,
                             const __half * __restrict__ mod,
                             __half * __restrict__ y,
@@ -276,21 +277,27 @@ void k_v12_adaln_fwd_warp_h(const __half * __restrict__ x,
     const __half *modb = mod + (size_t)b * (size_t)(2 * C);
     __half *yr         = y   + (size_t)r * (size_t)C;
 
-    float vx[16];
+    float vx[MAX_K];
     float sx = 0.0f;
-    int k = 0;
-    for (int c = lane; c < C; c += 32, k++) {
-        float v = __half2float(__ldg(&xr[c]));
-        vx[k] = v;
-        sx += v;
+    #pragma unroll
+    for (int k = 0; k < MAX_K; k++) {
+        int c = k * 32 + lane;
+        if (c < C) {
+            float v = __half2float(__ldg(&xr[c]));
+            vx[k] = v;
+            sx += v;
+        }
     }
     float mean = is_rms ? 0.0f : (v12_warp_sum(sx) / (float)C);
 
     float sq = 0.0f;
-    k = 0;
-    for (int c = lane; c < C; c += 32, k++) {
-        float d = vx[k] - mean;
-        sq = fmaf(d, d, sq);
+    #pragma unroll
+    for (int k = 0; k < MAX_K; k++) {
+        int c = k * 32 + lane;
+        if (c < C) {
+            float d = vx[k] - mean;
+            sq = fmaf(d, d, sq);
+        }
     }
     float var  = v12_warp_sum(sq) / (float)C;
     float rstd = rsqrtf(fmaxf(var, 0.0f) + eps);
@@ -300,12 +307,15 @@ void k_v12_adaln_fwd_warp_h(const __half * __restrict__ x,
         save_stats[rows + r] = rstd;
     }
 
-    k = 0;
-    for (int c = lane; c < C; c += 32, k++) {
-        float xh    = (vx[k] - mean) * rstd;
-        float shift = __half2float(__ldg(&modb[c]));
-        float scale = __half2float(__ldg(&modb[C + c]));
-        yr[c] = __float2half(fmaf(1.0f + scale, xh, shift));
+    #pragma unroll
+    for (int k = 0; k < MAX_K; k++) {
+        int c = k * 32 + lane;
+        if (c < C) {
+            float xh    = (vx[k] - mean) * rstd;
+            float shift = __half2float(__ldg(&modb[c]));
+            float scale = __half2float(__ldg(&modb[C + c]));
+            yr[c] = __float2half(fmaf(1.0f + scale, xh, shift));
+        }
     }
 }
 
@@ -353,7 +363,8 @@ void k_v12_adaln_fwd_h(const __half * __restrict__ x,
     }
 }
 
-__global__ __launch_bounds__(256, 4)
+template <int MAX_K>
+__global__ __launch_bounds__(256, (MAX_K >= 16) ? 2 : 4)
 void k_v12_adaln_bwd_dx_warp_h(const __half * __restrict__ x,
                                const __half * __restrict__ mod,
                                const __half * __restrict__ dy,
@@ -374,25 +385,31 @@ void k_v12_adaln_bwd_dx_warp_h(const __half * __restrict__ x,
     const __half *dyr  = dy  + (size_t)r * (size_t)C;
     __half *dxr        = dx  + (size_t)r * (size_t)C;
 
-    float vxh[16], vdxh[16];
+    float vxh[MAX_K], vdxh[MAX_K];
     float s1 = 0.0f, s2 = 0.0f;
-    int k = 0;
-    for (int c = lane; c < C; c += 32, k++) {
-        float xh    = (__half2float(__ldg(&xr[c])) - mean) * rstd;
-        float scale = __half2float(__ldg(&modb[C + c]));
-        float dxh   = __half2float(__ldg(&dyr[c])) * (1.0f + scale);
-        vxh[k]  = xh;
-        vdxh[k] = dxh;
-        s1 += dxh;
-        s2  = fmaf(dxh, xh, s2);
+    #pragma unroll
+    for (int k = 0; k < MAX_K; k++) {
+        int c = k * 32 + lane;
+        if (c < C) {
+            float xh    = (__half2float(__ldg(&xr[c])) - mean) * rstd;
+            float scale = __half2float(__ldg(&modb[C + c]));
+            float dxh   = __half2float(__ldg(&dyr[c])) * (1.0f + scale);
+            vxh[k]  = xh;
+            vdxh[k] = dxh;
+            s1 += dxh;
+            s2  = fmaf(dxh, xh, s2);
+        }
     }
     float m1 = is_rms ? 0.0f : (v12_warp_sum(s1) / (float)C);
     float m2 = v12_warp_sum(s2) / (float)C;
 
-    k = 0;
-    for (int c = lane; c < C; c += 32, k++) {
-        float gx = rstd * (vdxh[k] - m1 - vxh[k] * m2);
-        dxr[c]   = __float2half(__half2float(dxr[c]) + gx);
+    #pragma unroll
+    for (int k = 0; k < MAX_K; k++) {
+        int c = k * 32 + lane;
+        if (c < C) {
+            float gx = rstd * (vdxh[k] - m1 - vxh[k] * m2);
+            dxr[c]   = __float2half(__half2float(dxr[c]) + gx);
+        }
     }
 }
 
@@ -965,7 +982,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
 }
 
 template <int MAX_CPR>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 1)
 void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   const __half * __restrict__ K_in,
                                   const __half * __restrict__ V_in,

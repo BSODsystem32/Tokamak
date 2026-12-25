@@ -1988,10 +1988,15 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
     rt->act_cuda_type      = (g->compute_dtype == TKM_DTYPE_BF16) ? CUDA_R_16BF : CUDA_R_16F;
     rt->device_id          = device_id;
     {
-        int maj = 8, min = 0;
+        int maj = 8, min = 0, sm_cnt = 32;
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_id);
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, device_id);
+        if (cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, device_id) != cudaSuccess || sm_cnt < 1) {
+            sm_cnt = 32;
+        }
         rt->sm_arch = maj * 10 + min;
+        rt->sm_count = sm_cnt;
+        rt->cublas_ws_bytes = (rt->sm_arch >= 90) ? (32u * 1024u * 1024u) : (8u * 1024u * 1024u);
     }
     rt->training_enabled = training_enabled;
     rt->strict_ieee = strict_ieee;
@@ -2030,9 +2035,9 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
     CUBLAS_CHECK(cublasSetStream(rt->cublas, rt->stream));
     CUBLAS_CHECK(cublasSetPointerMode(rt->cublas, CUBLAS_POINTER_MODE_DEVICE));
     (void)cublasLtCreate(&rt->cublas_lt);
-    CUDA_CHECK(cudaMalloc(&rt->d_cublas_ws, 8 * 1024 * 1024));
-    CUDA_CHECK(cudaMemset(rt->d_cublas_ws, 0, 8 * 1024 * 1024));
-    CUBLAS_CHECK(cublasSetWorkspace(rt->cublas, rt->d_cublas_ws, 8 * 1024 * 1024));
+    CUDA_CHECK(cudaMalloc(&rt->d_cublas_ws, rt->cublas_ws_bytes));
+    CUDA_CHECK(cudaMemset(rt->d_cublas_ws, 0, rt->cublas_ws_bytes));
+    CUBLAS_CHECK(cublasSetWorkspace(rt->cublas, rt->d_cublas_ws, rt->cublas_ws_bytes));
 
     if (!tkm_gpu_compile_nvrtc_module_ex2(strict_ieee, rt->compute_dtype, !training_enabled,
                                           cuda_src, "tkm_jit_kernels.cu", &rt->nvrtc_mod)) {
@@ -2569,7 +2574,7 @@ static int tkm_cublaslt_fc_fwd(TkmRuntime *rt, NodeGpuState *st, const TkmNode *
     if (cublasLtMatrixLayoutCreate(&d_desc, rt->act_cuda_type, (uint64_t)N_out, (uint64_t)rows, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
 
     {
-        size_t ws_bytes = 8u * 1024u * 1024u;
+        size_t ws_bytes = rt->cublas_ws_bytes;
         if (st->lt_fwd_ready != 1 || st->lt_fwd_rows != rows) {
             if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
             (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
@@ -2647,7 +2652,7 @@ static int tkm_cublaslt_fc_bwd_dw_dbias(TkmRuntime *rt, NodeGpuState *st,
     if (cublasLtMatrixLayoutCreate(&d_desc, CUDA_R_32F, (uint64_t)N_out, (uint64_t)K, (int64_t)N_out) != CUBLAS_STATUS_SUCCESS) goto cleanup;
 
     {
-        size_t ws_bytes = 8u * 1024u * 1024u;
+        size_t ws_bytes = rt->cublas_ws_bytes;
         if (st->lt_bwd_ready != 1 || st->lt_bwd_rows != rows) {
             if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
             (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
@@ -4467,8 +4472,16 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                 const __half *mod_ptr = (const __half*)(rt->d_arena + g->nodes[n->in1].out_offset);
                 int S = n->H * n->W;
                 float eps = (n->fval > 0.0f) ? n->fval : 1e-6f;
-                if (n->C <= 512) {
-                    k_v12_adaln_fwd_warp_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                if (n->C <= 128) {
+                    k_v12_adaln_fwd_warp_h<4><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
+                        st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
+                } else if (n->C <= 256) {
+                    k_v12_adaln_fwd_warp_h<8><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                        (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
+                        st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
+                } else if (n->C <= 512) {
+                    k_v12_adaln_fwd_warp_h<16><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
                         (const __half*)in_ptr, mod_ptr, (__half*)out_ptr,
                         st->d_save_istd, B, S, n->C, eps, n->adaln_rms);
                 } else {
@@ -4759,7 +4772,9 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                 int total_el = rows * in_cols;
                 int valid_el = is_eval ? ((valid_examples * rows + B - 1) / B) * in_cols : total_el;
                 int blks = (total_el + 255) / 256;
-                if (blks > 512) blks = 512;
+                int max_blks = rt->sm_count * 8;
+                if (max_blks < 512) max_blks = 512;
+                if (blks > max_blks) blks = max_blks;
                 if (blks < 1) blks = 1;
                 k_v12_mse_loss_fwd_bwd_h<<<blks, 256, 0, rt->stream>>>(
                     (const __half*)in_ptr,
@@ -4926,8 +4941,16 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                 __half *dmod = (__half*)(rt->d_grad_arena + g->nodes[n->in1].grad_offset);
                 int S = n->H * n->W;
                 if (g->nodes[n->in0].cat != CAT_COORD) {
-                    if (n->C <= 512) {
-                        k_v12_adaln_bwd_dx_warp_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                    if (n->C <= 128) {
+                        k_v12_adaln_bwd_dx_warp_h<4><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                            (const __half*)in_act, mod_act, (const __half*)dout,
+                            st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
+                    } else if (n->C <= 256) {
+                        k_v12_adaln_bwd_dx_warp_h<8><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
+                            (const __half*)in_act, mod_act, (const __half*)dout,
+                            st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
+                    } else if (n->C <= 512) {
+                        k_v12_adaln_bwd_dx_warp_h<16><<<(rows + 7) / 8, 256, 0, rt->stream>>>(
                             (const __half*)in_act, mod_act, (const __half*)dout,
                             st->d_save_istd, (__half*)din, B, S, n->C, n->adaln_rms);
                     } else {

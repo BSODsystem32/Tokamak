@@ -798,8 +798,24 @@ static void init_sub_graph_for_batch_seq(const TkmGraph *src_g, TkmGraph *dst_g,
         int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
         int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
         if (cta_norm_mode) {
-            pg->fwd_sig.grid_x = rows;
-            pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+            int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
+                                           pg->C >= 128 && (pg->C % 8) == 0 &&
+                                           dst_g->nodes[pg->node_ids[0]].cat == CAT_NORM);
+            if (is_standalone_norm_vec4 && pg->C <= 512) {
+                int g_rows = (rows + 7) / 8;
+                pg->fwd_sig.grid_x = g_rows;
+                pg->bwd_sig.grid_x = (g_rows > 512) ? 512 : g_rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
+            } else if (is_standalone_norm_vec4) {
+                int bx = ((pg->C / 8) <= 128) ? 128 : 256;
+                pg->fwd_sig.grid_x = rows;
+                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
+            } else {
+                pg->fwd_sig.grid_x = rows;
+                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
+            }
         } else {
             int rows_per_blk = subwarp_mode ? (256 / C2) : 16;
             pg->fwd_sig.grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
@@ -1152,7 +1168,12 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
 
     init_sub_graph_for_batch_seq(g, &pk->prefill_graph, logits_nid, 1, pk->prefill_chunk_cap);
     char *pf_src = tkm_codegen_cuda_string(&pk->prefill_graph);
-    tkm_gpu_compile_nvrtc_module(rt->strict_ieee, pf_src, "tkm_paged_prefill.cu", &pk->prefill_mod);
+    if (!tkm_gpu_compile_nvrtc_module_ex2(rt->strict_ieee, rt->compute_dtype, 1,
+                                          pf_src, "tkm_paged_prefill.cu", &pk->prefill_mod)) {
+        free(pf_src);
+        fprintf(stderr, "[TKM NVRTC Error] Failed to compile tkm_paged_prefill.cu\n");
+        exit(1);
+    }
     free(pf_src);
     pk->prefill_fwd_funcs = (CUfunction*)calloc((size_t)(pk->prefill_graph.num_groups > 0 ? pk->prefill_graph.num_groups : 1), sizeof(CUfunction));
     for (int gid = 0; gid < pk->prefill_graph.num_groups; gid++) {
@@ -1165,7 +1186,12 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
 
     init_sub_graph_for_batch_seq(g, &pk->batch_graph, logits_nid, pk->max_sequences, 1);
     char *bt_src = tkm_codegen_cuda_string(&pk->batch_graph);
-    tkm_gpu_compile_nvrtc_module(rt->strict_ieee, bt_src, "tkm_paged_batch.cu", &pk->batch_mod);
+    if (!tkm_gpu_compile_nvrtc_module_ex2(rt->strict_ieee, rt->compute_dtype, 1,
+                                          bt_src, "tkm_paged_batch.cu", &pk->batch_mod)) {
+        free(bt_src);
+        fprintf(stderr, "[TKM NVRTC Error] Failed to compile tkm_paged_batch.cu\n");
+        exit(1);
+    }
     free(bt_src);
     pk->batch_fwd_funcs = (CUfunction*)calloc((size_t)(pk->batch_graph.num_groups > 0 ? pk->batch_graph.num_groups : 1), sizeof(CUfunction));
     for (int gid = 0; gid < pk->batch_graph.num_groups; gid++) {

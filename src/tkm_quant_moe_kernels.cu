@@ -1441,7 +1441,7 @@ static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
     const __half *B_e = B_all + (size_t)e * (size_t)K * (size_t)N;
     __half       *C_e = C_grp + (size_t)r0 * (size_t)N;
 
-    __shared__ union {
+    alignas(16) __shared__ union {
         struct {
             __half a[32][24];
             __half b[TRANS_B ? 32 : 16][TRANS_B ? 24 : 40];
@@ -1548,7 +1548,7 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
     const __half *B_e = B_grp + (size_t)r0 * (size_t)N;
     float *dW_e = dW_all + (size_t)e * (size_t)M * (size_t)N;
 
-    __shared__ union {
+    alignas(16) __shared__ union {
         struct {
             __half a[16][40];
             __half b[16][40];
@@ -2457,15 +2457,17 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
 
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) goto cleanup;
     {
-        size_t ws_bytes = rt->d_cublas_ws ? (8u * 1024u * 1024u) : 0u;
+        size_t ws_bytes = rt->d_cublas_ws ? rt->cublas_ws_bytes : 0u;
         (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
         cublasLtMatmulHeuristicResult_t heur;
         int returned = 0;
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
             rt->cublas_lt, desc, a_desc, b_desc, d_desc, d_desc, pref, 1, &heur, &returned);
         if (hs == CUBLAS_STATUS_SUCCESS && returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
+            int max_blks = rt->sm_count * 8;
+            if (max_blks < 256) max_blks = 256;
             int q_blks = (int)((act_elems + 255) / 256);
-            if (q_blks > 256) q_blks = 256;
+            if (q_blks > max_blks) q_blks = max_blks;
             if (q_blks < 1) q_blks = 1;
             CUDA_CHECK(cudaMemsetAsync(rt->d_fp8_act_scale + 1, 0, sizeof(float), rt->stream));
             k_fp8_amax_reduce_act<<<q_blks, 256, 0, rt->stream>>>(
@@ -2490,7 +2492,7 @@ int tkm_gpu_fp8_cublaslt_gemm(TkmRuntime *rt, const uint8_t *d_W_fp8, const floa
                 if (d_W_row_scales) {
                     size_t out_tot = (size_t)rows * (size_t)N_out;
                     int r_blks = (int)((out_tot + 255) / 256);
-                    if (r_blks > 256) r_blks = 256;
+                    if (r_blks > max_blks) r_blks = max_blks;
                     if (r_blks < 1) r_blks = 1;
                     k_fp8_apply_row_scales<<<r_blks, 256, 0, rt->stream>>>(
                         (__half*)d_out_act, d_W_row_scales, rows, N_out, is_bf16);

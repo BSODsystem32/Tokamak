@@ -480,7 +480,9 @@ float tkm_runtime_step_diffusion(TkmRuntime *rt, const float *h_clean_latents,
     CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_clean_latents, (size_t)total * sizeof(float),
                                cudaMemcpyHostToDevice, rt->stream));
     int blks = (total + 255) / 256;
-    if (blks > 512) blks = 512;
+    int max_blks = rt->sm_count * 8;
+    if (max_blks < 512) max_blks = 512;
+    if (blks > max_blks) blks = max_blks;
     uint64_t seed = scfg.seed ? scfg.seed : 0x9E3779B97F4A7C15ULL;
     k_v12_diff_q_sample<<<blks, 256, 0, rt->stream>>>(
         rt->d_input_f32, rt->d_diff_alphas_bar, rt->d_diff_timesteps_f32,
