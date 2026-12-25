@@ -1226,6 +1226,12 @@ void k_conv1d_grouped_bwd_dw_cta_h(const __half * __restrict__ X,
                                    int B, int W_in, int C_in, int W_out, int C_out,
                                    int kw, int st, int pad_l, int groups, int accum);
 __global__ __launch_bounds__(256, 4)
+void k_conv1d_grouped_bwd_dw_2d_h(const __half * __restrict__ X,
+                                  const __half * __restrict__ dY,
+                                  float * __restrict__ dW,
+                                  int B, int W_in, int C_in, int W_out, int C_out,
+                                  int kw, int st, int pad_l, int groups, int accum);
+__global__ __launch_bounds__(256, 4)
 void k_conv1d_causal_state_fwd_h(const __half * __restrict__ X,
                                  const __half * __restrict__ W,
                                  __half * __restrict__ state_buf,

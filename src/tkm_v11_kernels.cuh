@@ -235,6 +235,63 @@ void k_conv1d_grouped_bwd_dw_cta_h(const __half * __restrict__ X,
 }
 
 __global__ __launch_bounds__(256, 4)
+void k_conv1d_grouped_bwd_dw_2d_h(const __half * __restrict__ X,
+                                  const __half * __restrict__ dY,
+                                  float * __restrict__ dW,
+                                  int B, int W_in, int C_in, int W_out, int C_out,
+                                  int kw, int st, int pad_l, int groups, int accum) {
+    if (W_out <= 0) return;
+    int tx = (int)threadIdx.x;
+    int ty = (int)threadIdx.y;
+    int idx = (int)blockIdx.x * 32 + tx;
+    int Cin_g = C_in / groups;
+    int total = kw * Cin_g * C_out;
+
+    float acc = 0.0f;
+    if (idx < total) {
+        int co     = idx % C_out;
+        int kci    = idx / C_out;
+        int ci_loc = kci % Cin_g;
+        int kx     = kci / Cin_g;
+        int Cout_g = C_out / groups;
+        int g      = co / Cout_g;
+        int ci     = g * Cin_g + ci_loc;
+
+        int b       = ty / W_out;
+        int ox      = ty - b * W_out;
+        int step_b  = 8 / W_out;
+        int step_ox = 8 - step_b * W_out;
+
+        while (b < B) {
+            int ix = ox * st - pad_l + kx;
+            if (ix >= 0 && ix < W_in) {
+                size_t x_off  = ((size_t)b * (size_t)W_in  + (size_t)ix) * (size_t)C_in  + (size_t)ci;
+                size_t dy_off = ((size_t)b * (size_t)W_out + (size_t)ox) * (size_t)C_out + (size_t)co;
+                acc = fmaf(__half2float(__ldg(&X[x_off])),
+                           __half2float(__ldg(&dY[dy_off])), acc);
+            }
+            ox += step_ox;
+            b  += step_b;
+            if (ox >= W_out) {
+                ox -= W_out;
+                b++;
+            }
+        }
+    }
+
+    __shared__ float s_red[8][32];
+    s_red[ty][tx] = acc;
+    __syncthreads();
+
+    if (ty == 0 && idx < total) {
+        float sum = ((s_red[0][tx] + s_red[1][tx]) + (s_red[2][tx] + s_red[3][tx]))
+                  + ((s_red[4][tx] + s_red[5][tx]) + (s_red[6][tx] + s_red[7][tx]));
+        if (accum) dW[idx] += sum;
+        else       dW[idx]  = sum;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
 void k_conv1d_causal_state_fwd_h(const __half * __restrict__ X,
                                  const __half * __restrict__ W,
                                  __half * __restrict__ state_buf,

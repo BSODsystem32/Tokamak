@@ -3078,10 +3078,16 @@ static void exec_conv1d_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run
     } else {
         if (st->d_dW) {
             int dw_tot = st->in_dim * st->out_dim;
-            int cta_thresh = rt->sm_count * 512;
-            if (cta_thresh < 4096) cta_thresh = 4096;
-            if (dw_tot > 0 && dw_tot < cta_thresh && (int64_t)B_run * (int64_t)W_out >= 128) {
+            int64_t bw_tot = (int64_t)B_run * (int64_t)W_out;
+            int cta2d_thresh = rt->sm_count * 512;
+            if (cta2d_thresh < 4096) cta2d_thresh = 4096;
+            if (dw_tot > 0 && dw_tot <= 256 && bw_tot >= 128) {
                 k_conv1d_grouped_bwd_dw_cta_h<<<dw_tot, 128, 0, rt->stream>>>(
+                    (const __half*)in_act, (const __half*)dout, st->d_dW,
+                    B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+            } else if (dw_tot > 0 && dw_tot < cta2d_thresh && bw_tot >= 16) {
+                dim3 blk2d(32, 8);
+                k_conv1d_grouped_bwd_dw_2d_h<<<(dw_tot + 31) / 32, blk2d, 0, rt->stream>>>(
                     (const __half*)in_act, (const __half*)dout, st->d_dW,
                     B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
             } else if (dw_tot > 0) {
