@@ -3078,9 +3078,25 @@ static void exec_conv1d_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B_run
     } else {
         if (st->d_dW) {
             int dw_tot = st->in_dim * st->out_dim;
-            k_conv1d_grouped_bwd_dw_h<<<(dw_tot + 255) / 256, 256, 0, rt->stream>>>(
-                (const __half*)in_act, (const __half*)dout, st->d_dW,
-                B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+            int64_t bw_tot = (int64_t)B_run * (int64_t)W_out;
+            int cta2d_thresh = rt->sm_count * 256;
+            if (cta2d_thresh < 4096)  cta2d_thresh = 4096;
+            if (cta2d_thresh > 20480) cta2d_thresh = 20480;
+            int64_t bw_min_2d = (dw_tot <= 4096) ? 32 : 128;
+            if (dw_tot > 0 && dw_tot <= 256 && bw_tot >= 128) {
+                k_conv1d_grouped_bwd_dw_cta_h<<<dw_tot, 128, 0, rt->stream>>>(
+                    (const __half*)in_act, (const __half*)dout, st->d_dW,
+                    B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+            } else if (dw_tot > 0 && dw_tot <= cta2d_thresh && bw_tot >= bw_min_2d) {
+                dim3 blk2d(32, 8);
+                k_conv1d_grouped_bwd_dw_2d_h<<<(dw_tot + 31) / 32, blk2d, 0, rt->stream>>>(
+                    (const __half*)in_act, (const __half*)dout, st->d_dW,
+                    B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+            } else if (dw_tot > 0) {
+                k_conv1d_grouped_bwd_dw_h<<<(dw_tot + 255) / 256, 256, 0, rt->stream>>>(
+                    (const __half*)in_act, (const __half*)dout, st->d_dW,
+                    B_run, W_in, in_c, W_out, n->C, kw, stride, pad_l, groups, accum_param);
+            }
         }
         if (din && in0->cat != CAT_COORD) {
             int dx_tot = B_run * W_in * in_c;
