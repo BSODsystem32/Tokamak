@@ -80,7 +80,7 @@ jobs:
             align_finetune align_finetune_static dist-sdk-check
           sccache --show-stats || true
 
-          sh scripts/check_spills.sh --lint-only
+          sh scripts/check_spills.sh
           ./hf_vlm_chat --help > /dev/null
           ./hf_whisper_asr --help > /dev/null
           ./hf_diffusion --help > /dev/null

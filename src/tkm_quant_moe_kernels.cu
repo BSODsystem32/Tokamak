@@ -1058,7 +1058,7 @@ void k_moe_gu_silu_fwd_w4(const __half * __restrict__ X,
     }
 }
 
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, 3)
 void k_moe_down_combine_fwd_f16(const __half * __restrict__ H_in,
                                 const __half * __restrict__ W_down,
                                 const int32_t * __restrict__ topk_idx,
