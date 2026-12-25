@@ -3609,6 +3609,76 @@ static int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_ieee, i
         }
     }
 
+    /* 4. Unaligned Odd-Dimension Grouped WMMA MoE Fwd+Bwd Parity vs FP64 CPU Ref
+       Locks in scalar fallback & tail zero-padding for rows%32!=0, C%8!=0, interm%8!=0. */
+    {
+        const char *odd_moe_dsl =
+            "input: 1x19x68\n"
+            "flow:\n"
+            "  m: MoE(experts=4, top_k=2, interm=44, norm_topk=true)";
+        TkmRuntime *rt = tkm_audit_compile_dsl(odd_moe_dsl, 2, 1, 1, 1, strict_ieee);
+        if (!rt) {
+            printf("  [L1.12 MoE Odd-Dim FAIL] compile failed\n");
+            fails++;
+        } else {
+            const size_t n_elem = (size_t)2 * 19 * 68;
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt));
+            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 0);
+
+            float  *x_f    = (float*)malloc(n_elem * sizeof(float));
+            float  *dout_f = (float*)malloc(n_elem * sizeof(float));
+            double *x_d    = (double*)malloc(n_elem * sizeof(double));
+            double *dout_d = (double*)malloc(n_elem * sizeof(double));
+            double *got_o  = (double*)calloc(n_elem, sizeof(double));
+            double *got_dx = (double*)calloc(n_elem, sizeof(double));
+
+            int in_dim = 0, out_dim = 0;
+            tkm_audit_get_node_dims(rt, 1, &in_dim, &out_dim);
+            size_t wn = (size_t)in_dim * (size_t)out_dim;
+            double *got_dw = (double*)calloc(wn > 0 ? wn : 1, sizeof(double));
+
+            for (size_t i = 0; i < n_elem; i++) {
+                float hv = __half2float(__float2half(0.35f * sinf((float)(i + 5) * 0.23f)));
+                float dv = __half2float(__float2half(0.30f * cosf((float)(i + 7) * 0.31f)));
+                x_f[i] = hv;    x_d[i] = (double)hv;
+                dout_f[i] = dv; dout_d[i] = (double)dv;
+            }
+
+            tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 42u, NULL);
+            tkm_cpu_ref_forward(&cref, x_d, NULL, 0);
+            tkm_cpu_ref_backward(&cref, NULL, dout_d);
+
+            tkm_audit_pull_arena_tensor(rt, 1, 0, got_o,  n_elem);
+            tkm_audit_pull_arena_tensor(rt, 0, 1, got_dx, n_elem);
+            tkm_audit_pull_node_grads(rt, 1, got_dw, NULL, NULL, NULL);
+
+            TkmDiffStats ds_o, ds_dx, ds_dw;
+            tkm_compute_diff_stats(got_o,  cref.acts[1],       n_elem, &ds_o);
+            tkm_compute_diff_stats(got_dx, cref.grads[0],      n_elem, &ds_dx);
+            tkm_compute_diff_stats(got_dw, cref.params[1].dW,  wn,     &ds_dw);
+
+            int ok_o  = tkm_stats_pass(&ds_o,  1.5e-2, 2.5e-2, 0.999);
+            int ok_dx = tkm_stats_pass(&ds_dx, 2.5e-2, 3.5e-2, 0.998);
+            int ok_dw = tkm_stats_pass(&ds_dw, 5.0e-2, 5.0e-2, 0.998);
+            if (!ok_o || !ok_dx || !ok_dw) {
+                printf("  [L1.12 MoE Odd-Dim FAIL] out(%.2e,cos=%.5f) dIn(%.2e,cos=%.5f) dW(%.2e,cos=%.5f)\n",
+                       ds_o.max_abs_err, ds_o.cosine_sim,
+                       ds_dx.max_abs_err, ds_dx.cosine_sim,
+                       ds_dw.max_abs_err, ds_dw.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.12 MoE Odd-Dim PASS] rows=38 C=68 D=44 Fwd(%.2e) dIn(%.2e) dW(%.2e) vs FP64 ref\n",
+                       ds_o.max_abs_err, ds_dx.max_abs_err, ds_dw.max_abs_err);
+            }
+
+            free(x_f); free(dout_f); free(x_d); free(dout_d);
+            free(got_o); free(got_dx); free(got_dw);
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
+        }
+    }
+
     return fails;
 }
 
