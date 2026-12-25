@@ -96,14 +96,10 @@ for src in $FILES; do
         SPILL_FAILS=$((SPILL_FAILS + 1))
         continue
     fi
-    # Locked baseline of pre-existing spills pending dedicated kernel refactors.
-    # NEVER add new kernels here; pass --strict to enforce zero-exception 0-spill.
+    # All legacy kernels have been refactored to 0-spill across sm_75..sm_120.
+    # Zero-exception strict enforcement is now the default (--strict kept for CLI compatibility).
     if ! awk -v src="$src" -v strict="$STRICT" '
         function is_legacy(ar, fn) {
-            if (strict == 1) return 0
-            if (fn ~ /k_gdn_recur_(fwd|bwd)(ILi128ELi128E|@\$0IA@\$0IA@)/) return 1
-            if (fn ~ /k_gqa_flash_attn_tc_bwd_dkv/) return 1
-            if (ar == "sm_100" && fn ~ /k_gqa_flash_attn_mma64_fwd(ILi128E|@\$0IA@)/) return 1
             return 0
         }
         /Compiling entry function/ {

@@ -41,6 +41,10 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     alignas(16) __shared__ WmmaT  s_q[1][16][HEAD_PAD];
     alignas(16) __shared__ WmmaT  s_do[1][16][HEAD_PAD];
 #endif
+    /* Keep K_warp and V_warp in SMEM instead of holding 2*(HEAD_DIM/16) matrix_b
+     * WMMA fragments in registers simultaneously with frag_dk/frag_dv (0 spills sm_75..sm_120). */
+    alignas(16) __shared__ WmmaT  s_k[2][16][HEAD_PAD];
+    alignas(16) __shared__ WmmaT  s_v[2][16][HEAD_PAD];
     __shared__ float  s_s[2][16][SMEM_PAD_16];
     __shared__ float  s_dp[2][16][SMEM_PAD_16];
     alignas(16) __shared__ WmmaT  s_pt[2][16][SMEM_PAD_16];
@@ -53,54 +57,26 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
     ActT *b_dk      = dK_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
     ActT *b_dv      = dV_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HEAD_DIM;
 
-    /* Reuse s_q (warp 0) and s_do (warp 1) to stage K_warp and V_warp into register WMMA fragments */
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_kt[HEAD_DIM / 16];
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> frag_vt[HEAD_DIM / 16];
-
     const bool kv_aligned4 = ((((uintptr_t)b_k | (uintptr_t)b_v) & 3u) == 0u) && ((kv_row_stride & 1) == 0);
     for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
         int r = i / HEAD_DIM, c = i % HEAD_DIM;
         int g_r = kv_base + r;
-        WmmaT *dst_k = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
+        WmmaT *dst_k = &s_k[warp_id][r][c];
+        WmmaT *dst_v = &s_v[warp_id][r][c];
         if (g_r < Seq) {
             if (kv_aligned4) {
                 *reinterpret_cast<uint32_t*>(dst_k) = *reinterpret_cast<const uint32_t*>(&b_k[(size_t)g_r * kv_row_stride + c]);
-            } else {
-                const WmmaT *kp = reinterpret_cast<const WmmaT*>(&b_k[(size_t)g_r * kv_row_stride + c]);
-                dst_k[0] = kp[0]; dst_k[1] = kp[1];
-            }
-        } else {
-            *reinterpret_cast<uint32_t*>(dst_k) = 0u;
-        }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const WmmaT *src_k = (warp_id == 0) ? &s_q[0][0][ks * 16] : &s_do[0][0][ks * 16];
-        wmma::load_matrix_sync(frag_kt[ks], src_k, HEAD_PAD);
-    }
-    __syncthreads();
-
-    for (int i = lane * 2; i < 16 * HEAD_DIM; i += 64) {
-        int r = i / HEAD_DIM, c = i % HEAD_DIM;
-        int g_r = kv_base + r;
-        WmmaT *dst_v = (warp_id == 0) ? &s_q[0][r][c] : &s_do[0][r][c];
-        if (g_r < Seq) {
-            if (kv_aligned4) {
                 *reinterpret_cast<uint32_t*>(dst_v) = *reinterpret_cast<const uint32_t*>(&b_v[(size_t)g_r * kv_row_stride + c]);
             } else {
+                const WmmaT *kp = reinterpret_cast<const WmmaT*>(&b_k[(size_t)g_r * kv_row_stride + c]);
                 const WmmaT *vp = reinterpret_cast<const WmmaT*>(&b_v[(size_t)g_r * kv_row_stride + c]);
+                dst_k[0] = kp[0]; dst_k[1] = kp[1];
                 dst_v[0] = vp[0]; dst_v[1] = vp[1];
             }
         } else {
+            *reinterpret_cast<uint32_t*>(dst_k) = 0u;
             *reinterpret_cast<uint32_t*>(dst_v) = 0u;
         }
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-        const WmmaT *src_v = (warp_id == 0) ? &s_q[0][0][ks * 16] : &s_do[0][0][ks * 16];
-        wmma::load_matrix_sync(frag_vt[ks], src_v, HEAD_PAD);
     }
     __syncthreads();
 
@@ -168,13 +144,16 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_s, frag_dp;
             wmma::fill_fragment(frag_s, 0.0f);
             wmma::fill_fragment(frag_dp, 0.0f);
-            #pragma unroll
+            #pragma unroll 1
             for (int ks = 0; ks < HEAD_DIM / 16; ks++) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fq, fdo;
-                wmma::load_matrix_sync(fq,  &s_q[cur][0][ks * 16],  HEAD_PAD);
-                wmma::load_matrix_sync(fdo, &s_do[cur][0][ks * 16], HEAD_PAD);
-                wmma::mma_sync(frag_s,  fq,  frag_kt[ks], frag_s);
-                wmma::mma_sync(frag_dp, fdo, frag_vt[ks], frag_dp);
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaT, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, &s_q[cur][0][ks * 16],  HEAD_PAD);
+                wmma::load_matrix_sync(fb, &s_k[warp_id][0][ks * 16], HEAD_PAD);
+                wmma::mma_sync(frag_s,  fa, fb, frag_s);
+                wmma::load_matrix_sync(fa, &s_do[cur][0][ks * 16], HEAD_PAD);
+                wmma::load_matrix_sync(fb, &s_v[warp_id][0][ks * 16], HEAD_PAD);
+                wmma::mma_sync(frag_dp, fa, fb, frag_dp);
             }
             wmma::store_matrix_sync(&s_s[warp_id][0][0],  frag_s,  SMEM_PAD_16, wmma::mem_row_major);
             wmma::store_matrix_sync(&s_dp[warp_id][0][0], frag_dp, SMEM_PAD_16, wmma::mem_row_major);
@@ -212,11 +191,11 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
             wmma::load_matrix_sync(frag_dst, &s_dst[warp_id][0][0], SMEM_PAD_16);
             #pragma unroll
             for (int d = 0; d < HEAD_DIM / 16; d++) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fq_row, fdo_row;
-                wmma::load_matrix_sync(fq_row,  &s_q[cur][0][d * 16],  HEAD_PAD);
-                wmma::load_matrix_sync(fdo_row, &s_do[cur][0][d * 16], HEAD_PAD);
-                wmma::mma_sync(frag_dk[d], frag_dst, fq_row,  frag_dk[d]);
-                wmma::mma_sync(frag_dv[d], frag_pt,  fdo_row, frag_dv[d]);
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaT, wmma::row_major> fb_row;
+                wmma::load_matrix_sync(fb_row, &s_q[cur][0][d * 16], HEAD_PAD);
+                wmma::mma_sync(frag_dk[d], frag_dst, fb_row, frag_dk[d]);
+                wmma::load_matrix_sync(fb_row, &s_do[cur][0][d * 16], HEAD_PAD);
+                wmma::mma_sync(frag_dv[d], frag_pt,  fb_row, frag_dv[d]);
             }
             __syncthreads();
         }
