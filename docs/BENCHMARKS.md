@@ -169,7 +169,7 @@ Observed on **NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`)** across A
 
 ---
 
-## 7. v13.2 – v14.1.2 Optimization & Programmability Benchmarks
+## 7. v13.2 – v14.4.0 Optimization & Programmability Benchmarks
 
 Collected on **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6 GB VRAM, CUDA 13.3, Windows 11, **v14.1.2**).
 
@@ -280,3 +280,29 @@ Locked-clock Nsight Compute (`ncu`) before/after measurements across PR #65 and 
 | **W4A16 Prefill WMMA GEMM (`L1.22a`)** | 63.5 us | **39.9 us** | **1.59x** | `K_TILE=32` + 1-per-thread `uint4` `X` + single `scale`/`zero` |
 | **`Qwen2.5-0.5B-Instruct` W4A16 Prefill (`FP16 / INT8 KV`)** | 1,867.6 / 1,786.5 tok/s | **3,245.3 / 3,243.6 tok/s** | **1.74x / 1.82x** | Real HF checkpoint end-to-end (`+73.8% / +81.6%`; Decode **333.1 / 318.1 tok/s**) |
 | **`openai/whisper-tiny` (`jfk.wav` 11s) GPU Mel (`FP16 / W8 / W4`)** | 2.07 / 2.01 / 1.79 ms | **1.80 / 1.78 / 1.72 ms** | **1.04x–1.15x** | Cold-start host+H2D+GPU Mel+D2H (`0.810 ms` warm 30s `L1.23a`) |
+
+### 7.9 v14.4.0 Grouped WMMA MoE, Warp-Per-Row Plasma/AdaLN & `vec4` Conv/GroupNorm (`RTX 3060 Laptop sm_86`)
+
+End-to-end `AdamW` CUDA-Graph training (`B=16`, 100 steps) compared against `v11–v12` and `v14.1.2` (Section 7.1), plus `B=32` runs:
+
+| Model (`v14.4.0`, `AdamW` CUDA Graph) | `v11–v12` (`ms/step`) | `v14.1.2` (`ms/step`) | `v14.4.0` (`ms/step`) | Throughput (`samples/s`) | Speedup vs `v14.1.2` / `v11–v12` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `models/tiny_moe_lm.tkm` (`B=16`) | 18.820 ms | 15.029 ms | **3.332 ms** | **4,802.5** | **4.51x** / **5.65x** |
+| `models/tiny_hybrid_ssm.tkm` (`B=16`) | 17.435 ms | 14.602 ms | **3.500 ms** | **4,571.7** | **4.17x** / **4.98x** |
+| `models/tiny_dit_flow.tkm` (`B=16`) | 16.990 ms | 13.967 ms | **8.048 ms** | **1,988.2** | **1.74x** / **2.11x** |
+| `models/tiny_unet_diffusion.tkm` (`B=16`) | 20.079 ms | 16.589 ms | **13.894 ms** | **1,151.6** | **1.19x** / **1.45x** |
+| `models/tiny_moe_lm.tkm` (`B=32`) | — | — | **3.539 ms** | **9,042.3** | Grouped WMMA Tensor Core MoE (`6.75 MB` Arena) |
+| `models/tiny_llama_lm.tkm` (`B=32`) | — | — | **6.998 ms** | **4,573.0** | Warp-per-row Plasma Norm (`71.00 MB` Arena) |
+
+`nsys` / `ncu` kernel-level breakdown across PR #74 – PR #77 (all verified with 0 errors across `compute-sanitizer` `memcheck`/`initcheck`/`synccheck`/`racecheck`):
+
+| Subsystem / Kernel (`v14.4.0`) | `v14.3.1` | `v14.4.0` | Speedup | Hardware Metrics / Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **MoE End-to-End GPU (`tiny_moe_lm`, `B=32, 20 steps`)** | 473.0 ms | **36.4 ms** | **13.0x** | CUDA-Graph-safe Grouped WMMA TC (0 host sync, 0 extra VRAM) |
+| **MoE Fwd GEMMs / Bwd `dW` / Bwd `dH+dX`** | 194.4 / 197.5 / 67.0 ms | **4.57 / 6.66 / 4.83 ms** | **42.5x / 29.6x / 13.9x** | Replaced scalar per-expert loop with device-side grouped WMMA |
+| **Plasma Norm `fwd_g0` / `bwd_g0` (`tiny_llama_lm`, `B=32`)** | 15.0 / 69.3 us | **8.0 / 23.8 us** | **1.88x / 2.91x** | 8-rows/CTA warp-per-row `uint4`; `78–82%` DRAM, `0%` barrier stall |
+| **DiT `adaln_fwd` / `adaln_bwd_dx` (`tiny_dit_flow`, `B=16`)** | 63.5 / 78.0 us | **13.8 / 21.6 us** | **4.60x / 3.61x** | Register-cached warp-per-row (`C <= 512`), `78.9%` DRAM |
+| **DiT `adaln_bwd_dmod` / `bcast_mul_bwd_db`** | 54.8 / 46.9 us | **11.7 / 11.2 us** | **4.68x / 4.19x** | 2D coalesced `(32, 8)` tile reduce (`Sec/Req 17–30 -> 1.5–2.0`) |
+| **UNet `col2im` / `im2col` (`tiny_unet_diffusion`, `B=16`)** | 39.37 / 37.45 ms | **14.96 / 28.14 ms** | **2.63x / 1.33x** | 128-bit `uint4` + div-free `stride=1/2` (`92.0% / 87.8%` DRAM) |
+| **UNet `GroupNorm bwd_params`** | 10.08 ms | **6.09 ms** | **1.66x** | 2D coalesced split-reduce (`Sec/Req 16.48 -> 1.50`, `LG 37% -> 0%`) |
+| **`tkm bench` `ConvNeXt-Vision + DyT + xATLU` (`B=256`)** | 8.977 ms (`v14.3.0`) | **8.326 ms** | **1.08x** | `30,746.6 samples/s` (`+7.8%` via `vec4` Conv + Plasma Norm) |
