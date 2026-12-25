@@ -1072,10 +1072,22 @@ __global__ __launch_bounds__(256, 4)
 void k_col2im_vec4_h(const uint4 * __restrict__ col_v4, uint4 * __restrict__ din_v4,
                      int N, int H_in, int W_in, int C8,
                      int H_out, int W_out, int k_sz, int stride_hw, int pad);
+struct TkmFastDiv {
+    uint32_t d;
+    uint32_t mul;
+    uint32_t shift;
+};
+
 __global__ __launch_bounds__(256, 4)
 void k_im2col_general_h(const __half * __restrict__ in, __half * __restrict__ col,
                         int N, int H_in, int W_in, int C_in,
                         int H_out, int W_out, int k_sz, int stride_hw, int pad);
+__global__ __launch_bounds__(256, 4)
+void k_im2col_general_coalesced_h(const __half * __restrict__ in, __half * __restrict__ col,
+                                  int N, int H_in, int W_in, int C_in,
+                                  int H_out, int W_out, int k_sz, int stride_hw, int pad,
+                                  TkmFastDiv fd_Kcol, TkmFastDiv fd_Wout, TkmFastDiv fd_Hout,
+                                  TkmFastDiv fd_Cin, TkmFastDiv fd_ksz, uint32_t total);
 __global__ __launch_bounds__(256, 4)
 void k_col2im_general_h(const __half * __restrict__ col, __half * __restrict__ din,
                         int N, int H_in, int W_in, int C_in,
