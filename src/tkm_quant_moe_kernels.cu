@@ -1443,69 +1443,120 @@ static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
 
     alignas(16) __shared__ union {
         struct {
-            __half a[32][24];
-            __half b[TRANS_B ? 32 : 16][TRANS_B ? 24 : 40];
+            __half a[32][40];
+            __half b[32][40];
         } ab;
         float c[32][32];
     } smem;
 
-    int wid = threadIdx.x >> 5;
-    int wm  = (wid >> 1) * 16;
-    int wn  = (wid & 1) * 16;
+    const int tid = (int)threadIdx.x;
+    const int r   = tid >> 2;
+    const int c8  = (tid & 3) << 3;
+    const int wid = tid >> 5;
+    const int wm  = (wid >> 1) * 16;
+    const int wn  = (wid & 1) * 16;
     const __half zero_h = __float2half(0.0f);
+
+    const bool a_vec = ((((uintptr_t)A_e) & 15u) == 0u) && ((K & 7) == 0);
+    const bool b_vec = (TRANS_B == 0)
+        ? (((((uintptr_t)B_e) & 15u) == 0u) && ((N & 7) == 0))
+        : (((((uintptr_t)B_e) & 15u) == 0u) && ((K & 7) == 0));
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f;
     wmma::fill_fragment(acc_f, 0.0f);
 
-    for (int k0 = 0; k0 < K; k0 += 16) {
-        #pragma unroll
-        for (int idx = threadIdx.x; idx < 512; idx += 128) {
-            int r = idx >> 4, c = idx & 15;
-            int gm = m0 + r, gk = k0 + c;
-            smem.ab.a[r][c] = (gm < m_e && gk < K)
-                ? __ldg(&A_e[(size_t)gm * (size_t)K + (size_t)gk]) : zero_h;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        {
+            const int gm = m0 + r;
+            const int gk = k0 + c8;
+            if (a_vec && gm < m_e && (gk + 8) <= K) {
+                *reinterpret_cast<uint4 *>(&smem.ab.a[r][c8]) =
+                    __ldg(reinterpret_cast<const uint4 *>(&A_e[(size_t)gm * (size_t)K + (size_t)gk]));
+            } else if (gm >= m_e || gk >= K) {
+                *reinterpret_cast<uint4 *>(&smem.ab.a[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int gkj = gk + j;
+                    smem.ab.a[r][c8 + j] = (gkj < K)
+                        ? __ldg(&A_e[(size_t)gm * (size_t)K + (size_t)gkj]) : zero_h;
+                }
+            }
         }
         if (TRANS_B == 0) {
-            #pragma unroll
-            for (int idx = threadIdx.x; idx < 512; idx += 128) {
-                int r = idx >> 5, c = idx & 31;
-                int gk = k0 + r, gn = n0 + c;
-                smem.ab.b[r][c] = (gk < K && gn < N)
-                    ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gn]) : zero_h;
+            const int gk = k0 + r;
+            const int gn = n0 + c8;
+            if (b_vec && gk < K && (gn + 8) <= N) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) =
+                    __ldg(reinterpret_cast<const uint4 *>(&B_e[(size_t)gk * (size_t)N + (size_t)gn]));
+            } else if (gk >= K || gn >= N) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int gnj = gn + j;
+                    smem.ab.b[r][c8 + j] = (gnj < N)
+                        ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gnj]) : zero_h;
+                }
             }
         } else {
-            #pragma unroll
-            for (int idx = threadIdx.x; idx < 512; idx += 128) {
-                int r = idx >> 4, c = idx & 15;
-                int gn = n0 + r, gk = k0 + c;
-                smem.ab.b[r][c] = (gn < N && gk < K)
-                    ? __ldg(&B_e[(size_t)gn * (size_t)K + (size_t)gk]) : zero_h;
+            const int gn = n0 + r;
+            const int gk = k0 + c8;
+            if (b_vec && gn < N && (gk + 8) <= K) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) =
+                    __ldg(reinterpret_cast<const uint4 *>(&B_e[(size_t)gn * (size_t)K + (size_t)gk]));
+            } else if (gn >= N || gk >= K) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int gkj = gk + j;
+                    smem.ab.b[r][c8 + j] = (gkj < K)
+                        ? __ldg(&B_e[(size_t)gn * (size_t)K + (size_t)gkj]) : zero_h;
+                }
             }
         }
         __syncthreads();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-        wmma::load_matrix_sync(fa, &smem.ab.a[wm][0], 24);
-        if (TRANS_B == 0) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
-            wmma::load_matrix_sync(fb, &smem.ab.b[0][wn], 40);
-            wmma::mma_sync(acc_f, fa, fb, acc_f);
-        } else {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-            wmma::load_matrix_sync(fb, &smem.ab.b[wn][0], 24);
-            wmma::mma_sync(acc_f, fa, fb, acc_f);
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &smem.ab.a[wm][ks], 40);
+            if (TRANS_B == 0) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+                wmma::load_matrix_sync(fb, &smem.ab.b[ks][wn], 40);
+                wmma::mma_sync(acc_f, fa, fb, acc_f);
+            } else {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &smem.ab.b[wn][ks], 40);
+                wmma::mma_sync(acc_f, fa, fb, acc_f);
+            }
         }
         __syncthreads();
     }
 
     wmma::store_matrix_sync(&smem.c[wm][wn], acc_f, 32, wmma::mem_row_major);
     __syncthreads();
-    #pragma unroll
-    for (int idx = threadIdx.x; idx < 1024; idx += 128) {
-        int r = idx >> 5, c = idx & 31;
-        int gm = m0 + r, gn = n0 + c;
-        if (gm < m_e && gn < N) {
-            C_e[(size_t)gm * (size_t)N + (size_t)gn] = __float2half(smem.c[r][c]);
+    const bool c_vec = ((((uintptr_t)C_e) & 15u) == 0u) && ((N & 7) == 0);
+    {
+        const int gm = m0 + r;
+        const int gn = n0 + c8;
+        if (gm < m_e) {
+            if (c_vec && (gn + 8) <= N) {
+                union { __half2 h[4]; uint4 u; } pack;
+                pack.h[0] = __floats2half2_rn(smem.c[r][c8 + 0], smem.c[r][c8 + 1]);
+                pack.h[1] = __floats2half2_rn(smem.c[r][c8 + 2], smem.c[r][c8 + 3]);
+                pack.h[2] = __floats2half2_rn(smem.c[r][c8 + 4], smem.c[r][c8 + 5]);
+                pack.h[3] = __floats2half2_rn(smem.c[r][c8 + 6], smem.c[r][c8 + 7]);
+                *reinterpret_cast<uint4 *>(&C_e[(size_t)gm * (size_t)N + (size_t)gn]) = pack.u;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    if (gn + j < N) {
+                        C_e[(size_t)gm * (size_t)N + (size_t)(gn + j)] = __float2half(smem.c[r][c8 + j]);
+                    }
+                }
+            }
         }
     }
 }
@@ -1550,42 +1601,70 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
 
     alignas(16) __shared__ union {
         struct {
-            __half a[16][40];
-            __half b[16][40];
+            __half a[32][40];
+            __half b[32][40];
         } ab;
         float c[32][32];
     } smem;
 
-    int wid = threadIdx.x >> 5;
-    int wm  = (wid >> 1) * 16;
-    int wn  = (wid & 1) * 16;
+    const int tid = (int)threadIdx.x;
+    const int r   = tid >> 2;
+    const int c8  = (tid & 3) << 3;
+    const int wid = tid >> 5;
+    const int wm  = (wid >> 1) * 16;
+    const int wn  = (wid & 1) * 16;
     const __half zero_h = __float2half(0.0f);
+
+    const bool a_vec = ((((uintptr_t)A_e) & 15u) == 0u) && ((M & 7) == 0);
+    const bool b_vec = ((((uintptr_t)B_e) & 15u) == 0u) && ((N & 7) == 0);
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_f;
     wmma::fill_fragment(acc_f, 0.0f);
 
-    for (int k0 = 0; k0 < m_e; k0 += 16) {
-        #pragma unroll
-        for (int idx = threadIdx.x; idx < 512; idx += 128) {
-            int r = idx >> 5, c = idx & 31;
-            int gk = k0 + r, gm = m0 + c;
-            smem.ab.a[r][c] = (gk < m_e && gm < M)
-                ? __ldg(&A_e[(size_t)gk * (size_t)M + (size_t)gm]) : zero_h;
+    for (int k0 = 0; k0 < m_e; k0 += 32) {
+        const int gk = k0 + r;
+        {
+            const int gm = m0 + c8;
+            if (a_vec && gk < m_e && (gm + 8) <= M) {
+                *reinterpret_cast<uint4 *>(&smem.ab.a[r][c8]) =
+                    __ldg(reinterpret_cast<const uint4 *>(&A_e[(size_t)gk * (size_t)M + (size_t)gm]));
+            } else if (gk >= m_e || gm >= M) {
+                *reinterpret_cast<uint4 *>(&smem.ab.a[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int gmj = gm + j;
+                    smem.ab.a[r][c8 + j] = (gmj < M)
+                        ? __ldg(&A_e[(size_t)gk * (size_t)M + (size_t)gmj]) : zero_h;
+                }
+            }
         }
-        #pragma unroll
-        for (int idx = threadIdx.x; idx < 512; idx += 128) {
-            int r = idx >> 5, c = idx & 31;
-            int gk = k0 + r, gn = n0 + c;
-            smem.ab.b[r][c] = (gk < m_e && gn < N)
-                ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gn]) : zero_h;
+        {
+            const int gn = n0 + c8;
+            if (b_vec && gk < m_e && (gn + 8) <= N) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) =
+                    __ldg(reinterpret_cast<const uint4 *>(&B_e[(size_t)gk * (size_t)N + (size_t)gn]));
+            } else if (gk >= m_e || gn >= N) {
+                *reinterpret_cast<uint4 *>(&smem.ab.b[r][c8]) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int gnj = gn + j;
+                    smem.ab.b[r][c8 + j] = (gnj < N)
+                        ? __ldg(&B_e[(size_t)gk * (size_t)N + (size_t)gnj]) : zero_h;
+                }
+            }
         }
         __syncthreads();
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
-        wmma::load_matrix_sync(fa, &smem.ab.a[0][wm], 40);
-        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
-        wmma::load_matrix_sync(fb, &smem.ab.b[0][wn], 40);
-        wmma::mma_sync(acc_f, fa, fb, acc_f);
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> fa;
+            wmma::load_matrix_sync(fa, &smem.ab.a[ks][wm], 40);
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+            wmma::load_matrix_sync(fb, &smem.ab.b[ks][wn], 40);
+            wmma::mma_sync(acc_f, fa, fb, acc_f);
+        }
         __syncthreads();
     }
 
@@ -1593,10 +1672,10 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
     __syncthreads();
     #pragma unroll
     for (int idx = threadIdx.x; idx < 1024; idx += 128) {
-        int r = idx >> 5, c = idx & 31;
-        int gm = m0 + r, gn = n0 + c;
+        int rr = idx >> 5, cc = idx & 31;
+        int gm = m0 + rr, gn = n0 + cc;
         if (gm < M && gn < N) {
-            dW_e[(size_t)gm * (size_t)N + (size_t)gn] += smem.c[r][c];
+            dW_e[(size_t)gm * (size_t)N + (size_t)gn] += smem.c[rr][cc];
         }
     }
 }
