@@ -224,14 +224,18 @@ static void emit_math_pair(StrBuf *sb, const char *expr, const char *dst,
     sb_printf(sb, ";");
 }
 
-static void emit_sig(StrBuf *sb, const TkmKernelSig *sig) {
-    sb_printf(sb, "extern \"C\" __global__ __launch_bounds__(%d, 4)\nvoid %s(\n",
-              sig->block_x, sig->func_name);
+static void emit_sig_bounds(StrBuf *sb, const TkmKernelSig *sig, int min_blocks) {
+    sb_printf(sb, "extern \"C\" __global__ __launch_bounds__(%d, %d)\nvoid %s(\n",
+              sig->block_x, min_blocks, sig->func_name);
     for (int i = 0; i < sig->num_args; i++) {
         sb_printf(sb, "    %-30s %s%s\n",
                   sig->args[i].c_type, sig->args[i].c_name, (i + 1 < sig->num_args) ? "," : "");
     }
     sb_printf(sb, ") {\n");
+}
+
+static void emit_sig(StrBuf *sb, const TkmKernelSig *sig) {
+    emit_sig_bounds(sb, sig, 4);
 }
 
 static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb, int include_backward) {
@@ -1037,7 +1041,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
     if (!include_backward) return;
     sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
     /* --- Backward Kernel: 1 Warp = 1 Row (8 warps/CTA, hoisted weights, zero inner __syncthreads(), SMEM epilogue) --- */
-    emit_sig(sb, &pg->bwd_sig);
+    emit_sig_bounds(sb, &pg->bwd_sig, (k_w >= 2) ? 2 : 4);
     if (f & (RES_PARAM_WEIGHT | RES_PARAM_BETA)) {
         sb_printf(sb, "    __shared__ float s_acc[8][4][32];\n");
     }
@@ -1306,7 +1310,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
     if (!include_backward) return;
     sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
     /* --- Backward Kernel (128-bit uint4/float4 vectorized, Grid-Stride Over Rows, Hoisted Weights) --- */
-    emit_sig(sb, &pg->bwd_sig);
+    emit_sig_bounds(sb, &pg->bwd_sig, (k_v4 >= 2) ? 2 : 4);
     sb_printf(sb, "    __shared__ float s_red[%d];\n", bx / 32);
     sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    const uint4* dout_v4 = (const uint4*)dout_0;\n");

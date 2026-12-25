@@ -1441,7 +1441,7 @@ static __device__ __forceinline__ void moe_grouped_wmma_ab_impl(
     const __half *B_e = B_all + (size_t)e * (size_t)K * (size_t)N;
     __half       *C_e = C_grp + (size_t)r0 * (size_t)N;
 
-    __shared__ union {
+    alignas(16) __shared__ union {
         struct {
             __half a[32][24];
             __half b[TRANS_B ? 32 : 16][TRANS_B ? 24 : 40];
@@ -1548,7 +1548,7 @@ void k_moe_grouped_wmma_atb_f32(const __half * __restrict__ A_grp,
     const __half *B_e = B_grp + (size_t)r0 * (size_t)N;
     float *dW_e = dW_all + (size_t)e * (size_t)M * (size_t)N;
 
-    __shared__ union {
+    alignas(16) __shared__ union {
         struct {
             __half a[16][40];
             __half b[16][40];

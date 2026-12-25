@@ -1752,13 +1752,13 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
             /* Warp-per-row vec4 path: 8 warps = 8 rows per 256-thread CTA, zero inner __syncthreads(). */
             int g_rows = (rows + 7) / 8;
             fs->grid_x = g_rows;
-            bs->grid_x = (g_rows > 128) ? 128 : g_rows;
+            bs->grid_x = (g_rows > 512) ? 512 : g_rows;
             fs->block_x = bs->block_x = 256;
         } else if (is_standalone_norm_vec4) {
             /* Large-C vec4 path: adaptive 128-thread (512<C<=1024) or 256-thread CTA per row. */
             int bx = ((pg->C / 8) <= 128) ? 128 : 256;
             fs->grid_x = rows;
-            bs->grid_x = (rows > 128) ? 128 : rows;
+            bs->grid_x = (rows > 512) ? 512 : rows;
             fs->block_x = bs->block_x = bx;
         } else {
             fs->grid_x = rows;

@@ -369,8 +369,24 @@ static void init_sub_graph_for_seq(const TkmGraph *src_g, TkmGraph *dst_g, int l
         int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
         int cta_norm_mode = (!pg->is_qkv_prep && !subwarp_mode && pg->has_norm);
         if (cta_norm_mode) {
-            pg->fwd_sig.grid_x = rows;
-            pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+            int is_standalone_norm_vec4 = (pg->count == 1 && !pg->is_twin_epilogue &&
+                                           pg->C >= 128 && (pg->C % 8) == 0 &&
+                                           dst_g->nodes[pg->node_ids[0]].cat == CAT_NORM);
+            if (is_standalone_norm_vec4 && pg->C <= 512) {
+                int g_rows = (rows + 7) / 8;
+                pg->fwd_sig.grid_x = g_rows;
+                pg->bwd_sig.grid_x = (g_rows > 512) ? 512 : g_rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
+            } else if (is_standalone_norm_vec4) {
+                int bx = ((pg->C / 8) <= 128) ? 128 : 256;
+                pg->fwd_sig.grid_x = rows;
+                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = bx;
+            } else {
+                pg->fwd_sig.grid_x = rows;
+                pg->bwd_sig.grid_x = (rows > 512) ? 512 : rows;
+                pg->fwd_sig.block_x = pg->bwd_sig.block_x = 256;
+            }
         } else {
             int rows_per_blk = subwarp_mode ? (256 / C2) : 16;
             pg->fwd_sig.grid_x = (rows + rows_per_blk - 1) / rows_per_blk;
@@ -641,7 +657,12 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     init_sub_graph_for_seq(g, &kv->decode_graph, logits_nid, 1);
 
     char *decode_src = tkm_codegen_cuda_string(&kv->decode_graph);
-    tkm_gpu_compile_nvrtc_module(rt->strict_ieee, decode_src, "tkm_decode_seq1.cu", &kv->decode_mod);
+    if (!tkm_gpu_compile_nvrtc_module_ex2(rt->strict_ieee, rt->compute_dtype, 1,
+                                          decode_src, "tkm_decode_seq1.cu", &kv->decode_mod)) {
+        free(decode_src);
+        fprintf(stderr, "[TKM NVRTC Error] Failed to compile tkm_decode_seq1.cu\n");
+        exit(1);
+    }
     free(decode_src);
     kv->decode_fwd_funcs = (CUfunction*)calloc((size_t)(kv->decode_graph.num_groups > 0 ? kv->decode_graph.num_groups : 1), sizeof(CUfunction));
     for (int gid = 0; gid < kv->decode_graph.num_groups; gid++) {
@@ -1264,7 +1285,12 @@ static int ensure_spec_verify_graph(TkmRuntime *rt) {
 
     init_sub_graph_for_seq(&rt->graph, &kv->spec_graph, kv->logits_nid, kv->spec_seq_cap);
     char *spec_src = tkm_codegen_cuda_string(&kv->spec_graph);
-    tkm_gpu_compile_nvrtc_module(rt->strict_ieee, spec_src, "tkm_spec_verify.cu", &kv->spec_mod);
+    if (!tkm_gpu_compile_nvrtc_module_ex2(rt->strict_ieee, rt->compute_dtype, 1,
+                                          spec_src, "tkm_spec_verify.cu", &kv->spec_mod)) {
+        free(spec_src);
+        fprintf(stderr, "[TKM NVRTC Error] Failed to compile tkm_spec_verify.cu\n");
+        exit(1);
+    }
     free(spec_src);
     kv->spec_fwd_funcs = (CUfunction*)calloc((size_t)(kv->spec_graph.num_groups > 0 ? kv->spec_graph.num_groups : 1), sizeof(CUfunction));
     for (int gid = 0; gid < kv->spec_graph.num_groups; gid++) {

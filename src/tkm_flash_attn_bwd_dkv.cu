@@ -5,7 +5,7 @@
 #include "tkm_fa2_mma.cuh"
 /* Pass 2 of GQA FlashAttention-2 Backward: KV-Centric Exact dK & dV with Cross-Group Reduction (Zero Atomics) */
 template<int HEAD_DIM, typename ActT = __half>
-__global__ __launch_bounds__(64, 4)
+__global__ __launch_bounds__(64, (HEAD_DIM >= 96) ? 2 : 3)
 void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
                                  const ActT * __restrict__ K_ptr,
                                  const ActT * __restrict__ V_ptr,

@@ -635,7 +635,7 @@ struct TkmGdnWarpOps<32> {
 };
 
 template <int D_FIXED, int NT = 128>
-__global__ __launch_bounds__(NT, 256 / NT)
+__global__ __launch_bounds__(NT, (D_FIXED >= 128) ? 1 : (256 / NT))
 void k_gdn_recur_fwd(const __half * __restrict__ QKV_h,
                      const __half * __restrict__ BA_h,
                      const float * __restrict__ b_ba,
@@ -797,7 +797,7 @@ void k_gdn_commit_spec_state(float * __restrict__ state_dst,
 }
 
 template <int D_FIXED, int NT = 128>
-__global__ __launch_bounds__(NT, 256 / NT)
+__global__ __launch_bounds__(NT, (D_FIXED >= 128) ? 1 : (256 / NT))
 void k_gdn_recur_bwd(const __half * __restrict__ QKV_h,
                      const __half * __restrict__ BA_h,
                      const float * __restrict__ b_ba,
