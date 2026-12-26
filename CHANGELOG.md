@@ -2,15 +2,28 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
-## Unreleased
+## v14.6.0 highlights
 
-**Security & correctness hardening** (adversarial CR of `f7edb51`):
+Eleven-PR **Studio UX, Full-Codebase Security Hardening & Sanitizer Audit release** (PR #93–#103) adding a static GitHub Pages Studio live demo, multi-select/copy-paste node editing, end-to-end CUDA/Core/Server security hardening, and automated ASan/UBSan + negative security audit CI gates:
 
-* **`tkm_serve`**: image URLs accept only `data:` by default (local paths / `file://` need `TKM_ALLOW_LOCAL_IMAGES=1`, UNC always rejected); removed wildcard CORS; 10 s socket send/recv timeouts; invalid `--host` is now an error (no `0.0.0.0` fallback); `--max-seq` < 16 is rejected; `Transfer-Encoding` requests get 501; query strings stripped from routes; NULL-token guard and `/health` slot-count locking.
-* **`tkm studio`**: loopback-only by default with Host / Origin / `Sec-Fetch-Site` validation (403) and strict JSON MIME check; CLI one-liner filename is shell-quoted.
-* **Hardening fixes**: BMP `INT32_MIN` height, `hf_find_json_key_val` length check, `qlora_finetune` 64-bit seek on MSVC, `align_finetune` NULL checks, `main.c` codegen call uses `_ex`.
-* **Build / CI**: `make install` / `uninstall` cover all headers; `tokamak.pc` rendered in Linux release; `tkm_serve` header dependencies and `tkm_multigpu.cu` added to spill checks; systemd unit hardening; all GitHub Actions pinned to commit SHAs.
-* **Follow-ups**: 	km_serve --host is validated at startup (before model load); 	km run/inspect reject unknown commands and unknown/incomplete options; Windows release SDK now renders 	okamak.pc instead of copying the template.
+* **Studio Live Demo, Node Editor UX & Round-Trip Fidelity (`docs/studio/`, `src/tkm_studio_ui.h`, `src/tkm_studio.c`, PR #94, #96, #97)**:
+  * Added a zero-backend static GitHub Pages Studio live demo (`docs/studio/index.html`) and refreshed Studio screenshots.
+  * Fixed responsive layout overflow and added multi-select, box selection, and copy/paste node editor workflows.
+  * Preserved `Conv1D`, `MoE`, `RoPE`, `GQA`, and `token-input` attributes across visual-graph <-> `.tkm` round-trips.
+* **CUDA Runtime, BF16, CUDA Graph & Kernel Hardening (`src/tkm_gpu.cu`, `src/tkm_kv_infer.cu`, `src/tkm_paged_kv.cu`, `src/tkm_v11_kernels.cuh`, `src/tkm_v12_kernels.cuh`, `src/tkm_flash_attn_*.cu`, PR #100)**:
+  * Hardened BF16 math and dispatch paths, CUDA Graph invalidation/lifetime guards, Cross-Attention dispatch, and kernel boundary checks across `sm_75`–`sm_120`.
+* **Core C & Parser Memory-Safety Hardening (`src/tkm_core.c`, `src/tkm_codegen.c`, `src/tkm_tokenizer.c`, `src/tkm_image.c`, `src/tkm_gguf.c`, `src/tkm_grammar.c`, PR #98, #101)**:
+  * Hardened tokenizer UTF-8/token-ID bounds, shape inference integer overflow checks, PNG DEFLATE/IHDR and BMP `INT32_MIN` height handling, GGUF header/KV/tensor bounds, EBNF/JSON-Schema grammar recursion & token-ID bounds, and codegen buffer bounds.
+* **Server, Studio, CLI & Installer Security Hardening (`examples/tkm_serve.c`, `src/tkm_studio.c`, `src/main.c`, `scripts/install.{sh,ps1}`, `deploy/`, PR #98, #99, #102)**:
+  * Hardened `tkm_serve`: `data:`-only image URLs by default (local paths / `file://` require `TKM_ALLOW_LOCAL_IMAGES=1`; UNC always rejected), removed wildcard CORS, added 10 s socket send/recv timeouts, early `--host` validation before model load, `--max-seq >= 16`, `501` on `Transfer-Encoding`, query-string stripping, NULL-token guard, and `/health` slot-count locking.
+  * Hardened `tkm studio`: loopback-only default, Host / Origin / `Sec-Fetch-Site` CSRF checks (`403`), constant-time token comparison (`401`), strict JSON MIME / method (`405`) / 256 KB body (`413`) limits, and shell-quoted CLI one-liner filenames.
+  * Validated `tkm run`/`inspect` unknown commands and options early; rendered `tokamak.pc` in both Linux and Windows release SDK packages; hardened systemd unit and installer scripts; pinned all GitHub Actions to commit SHAs.
+* **Automated ASan/UBSan + ShellCheck CI & `L2.sec` Security Audit (`tests/tkm_audit_security.c`, `tests/tkm_cpu_ref.c`, `Makefile`, `.github/workflows/ci.yml`, PR #103)**:
+  * Added `L2.sec` negative/malformed-input security audit suite covering GGUF, PNG/BMP/JPEG/PPM/Base64 images, tokenizer, EBNF/JSON-Schema grammar, Core DSL, and Studio HTTP/JSON API routes/auth.
+  * Added `SANITIZE=1` host ASan + UBSan build mode in `Makefile` and a dedicated `ASan + UBSan Audit & Script Lint (ubuntu-22.04)` CI job running `shellcheck` on `scripts/*.sh` and `./tkm_audit --headless --verbose` under ASan/UBSan.
+  * Fixed a stack-buffer-overflow in `tests/tkm_cpu_ref.c` (`verify_graph_fd64` `labels` buffer) caught by ASan.
+* **Documentation & Case Study (`docs/CASE_STUDY.md`, `docs/CLI_GUIDE.md`, `README.MD`, PR #93, #95)**:
+  * Added Research-to-Prod case study, benchmark report scripts, and synchronized CLI/release documentation.
 
 ## v14.5.0 highlights
 
