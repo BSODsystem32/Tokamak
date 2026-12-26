@@ -1020,12 +1020,28 @@ static int handle_api_graph_compile(const char *body, size_t len,
             sb_printf(&sb, ",\"c_out\":%d,\"k\":%d,\"s\":%d,\"p\":%d,\"fval\":",
                       n->c_out, n->k, n->s, n->p);
             sb_json_num(&sb, (double)n->fval);
-            sb_printf(&sb, ",\"fval_explicit\":%s,\"q_heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"vocab_size\":%d,\"norm_groups\":%d,\"causal\":%s,\"no_bias\":%s,\"is_custom\":%s",
+            sb_printf(&sb, ",\"fval_explicit\":%s,\"q_heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"vocab_size\":%d,\"norm_groups\":%d,\"causal\":%s,\"no_bias\":%s,\"is_custom\":%s,\"is_token_input\":%s,\"conv_groups\":%d,\"pad_r\":%d,\"pad_b\":%d,\"moe_experts\":%d,\"moe_top_k\":%d,\"moe_interm\":%d,\"moe_norm_topk\":%s,\"moe_shared_interm\":%d,\"moe_shared_gate\":%s,\"sliding_window\":%d,\"ctx_dim\":%d,\"rope_2d\":%s,\"upsample_mode\":%d,\"adaln_rms\":%s,\"pos2d_mode\":%d,\"is_ext_cond\":%s,\"time_flip_sin_to_cos\":%s,\"attn_softcap\":",
                       n->fval_explicit ? "true" : "false",
                       n->q_heads, n->kv_heads, n->head_dim, n->vocab_size, n->norm_groups,
                       n->causal ? "true" : "false",
                       n->no_bias ? "true" : "false",
-                      (n->op == OP_USER_FLUID) ? "true" : "false");
+                      (n->op == OP_USER_FLUID) ? "true" : "false",
+                      n->is_token_input ? "true" : "false",
+                      n->conv_groups, n->pad_r, n->pad_b,
+                      n->moe_experts, n->moe_top_k, n->moe_interm,
+                      n->moe_norm_topk ? "true" : "false",
+                      n->moe_shared_interm,
+                      n->moe_shared_gate ? "true" : "false",
+                      n->sliding_window, n->ctx_dim,
+                      n->rope_2d ? "true" : "false",
+                      n->upsample_mode,
+                      n->adaln_rms ? "true" : "false",
+                      n->pos2d_mode,
+                      n->is_ext_cond ? "true" : "false",
+                      n->time_flip_sin_to_cos ? "true" : "false");
+            sb_json_num(&sb, (double)n->attn_softcap);
+            sb_append(&sb, ",\"rope_theta\":"); sb_json_num(&sb, (double)n->rope_theta);
+            sb_append(&sb, ",\"rope_scale\":"); sb_json_num(&sb, (double)n->rope_scale);
             {
                 const TkmOpSpec *h_sc = TKM_HAS_HOOK(n->attn_score_spec_id) ? tkm_find_spec_by_id(&g_raw, n->attn_score_spec_id) : NULL;
                 const TkmOpSpec *h_mk = TKM_HAS_HOOK(n->attn_mask_spec_id)  ? tkm_find_spec_by_id(&g_raw, n->attn_mask_spec_id)  : NULL;
