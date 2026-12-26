@@ -829,7 +829,7 @@ int main(int argc, char **argv) {
     tkm_plan_memory_ex(&g_shared_graph, train_plan);
     tkm_dump_summary(&g_shared_graph, log_out);
 
-    char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
+    char *cuda_src = tkm_codegen_cuda_string_ex(&g_shared_graph, train_plan);
     if (emit_cu) {
         FILE *f = fopen(emit_cu, "w");
         if (f) {

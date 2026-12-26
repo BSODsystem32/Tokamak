@@ -1393,7 +1393,7 @@ let CUR_FILE='model.tkm';
 function updateCliCmd(){
   const b=Math.max(1,parseInt($('g-batch').value,10)||32), st=Math.max(1,parseInt($('g-steps').value,10)||25), m=$('g-mode').value;
   const mf=(m==='train')?' --train':(m==='infer')?' --inference':'';
-  const fn=/\s/.test(CUR_FILE)?`"${CUR_FILE}"`:CUR_FILE;
+  const fn=/^[\w.\/-]+$/.test(CUR_FILE)?CUR_FILE:"'"+CUR_FILE.replace(/'/g,"'\\''")+"'";
   $('g-cli-cmd').value=`tkm run ${fn} --batch ${b} --steps ${st}${mf}`;
 }
 function loadTkmFile(file){

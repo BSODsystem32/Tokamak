@@ -2,6 +2,14 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## Unreleased
+
+**Security & correctness hardening** (adversarial CR of 7edb51):
+
+* **	km_serve**: image URLs accept only `data:` by default (local paths / `file://` need `TKM_ALLOW_LOCAL_IMAGES=1`, UNC always rejected); removed wildcard CORS; 10 s socket send/recv timeouts; invalid `--host` is now an error (no `0.0.0.0` fallback); `--max-seq` < 16 is rejected; `Transfer-Encoding` requests get 501; query strings stripped from routes; NULL-token guard and `/health` slot-count locking.
+* **`tkm studio`**: loopback-only by default with Host / Origin / `Sec-Fetch-Site` validation (403) and strict JSON MIME check; CLI one-liner filename is shell-quoted.
+* **Hardening fixes**: BMP `INT32_MIN` height, `hf_find_json_key_val` length check, `qlora_finetune` 64-bit seek on MSVC, `align_finetune` NULL checks, `main.c` codegen call uses `_ex`.
+* **Build / CI**: `make install` / `uninstall` cover all headers; `tokamak.pc` rendered in Linux release; `tkm_serve` header dependencies and `tkm_multigpu.cu` added to spill checks; systemd unit hardening; all GitHub Actions pinned to commit SHAs.
 ## v14.5.0 highlights
 
 Four-PR **Three-Persona UX & Deployment release** (PR #88–#91) streamlining day-one adoption across **Researchers (`tkm studio`)**, **Engineers (Pure-C SDK)**, and **Server / Cluster Ops (`tkm_serve` + deployment)**:

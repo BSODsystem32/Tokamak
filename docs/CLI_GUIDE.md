@@ -206,6 +206,10 @@ tkm_serve --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --lo
 TKM_MODEL_DIR=./SmolLM2-135M-Instruct-Q8_0.gguf TKM_HOST=0.0.0.0 TKM_PORT=8080 TKM_API_KEY="change-me" \
   tkm_serve --quant w8a16 --group-size 32 --kv-quant int8 --paged-kv --max-batch 8 --kv-blocks 256
 
+# Security notes: image_url accepts only data: URLs by default; set TKM_ALLOW_LOCAL_IMAGES=1 to also allow
+# local file:// or plain paths (UNC paths are always rejected). --host must be a valid IPv4 literal (no fallback
+# to 0.0.0.0), --max-seq must be >= 16, and no CORS headers are emitted (same-origin / reverse-proxy only).
+
 # Vision, Whisper ASR, and Diffusion endpoints
 tkm_serve --model-dir ./SmolVLM-256M-Instruct --quant w4a16 --port 8080
 tkm_serve --whisper ./whisper-tiny --port 18092

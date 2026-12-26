@@ -154,7 +154,7 @@ static char *hf_read_whole_text(const char *path, size_t *out_len) {
 static const char *hf_find_json_key_val(const char *json, const char *key) {
     char pat[128];
     int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
-    if (plen <= 0) return NULL;
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return NULL;
     const char *p = json;
     while ((p = strstr(p, pat)) != NULL) {
         const char *q = p + plen;

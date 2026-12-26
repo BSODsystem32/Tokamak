@@ -1334,7 +1334,7 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "function updateCliCmd(){\n"
 "  const b=Math.max(1,parseInt($('g-batch').value,10)||32), st=Math.max(1,parseInt($('g-steps').value,10)||25), m=$('g-mode').value;\n"
 "  const mf=(m==='train')?' --train':(m==='infer')?' --inference':'';\n"
-"  const fn=/\\s/.test(CUR_FILE)?`\"${CUR_FILE}\"`:CUR_FILE;\n"
+"  const fn=/^[\\w.\\/-]+$/.test(CUR_FILE)?CUR_FILE:\"'\"+CUR_FILE.replace(/'/g,\"'\\\\''\")+\"'\";\n"
 "  $('g-cli-cmd').value=`tkm run ${fn} --batch ${b} --steps ${st}${mf}`;\n"
 "}\n"
 "function loadTkmFile(file){\n"

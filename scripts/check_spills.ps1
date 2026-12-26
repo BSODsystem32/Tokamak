@@ -85,7 +85,8 @@ if ($Files.Count -eq 0) {
         "src\tkm_quant_moe_kernels.cu",
         "src\tkm_kv_infer.cu",
         "src\tkm_paged_kv.cu",
-        "src\tkm_diffusion.cu"
+        "src\tkm_diffusion.cu",
+        "src\tkm_multigpu.cu"
     )
 }
 
