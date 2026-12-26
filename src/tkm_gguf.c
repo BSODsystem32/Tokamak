@@ -285,6 +285,7 @@ static int skip_gguf_val(const uint8_t *b, size_t sz, size_t *pos, uint32_t t,
             return 1;
         }
         if (et == GGUF_TYPE_STRING) {
+            if (cnt > (uint64_t)((sz - *pos) / 8u)) return 0;
             uint64_t *offs = (cnt > 0 && out_str_offs) ? (uint64_t*)malloc((size_t)cnt * sizeof(uint64_t)) : NULL;
             if (cnt > 0 && out_str_offs && !offs) return 0;
             for (uint64_t i = 0; i < cnt; i++) {
@@ -925,11 +926,12 @@ static void quantize_rows_f32_to_w8a16(const float *src_nk, int N, int K, int gs
     }
 }
 
-static inline int gguf_map_rope_src_row(int dst_r, int hd, int permute) {
-    if (!permute || hd <= 0 || (hd & 1) != 0) return dst_r;
+static inline int gguf_map_rope_src_row(int dst_r, int N, int hd, int permute) {
+    if (!permute || hd <= 0 || (hd & 1) != 0 || (N % hd) != 0) return dst_r;
     int head = dst_r / hd;
     int in_h = dst_r % hd;
-    return head * hd + ((in_h & 1) ? (hd / 2 + (in_h >> 1)) : (in_h >> 1));
+    int mapped = head * hd + ((in_h & 1) ? (hd / 2 + (in_h >> 1)) : (in_h >> 1));
+    return (mapped >= 0 && mapped < N) ? mapped : dst_r;
 }
 
 static void direct_q4_0_to_w4a16(const uint8_t *src_blocks, int N, int K,
@@ -938,7 +940,7 @@ static void direct_q4_0_to_w4a16(const uint8_t *src_blocks, int N, int K,
     size_t nb_row = (size_t)(K / 32);
     size_t k8 = (size_t)(K / 8);
     for (int n = 0; n < N; n++) {
-        int src_n = gguf_map_rope_src_row(n, rope_hd, permute_rope);
+        int src_n = gguf_map_rope_src_row(n, N, rope_hd, permute_rope);
         const uint8_t *row_b = src_blocks + (size_t)src_n * nb_row * 18u;
         uint32_t *qrow = out_q4 + (size_t)n * k8;
         uint16_t *srow = out_sc + (size_t)n * nb_row;
@@ -969,7 +971,7 @@ static void direct_q8_0_to_w8a16(const uint8_t *src_blocks, int N, int K,
                                  int8_t *out_q8, uint16_t *out_sc) {
     size_t nb_row = (size_t)(K / 32);
     for (int n = 0; n < N; n++) {
-        int src_n = gguf_map_rope_src_row(n, rope_hd, permute_rope);
+        int src_n = gguf_map_rope_src_row(n, N, rope_hd, permute_rope);
         const uint8_t *row_b = src_blocks + (size_t)src_n * nb_row * 34u;
         int8_t   *qrow = out_q8 + (size_t)n * (size_t)K;
         uint16_t *srow = out_sc + (size_t)n * nb_row;
@@ -1244,7 +1246,7 @@ static int load_gguf_quant_slice(TkmRuntime *rt, const TkmGgufFile *gf, int nid,
             float *tmp = (float*)malloc((size_t)q_N * (size_t)q_K * sizeof(float));
             if (!tmp) { free(hq4); free(hsc); free(hzp); return 0; }
             for (int r = 0; r < q_N; r++) {
-                int src_r = gguf_map_rope_src_row(r, r_hd, perm_rope);
+                int src_r = gguf_map_rope_src_row(r, q_N, r_hd, perm_rope);
                 if (!decode_ggml_row_f32(src + (size_t)src_r * rb, te->ggml_type, (size_t)q_K, tmp + (size_t)r * (size_t)q_K)) {
                     free(tmp); free(hq4); free(hsc); free(hzp); return 0;
                 }
@@ -1267,7 +1269,7 @@ static int load_gguf_quant_slice(TkmRuntime *rt, const TkmGgufFile *gf, int nid,
             float *tmp = (float*)malloc((size_t)q_N * (size_t)q_K * sizeof(float));
             if (!tmp) { free(hq8); free(hsc); return 0; }
             for (int r = 0; r < q_N; r++) {
-                int src_r = gguf_map_rope_src_row(r, r_hd, perm_rope);
+                int src_r = gguf_map_rope_src_row(r, q_N, r_hd, perm_rope);
                 if (!decode_ggml_row_f32(src + (size_t)src_r * rb, te->ggml_type, (size_t)q_K, tmp + (size_t)r * (size_t)q_K)) {
                     free(tmp); free(hq8); free(hsc); return 0;
                 }

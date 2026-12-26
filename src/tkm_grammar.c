@@ -340,9 +340,10 @@ static int ebnf_parse_char_escape(EbnfCur *c, uint8_t *out_byte) {
     }
 }
 
-static int ebnf_parse_expr_into_rule(EbnfCur *c, int rule_id);
+static int ebnf_parse_expr_into_rule(EbnfCur *c, int rule_id, int depth);
 
-static int ebnf_parse_seq(EbnfCur *c, GramAlt *alt) {
+static int ebnf_parse_seq(EbnfCur *c, GramAlt *alt, int depth) {
+    if (depth > 64) return 0;
     TkmGrammar *g = c->g;
     for (;;) {
         ebnf_skip_ws_multiline_if_cont(c);
@@ -440,7 +441,7 @@ static int ebnf_parse_seq(EbnfCur *c, GramAlt *alt) {
             char sub_name[64];
             snprintf(sub_name, sizeof(sub_name), "__grp_%d", g->next_aux_id++);
             int sub_id = gram_find_or_add_rule(g, sub_name);
-            if (sub_id < 0 || !ebnf_parse_expr_into_rule(c, sub_id)) return 0;
+            if (sub_id < 0 || !ebnf_parse_expr_into_rule(c, sub_id, depth + 1)) return 0;
             ebnf_skip_ws(c, 0);
             if (c->p >= c->end || *c->p != ')') return 0;
             c->p++;
@@ -495,12 +496,13 @@ static int ebnf_parse_seq(EbnfCur *c, GramAlt *alt) {
     return 1;
 }
 
-static int ebnf_parse_expr_into_rule(EbnfCur *c, int rule_id) {
+static int ebnf_parse_expr_into_rule(EbnfCur *c, int rule_id, int depth) {
+    if (depth > 64) return 0;
     for (;;) {
         int alt_id = gram_rule_add_alt(&c->g->rules[rule_id]);
         if (alt_id < 0) return 0;
         GramAlt *alt = &c->g->rules[rule_id].alts[alt_id];
-        if (!ebnf_parse_seq(c, alt)) return 0;
+        if (!ebnf_parse_seq(c, alt, depth)) return 0;
         ebnf_skip_ws_multiline_if_cont(c);
         if (c->p < c->end && *c->p == '|') {
             c->p++;
@@ -535,7 +537,7 @@ static int ebnf_parse_all(TkmGrammar *g, const char *text) {
 
         int rid = gram_find_or_add_rule(g, rname);
         if (rid < 0) return 0;
-        if (!ebnf_parse_expr_into_rule(&cur, rid)) return 0;
+        if (!ebnf_parse_expr_into_rule(&cur, rid, 0)) return 0;
         ebnf_skip_ws(&cur, 1);
         if (cur.p < cur.end && *cur.p == ';') cur.p++;
     }
@@ -1682,6 +1684,7 @@ static int compile_schema_node(SchemaGenCtx *ctx, const JVal *sch, const char *r
         const JVal *vmax = jobj_get(sch, "maxItems");
         int mn = (vmin && vmin->kind == JVAL_NUM) ? (int)vmin->dval : 0;
         int mx = (vmax && vmax->kind == JVAL_NUM) ? (int)vmax->dval : -1;
+        if (mn < 0 || mn > 256 || mx > 256) return 0;
         if (mn <= 0 && mx < 0) {
             char trule[64];
             snprintf(trule, sizeof(trule), "s_%d", ctx->next_id++);

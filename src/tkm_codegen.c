@@ -3866,6 +3866,10 @@ char *tkm_codegen_cuda_string_ex(const TkmGraph *g, int include_backward) {
     }
     emit_jit_attention_hooks(g, &sb, include_backward);
     emit_jit_gdn_hooks(g, &sb, include_backward);
+    if (sb.oom) {
+        free(sb.buf);
+        return NULL;
+    }
     return sb.buf;
 }
 

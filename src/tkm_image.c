@@ -294,7 +294,10 @@ static int inflate_zlib(const uint8_t *src, size_t src_len, size_t expected_out,
     if (flg & 0x20u) return 0; /* preset FDICT unsupported */
 
     DeflateBits bs = { src + 2, src_len - 2, 0, 0, 0 };
-    size_t cap = expected_out > 0 ? expected_out : 4096;
+    const size_t hard_cap = 256u * 1024u * 1024u;
+    size_t max_out = (expected_out > 0 && expected_out <= hard_cap - 65536u)
+                   ? (expected_out + 65536u) : hard_cap;
+    size_t cap = (expected_out > 0 && expected_out <= max_out) ? expected_out : 4096u;
     uint8_t *dst = (uint8_t*)malloc(cap);
     if (!dst) return 0;
     size_t dlen = 0;
@@ -327,11 +330,14 @@ static int inflate_zlib(const uint8_t *src, size_t src_len, size_t expected_out,
             uint16_t blen  = rd_u16_le(hdr4);
             uint16_t nblen = rd_u16_le(hdr4 + 2);
             if ((uint16_t)(blen ^ 0xFFFFu) != nblen) { free(dst); return 0; }
+            if (blen > max_out - dlen) { free(dst); return 0; }
             while (dlen + blen > cap) {
-                cap *= 2;
-                uint8_t *nd = (uint8_t*)realloc(dst, cap);
+                size_t ncap = (cap <= max_out / 2u) ? (cap * 2u) : max_out;
+                if (ncap < dlen + blen) ncap = dlen + blen;
+                uint8_t *nd = (uint8_t*)realloc(dst, ncap);
                 if (!nd) { free(dst); return 0; }
                 dst = nd;
+                cap = ncap;
             }
             if (!dbits_read_bytes(&bs, dst + dlen, blen)) { free(dst); return 0; }
             dlen += blen;
@@ -400,11 +406,14 @@ static int inflate_zlib(const uint8_t *src, size_t src_len, size_t expected_out,
                 int sym = 0;
                 if (!inf_decode_sym(&bs, &lit_h, &sym)) { free(dst); return 0; }
                 if (sym < 256) {
+                    if (dlen >= max_out) { free(dst); return 0; }
                     if (dlen >= cap) {
-                        cap *= 2;
-                        uint8_t *nd = (uint8_t*)realloc(dst, cap);
+                        size_t ncap = (cap <= max_out / 2u) ? (cap * 2u) : max_out;
+                        if (ncap <= dlen) ncap = dlen + 1u;
+                        uint8_t *nd = (uint8_t*)realloc(dst, ncap);
                         if (!nd) { free(dst); return 0; }
                         dst = nd;
+                        cap = ncap;
                     }
                     dst[dlen++] = (uint8_t)sym;
                 } else if (sym == 256) {
@@ -420,11 +429,14 @@ static int inflate_zlib(const uint8_t *src, size_t src_len, size_t expected_out,
                     if (!dbits_read(&bs, dst_ext[dsym], &dex)) { free(dst); return 0; }
                     size_t match_dst = (size_t)dst_base[dsym] + (size_t)dex;
                     if (match_dst == 0 || match_dst > dlen) { free(dst); return 0; }
+                    if (match_len > max_out - dlen) { free(dst); return 0; }
                     while (dlen + match_len > cap) {
-                        cap *= 2;
-                        uint8_t *nd = (uint8_t*)realloc(dst, cap);
+                        size_t ncap = (cap <= max_out / 2u) ? (cap * 2u) : max_out;
+                        if (ncap < dlen + match_len) ncap = dlen + match_len;
+                        uint8_t *nd = (uint8_t*)realloc(dst, ncap);
                         if (!nd) { free(dst); return 0; }
                         dst = nd;
+                        cap = ncap;
                     }
                     for (size_t k = 0; k < match_len; k++) {
                         dst[dlen] = dst[dlen - match_dst];
@@ -798,9 +810,9 @@ static int jbits_huff_decode(JpgBits *jb, const JpgHuff *h, uint8_t *out_sym) {
 }
 
 static int jpg_extend(int v, int t) {
-    if (t == 0) return 0;
+    if (t <= 0 || t > 16) return 0;
     int vt = 1 << (t - 1);
-    return (v < vt) ? (v + ((-1) << t) + 1) : v;
+    return (v < vt) ? (v - (1 << t) + 1) : v;
 }
 
 static void jpg_idct_8x8(const float block[64], uint8_t *dst, int dst_stride) {
