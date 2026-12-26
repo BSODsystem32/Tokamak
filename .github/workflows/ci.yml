@@ -86,6 +86,14 @@ jobs:
           make install DESTDIR=/tmp/tkm-stage PREFIX=/usr/local CUDA_HOME=/usr/local/cuda-12.6
           test -f /tmp/tkm-stage/usr/local/lib/pkgconfig/tokamak.pc
           test -f /tmp/tkm-stage/usr/local/lib/cmake/Tokamak/TokamakConfig.cmake
+          if command -v pkg-config >/dev/null 2>&1; then
+            PKG_CONFIG_PATH=/tmp/tkm-stage/usr/local/lib/pkgconfig pkg-config --validate tokamak
+            cc -O2 examples/sdk_minimal.c \
+              $(PKG_CONFIG_PATH=/tmp/tkm-stage/usr/local/lib/pkgconfig pkg-config --define-variable=prefix=/tmp/tkm-stage/usr/local --cflags --libs tokamak) \
+              -o /tmp/sdk_minimal_pkgcfg
+            /tmp/sdk_minimal_pkgcfg --batch 2 --infer
+            rm -f /tmp/sdk_minimal_pkgcfg
+          fi
           make uninstall DESTDIR=/tmp/tkm-stage PREFIX=/usr/local
           ./hf_vlm_chat --help > /dev/null
           ./hf_whisper_asr --help > /dev/null

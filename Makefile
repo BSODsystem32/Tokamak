@@ -238,7 +238,7 @@ install: tkm libtkm.so libtkm.a
 	install -m 755 tkm "$(DESTDIR)$(PREFIX)/bin/tkm"
 	install -m 755 libtkm.so "$(DESTDIR)$(PREFIX)/lib/libtkm.so"
 	install -m 644 libtkm.a "$(DESTDIR)$(PREFIX)/lib/libtkm.a"
-	install -m 644 include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h "$(DESTDIR)$(PREFIX)/include/"
+	install -m 644 include/tkm.h "$(DESTDIR)$(PREFIX)/include/tkm.h"
 	sed -e "s|@PREFIX@|$(PREFIX)|g" \
 	    -e "s|@VERSION@|$(TKM_VERSION)|g" \
 	    -e "s|@CUDA_HOME@|$(CUDA_HOME)|g" \
@@ -252,10 +252,6 @@ uninstall:
 	      "$(DESTDIR)$(PREFIX)/lib/libtkm.so" \
 	      "$(DESTDIR)$(PREFIX)/lib/libtkm.a" \
 	      "$(DESTDIR)$(PREFIX)/include/tkm.h" \
-	      "$(DESTDIR)$(PREFIX)/include/tkm_tokenizer.h" \
-	      "$(DESTDIR)$(PREFIX)/include/tkm_grammar.h" \
-	      "$(DESTDIR)$(PREFIX)/include/tkm_image.h" \
-	      "$(DESTDIR)$(PREFIX)/include/tkm_audio.h" \
 	      "$(DESTDIR)$(PREFIX)/lib/pkgconfig/tokamak.pc" \
 	      "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak/TokamakConfig.cmake"
 	@rmdir "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak" 2>/dev/null || true

@@ -12,6 +12,7 @@
 #                            for Tokamak::tokamak. Explicit targets Tokamak::tokamak_shared and
 #                            Tokamak::tokamak_static are also provided when available.
 
+include(CMakeFindDependencyMacro)
 include(FindPackageHandleStandardArgs)
 
 # Locate SDK root from either:
@@ -79,7 +80,7 @@ if(TOKAMAK_INCLUDE_DIR AND EXISTS "${TOKAMAK_INCLUDE_DIR}/tkm.h")
     endif()
 endif()
 
-find_package(CUDAToolkit REQUIRED)
+find_dependency(CUDAToolkit)
 
 set(_tokamak_any_lib "")
 if(TOKAMAK_SHARED_LIBRARY)
@@ -95,7 +96,7 @@ find_package_handle_standard_args(Tokamak
 
 if(Tokamak_FOUND)
     if(TOKAMAK_SHARED_LIBRARY AND NOT TARGET Tokamak::tokamak_shared)
-        add_library(Tokamak::tokamak_shared SHARED IMPORTED)
+        add_library(Tokamak::tokamak_shared SHARED IMPORTED GLOBAL)
         set_target_properties(Tokamak::tokamak_shared PROPERTIES
             INTERFACE_INCLUDE_DIRECTORIES "${TOKAMAK_INCLUDE_DIR}"
         )
@@ -117,7 +118,7 @@ if(Tokamak_FOUND)
     endif()
 
     if(TOKAMAK_STATIC_LIBRARY AND NOT TARGET Tokamak::tokamak_static)
-        add_library(Tokamak::tokamak_static STATIC IMPORTED)
+        add_library(Tokamak::tokamak_static STATIC IMPORTED GLOBAL)
         set_target_properties(Tokamak::tokamak_static PROPERTIES
             IMPORTED_LOCATION "${TOKAMAK_STATIC_LIBRARY}"
             INTERFACE_INCLUDE_DIRECTORIES "${TOKAMAK_INCLUDE_DIR}"
