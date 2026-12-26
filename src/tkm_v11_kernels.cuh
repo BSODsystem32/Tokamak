@@ -389,25 +389,25 @@ __global__ __launch_bounds__(256, 4)
 void k_add_bias_row_h(__half * __restrict__ Y,
                       const float * __restrict__ bias,
                       const int32_t * __restrict__ d_active_rows,
-                      int max_rows, int N) {
+                      int max_rows, int N, int is_bf16) {
     int act_rows = d_active_rows ? *d_active_rows : max_rows;
     if (act_rows > max_rows) act_rows = max_rows;
     int idx = blockIdx.x * 256 + threadIdx.x;
     int total = act_rows * N;
     if (idx >= total) return;
     int col = idx % N;
-    Y[idx] = __float2half(__half2float(Y[idx]) + bias[col]);
+    tkm_st_act(&Y[idx], tkm_ld_act(&Y[idx], is_bf16) + bias[col], is_bf16);
 }
 
 __global__ __launch_bounds__(256, 4)
 void k_reduce_bias_bwd_h(const __half * __restrict__ dY,
                          float * __restrict__ dbias,
-                         int rows, int N, int accum) {
+                         int rows, int N, int accum, int is_bf16) {
     int col = blockIdx.x * 256 + threadIdx.x;
     if (col >= N) return;
     float sum = 0.0f;
     for (int r = 0; r < rows; r++) {
-        sum += __half2float(__ldg(&dY[(size_t)r * (size_t)N + (size_t)col]));
+        sum += tkm_ld_act(&dY[(size_t)r * (size_t)N + (size_t)col], is_bf16);
     }
     if (accum) dbias[col] += sum;
     else       dbias[col]  = sum;
@@ -422,7 +422,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
                         const int32_t * __restrict__ d_active_q_rows,
                         const int32_t * __restrict__ d_kv_len,
                         int B, int q_len_cap, int kv_len_fallback,
-                        int q_heads, int kv_heads, int hd, float scale) {
+                        int q_heads, int kv_heads, int hd, float scale, int is_bf16) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
 
@@ -436,7 +436,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
     if (warp_global >= total_warps) return;
 
     int kv_len = d_kv_len ? *d_kv_len : kv_len_fallback;
-    if (kv_len <= 0) kv_len = kv_len_fallback;
+    if (kv_len <= 0 || kv_len > kv_len_fallback) kv_len = kv_len_fallback;
 
     int qh = warp_global % q_heads;
     int tq = warp_global / q_heads;
@@ -447,15 +447,15 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
     int q_stride  = q_heads * hd;
     int kv_stride = kv_heads * hd;
     const __half *q_vec = Q + ((size_t)b * (size_t)q_len_cap + (size_t)qi) * (size_t)q_stride + (size_t)(qh * hd);
-    const __half *kb    = K_enc + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
-    const __half *vb    = V_enc + (size_t)b * (size_t)kv_len * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *kb    = K_enc + (size_t)b * (size_t)kv_len_fallback * (size_t)kv_stride + (size_t)(kvh * hd);
+    const __half *vb    = V_enc + (size_t)b * (size_t)kv_len_fallback * (size_t)kv_stride + (size_t)(kvh * hd);
 
     float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int c = 0; c < 4; c++) {
         int d = lane + c * 32;
-        if (d < hd) q_reg[c] = __half2float(__ldg(&q_vec[d]));
+        if (d < hd) q_reg[c] = tkm_ld_act(&q_vec[d], is_bf16);
     }
 
     float m_prev = -1e30f;
@@ -467,7 +467,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < 4; c++) {
             int d = lane + c * 32;
-            if (d < hd) dot = fmaf(q_reg[c], __half2float(__ldg(&k_vec[d])), dot);
+            if (d < hd) dot = fmaf(q_reg[c], tkm_ld_act(&k_vec[d], is_bf16), dot);
         }
         #pragma unroll
         for (int sh = 16; sh >= 1; sh >>= 1) {
@@ -482,7 +482,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < 4; c++) {
             int d = lane + c * 32;
-            if (d < hd) o_acc[c] = fmaf(p, __half2float(__ldg(&v_vec[d])), o_acc[c] * alpha);
+            if (d < hd) o_acc[c] = fmaf(p, tkm_ld_act(&v_vec[d], is_bf16), o_acc[c] * alpha);
         }
     }
 
@@ -491,7 +491,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
     #pragma unroll
     for (int c = 0; c < 4; c++) {
         int d = lane + c * 32;
-        if (d < hd) o_vec[d] = __float2half(o_acc[c] * inv_l);
+        if (d < hd) tkm_st_act(&o_vec[d], o_acc[c] * inv_l, is_bf16);
     }
     if (lse_out && lane == 0) {
         lse_out[((size_t)b * (size_t)q_len_cap + (size_t)qi) * (size_t)q_heads + (size_t)qh] =
@@ -1038,10 +1038,12 @@ static inline void launch_gdn_recur_fwd(
         k_gdn_recur_fwd<0, 64><<<B * H, 64, 0, stream>>>(
             QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
             d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
-    } else {
+    } else if (D <= 128) {
         k_gdn_recur_fwd<0, 128><<<B * H, 128, 0, stream>>>(
             QKV_h, BA_h, b_ba, Out_h, state_inout, spec_states_out, chk_states,
             d_active_rows, d_seq_slots, B, T_run, T_cap, H, D, load_state);
+    } else {
+        fprintf(stderr, "[TKM GDN Error] Unsupported head_dim=%d (> 128) in launch_gdn_recur_fwd.\n", D);
     }
 }
 
@@ -1561,15 +1563,20 @@ void k_moe_group_gather_x(const __half * __restrict__ X,
     __shared__ int s_pos;
     if (threadIdx.x == 0) {
         int e = topk_idx[rk];
-        if (e < 0 || e >= E) e = 0;
-        int slot = atomicAdd(&grp_cnt[e], 1);
-        int pos  = grp_off[e] + slot;
-        grp_rk[pos]    = rk;
-        rk_to_pos[rk]  = pos;
-        s_pos = pos;
+        if (e < 0 || e >= E) {
+            rk_to_pos[rk] = -1;
+            s_pos = -1;
+        } else {
+            int slot = atomicAdd(&grp_cnt[e], 1);
+            int pos  = grp_off[e] + slot;
+            grp_rk[pos]    = rk;
+            rk_to_pos[rk]  = pos;
+            s_pos = pos;
+        }
     }
     __syncthreads();
     int pos = s_pos;
+    if (pos < 0) return;
     int r   = rk / K_top;
     const __half *src = X + (size_t)r * (size_t)C;
     __half       *dst = grp_x + (size_t)pos * (size_t)C;

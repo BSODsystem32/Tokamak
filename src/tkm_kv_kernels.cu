@@ -42,6 +42,7 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
                               const __half * __restrict__ V_cache,
                               __half * __restrict__ Out_ptr,
                               const int32_t * __restrict__ d_base_pos,
+                              const int32_t * __restrict__ d_dyn_clen,
                               int B, int chunk_len, int seq_cap, int max_seq_len,
                               int Q_H, int KV_H, int q_row_stride,
                               float scale, int causal, float softcap, int window) {
@@ -49,7 +50,10 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
     int s    = blockIdx.y;
-    if (b >= B || s >= chunk_len) return;
+    int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
+    if (eff_clen < 1) eff_clen = 1;
+    if (eff_clen > chunk_len) eff_clen = chunk_len;
+    if (b >= B || s >= eff_clen) return;
 
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -58,7 +62,7 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
     int base_pos = *d_base_pos;
     int q_pos = base_pos + s;
     if (q_pos >= max_seq_len) q_pos = max_seq_len - 1;
-    int max_k = causal ? q_pos : (base_pos + chunk_len - 1);
+    int max_k = causal ? q_pos : (base_pos + eff_clen - 1);
     if (max_k >= max_seq_len) max_k = max_seq_len - 1;
     if (max_k < 0) max_k = 0;
     int min_k = (causal && window > 0 && (q_pos - window + 1) > 0) ? (q_pos - window + 1) : 0;
@@ -267,6 +271,7 @@ void k_gqa_kvcache_attn_fwd_q8(const __half * __restrict__ Q_ptr,
                                const __half * __restrict__ V_sc,
                                __half * __restrict__ Out_ptr,
                                const int32_t * __restrict__ d_base_pos,
+                               const int32_t * __restrict__ d_dyn_clen,
                                int B, int chunk_len, int seq_cap, int max_seq_len,
                                int Q_H, int KV_H, int q_row_stride,
                                float scale, int causal, float softcap, int window) {
@@ -274,7 +279,10 @@ void k_gqa_kvcache_attn_fwd_q8(const __half * __restrict__ Q_ptr,
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
     int s    = blockIdx.y;
-    if (b >= B || s >= chunk_len) return;
+    int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
+    if (eff_clen < 1) eff_clen = 1;
+    if (eff_clen > chunk_len) eff_clen = chunk_len;
+    if (b >= B || s >= eff_clen) return;
 
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -283,7 +291,7 @@ void k_gqa_kvcache_attn_fwd_q8(const __half * __restrict__ Q_ptr,
     int base_pos = *d_base_pos;
     int q_pos = base_pos + s;
     if (q_pos >= max_seq_len) q_pos = max_seq_len - 1;
-    int max_k = causal ? q_pos : (base_pos + chunk_len - 1);
+    int max_k = causal ? q_pos : (base_pos + eff_clen - 1);
     if (max_k >= max_seq_len) max_k = max_seq_len - 1;
     if (max_k < 0) max_k = 0;
     int min_k = (causal && window > 0 && (q_pos - window + 1) > 0) ? (q_pos - window + 1) : 0;
@@ -512,6 +520,7 @@ void k_gqa_kvcache_attn_fwd_q4(const __half * __restrict__ Q_ptr,
                                const uint8_t * __restrict__ K_ex_idx,
                                __half * __restrict__ Out_ptr,
                                const int32_t * __restrict__ d_base_pos,
+                               const int32_t * __restrict__ d_dyn_clen,
                                int B, int chunk_len, int seq_cap, int max_seq_len,
                                int Q_H, int KV_H, int q_row_stride,
                                float scale, int causal, float softcap, int window) {
@@ -520,7 +529,10 @@ void k_gqa_kvcache_attn_fwd_q4(const __half * __restrict__ Q_ptr,
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
     int s    = blockIdx.y;
-    if (b >= B || s >= chunk_len) return;
+    int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
+    if (eff_clen < 1) eff_clen = 1;
+    if (eff_clen > chunk_len) eff_clen = chunk_len;
+    if (b >= B || s >= eff_clen) return;
 
     int wid  = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -530,7 +542,7 @@ void k_gqa_kvcache_attn_fwd_q4(const __half * __restrict__ Q_ptr,
     int base_pos = *d_base_pos;
     int q_pos = base_pos + s;
     if (q_pos >= max_seq_len) q_pos = max_seq_len - 1;
-    int max_k = causal ? q_pos : (base_pos + chunk_len - 1);
+    int max_k = causal ? q_pos : (base_pos + eff_clen - 1);
     if (max_k >= max_seq_len) max_k = max_seq_len - 1;
     if (max_k < 0) max_k = 0;
     int min_k = (causal && window > 0 && (q_pos - window + 1) > 0) ? (q_pos - window + 1) : 0;
@@ -1114,6 +1126,10 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                                     const __half *Q_p, const __half *K_p, const __half *V_p,
                                     __half *out_ptr) {
     int hd = n->head_dim;
+    if (hd != 64 && hd != 128) {
+        fprintf(stderr, "[TKM KV-Cache Error] Unsupported head_dim=%d (only 64 and 128 are supported).\n", hd);
+        return;
+    }
     int fused = (n->in1 < 0);
     int q_stride  = fused ? ((n->q_heads + 2 * n->kv_heads) * hd) : (n->q_heads * hd);
     int kv_stride = fused ? q_stride : (n->kv_heads * hd);
@@ -1171,14 +1187,14 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 k_gqa_kvcache_attn_fwd_q8<64, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
                     rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             } else {
                 k_gqa_kvcache_attn_fwd_q8<128, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
                     rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             }
@@ -1242,7 +1258,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
                     rt->kv.d_k_zp[slot], rt->kv.d_v_zp[slot],
                     rt->kv.d_k_ex_val[slot], rt->kv.d_k_ex_idx[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             } else {
@@ -1251,7 +1267,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
                     rt->kv.d_k_zp[slot], rt->kv.d_v_zp[slot],
                     rt->kv.d_k_ex_val[slot], rt->kv.d_k_ex_idx[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             }
@@ -1293,13 +1309,13 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
             if (hd == 64) {
                 k_gqa_kvcache_attn_fwd_h<64, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             } else {
                 k_gqa_kvcache_attn_fwd_h<128, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
-                    out_ptr, rt->kv.d_kv_pos, B, clen, seq_cap, rt->kv.max_seq_len,
+                    out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
             }

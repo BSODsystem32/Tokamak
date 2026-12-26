@@ -242,10 +242,10 @@ static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
         "    float acc = 0.f;\n"
         "#pragma unroll\n"
         "    for (int i = 0; i < 64; i++) {\n"
-        "#pragma unroll\n"
-        "        for (int j = 0; j < 64; j++) acc = fmaf(v[i], v[(i * 7 + j * 13) & 63], acc);\n"
+        "        acc = fmaf(v[i], v[(i * 7 + 13) & 63] + acc, 0.25f);\n"
         "    }\n"
-        "    out[threadIdx.x] = acc;\n"
+        "#pragma unroll\n"
+        "    for (int i = 0; i < 64; i++) out[threadIdx.x + i * n] = v[i] + acc;\n"
         "}\n";
     const char *clean =
         "extern \"C\" __global__ void __launch_bounds__(256)\n"

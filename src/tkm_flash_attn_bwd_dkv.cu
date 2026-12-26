@@ -444,25 +444,45 @@ void k_gqa_flash_attn_mma64_bwd_dkv(const ActT * __restrict__ Q_ptr,
     if (k_pos0 < Seq) {
         ActT *dk0 = b_dk + (size_t)k_pos0 * kv_row_stride;
         ActT *dv0 = b_dv + (size_t)k_pos0 * kv_row_stride;
+        int aligned0 = ((((uintptr_t)dk0 | (uintptr_t)dv0) & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
-            *reinterpret_cast<uint32_t*>(&dk0[col]) = tkm_pack_f32x2<ActT>(
+            uint32_t pk_k = tkm_pack_f32x2<ActT>(
                 tkm_to_float<ActT>(dk0[col]) + dk_reg[d][0], tkm_to_float<ActT>(dk0[col + 1]) + dk_reg[d][1]);
-            *reinterpret_cast<uint32_t*>(&dv0[col]) = tkm_pack_f32x2<ActT>(
+            uint32_t pk_v = tkm_pack_f32x2<ActT>(
                 tkm_to_float<ActT>(dv0[col]) + dv_reg[d][0], tkm_to_float<ActT>(dv0[col + 1]) + dv_reg[d][1]);
+            if (aligned0) {
+                *reinterpret_cast<uint32_t*>(&dk0[col]) = pk_k;
+                *reinterpret_cast<uint32_t*>(&dv0[col]) = pk_v;
+            } else {
+                const ActT *p2k = reinterpret_cast<const ActT*>(&pk_k);
+                const ActT *p2v = reinterpret_cast<const ActT*>(&pk_v);
+                dk0[col] = p2k[0]; dk0[col + 1] = p2k[1];
+                dv0[col] = p2v[0]; dv0[col + 1] = p2v[1];
+            }
         }
     }
     if (k_pos1 < Seq) {
         ActT *dk1 = b_dk + (size_t)k_pos1 * kv_row_stride;
         ActT *dv1 = b_dv + (size_t)k_pos1 * kv_row_stride;
+        int aligned1 = ((((uintptr_t)dk1 | (uintptr_t)dv1) & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
-            *reinterpret_cast<uint32_t*>(&dk1[col]) = tkm_pack_f32x2<ActT>(
+            uint32_t pk_k = tkm_pack_f32x2<ActT>(
                 tkm_to_float<ActT>(dk1[col]) + dk_reg[d][2], tkm_to_float<ActT>(dk1[col + 1]) + dk_reg[d][3]);
-            *reinterpret_cast<uint32_t*>(&dv1[col]) = tkm_pack_f32x2<ActT>(
+            uint32_t pk_v = tkm_pack_f32x2<ActT>(
                 tkm_to_float<ActT>(dv1[col]) + dv_reg[d][2], tkm_to_float<ActT>(dv1[col + 1]) + dv_reg[d][3]);
+            if (aligned1) {
+                *reinterpret_cast<uint32_t*>(&dk1[col]) = pk_k;
+                *reinterpret_cast<uint32_t*>(&dv1[col]) = pk_v;
+            } else {
+                const ActT *p2k = reinterpret_cast<const ActT*>(&pk_k);
+                const ActT *p2v = reinterpret_cast<const ActT*>(&pk_v);
+                dk1[col] = p2k[0]; dk1[col + 1] = p2k[1];
+                dv1[col] = p2v[0]; dv1[col + 1] = p2v[1];
+            }
         }
     }
 #endif
@@ -497,6 +517,15 @@ static void tkm_launch_mma64_bwd_dkv_inst(const ActT *Q_p, const ActT *K_p, cons
         B, Seq, Q_H, KV_H, q_stride, kv_stride, sc, causal, softcap, window, win_2d, grid_w);
 }
 
+static int tkm_mma64_bwd_dkv_bin_ok(void) {
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, (const void*)k_gqa_flash_attn_mma64_bwd_dkv<64, __half>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return (attr.binaryVersion >= 80) ? 1 : 0;
+}
+
 int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int nid,
                                          const __half *Q_p, const __half *K_p, const __half *V_p,
                                          const __half *out_act, const __half *dout,
@@ -505,7 +534,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
                                          int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128)) {
+    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128) && tkm_mma64_bwd_dkv_bin_ok()) {
         dim3 grid64(grid_kv.x, (unsigned int)((Seq + 63) / 64), 1);
         if (hd == 64 && is_bf16) {
             tkm_launch_mma64_bwd_dkv_inst<64, __nv_bfloat16>(

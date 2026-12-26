@@ -63,17 +63,20 @@ static __device__ __forceinline__ float tkm_w4_dot8_f4(uint32_t pq, float4 xv, _
     uint32_t r15 = __byte_perm(x01, x45, 0x7632u);
     uint32_t r26 = __byte_perm(x23, x67, 0x5410u);
     uint32_t r37 = __byte_perm(x23, x67, 0x7632u);
-    __half2 w04 = tkm_w4_lop3_h2(pq,       bias_h2);
-    __half2 w15 = tkm_w4_lop3_h2(pq >> 4,  bias_h2);
-    __half2 w26 = tkm_w4_lop3_h2(pq >> 8,  bias_h2);
-    __half2 w37 = tkm_w4_lop3_h2(pq >> 12, bias_h2);
+    /* Scale integer weights in [-15, 15] by 2^-5 (= 1/32) before FP16x2 FMA so
+       |x0*w0 + x1*w1| <= (30/32)*65504 < 65504 for any finite FP16 activation x. */
+    const __half2 inv32 = __float2half2_rn(0.03125f);
+    __half2 w04 = __hmul2(tkm_w4_lop3_h2(pq,       bias_h2), inv32);
+    __half2 w15 = __hmul2(tkm_w4_lop3_h2(pq >> 4,  bias_h2), inv32);
+    __half2 w26 = __hmul2(tkm_w4_lop3_h2(pq >> 8,  bias_h2), inv32);
+    __half2 w37 = __hmul2(tkm_w4_lop3_h2(pq >> 12, bias_h2), inv32);
     __half2 p0  = __hfma2(*reinterpret_cast<const __half2*>(&r15), w15,
                           __hmul2(*reinterpret_cast<const __half2*>(&r04), w04));
     __half2 p1  = __hfma2(*reinterpret_cast<const __half2*>(&r37), w37,
                           __hmul2(*reinterpret_cast<const __half2*>(&r26), w26));
     float2 f0 = __half22float2(p0);
     float2 f1 = __half22float2(p1);
-    return (f0.x + f0.y) + (f1.x + f1.y);
+    return 32.0f * ((f0.x + f0.y) + (f1.x + f1.y));
 }
 
 static __device__ __forceinline__ float tkm_w8_dot8_f4(int2 pw, float4 xv) {
@@ -1194,6 +1197,7 @@ void k_moe_bwd_w_and_dg(const __half * __restrict__ dOut,
     int r = blockIdx.x * 8 + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (r >= rows) return;
+    if (K_top > 16) K_top = 16;
 
     const __half *dyr = dOut + (size_t)r * (size_t)C;
     float dw_loc[16];
@@ -1909,7 +1913,9 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
             mse_row_sum += diff * diff;
             grad = (2.0f / (float)cols) * prob * (diff - brier_dot);
         }
-        tkm_st_act(&dz_row[c], grad * out_scale, is_bf16);
+        if (dz_row) {
+            tkm_st_act(&dz_row[c], grad * out_scale, is_bf16);
+        }
     }
     if (loss_kind == 2 && loss_acc) {
         for (int m = 16; m >= 1; m >>= 1) mse_row_sum += __shfl_xor_sync(0xffffffff, mse_row_sum, m);
@@ -2323,7 +2329,7 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          float * __restrict__ out_logprobs,
                                          __half * __restrict__ dlogits,
                                          float * __restrict__ loss_acc,
-                                         int rows, int cols) {
+                                         int rows, int cols, int is_bf16) {
     int warp_in_blk = threadIdx.x >> 5;
     int lane        = threadIdx.x & 31;
     int r           = blockIdx.x * 8 + warp_in_blk;
@@ -2336,14 +2342,14 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
     if (lbl < 0 || lbl >= cols) {
         if (out_logprobs && lane == 0) out_logprobs[r] = 0.0f;
         if (dz_row) {
-            for (int c = lane; c < cols; c += 32) dz_row[c] = __float2half(0.0f);
+            for (int c = lane; c < cols; c += 32) tkm_st_act(&dz_row[c], 0.0f, is_bf16);
         }
         return;
     }
 
     float mx = -1e30f;
     for (int c = lane; c < cols; c += 32) {
-        float v = __half2float(z_row[c]);
+        float v = tkm_ld_act(&z_row[c], is_bf16);
         if (v > mx) mx = v;
     }
     for (int m = 16; m >= 1; m >>= 1) {
@@ -2352,10 +2358,10 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
     }
 
     float sum = 0.0f;
-    for (int c = lane; c < cols; c += 32) sum += expf(__half2float(z_row[c]) - mx);
+    for (int c = lane; c < cols; c += 32) sum += expf(tkm_ld_act(&z_row[c], is_bf16) - mx);
     for (int m = 16; m >= 1; m >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, m);
 
-    float log_p = (__half2float(z_row[lbl]) - mx) - logf(fmaxf(sum, 1e-30f));
+    float log_p = (tkm_ld_act(&z_row[lbl], is_bf16) - mx) - logf(fmaxf(sum, 1e-30f));
     if (out_logprobs && lane == 0) out_logprobs[r] = log_p;
 
     if (dz_row && row_weights) {
@@ -2363,9 +2369,9 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
         float ls = d_loss_scale ? (*d_loss_scale) : 1.0f;
         if (loss_acc && lane == 0) atomicAdd(loss_acc, -w * log_p);
         for (int c = lane; c < cols; c += 32) {
-            float prob = expf(__half2float(z_row[c]) - mx) / fmaxf(sum, 1e-30f);
+            float prob = expf(tkm_ld_act(&z_row[c], is_bf16) - mx) / fmaxf(sum, 1e-30f);
             float target = (c == lbl) ? 1.0f : 0.0f;
-            dz_row[c] = __float2half((prob - target) * w * ls);
+            tkm_st_act(&dz_row[c], (prob - target) * w * ls, is_bf16);
         }
     }
 }

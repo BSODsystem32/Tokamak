@@ -671,7 +671,11 @@ void tkm_rebuild_all_group_abis(TkmGraph *g);
 void tkm_build_paged_sub_graph_for_audit(const TkmGraph *src_g, TkmGraph *dst_g,
                                          int logits_nid, int batch_sz, int seq_len);
 }
+#define TKM_SET_DEV(rt) do { if ((rt) && (rt)->device_id >= 0) CUDA_CHECK(cudaSetDevice((rt)->device_id)); } while (0)
+
 void tkm_gpu_invalidate_step_graphs(TkmRuntime *rt);
+void tkm_gpu_destroy_kv_graphs(TkmRuntime *rt);
+void tkm_gpu_recapture_kv_decode_graph(TkmRuntime *rt);
 
 /* NVRTC compilation & cache interface (src/tkm_nvrtc.cu) */
 void tkm_gpu_compile_nvrtc_module(int strict_ieee, const char *cuda_src,
@@ -1022,7 +1026,7 @@ void k_token_logprob_and_weighted_grad_h(const __half * __restrict__ logits,
                                          float * __restrict__ out_logprobs,
                                          __half * __restrict__ dlogits,
                                          float * __restrict__ loss_acc,
-                                         int rows, int cols);
+                                         int rows, int cols, int is_bf16 = 0);
 __global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n, int is_bf16);
 __global__ void k_f16_to_f32(const __half * __restrict__ src, float * __restrict__ dst, int n, int is_bf16);
 __global__ void k_fill_f16(__half * __restrict__ dst, int n, float val, int is_bf16);
@@ -1274,11 +1278,11 @@ __global__ __launch_bounds__(256, 4)
 void k_add_bias_row_h(__half * __restrict__ Y,
                       const float * __restrict__ bias,
                       const int32_t * __restrict__ d_active_rows,
-                      int max_rows, int N);
+                      int max_rows, int N, int is_bf16 = 0);
 __global__ __launch_bounds__(256, 4)
 void k_reduce_bias_bwd_h(const __half * __restrict__ dY,
                          float * __restrict__ dbias,
-                         int rows, int N, int accum);
+                         int rows, int N, int accum, int is_bf16 = 0);
 __global__ __launch_bounds__(256, 4)
 void k_cross_attn_fwd_h(const __half * __restrict__ Q,
                         const __half * __restrict__ K_enc,
@@ -1288,7 +1292,7 @@ void k_cross_attn_fwd_h(const __half * __restrict__ Q,
                         const int32_t * __restrict__ d_active_q_rows,
                         const int32_t * __restrict__ d_kv_len,
                         int B, int q_len_cap, int kv_len_fallback,
-                        int q_heads, int kv_heads, int hd, float scale);
+                        int q_heads, int kv_heads, int hd, float scale, int is_bf16 = 0);
 __global__ __launch_bounds__(256, 4)
 void k_cross_attn_bwd_dq_h(const __half * __restrict__ Q,
                            const __half * __restrict__ K_enc,
