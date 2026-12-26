@@ -4,7 +4,7 @@
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.5.0-blue" alt="Release v14.5.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.6.0-blue" alt="Release v14.6.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
@@ -192,7 +192,7 @@ int main(void) {
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contributor workflow, automated CI vs. local GPU gate, zero-spill policy & PR checklist |
 | **[docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md)** | Authoring & contributing formula-defined research operators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.5.0`) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.6.0`) |
 
 ---
 

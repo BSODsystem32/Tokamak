@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BSODsystem32
 
 /*
- * include/tkm.h -- Tokamak (tkm) v14.5.0 Complete JIT Engine & C API Header
+ * include/tkm.h -- Tokamak (tkm) v14.6.0 Complete JIT Engine & C API Header
  *   1. Loop Macro Expansion (`block x N: { ... }`) & Hierarchical Scope Naming
  *   2. Multi-Scheme PRNGs (Xorshift32, Wang+Xorshift32, PCG32, Philox4x32-7)
  *   3. Fused 2D Coordinate+Pixel Augmentation, Twin-Branch GLU, & 3-Way QKV+QKNorm+M-RoPE/2D-RoPE
@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define TKM_VERSION_MAJOR 14
-#define TKM_VERSION_MINOR 5
+#define TKM_VERSION_MINOR 6
 #define TKM_VERSION_PATCH 0
-#define TKM_VERSION_STR   "14.5.0"
+#define TKM_VERSION_STR   "14.6.0"
 
 #define TKM_MAX_NODES     4096
 #define TKM_MAX_GROUPS    1024

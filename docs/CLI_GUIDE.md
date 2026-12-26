@@ -10,7 +10,7 @@ Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI
 Check GPU model, compute capability (`sm_XX`), SM count, VRAM, CUDA driver/runtime/NVRTC versions, and persistent CUBIN cache health before running workloads or filing issues:
 
 ```bash
-tkm --version            # Print Tokamak version (e.g. Tokamak v14.5.0)
+tkm --version            # Print Tokamak version (e.g. Tokamak v14.6.0)
 tkm --help               # Show CLI usage summary
 tkm doctor               # Human-readable GPU / CUDA / NVRTC / cache diagnostic report
 tkm doctor --json        # Machine-readable JSON output for CI & cluster health scripts
