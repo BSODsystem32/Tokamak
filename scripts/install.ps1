@@ -60,10 +60,13 @@ try {
         Write-Host "[Tokamak] SHA256 verified OK." -ForegroundColor Green
     }
 
-    $ResolvedInstall = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
-    $DriveRoot = [System.IO.Path]::GetPathRoot($ResolvedInstall).TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        throw "Refusing to install into empty InstallDir."
+    }
+    $FullInstall = [System.IO.Path]::GetFullPath($InstallDir)
+    $ResolvedInstall = $FullInstall.TrimEnd('\', '/')
+    $DriveRoot = [System.IO.Path]::GetPathRoot($FullInstall)
     $Forbidden = @(
-        "",
         $DriveRoot,
         $env:USERPROFILE,
         $env:LOCALAPPDATA,
