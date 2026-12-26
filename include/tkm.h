@@ -31,6 +31,11 @@
 extern "C" {
 #endif
 
+#define TKM_VERSION_MAJOR 14
+#define TKM_VERSION_MINOR 4
+#define TKM_VERSION_PATCH 1
+#define TKM_VERSION_STR   "14.4.1"
+
 #define TKM_MAX_NODES     4096
 #define TKM_MAX_GROUPS    1024
 #define TKM_MAX_BUFFERS   2048
@@ -955,6 +960,32 @@ TKM_API int         tkm_gpu_whisper_log_mel(const float *pcm_16k,
                                             int n_mels,
                                             int n_frames_target,
                                             float *out_mel_tm);
+
+/* Single-Source Version & Environment Diagnostics (`tkm --version`, `tkm doctor`) */
+typedef struct {
+    int    cuda_driver_version;   /* e.g. 12060 (0 if unavailable) */
+    int    cuda_runtime_version;  /* e.g. 13030 (CUDART_VERSION)   */
+    int    nvrtc_major;
+    int    nvrtc_minor;
+    int    gpu_count;
+    int    driver_ok;             /* 1 if driver >= runtime && gpu_count > 0 */
+    int    sm_major;
+    int    sm_minor;
+    int    sm_count;
+    int    has_bf16;              /* 1 if sm >= 80 */
+    int    has_fp8;               /* 1 if sm >= 89 */
+    double vram_free_mb;
+    double vram_total_mb;
+    int    cache_enabled;
+    int    cache_files;
+    double cache_size_mb;
+    char   gpu_name[128];
+    char   cache_dir[512];
+    char   error_msg[256];
+} TkmDoctorReport;
+
+TKM_API const char *tkm_version(void);
+TKM_API int         tkm_diagnose_env(TkmDoctorReport *out);
 
 #ifdef __cplusplus
 }

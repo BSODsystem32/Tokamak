@@ -46,15 +46,113 @@ static int graph_has_loss_sink(const TkmGraph *g) {
 
 static char *load_text_file(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) { perror(path); exit(1); }
+    if (!f) {
+        fprintf(stderr, "[Error] Cannot open '%s': ", path);
+        perror("");
+        exit(1);
+    }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
+    if (sz < 0) {
+        fprintf(stderr, "[Error] Failed to determine size of '%s'.\n", path);
+        fclose(f);
+        exit(1);
+    }
     fseek(f, 0, SEEK_SET);
     char *buf = (char*)malloc((size_t)sz + 1);
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { perror("fread"); exit(1); }
+    if (!buf) {
+        fprintf(stderr, "[Error] Out of memory reading '%s'.\n", path);
+        fclose(f);
+        exit(1);
+    }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        perror("fread");
+        free(buf);
+        fclose(f);
+        exit(1);
+    }
     buf[sz] = '\0';
     fclose(f);
     return buf;
+}
+
+static void print_json_escaped(const char *s) {
+    putchar('"');
+    if (s) {
+        for (; *s; s++) {
+            unsigned char c = (unsigned char)*s;
+            if (c == '"') fputs("\\\"", stdout);
+            else if (c == '\\') fputs("\\\\", stdout);
+            else if (c == '\n') fputs("\\n", stdout);
+            else if (c == '\r') fputs("\\r", stdout);
+            else if (c == '\t') fputs("\\t", stdout);
+            else if (c < 0x20) printf("\\u%04x", c);
+            else putchar(c);
+        }
+    }
+    putchar('"');
+}
+
+static int run_doctor(int json_out) {
+    TkmDoctorReport rep;
+    int ok = tkm_diagnose_env(&rep);
+    if (json_out) {
+        printf("{\"ok\":%s,\"version\":", ok ? "true" : "false");
+        print_json_escaped(tkm_version());
+        printf(",\"cuda_driver_version\":%d,\"cuda_runtime_version\":%d,"
+               "\"nvrtc_version\":\"%d.%d\",\"gpu_count\":%d,\"gpu_name\":",
+               rep.cuda_driver_version, rep.cuda_runtime_version,
+               rep.nvrtc_major, rep.nvrtc_minor, rep.gpu_count);
+        print_json_escaped(rep.gpu_name);
+        printf(",\"sm_major\":%d,\"sm_minor\":%d,\"sm_count\":%d,"
+               "\"has_bf16\":%s,\"has_fp8\":%s,"
+               "\"vram_free_mb\":%.1f,\"vram_total_mb\":%.1f,"
+               "\"cache_enabled\":%s,\"cache_dir\":",
+               rep.sm_major, rep.sm_minor, rep.sm_count,
+               rep.has_bf16 ? "true" : "false", rep.has_fp8 ? "true" : "false",
+               rep.vram_free_mb, rep.vram_total_mb,
+               rep.cache_enabled ? "true" : "false");
+        print_json_escaped(rep.cache_dir);
+        printf(",\"cache_files\":%d,\"cache_size_mb\":%.2f,\"error\":",
+               rep.cache_files, rep.cache_size_mb);
+        print_json_escaped(rep.error_msg);
+        printf("}\n");
+        return ok ? 0 : 1;
+    }
+
+    printf("===================================================================\n");
+    printf("  Tokamak Doctor  (v%s)\n", tkm_version());
+    printf("===================================================================\n");
+    printf("  CUDA Runtime : %d.%d\n",
+           rep.cuda_runtime_version / 1000, (rep.cuda_runtime_version % 1000) / 10);
+    if (rep.cuda_driver_version > 0) {
+        printf("  CUDA Driver  : %d.%d\n",
+               rep.cuda_driver_version / 1000, (rep.cuda_driver_version % 1000) / 10);
+    } else {
+        printf("  CUDA Driver  : not detected\n");
+    }
+    printf("  NVRTC        : %d.%d\n", rep.nvrtc_major, rep.nvrtc_minor);
+    if (ok) {
+        printf("  GPU [0/%d]    : %s (sm_%d%d, %d SMs)\n",
+               rep.gpu_count, rep.gpu_name, rep.sm_major, rep.sm_minor, rep.sm_count);
+        printf("  VRAM         : %.0f MiB free / %.0f MiB total\n",
+               rep.vram_free_mb, rep.vram_total_mb);
+        printf("  Precision    : FP16=yes, BF16=%s, FP8=%s\n",
+               rep.has_bf16 ? "yes" : "no (requires sm_80+)",
+               rep.has_fp8  ? "yes" : "no (requires sm_89+)");
+    } else {
+        printf("  GPU Status   : NOT READY -- %s\n",
+               rep.error_msg[0] ? rep.error_msg : "Unknown CUDA error");
+    }
+    if (rep.cache_enabled) {
+        printf("  JIT Cache    : %s (%d modules, %.2f MiB)\n",
+               rep.cache_dir, rep.cache_files, rep.cache_size_mb);
+    } else {
+        printf("  JIT Cache    : disabled (TKM_NO_CACHE)\n");
+    }
+    printf("  Status       : %s\n", ok ? "OK (ready for training, inference & studio)" : "FAILED");
+    printf("===================================================================\n");
+    return ok ? 0 : 1;
 }
 
 static int is_numcheck_testable(TkmOpType op) {
@@ -565,8 +663,11 @@ static void run_working_demo(void) {
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak (tkm) -- Markup-to-CUDA Graph JIT Engine (Windows/Linux)\n\n");
+    printf("Tokamak (tkm) v%s -- Markup-to-CUDA Graph JIT Engine (Windows/Linux)\n\n", tkm_version());
     printf("Usage:\n");
+    printf("  %s --version | -v | version\n", prog);
+    printf("  %s --help    | -h | help\n", prog);
+    printf("  %s doctor  [--json]\n", prog);
     printf("  %s verify-registry\n", prog);
     printf("  %s list-ops [--cited]\n", prog);
     printf("  %s cache-clear [dir]\n", prog);
@@ -580,6 +681,32 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v") || !strcmp(argv[1], "version"))) {
+        printf("Tokamak v%s\n", tkm_version());
+        return 0;
+    }
+
+    if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help"))) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    if (argc >= 2 && !strcmp(argv[1], "doctor")) {
+        int json_out = 0;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--json")) json_out = 1;
+            else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                printf("Usage: %s doctor [--json]\n", argv[0]);
+                return 0;
+            } else {
+                fprintf(stderr, "Error: unknown option for 'doctor': %s\n", argv[i]);
+                fprintf(stderr, "Usage: %s doctor [--json]\n", argv[0]);
+                return 1;
+            }
+        }
+        return run_doctor(json_out);
+    }
+
     if (argc >= 2 && !strcmp(argv[1], "verify-registry")) {
         int errs = tkm_verify_registry();
         if (errs) {

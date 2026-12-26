@@ -15,6 +15,10 @@
 
 #define TKM_ROWS_PER_CTA 16
 
+const char *tkm_version(void) {
+    return TKM_VERSION_STR;
+}
+
 /* File-local non-fatal error trap used by tkm_parse_dsl_safe / tkm_optimize_and_bind_safe */
 static int      g_core_trap_active = 0;
 static int      g_core_quiet_diag = 0;
