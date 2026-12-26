@@ -1364,10 +1364,20 @@ void tkm_infer_shapes(TkmGraph *g) {
     for (int i = 0; i < g->num_nodes; i++) {
         TkmNode *n = &g->nodes[i];
         if (n->dead || n->op == OP_INPUT) continue;
+        if (n->in0 < 0 || n->in0 >= g->num_nodes) {
+            fprintf(stderr, "[TKM Shape Error] Node #%d (%s) has invalid input index in0=%d.\n",
+                    i, n->scope_name[0] ? n->scope_name : n->tag, n->in0);
+            exit(1);
+        }
         TkmNode *in0 = &g->nodes[n->in0];
         n->H = in0->H; n->W = in0->W; n->C = in0->C;
         switch (n->op) {
             case OP_CONV:
+                if (n->s <= 0 || n->k <= 0) {
+                    fprintf(stderr, "[TKM Shape Error] Conv #%d (%s) requires positive stride (%d) and kernel (%d).\n",
+                            i, n->scope_name[0] ? n->scope_name : n->tag, n->s, n->k);
+                    exit(1);
+                }
                 n->H = (in0->H + 2 * n->p + n->pad_b - n->k) / n->s + 1;
                 n->W = (in0->W + 2 * n->p + n->pad_r - n->k) / n->s + 1;
                 n->C = n->c_out;
@@ -1394,6 +1404,11 @@ void tkm_infer_shapes(TkmGraph *g) {
                 break;
             case OP_MIXPOOL:
             case OP_AVGPOOL:
+                if (n->k <= 0) {
+                    fprintf(stderr, "[TKM Shape Error] Pool #%d (%s) requires positive kernel (%d).\n",
+                            i, n->scope_name[0] ? n->scope_name : n->tag, n->k);
+                    exit(1);
+                }
                 n->H = in0->H / n->k;
                 n->W = in0->W / n->k;
                 break;

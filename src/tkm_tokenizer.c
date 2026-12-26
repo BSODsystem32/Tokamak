@@ -297,15 +297,16 @@ static const MergeHashSlot *merge_ht_get(const TkmTokenizer *tok, int32_t left_i
 }
 
 static int ensure_id_capacity(TkmTokenizer *tok, int id) {
-    if (id < 0) return 0;
+    if (id < 0 || id >= 16777216) return 0;
     if (id >= tok->vocab_cap) {
-        int ncap = tok->vocab_cap ? tok->vocab_cap * 2 : 4096;
-        while (ncap <= id) ncap *= 2;
-        TokenEntry *nt = (TokenEntry*)realloc(tok->id_table, (size_t)ncap * sizeof(TokenEntry));
+        size_t ncap = tok->vocab_cap ? (size_t)tok->vocab_cap * 2u : 4096u;
+        while (ncap <= (size_t)id) ncap *= 2u;
+        if (ncap > 33554432u) return 0;
+        TokenEntry *nt = (TokenEntry*)realloc(tok->id_table, ncap * sizeof(TokenEntry));
         if (!nt) return 0;
-        memset(nt + tok->vocab_cap, 0, (size_t)(ncap - tok->vocab_cap) * sizeof(TokenEntry));
+        memset(nt + tok->vocab_cap, 0, (ncap - (size_t)tok->vocab_cap) * sizeof(TokenEntry));
         tok->id_table  = nt;
-        tok->vocab_cap = ncap;
+        tok->vocab_cap = (int)ncap;
     }
     if (id > tok->max_id) tok->max_id = id;
     return 1;
@@ -566,6 +567,11 @@ static int parse_added_tokens(TkmTokenizer *tok, JsonScan *c) {
     if (c->p < c->end && *c->p == ']') { c->p++; return 1; }
 
     size_t cap = 64;
+    if (tok->added) {
+        free(tok->added);
+        tok->added = NULL;
+    }
+    tok->num_added = 0;
     tok->added = (AddedToken*)malloc(cap * sizeof(AddedToken));
     if (!tok->added) return 0;
 
@@ -1257,6 +1263,7 @@ TkmTokenizer *tkm_tokenizer_load_gguf(const char *gguf_path) {
     int32_t *token_types = NULL;
     float *token_scores = NULL;
     size_t num_tokens = 0, num_merges = 0;
+    size_t num_token_types = 0, num_token_scores = 0;
     int32_t bos_id = -1, eos_id = -1;
     int ok = 1;
 
@@ -1305,16 +1312,22 @@ TkmTokenizer *tkm_tokenizer_load_gguf(const char *gguf_path) {
             if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || (et != 4 && et != 5) || cnt > 2000000ULL) {
                 ok = 0;
             } else if (cnt > 0) {
+                free(token_types);
                 token_types = (int32_t*)malloc((size_t)cnt * sizeof(int32_t));
                 if (!token_types || fread(token_types, sizeof(int32_t), (size_t)cnt, f) != (size_t)cnt) ok = 0;
+                else if (num_tokens > 0 && (size_t)cnt != num_tokens) ok = 0;
+                else num_token_types = (size_t)cnt;
             }
         } else if (strcmp(key, "tokenizer.ggml.scores") == 0 && vt == 9) {
             uint32_t et = 0; uint64_t cnt = 0;
             if (!gguf_tok_rd_u32(f, &et) || !gguf_tok_rd_u64(f, &cnt) || et != 6 || cnt > 2000000ULL) {
                 ok = 0;
             } else if (cnt > 0) {
+                free(token_scores);
                 token_scores = (float*)malloc((size_t)cnt * sizeof(float));
                 if (!token_scores || fread(token_scores, sizeof(float), (size_t)cnt, f) != (size_t)cnt) ok = 0;
+                else if (num_tokens > 0 && (size_t)cnt != num_tokens) ok = 0;
+                else num_token_scores = (size_t)cnt;
             }
         } else {
             ok = gguf_tok_skip_val(f, vt);
@@ -1322,6 +1335,11 @@ TkmTokenizer *tkm_tokenizer_load_gguf(const char *gguf_path) {
         free(key);
     }
     fclose(f);
+
+    if (ok && ((token_types && num_token_types != num_tokens) ||
+               (token_scores && num_token_scores != num_tokens))) {
+        ok = 0;
+    }
 
     TkmTokenizer *tok = NULL;
     if (ok && tokens && num_tokens > 0) {
