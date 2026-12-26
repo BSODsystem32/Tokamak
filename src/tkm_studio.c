@@ -442,44 +442,37 @@ static int studio_return_json(StudioBuf *sb, int status,
 /* =========================================================================
    5. API Handlers
    ========================================================================= */
-static int handle_api_info(const char **out_ct, char **out_body, size_t *out_len) {
+static int handle_api_info(int auth_required, const char **out_ct, char **out_body, size_t *out_len) {
     StudioBuf sb;
     sb_init(&sb, 512);
 
-    int dev_count = 0;
-    cudaError_t ce = cudaGetDeviceCount(&dev_count);
-    int has_gpu = (ce == cudaSuccess && dev_count > 0);
-    char gpu_name[256] = "No CUDA GPU detected (CPU / Headless mode)";
-    int sm_major = 0, sm_minor = 0;
-    double vram_total_mb = 0.0, vram_free_mb = 0.0;
-    if (has_gpu) {
-        struct cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-            snprintf(gpu_name, sizeof(gpu_name), "%s", prop.name);
-            sm_major = prop.major;
-            sm_minor = prop.minor;
-            vram_total_mb = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
-        }
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            vram_free_mb = (double)free_b / (1024.0 * 1024.0);
-            if (total_b > 0) vram_total_mb = (double)total_b / (1024.0 * 1024.0);
-        }
-    }
+    TkmDoctorReport rep;
+    (void)tkm_diagnose_env(&rep);
+    int has_gpu = (rep.driver_ok && rep.gpu_count > 0);
+    const char *gpu_name = (has_gpu && rep.gpu_name[0])
+                         ? rep.gpu_name
+                         : "No CUDA GPU detected (CPU / Headless mode)";
 
     int fusion_rules = 0;
     (void)tkm_get_fusion_rules(&fusion_rules);
 
+    char nvrtc_ver[32];
+    snprintf(nvrtc_ver, sizeof(nvrtc_ver), "%d.%d", rep.nvrtc_major, rep.nvrtc_minor);
+
     sb_append(&sb, "{\"ok\":true,\"version\":");
     sb_json_str(&sb, TKM_STUDIO_VERSION);
-    sb_printf(&sb, ",\"cuda_runtime_version\":%d", CUDART_VERSION);
+    sb_printf(&sb, ",\"cuda_runtime_version\":%d,\"cuda_driver_version\":%d,\"nvrtc_version\":",
+              rep.cuda_runtime_version, rep.cuda_driver_version);
+    sb_json_str(&sb, nvrtc_ver);
     sb_printf(&sb, ",\"has_gpu\":%s,\"gpu_count\":%d,\"gpu_name\":",
-              has_gpu ? "true" : "false", has_gpu ? dev_count : 0);
+              has_gpu ? "true" : "false", has_gpu ? rep.gpu_count : 0);
     sb_json_str(&sb, gpu_name);
-    sb_printf(&sb, ",\"sm_major\":%d,\"sm_minor\":%d", sm_major, sm_minor);
-    sb_printf(&sb, ",\"vram_total_mb\":%.1f,\"vram_free_mb\":%.1f", vram_total_mb, vram_free_mb);
-    sb_printf(&sb, ",\"spec_count\":%d,\"fusion_rule_count\":%d}",
-              tkm_get_spec_count(), fusion_rules);
+    sb_printf(&sb, ",\"sm_major\":%d,\"sm_minor\":%d,\"sm_count\":%d",
+              rep.sm_major, rep.sm_minor, rep.sm_count);
+    sb_printf(&sb, ",\"vram_total_mb\":%.1f,\"vram_free_mb\":%.1f",
+              rep.vram_total_mb, rep.vram_free_mb);
+    sb_printf(&sb, ",\"spec_count\":%d,\"fusion_rule_count\":%d,\"auth_required\":%s}",
+              tkm_get_spec_count(), fusion_rules, auth_required ? "true" : "false");
 
     return studio_return_json(&sb, 200, out_ct, out_body, out_len);
 }
@@ -1213,13 +1206,29 @@ static int handle_api_graph_bench(const char *body, size_t len,
     return studio_return_json(&sb, 200, out_ct, out_body, out_len);
 }
 
+/* Constant-time token comparison to avoid timing side channels */
+static int studio_ct_equal(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    size_t la = strlen(a), lb = strlen(b);
+    size_t maxl = (la > lb) ? la : lb;
+    unsigned char diff = (unsigned char)(la != lb);
+    for (size_t i = 0; i < maxl; i++) {
+        unsigned char ca = (i < la) ? (unsigned char)a[i] : 0;
+        unsigned char cb = (i < lb) ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 /* =========================================================================
    6. Pure-Logic API Router
    ========================================================================= */
-int tkm_studio_dispatch_api(const char *method, const char *path,
-                            const char *req_body, size_t req_len,
-                            const char **out_content_type,
-                            char **out_body, size_t *out_len) {
+int tkm_studio_dispatch_api_ex(const char *method, const char *path,
+                               const char *req_body, size_t req_len,
+                               const char *provided_token,
+                               const char *expected_token,
+                               const char **out_content_type,
+                               char **out_body, size_t *out_len) {
     if (!method || !path || !out_content_type || !out_body || !out_len) return 500;
     *out_content_type = "application/json; charset=utf-8";
     *out_body = NULL;
@@ -1240,6 +1249,16 @@ int tkm_studio_dispatch_api(const char *method, const char *path,
         return 204;
     }
 
+    int auth_required = (expected_token && expected_token[0] != '\0');
+    if (auth_required && strncmp(clean_path, "/api/", 5) == 0) {
+        if (!provided_token || !studio_ct_equal(provided_token, expected_token)) {
+            StudioBuf sb;
+            sb_init(&sb, 128);
+            sb_append(&sb, "{\"ok\":false,\"auth_required\":true,\"error\":\"Unauthorized: valid studio token required.\"}");
+            return studio_return_json(&sb, 401, out_content_type, out_body, out_len);
+        }
+    }
+
     if (strcmp(method, "GET") == 0) {
         if (strcmp(clean_path, "/") == 0 || strcmp(clean_path, "/index.html") == 0) {
             *out_content_type = "text/html; charset=utf-8";
@@ -1254,7 +1273,7 @@ int tkm_studio_dispatch_api(const char *method, const char *path,
             return 200;
         }
         if (strcmp(clean_path, "/api/info") == 0) {
-            return handle_api_info(out_content_type, out_body, out_len);
+            return handle_api_info(auth_required, out_content_type, out_body, out_len);
         }
         if (strcmp(clean_path, "/api/ops") == 0) {
             return handle_api_ops(out_content_type, out_body, out_len);
@@ -1296,6 +1315,14 @@ int tkm_studio_dispatch_api(const char *method, const char *path,
     return studio_return_json(&sb, 405, out_content_type, out_body, out_len);
 }
 
+int tkm_studio_dispatch_api(const char *method, const char *path,
+                            const char *req_body, size_t req_len,
+                            const char **out_content_type,
+                            char **out_body, size_t *out_len) {
+    return tkm_studio_dispatch_api_ex(method, path, req_body, req_len, NULL, NULL,
+                                      out_content_type, out_body, out_len);
+}
+
 /* =========================================================================
    7. Minimal HTTP/1.1 Socket Transport (WinSock2 + POSIX)
    ========================================================================= */
@@ -1315,6 +1342,7 @@ static const char *http_status_text(int code) {
         case 200: return "OK";
         case 204: return "No Content";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -1335,7 +1363,15 @@ static int ascii_ci_contains(const char *hay, size_t hay_len, const char *needle
     return 0;
 }
 
-static void handle_client_socket(tkm_sock_t client) {
+static void studio_copy_trimmed(const char *src, size_t len, char *dst, size_t dst_cap) {
+    while (len > 0 && (*src == ' ' || *src == '\t')) { src++; len--; }
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' || src[len - 1] == '\r')) len--;
+    if (len >= dst_cap) len = dst_cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void handle_client_socket(tkm_sock_t client, const char *expected_token) {
 #ifdef _WIN32
     DWORD tv = 5000;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
@@ -1360,6 +1396,7 @@ static void handle_client_socket(tkm_sock_t client) {
     int hdr_too_large = 0;
     int has_json_ct = 0;
     int has_studio_hdr = 0;
+    char auth_tok[256] = "";
 
     while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 1) {
         if (len + 1024 >= cap) {
@@ -1382,15 +1419,15 @@ static void handle_client_socket(tkm_sock_t client) {
             if (hdr_end) {
                 has_hdr = 1;
                 body_off = (size_t)((hdr_end + 4) - buf);
-                /* Parse Content-Length, Content-Type, and X-Tokamak-Studio case-insensitively */
+                /* Parse Content-Length, Content-Type, X-Tokamak-Studio, and Auth headers */
                 const char *p = buf;
                 while (p < hdr_end) {
                     const char *eol = strstr(p, "\r\n");
                     if (!eol || eol > hdr_end) eol = hdr_end;
                     size_t line_len = (size_t)(eol - p);
-                    if (line_len > 15) {
-                        char prefix[18];
-                        size_t plen = line_len < 17 ? line_len : 17;
+                    if (line_len >= 13) {
+                        char prefix[20];
+                        size_t plen = line_len < 18 ? line_len : 18;
                         for (size_t k = 0; k < plen; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
                         prefix[plen] = '\0';
                         if (strncmp(prefix, "content-length:", 15) == 0) {
@@ -1404,6 +1441,20 @@ static void handle_client_socket(tkm_sock_t client) {
                                 has_json_ct = 1;
                         } else if (strncmp(prefix, "x-tokamak-studio:", 17) == 0) {
                             has_studio_hdr = 1;
+                        } else if (strncmp(prefix, "x-tokamak-token:", 16) == 0) {
+                            studio_copy_trimmed(p + 16, line_len - 16, auth_tok, sizeof(auth_tok));
+                        } else if (strncmp(prefix, "authorization:", 14) == 0 && auth_tok[0] == '\0') {
+                            const char *val = p + 14;
+                            size_t vlen = line_len - 14;
+                            while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+                            if (vlen >= 7) {
+                                char bp[8];
+                                for (size_t k = 0; k < 7; k++) bp[k] = (char)tolower((unsigned char)val[k]);
+                                bp[7] = '\0';
+                                if (strcmp(bp, "bearer ") == 0) {
+                                    studio_copy_trimmed(val + 7, vlen - 7, auth_tok, sizeof(auth_tok));
+                                }
+                            }
                         }
                     }
                     p = eol + 2;
@@ -1468,7 +1519,10 @@ static void handle_client_socket(tkm_sock_t client) {
             status = studio_return_json(&eb, 415, &ct, &resp_body, &resp_len);
         } else {
             size_t req_len = has_content_length ? content_length : body_avail;
-            status = tkm_studio_dispatch_api(method, path, req_body, req_len, &ct, &resp_body, &resp_len);
+            status = tkm_studio_dispatch_api_ex(method, path, req_body, req_len,
+                                                auth_tok[0] ? auth_tok : NULL,
+                                                expected_token,
+                                                &ct, &resp_body, &resp_len);
         }
     }
 
@@ -1498,6 +1552,7 @@ int tkm_studio_run(const TkmStudioConfig *cfg) {
     const char *host = (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1";
     int port = (cfg && cfg->port > 0 && cfg->port <= 65535) ? cfg->port : 8080;
     int open_browser = (cfg && cfg->open_browser);
+    const char *expected_token = (cfg && cfg->token && cfg->token[0]) ? cfg->token : NULL;
 
 #ifdef _WIN32
     WSADATA wsa;
@@ -1569,9 +1624,17 @@ int tkm_studio_run(const TkmStudioConfig *cfg) {
     const char *disp_host = (strcmp(host, "0.0.0.0") == 0) ? "127.0.0.1" : host;
     printf("===================================================================\n");
     printf("  Tokamak Studio v%s  (Zero-Dependency Pure-C Local Web GUI)\n", TKM_STUDIO_VERSION);
-    printf("  Listening on: http://%s:%d/\n", disp_host, port);
+    printf("  Listening on : http://%s:%d/\n", disp_host, port);
+    printf("  Auth         : %s\n", expected_token
+           ? "Enabled (Authorization: Bearer / X-Tokamak-Token)"
+           : "Disabled (local use)");
+    printf("  SSH Tunnel   : ssh -N -L %d:127.0.0.1:%d <user>@<remote-host>\n", port, port);
     if (strcmp(host, "0.0.0.0") == 0) {
-        printf("  Bound to 0.0.0.0 (remote / SSH tunnel access enabled)\n");
+        printf("  Bound to     : 0.0.0.0 (remote / LAN access enabled)\n");
+        if (!expected_token) {
+            printf("  [WARN] Bound to 0.0.0.0 without --token / TKM_STUDIO_TOKEN!\n");
+            printf("         Prefer SSH port forwarding on 127.0.0.1 or set --token.\n");
+        }
     }
     printf("  Press Ctrl+C to stop.\n");
     printf("===================================================================\n");
@@ -1605,7 +1668,7 @@ int tkm_studio_run(const TkmStudioConfig *cfg) {
         tkm_sock_t client = accept(srv, (struct sockaddr *)&caddr, &clen);
         if (client == TKM_INVALID_SOCK) continue;
 
-        handle_client_socket(client);
+        handle_client_socket(client, expected_token);
         TKM_CLOSE_SOCK(client);
     }
 
