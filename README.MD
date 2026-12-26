@@ -4,7 +4,7 @@
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.4.1-blue" alt="Release v14.4.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.5.0-blue" alt="Release v14.5.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
     <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
@@ -114,7 +114,10 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture
 
 ## ⚡ 60-Second Quick Start
 
-> **No compiler? Skip straight to Step 2:** Download prebuilt binaries from **[GitHub Releases](https://github.com/BSODsystem32/Tokamak/releases/latest)** — Windows (`tkm-windows-x64.zip`) bundles CUDA runtime DLLs (no CUDA Toolkit install needed) and Linux (`tkm-linux-x64.tar.gz`) is ~22 MB; unzip and run `tkm studio --open` immediately.
+> **No compiler? Install in one line or grab prebuilt binaries:**
+> - **Linux (`x86_64`)**: `curl -fsSL https://raw.githubusercontent.com/BSODsystem32/Tokamak/main/scripts/install.sh | bash`
+> - **Windows (`x64`)**: `irm https://raw.githubusercontent.com/BSODsystem32/Tokamak/main/scripts/install.ps1 | iex`
+> - Or download directly from **[GitHub Releases](https://github.com/BSODsystem32/Tokamak/releases/latest)** (`tkm-windows-x64.zip` bundles CUDA runtime DLLs; `tkm-linux-x64.tar.gz` is ~22 MB; SHA256-verified via `SHA256SUMS.txt`). Run `tkm doctor` and `tkm studio --open` immediately.
 
 ### 1. Build (Optional, from Source)
 **Windows (MSVC x64 + CUDA 11.6–13.x — Parallel & Incremental):**
@@ -130,8 +133,11 @@ make -j
 make gate          # One-command pre-PR gate (add MULTI_SM=1 for cross-arch .cu PTXAS zero-spill sweep)
 ```
 
-### 2. Launch Visual Studio, Verify & Benchmark
+### 2. Diagnose, Launch Studio, Verify & Benchmark
 ```bash
+# Verify GPU, CUDA driver/runtime/NVRTC compatibility, and CUBIN cache
+tkm doctor
+
 # Open the local Web Studio (Visual Builder <-> .tkm, Formula Lab, Operator Registry)
 tkm studio --port 8080 --open
 
@@ -177,7 +183,7 @@ int main(void) {
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contributor workflow, automated CI vs. local GPU gate, zero-spill policy & PR checklist |
 | **[docs/CONTRIBUTING_OP.md](docs/CONTRIBUTING_OP.md)** | Authoring & contributing formula-defined research operators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.4.1`) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v3.0.0` – `v14.5.0`) |
 
 ---
 

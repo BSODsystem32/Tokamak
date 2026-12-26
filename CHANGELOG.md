@@ -2,6 +2,21 @@
 
 All notable changes and release highlights for **Tokamak (`tkm`)** are documented in this file.
 
+## v14.5.0 highlights
+
+Four-PR **Three-Persona UX & Deployment release** (PR #88–#91) streamlining day-one adoption across **Researchers (`tkm studio`)**, **Engineers (Pure-C SDK)**, and **Server / Cluster Ops (`tkm_serve` + deployment)**:
+
+* **Unified CLI Diagnostics & Single-Source Version (`include/tkm.h`, `src/tkm_core.c`, `src/tkm_nvrtc.cu`, `src/main.c`, PR #88)**:
+  * Added single-source `TKM_VERSION_{MAJOR,MINOR,PATCH,STR}`, `tkm_version()`, and `tkm_diagnose_env()` (`TkmEnvInfo`) C APIs.
+  * Added `tkm --version` (`-v`), `tkm --help` (`-h`), and `tkm doctor [--json]` reporting GPU architecture, SM count, VRAM, CUDA driver/runtime/NVRTC compatibility, and persistent CUBIN cache stats (`L1.20` audit coverage).
+* **Researcher Remote Studio UX (`src/tkm_studio.c`, `src/tkm_studio_ui.h`, `src/main.c`, PR #89)**:
+  * Added SSH port-forwarding startup banner (`ssh -N -L`), optional Bearer/query-token authentication (`--token` / `TKM_STUDIO_TOKEN`) with non-loopback no-token warning, `.tkm` file open/drag-drop, direct downloads for `.tkm` / generated `.cu` / `arena.json`, HTTP clipboard fallback, CLI one-liner generator, and trilingual UI updates (`en` / `zh-TW` / `ja`).
+* **Engineer Pure-C SDK Packaging (`packaging/tokamak.pc.in`, `packaging/TokamakConfig.cmake`, `examples/sdk_minimal.c`, `Makefile`, PR #90)**:
+  * Added `pkg-config` (`tokamak.pc`), relocatable CMake package config (`Tokamak::tokamak`, `Tokamak::tokamak_shared`, `Tokamak::tokamak_static`), `make install` / `make uninstall` (`PREFIX` / `DESTDIR`), and a zero-CUDA-header AOT codegen + arena JSON export example (`examples/sdk_minimal.c`) verified end-to-end in Linux/Windows CI.
+* **Server / Cluster Hardening, Containers & One-Line Installers (`examples/tkm_serve.c`, `deploy/Dockerfile`, `deploy/tokamak-serve.service`, `scripts/install.{sh,ps1}`, `.github/workflows/release.yml`, PR #91)**:
+  * Hardened `tkm_serve` with `tkm_version()`, `-v`/`--version`, `TKM_MODEL_DIR`/`TKM_HOST`/`TKM_PORT`/`TKM_API_KEY` env vars, unauthenticated Kubernetes probes (`GET /livez`, `GET /readyz`), `localhost` loopback binding, and non-loopback no-key security warnings.
+  * Added multi-stage CUDA 12.6.3 `deploy/Dockerfile`, hardened `deploy/tokamak-serve.service` systemd unit, SHA256-verified one-line installers (`scripts/install.sh` & `scripts/install.ps1`), and bundled SDK packaging files into GitHub Release archives.
+
 ## v14.4.1 highlights
 
 Seven-PR **cross-SM portability, strict 7-SM zero-spill enforcement, and non-regressive kernel optimization patch** (PR #80–#86) eliminating every local memory spill across `sm_75`–`sm_120` (`legacy=0`) while accelerating Grouped WMMA MoE, Conv1D `dW`, and general 2D Im2Col:
