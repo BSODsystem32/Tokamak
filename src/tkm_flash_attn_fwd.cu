@@ -410,23 +410,46 @@ void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
 
     if (q_pos0 < Seq) {
         ActT *dst0 = b_out + (size_t)q_pos0 * out_stride;
+        int aligned0 = (((uintptr_t)dst0 & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
             uint32_t packed = tkm_pack_f32x2<ActT>(o_reg[d][0] * inv_l0, o_reg[d][1] * inv_l0);
-            *reinterpret_cast<uint32_t*>(&dst0[col]) = packed;
+            if (aligned0) {
+                *reinterpret_cast<uint32_t*>(&dst0[col]) = packed;
+            } else {
+                const ActT *p2 = reinterpret_cast<const ActT*>(&packed);
+                dst0[col]     = p2[0];
+                dst0[col + 1] = p2[1];
+            }
         }
     }
     if (q_pos1 < Seq) {
         ActT *dst1 = b_out + (size_t)q_pos1 * out_stride;
+        int aligned1 = (((uintptr_t)dst1 & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
             uint32_t packed = tkm_pack_f32x2<ActT>(o_reg[d][2] * inv_l1, o_reg[d][3] * inv_l1);
-            *reinterpret_cast<uint32_t*>(&dst1[col]) = packed;
+            if (aligned1) {
+                *reinterpret_cast<uint32_t*>(&dst1[col]) = packed;
+            } else {
+                const ActT *p2 = reinterpret_cast<const ActT*>(&packed);
+                dst1[col]     = p2[0];
+                dst1[col + 1] = p2[1];
+            }
         }
     }
 #endif
+}
+
+static int tkm_mma64_fwd_bin_ok(void) {
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, (const void*)k_gqa_flash_attn_mma64_fwd<64, __half>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return (attr.binaryVersion >= 80) ? 1 : 0;
 }
 
 int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
@@ -435,7 +458,7 @@ int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
                                      int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128)) {
+    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128) && tkm_mma64_fwd_bin_ok()) {
         dim3 grid64(grid.x, (unsigned int)((Seq + 63) / 64), 1);
         if (hd == 64 && is_bf16) {
             k_gqa_flash_attn_mma64_fwd<64, __nv_bfloat16><<<grid64, 128, 0, rt->stream>>>(

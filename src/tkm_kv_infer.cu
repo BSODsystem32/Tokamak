@@ -679,6 +679,7 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     {
         size_t need_mrope = 4 + 3 * (size_t)B * (size_t)max_seq_len;
         if (need_mrope > rt->mrope_pos_cap) {
+            tkm_gpu_invalidate_step_graphs(rt);
             if (rt->d_mrope_pos) cudaFree(rt->d_mrope_pos);
             rt->mrope_pos_cap = need_mrope;
             CUDA_CHECK(cudaMalloc(&rt->d_mrope_pos, rt->mrope_pos_cap * sizeof(int32_t)));
@@ -726,12 +727,35 @@ int tkm_runtime_enable_kv_cache_ex(TkmRuntime *rt, int max_seq_len, TkmKvQuantTy
     return 1;
 }
 
+void tkm_gpu_destroy_kv_graphs(TkmRuntime *rt) {
+    if (!rt || !rt->kv.enabled) return;
+    if (rt->kv.decode_exec || rt->kv.decode_cgraph || rt->kv.spec_exec || rt->kv.spec_cgraph) {
+        CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    }
+    if (rt->kv.decode_exec)   { cudaGraphExecDestroy(rt->kv.decode_exec); rt->kv.decode_exec = NULL; }
+    if (rt->kv.decode_cgraph) { cudaGraphDestroy(rt->kv.decode_cgraph);   rt->kv.decode_cgraph = NULL; }
+    if (rt->kv.spec_exec)     { cudaGraphExecDestroy(rt->kv.spec_exec);   rt->kv.spec_exec = NULL; }
+    if (rt->kv.spec_cgraph)   { cudaGraphDestroy(rt->kv.spec_cgraph);     rt->kv.spec_cgraph = NULL; }
+    rt->kv.spec_captured = 0;
+}
+
+void tkm_gpu_recapture_kv_decode_graph(TkmRuntime *rt) {
+    if (!rt || !rt->kv.enabled || !rt->kv.decode_captured || rt->has_moe_offload) return;
+    if (rt->kv.decode_exec) return;
+    CUDA_CHECK(cudaStreamBeginCapture(rt->stream, cudaStreamCaptureModeGlobal));
+    tkm_gpu_record_decode_step_stream(rt);
+    CUDA_CHECK(cudaStreamEndCapture(rt->stream, &rt->kv.decode_cgraph));
+    CUDA_CHECK(tkm_graph_instantiate(&rt->kv.decode_exec, rt->kv.decode_cgraph));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+}
+
 int tkm_runtime_enable_kv_cache(TkmRuntime *rt, int max_seq_len) {
     return tkm_runtime_enable_kv_cache_ex(rt, max_seq_len, rt ? rt->graph.default_kv_quant : TKM_KV_FP16);
 }
 
 void tkm_runtime_reset_kv_cache(TkmRuntime *rt) {
     if (!rt || !rt->kv.enabled) return;
+    TKM_SET_DEV(rt);
     rt->kv.cur_pos = 0;
     CUDA_CHECK(cudaMemsetAsync(rt->kv.d_kv_pos, 0, sizeof(int32_t), rt->stream));
     for (int i = 1; i < rt->graph.num_nodes; i++) {
@@ -809,9 +833,10 @@ size_t tkm_runtime_prefill(TkmRuntime *rt, const float *h_input, int prompt_len,
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     int ext_seq = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 1 : S_cap;
     int ext_tok = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 0 : (last_clen - 1);
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out);
+        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out, is_bf16);
     CUDA_CHECK(cudaMemcpyAsync(h_last_logits, rt->kv.d_decode_logits_f32,
                                out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -866,9 +891,10 @@ size_t tkm_runtime_prefill_tokens(TkmRuntime *rt, const int32_t *h_tokens, int p
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     int ext_seq = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 1 : S_cap;
     int ext_tok = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 0 : (last_clen - 1);
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out);
+        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out, is_bf16);
     CUDA_CHECK(cudaMemcpyAsync(h_last_logits, rt->kv.d_decode_logits_f32,
                                out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -1012,9 +1038,10 @@ int tkm_runtime_prefill_sample_tokens(TkmRuntime *rt, const int32_t *h_tokens,
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     int ext_seq = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 1 : S_cap;
     int ext_tok = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 0 : (last_clen - 1);
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out);
+        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out, is_bf16);
     k_sample_logits_f32<<<B, 256, 0, rt->stream>>>(
         rt->kv.d_decode_logits_f32, rt->kv.d_sample_ws_f32,
         rt->kv.d_sample_cfg, rt->kv.d_sample_rng,
@@ -1414,6 +1441,7 @@ int tkm_speculative_ngram_propose(const int32_t *history, int hist_len,
 
 int tkm_runtime_set_mrope_positions(TkmRuntime *rt, const int32_t *h_pos_thw, int seq_len) {
     if (!rt) return 0;
+    TKM_SET_DEV(rt);
     int B = rt->graph.batch_size;
     if (B <= 0) return 0;
     if (!h_pos_thw || seq_len <= 0) {
@@ -1424,12 +1452,11 @@ int tkm_runtime_set_mrope_positions(TkmRuntime *rt, const int32_t *h_pos_thw, in
         return 1;
     }
     size_t need = 4 + 3 * (size_t)B * (size_t)seq_len;
+    int reallocated = 0;
     if (need > rt->mrope_pos_cap) {
-        if (rt->kv.decode_captured) {
-            fprintf(stderr, "[TKM M-RoPE Error] Cannot grow d_mrope_pos (%zu > %zu) after KV-Cache graph capture.\n",
-                    need, rt->mrope_pos_cap);
-            return 0;
-        }
+        reallocated = 1;
+        tkm_gpu_invalidate_step_graphs(rt);
+        tkm_gpu_destroy_kv_graphs(rt);
         if (rt->d_mrope_pos) cudaFree(rt->d_mrope_pos);
         rt->mrope_pos_cap = need;
         CUDA_CHECK(cudaMalloc(&rt->d_mrope_pos, rt->mrope_pos_cap * sizeof(int32_t)));
@@ -1440,6 +1467,9 @@ int tkm_runtime_set_mrope_positions(TkmRuntime *rt, const int32_t *h_pos_thw, in
                                3 * (size_t)B * (size_t)seq_len * sizeof(int32_t),
                                cudaMemcpyHostToDevice, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    if (reallocated) {
+        tkm_gpu_recapture_kv_decode_graph(rt);
+    }
     return 1;
 }
 
@@ -1558,9 +1588,10 @@ size_t tkm_runtime_prefill_multimodal(TkmRuntime *rt, const int32_t *h_tokens, i
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     int ext_seq = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 1 : S_cap;
     int ext_tok = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 0 : (last_clen - 1);
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out);
+        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out, is_bf16);
     CUDA_CHECK(cudaMemcpyAsync(h_last_logits, rt->kv.d_decode_logits_f32,
                                out_elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -1589,9 +1620,10 @@ int tkm_runtime_prefill_multimodal_sample(TkmRuntime *rt, const int32_t *h_token
     CUDA_CHECK(cudaMemcpyAsync(rt->kv.d_kv_pos, &final_pos, sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
     int ext_seq = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 1 : S_cap;
     int ext_tok = (g->nodes[rt->kv.logits_nid].chunk_rows > 0) ? 0 : (last_clen - 1);
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     k_extract_last_token_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
         (const __half*)(rt->d_arena + g->nodes[rt->kv.logits_nid].out_offset),
-        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out);
+        rt->kv.d_decode_logits_f32, B, ext_seq, ext_tok, C_out, is_bf16);
     k_sample_logits_f32<<<B, 256, 0, rt->stream>>>(
         rt->kv.d_decode_logits_f32, rt->kv.d_sample_ws_f32,
         rt->kv.d_sample_cfg, rt->kv.d_sample_rng,
@@ -1678,6 +1710,7 @@ int tkm_runtime_eval_logprobs_tokens(
                                cudaMemcpyHostToDevice, rt->stream));
     tkm_gpu_execute_forward_pass_upto(rt, 1, B, logits_nid);
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (hn->chunk_rows > 0) {
         int chunk = hn->chunk_rows;
         int K_in = g->nodes[hn->in0].C;
@@ -1688,13 +1721,13 @@ int tkm_runtime_eval_logprobs_tokens(
             tkm_gpu_exec_fc_or_quant_lora_fwd(rt, logits_nid, hn, cur, head_in + (size_t)r0 * (size_t)K_in, logits_buf);
             k_token_logprob_and_weighted_grad_h<<<(cur + 7) / 8, 256, 0, rt->stream>>>(
                 logits_buf, rt->d_labels_i32 + r0, NULL, NULL,
-                rt->d_tok_logprobs_f32 + r0, NULL, NULL, cur, vocab);
+                rt->d_tok_logprobs_f32 + r0, NULL, NULL, cur, vocab, is_bf16);
         }
     } else {
         const __half *logits_buf = (const __half*)(rt->d_arena + hn->out_offset);
         k_token_logprob_and_weighted_grad_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
             logits_buf, rt->d_labels_i32, NULL, NULL,
-            rt->d_tok_logprobs_f32, NULL, NULL, rows, vocab);
+            rt->d_tok_logprobs_f32, NULL, NULL, rows, vocab, is_bf16);
     }
 
     float *h_lp = (float*)malloc((size_t)rows * sizeof(float));
@@ -1767,6 +1800,7 @@ int tkm_runtime_backward_weighted_tokens(
     __half *dlogits_buf = rt->d_grad_arena ? (__half*)(rt->d_grad_arena + hn->grad_offset) : NULL;
     if (!dlogits_buf) return 0;
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (hn->chunk_rows > 0) {
         int chunk = hn->chunk_rows;
         int K_in = g->nodes[hn->in0].C;
@@ -1778,7 +1812,7 @@ int tkm_runtime_backward_weighted_tokens(
             tkm_gpu_exec_fc_or_quant_lora_fwd(rt, logits_nid, hn, cur, head_in + (size_t)r0 * (size_t)K_in, logits_buf);
             k_token_logprob_and_weighted_grad_h<<<(cur + 7) / 8, 256, 0, rt->stream>>>(
                 logits_buf, rt->d_labels_i32 + r0, rt->d_tok_weights_f32 + r0, d_ls,
-                rt->d_tok_logprobs_f32 + r0, dlogits_buf, rt->d_loss_buf, cur, vocab);
+                rt->d_tok_logprobs_f32 + r0, dlogits_buf, rt->d_loss_buf, cur, vocab, is_bf16);
             tkm_gpu_exec_fc_or_quant_lora_bwd(rt, logits_nid, hn, cur,
                 head_in + (size_t)r0 * (size_t)K_in, dlogits_buf,
                 head_din + (size_t)r0 * (size_t)K_in, (!zero_grads_first || r0 > 0) ? 1 : 0);
@@ -1787,7 +1821,7 @@ int tkm_runtime_backward_weighted_tokens(
         const __half *logits_buf = (const __half*)(rt->d_arena + hn->out_offset);
         k_token_logprob_and_weighted_grad_h<<<(rows + 7) / 8, 256, 0, rt->stream>>>(
             logits_buf, rt->d_labels_i32, rt->d_tok_weights_f32, d_ls,
-            rt->d_tok_logprobs_f32, dlogits_buf, rt->d_loss_buf, rows, vocab);
+            rt->d_tok_logprobs_f32, dlogits_buf, rt->d_loss_buf, rows, vocab, is_bf16);
     }
 
     tkm_gpu_execute_backward_pass_ex(rt, logits_nid, zero_grads_first ? 0 : 1);
@@ -2423,12 +2457,13 @@ int tkm_runtime_embed_tokens(
             }
             rt->kv.prefill_chunk_len = clen;
             tkm_gpu_execute_forward_pass_upto(rt, 1, B, hnid);
+            int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
             if (pool_mode == TKM_EMBED_POOL_MEAN) {
                 k_accum_hidden_rows_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
-                    hidden_ptr, rt->d_emb_pool_f32, B, S_cap, 0, clen, H);
+                    hidden_ptr, rt->d_emb_pool_f32, B, S_cap, 0, clen, H, is_bf16);
             } else if (off + clen == num_tokens) {
                 k_accum_hidden_rows_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
-                    hidden_ptr, rt->d_emb_pool_f32, B, S_cap, clen - 1, 1, H);
+                    hidden_ptr, rt->d_emb_pool_f32, B, S_cap, clen - 1, 1, H, is_bf16);
             }
             rt->kv.cur_pos += clen;
         }
@@ -2448,12 +2483,13 @@ int tkm_runtime_embed_tokens(
                 (size_t)num_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
         }
         tkm_gpu_execute_forward_pass_upto(rt, 1, B, hnid);
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
         if (pool_mode == TKM_EMBED_POOL_MEAN) {
             k_accum_hidden_rows_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
-                hidden_ptr, rt->d_emb_pool_f32, B, S_cap, 0, num_tokens, H);
+                hidden_ptr, rt->d_emb_pool_f32, B, S_cap, 0, num_tokens, H, is_bf16);
         } else {
             k_accum_hidden_rows_f32<<<((int)out_elems + 255) / 256, 256, 0, rt->stream>>>(
-                hidden_ptr, rt->d_emb_pool_f32, B, S_cap, num_tokens - 1, 1, H);
+                hidden_ptr, rt->d_emb_pool_f32, B, S_cap, num_tokens - 1, 1, H, is_bf16);
         }
     }
 
@@ -2663,6 +2699,7 @@ int tkm_runtime_step_with_dout(
 
 int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden, int enc_seq_len, int enc_dim) {
     if (!rt || !h_encoder_hidden || enc_seq_len <= 0 || enc_dim <= 0) return 0;
+    TKM_SET_DEV(rt);
     int B = rt->graph.batch_size;
     if (B <= 0) return 0;
 
@@ -2671,9 +2708,27 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
     }
     int prev_active = rt->cross_ctx_active;
     int prev_len    = rt->cross_ctx_len;
-    int reallocated = 0;
-    if (enc_seq_len > rt->cross_ctx_cap_len || enc_dim != rt->cross_ctx_dim || !rt->d_cross_ctx_h) {
-        reallocated = 1;
+    int need_ctx_realloc = (enc_seq_len > rt->cross_ctx_cap_len || enc_dim != rt->cross_ctx_dim || !rt->d_cross_ctx_h);
+    int need_kv_realloc = 0;
+    for (int i = 1; i < rt->graph.num_nodes; i++) {
+        const TkmNode *n = &rt->graph.nodes[i];
+        if (!n->dead && n->op == OP_CROSS_ATTN && enc_seq_len > rt->nstate[i].cross_kv_cap) {
+            need_kv_realloc = 1;
+            break;
+        }
+    }
+    int graphs_invalidated = (need_ctx_realloc || need_kv_realloc || !prev_active || prev_len != enc_seq_len);
+    if (graphs_invalidated) {
+        tkm_gpu_invalidate_step_graphs(rt);
+        tkm_gpu_destroy_kv_graphs(rt);
+        if (rt->diff_fwd_captured) {
+            cudaGraphExecDestroy(rt->diff_fwd_exec);  rt->diff_fwd_exec = NULL;
+            cudaGraphDestroy(rt->diff_fwd_graph);     rt->diff_fwd_graph = NULL;
+            rt->diff_fwd_captured = 0;
+        }
+    }
+
+    if (need_ctx_realloc) {
         int new_cap = (enc_seq_len > 2048) ? enc_seq_len : 2048;
         if (rt->d_cross_ctx_h)        { cudaFree(rt->d_cross_ctx_h);        rt->d_cross_ctx_h = NULL; }
         if (rt->d_cross_ctx_grad_h)   { cudaFree(rt->d_cross_ctx_grad_h);   rt->d_cross_ctx_grad_h = NULL; }
@@ -2701,14 +2756,6 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
     rt->cross_ctx_active = 1;
     rt->cross_ctx_len    = enc_seq_len;
     rt->cross_ctx_dim    = enc_dim;
-    if (reallocated || !prev_active || prev_len != enc_seq_len) {
-        tkm_gpu_invalidate_step_graphs(rt);
-        if (rt->diff_fwd_captured) {
-            cudaGraphExecDestroy(rt->diff_fwd_exec);  rt->diff_fwd_exec = NULL;
-            cudaGraphDestroy(rt->diff_fwd_graph);     rt->diff_fwd_graph = NULL;
-            rt->diff_fwd_captured = 0;
-        }
-    }
 
     for (int i = 1; i < rt->graph.num_nodes; i++) {
         const TkmNode *n = &rt->graph.nodes[i];
@@ -2717,7 +2764,7 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
         int hd  = n->head_dim > 0 ? n->head_dim : 64;
         int kvh = n->kv_heads > 0 ? n->kv_heads : n->q_heads;
         int KV_dim = kvh * hd;
-        if (enc_seq_len > st->cross_kv_cap && !rt->kv.decode_captured && !rt->kv.spec_captured) {
+        if (enc_seq_len > st->cross_kv_cap) {
             if (st->d_cross_k)  cudaFree(st->d_cross_k);
             if (st->d_cross_v)  cudaFree(st->d_cross_v);
             if (st->d_cross_dk) { cudaFree(st->d_cross_dk); st->d_cross_dk = NULL; }
@@ -2735,16 +2782,21 @@ int tkm_runtime_set_cross_context(TkmRuntime *rt, const float *h_encoder_hidden,
 
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     CUDA_CHECK(cudaFree(d_tmp));
+    if (graphs_invalidated) {
+        tkm_gpu_recapture_kv_decode_graph(rt);
+    }
     return 1;
 }
 
 void tkm_runtime_clear_cross_context(TkmRuntime *rt) {
     if (!rt) return;
+    TKM_SET_DEV(rt);
     int was_active = rt->cross_ctx_active;
     rt->cross_ctx_active = 0;
     rt->cross_ctx_len    = 0;
     if (was_active) {
         tkm_gpu_invalidate_step_graphs(rt);
+        tkm_gpu_destroy_kv_graphs(rt);
         if (rt->diff_fwd_captured) {
             cudaGraphExecDestroy(rt->diff_fwd_exec);  rt->diff_fwd_exec = NULL;
             cudaGraphDestroy(rt->diff_fwd_graph);     rt->diff_fwd_graph = NULL;
@@ -2754,6 +2806,9 @@ void tkm_runtime_clear_cross_context(TkmRuntime *rt) {
     if (rt->d_cross_ctx_len) {
         CUDA_CHECK(cudaMemsetAsync(rt->d_cross_ctx_len, 0, sizeof(int32_t), rt->stream));
         CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    }
+    if (was_active) {
+        tkm_gpu_recapture_kv_decode_graph(rt);
     }
 }
 

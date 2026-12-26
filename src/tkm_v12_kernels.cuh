@@ -504,13 +504,13 @@ void k_v12_bcast_add_fwd_h(const __half * __restrict__ a,
                            const __half * __restrict__ b_vec,
                            __half * __restrict__ out,
                            int B, int S, int C) {
-    int total = B * S * C;
-    int idx   = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)B * (size_t)S * (size_t)C;
+    size_t idx   = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
     if (idx >= total) return;
-    int c  = idx % C;
-    int b  = idx / (S * C);
+    size_t c  = idx % (size_t)C;
+    size_t b  = idx / ((size_t)S * (size_t)C);
     float va = __half2float(__ldg(&a[idx]));
-    float vb = __half2float(__ldg(&b_vec[(size_t)b * (size_t)C + (size_t)c]));
+    float vb = __half2float(__ldg(&b_vec[b * (size_t)C + c]));
     out[idx] = __float2half(va + vb);
 }
 

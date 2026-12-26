@@ -318,6 +318,7 @@ static void build_alphas_cumprod_host(const TkmDiffusionCfg *cfg, int T, float *
 
 int tkm_runtime_set_timesteps(TkmRuntime *rt, const float *h_timesteps, int count) {
     if (!rt || !h_timesteps || count <= 0) return 0;
+    TKM_SET_DEV(rt);
     int B = rt->graph.batch_size;
     if (B <= 0) return 0;
     if (!rt->d_diff_timesteps_f32) {
@@ -343,6 +344,7 @@ int tkm_runtime_set_timesteps(TkmRuntime *rt, const float *h_timesteps, int coun
 
 int tkm_runtime_set_cond_vector(TkmRuntime *rt, const float *h_cond, int cond_dim) {
     if (!rt || !h_cond || cond_dim <= 0) return 0;
+    TKM_SET_DEV(rt);
     int B = rt->graph.batch_size;
     if (B <= 0) return 0;
     if (!rt->d_diff_cond_h || cond_dim > rt->diff_cond_dim) {
@@ -391,6 +393,7 @@ int tkm_runtime_set_cond_vector(TkmRuntime *rt, const float *h_cond, int cond_di
 
 int tkm_runtime_get_cond_grads(TkmRuntime *rt, float *h_out_grads, size_t grad_capacity) {
     if (!rt || !h_out_grads || !rt->d_diff_cond_grad_f32 || rt->diff_cond_dim <= 0) return 0;
+    TKM_SET_DEV(rt);
     size_t elems = (size_t)rt->graph.batch_size * (size_t)rt->diff_cond_dim;
     if (grad_capacity < elems) return 0;
     CUDA_CHECK(cudaMemcpyAsync(h_out_grads, rt->d_diff_cond_grad_f32,
@@ -404,6 +407,7 @@ float tkm_runtime_step_regression(TkmRuntime *rt, const float *h_input, const fl
         fprintf(stderr, "[TKM API Error] tkm_runtime_step_regression requires a training-enabled runtime.\n");
         return 0.0f;
     }
+    TKM_SET_DEV(rt);
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
     int last_nid = g->num_nodes - 1;
@@ -443,6 +447,7 @@ float tkm_runtime_step_regression(TkmRuntime *rt, const float *h_input, const fl
 float tkm_runtime_step_diffusion(TkmRuntime *rt, const float *h_clean_latents,
                                  const TkmDiffusionCfg *cfg, float lr) {
     if (!rt || !rt->training_enabled || !h_clean_latents) return 0.0f;
+    TKM_SET_DEV(rt);
     TkmDiffusionCfg scfg = cfg ? *cfg : tkm_diffusion_cfg_default();
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
@@ -502,6 +507,7 @@ int tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
                                     float strength,
                                     float *h_out_latents, size_t latent_capacity) {
     if (!rt || !h_out_latents) return 0;
+    TKM_SET_DEV(rt);
     TkmDiffusionCfg scfg = cfg ? *cfg : tkm_diffusion_cfg_default();
     const TkmGraph *g = &rt->graph;
     int B = g->batch_size;
@@ -553,6 +559,12 @@ int tkm_runtime_sample_diffusion_ex(TkmRuntime *rt, const TkmDiffusionCfg *cfg,
     if (!rt->d_diff_timesteps_f32) {
         CUDA_CHECK(cudaMalloc(&rt->d_diff_timesteps_f32, (size_t)B * sizeof(float)));
         CUDA_CHECK(cudaMemset(rt->d_diff_timesteps_f32, 0, (size_t)B * sizeof(float)));
+        tkm_gpu_invalidate_step_graphs(rt);
+        if (rt->diff_fwd_captured) {
+            cudaGraphExecDestroy(rt->diff_fwd_exec);  rt->diff_fwd_exec = NULL;
+            cudaGraphDestroy(rt->diff_fwd_graph);     rt->diff_fwd_graph = NULL;
+            rt->diff_fwd_captured = 0;
+        }
     }
 
     float *h_ab = NULL;

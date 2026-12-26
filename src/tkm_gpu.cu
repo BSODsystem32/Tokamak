@@ -3213,8 +3213,9 @@ void tkm_gpu_project_cross_kv_node(TkmRuntime *rt, int nid, const TkmNode *n,
         const float *b_k = st->d_bias + Q_dim;
         const float *b_v = b_k + KV_dim;
         int tot = kv_rows * KV_dim;
-        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_k, b_k, NULL, kv_rows, KV_dim);
-        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_v, b_v, NULL, kv_rows, KV_dim);
+        int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_k, b_k, NULL, kv_rows, KV_dim, is_bf16);
+        k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_v, b_v, NULL, kv_rows, KV_dim, is_bf16);
     }
 }
 
@@ -3238,10 +3239,11 @@ void tkm_gpu_exec_cross_attn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
         W_q, rt->act_cuda_type, Q_dim, in_ptr, rt->act_cuda_type, C,
         rt->d_zero, st->d_cross_q, rt->act_cuda_type, Q_dim,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (st->d_bias) {
         int tot = q_rows * Q_dim;
         k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
-            st->d_cross_q, st->d_bias, d_active_q_rows, q_rows, Q_dim);
+            st->d_cross_q, st->d_bias, d_active_q_rows, q_rows, Q_dim, is_bf16);
     }
 
     int kv_len_fb = rt->cross_ctx_active ? rt->cross_ctx_len : q_len_cap;
@@ -3253,12 +3255,11 @@ void tkm_gpu_exec_cross_attn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
 
     int total_warps = q_rows * qh;
     float sc = 1.0f / sqrtf((float)hd);
-    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (hd <= 128 && !is_bf16) {
         k_cross_attn_fwd_h<<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
             save_for_bwd ? st->d_cross_lse : NULL,
-            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, sc);
+            d_active_q_rows, d_kv_len, B_run, q_len_cap, kv_len_fb, qh, kvh, hd, sc, is_bf16);
     } else if (hd <= 128) {
         k_v12_spatial_attn_fwd_h<4><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o,
@@ -3285,7 +3286,7 @@ void tkm_gpu_exec_cross_attn_fwd(TkmRuntime *rt, int nid, const TkmNode *n,
         const float *b_o = st->d_bias + Q_dim + 2 * KV_dim;
         int tot = q_rows * C;
         k_add_bias_row_h<<<(tot + 255) / 256, 256, 0, rt->stream>>>(
-            (__half*)out_ptr, b_o, d_active_q_rows, q_rows, C);
+            (__half*)out_ptr, b_o, d_active_q_rows, q_rows, C, is_bf16);
     }
 }
 
@@ -3310,10 +3311,11 @@ static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B
     const __half *W_o = W_v + (size_t)C_ctx * (size_t)KV_dim;
     const __half *ctx_act = rt->cross_ctx_active ? rt->d_cross_ctx_h : (const __half*)in_act;
 
+    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (st->d_dbias) {
         float *db_o = st->d_dbias + Q_dim + 2 * KV_dim;
         k_reduce_bias_bwd_h<<<(C + 255) / 256, 256, 0, rt->stream>>>(
-            (const __half*)dout, db_o, q_rows, C, accum_param);
+            (const __half*)dout, db_o, q_rows, C, accum_param, is_bf16);
     }
     if (st->d_dW) {
         float *dW_o = st->d_dW + (size_t)C * (size_t)Q_dim + 2u * (size_t)C_ctx * (size_t)KV_dim;
@@ -3332,7 +3334,6 @@ static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B
     float sc = 1.0f / sqrtf((float)hd);
     int q_warps  = q_rows * qh;
     int kv_warps = kv_rows * kvh;
-    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
     if (hd <= 128 && !is_bf16) {
         k_cross_attn_bwd_dq_h<<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
@@ -3364,9 +3365,9 @@ static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B
     }
 
     if (st->d_dbias) {
-        k_reduce_bias_bwd_h<<<(Q_dim  + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dq, st->d_dbias,                     q_rows,  Q_dim,  accum_param);
-        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dk, st->d_dbias + Q_dim,             kv_rows, KV_dim, accum_param);
-        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dv, st->d_dbias + Q_dim + KV_dim,    kv_rows, KV_dim, accum_param);
+        k_reduce_bias_bwd_h<<<(Q_dim  + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dq, st->d_dbias,                     q_rows,  Q_dim,  accum_param, is_bf16);
+        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dk, st->d_dbias + Q_dim,             kv_rows, KV_dim, accum_param, is_bf16);
+        k_reduce_bias_bwd_h<<<(KV_dim + 255) / 256, 256, 0, rt->stream>>>(st->d_cross_dv, st->d_dbias + Q_dim + KV_dim,    kv_rows, KV_dim, accum_param, is_bf16);
     }
     if (st->d_dW) {
         float *dW_q = st->d_dW;
@@ -5137,8 +5138,9 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                         (const __half*)dout, (__half*)din, total);
                 }
                 if (rt->nstate[i].d_dbias) {
+                    int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
                     k_reduce_bias_bwd_h<<<(n->C + 255) / 256, 256, 0, rt->stream>>>(
-                        (const __half*)dout, rt->nstate[i].d_dbias, rows, n->C, accum_param);
+                        (const __half*)dout, rt->nstate[i].d_dbias, rows, n->C, accum_param, is_bf16);
                 }
                 break;
             }
@@ -5604,6 +5606,7 @@ void tkm_gpu_launch_training_step_graph(TkmRuntime *rt, const char *label) {
 
 int tkm_runtime_set_grad_accum_steps(TkmRuntime *rt, int accum_steps) {
     if (!rt || !rt->training_enabled || accum_steps < 1) return 0;
+    TKM_SET_DEV(rt);
     if (rt->graph.opt.grad_accum_steps != accum_steps) {
         tkm_gpu_invalidate_step_graphs(rt);
         rt->graph.opt.grad_accum_steps = accum_steps;
@@ -5622,6 +5625,7 @@ int tkm_runtime_set_lr_schedule(TkmRuntime *rt, TkmLrSchedType sched,
     if (sched < TKM_LR_NONE || sched > TKM_LR_CONSTANT_WARMUP) return 0;
     if (warmup_steps < 0 || total_steps < 0) return 0;
     if (!isfinite(min_lr_ratio) || min_lr_ratio < 0.0f || min_lr_ratio > 1.0f) return 0;
+    TKM_SET_DEV(rt);
     if ((sched == TKM_LR_COSINE || sched == TKM_LR_LINEAR) && total_steps <= warmup_steps) {
         fprintf(stderr, "[TKM Warning] tkm_runtime_set_lr_schedule: total_steps (%d) <= warmup_steps (%d) for %s schedule; LR will remain at peak after warmup.\n",
                 total_steps, warmup_steps, sched == TKM_LR_COSINE ? "cosine" : "linear");
@@ -5640,9 +5644,10 @@ int tkm_runtime_set_lr_schedule(TkmRuntime *rt, TkmLrSchedType sched,
 
 float tkm_runtime_get_current_lr(TkmRuntime *rt) {
     if (!rt || !rt->d_lr) return 0.0f;
+    TKM_SET_DEV(rt);
     float h_lr = 0.0f;
+    CUDA_CHECK(cudaMemcpyAsync(&h_lr, rt->d_lr, sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
-    CUDA_CHECK(cudaMemcpy(&h_lr, rt->d_lr, sizeof(float), cudaMemcpyDeviceToHost));
     return h_lr;
 }
 
@@ -5805,6 +5810,8 @@ size_t tkm_runtime_forward(TkmRuntime *rt, const float *h_input, float *h_output
 
 /* Evaluate single scalar loss of current state on GPU */
 float tkm_eval_current_loss(TkmRuntime *rt) {
+    if (!rt) return 0.0f;
+    TKM_SET_DEV(rt);
     CUDA_CHECK(cudaMemsetAsync(rt->d_loss_buf, 0, sizeof(float), rt->stream));
     tkm_gpu_execute_forward_pass(rt, 0, rt->graph.batch_size);
     float l = 0.0f;
@@ -5821,6 +5828,7 @@ void tkm_perturb_tensor(TkmRuntime *rt, int node_id, int elem_idx, float delta) 
         fprintf(stderr, "[TKM API Error] Cannot perturb Register-Only fused node #%d (%s).\n", node_id, n->tag);
         return;
     }
+    TKM_SET_DEV(rt);
     __half *ptr = (__half*)(rt->d_arena + n->out_offset);
     k_perturb_f16<<<1, 1, 0, rt->stream>>>(ptr, elem_idx, delta, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -5834,8 +5842,10 @@ float tkm_get_grad_sample(TkmRuntime *rt, int node_id, int elem_idx) {
         fprintf(stderr, "[TKM API Error] Cannot sample grad of Register-Only fused node #%d (%s).\n", node_id, n->tag);
         return NAN;
     }
+    TKM_SET_DEV(rt);
     __half val_h;
-    CUDA_CHECK(cudaMemcpy(&val_h, (__half*)(rt->d_grad_arena + n->grad_offset) + elem_idx, sizeof(__half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(&val_h, (__half*)(rt->d_grad_arena + n->grad_offset) + elem_idx, sizeof(__half), cudaMemcpyDeviceToHost, rt->stream));
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     if (rt->compute_dtype == TKM_DTYPE_BF16) {
         uint16_t b16 = 0;
         memcpy(&b16, &val_h, 2);
@@ -5849,6 +5859,7 @@ float tkm_get_grad_sample(TkmRuntime *rt, int node_id, int elem_idx) {
 
 int tkm_runtime_eval(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, int count) {
     if (!rt || !h_input || !h_labels || count <= 0) return 0;
+    TKM_SET_DEV(rt);
 
     int B = rt->graph.batch_size;
     if (B <= 0) return 0;

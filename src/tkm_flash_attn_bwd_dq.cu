@@ -414,22 +414,38 @@ void k_gqa_flash_attn_mma64_bwd_dq(const ActT * __restrict__ Q_ptr,
     /* Direct register accumulate into dQ_ptr (preserving prior gradient contributions) */
     if (q_pos0 < Seq) {
         ActT *dst0 = b_dq + (size_t)q_pos0 * q_row_stride;
+        int aligned0 = (((uintptr_t)dst0 & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
             float v0 = tkm_to_float<ActT>(dst0[col])     + dq_reg[d][0];
             float v1 = tkm_to_float<ActT>(dst0[col + 1]) + dq_reg[d][1];
-            *reinterpret_cast<uint32_t*>(&dst0[col]) = tkm_pack_f32x2<ActT>(v0, v1);
+            uint32_t packed = tkm_pack_f32x2<ActT>(v0, v1);
+            if (aligned0) {
+                *reinterpret_cast<uint32_t*>(&dst0[col]) = packed;
+            } else {
+                const ActT *p2 = reinterpret_cast<const ActT*>(&packed);
+                dst0[col]     = p2[0];
+                dst0[col + 1] = p2[1];
+            }
         }
     }
     if (q_pos1 < Seq) {
         ActT *dst1 = b_dq + (size_t)q_pos1 * q_row_stride;
+        int aligned1 = (((uintptr_t)dst1 & 3u) == 0u);
         #pragma unroll
         for (int d = 0; d < D_TILES; d++) {
             int col = d * 8 + tig * 2;
             float v0 = tkm_to_float<ActT>(dst1[col])     + dq_reg[d][2];
             float v1 = tkm_to_float<ActT>(dst1[col + 1]) + dq_reg[d][3];
-            *reinterpret_cast<uint32_t*>(&dst1[col]) = tkm_pack_f32x2<ActT>(v0, v1);
+            uint32_t packed = tkm_pack_f32x2<ActT>(v0, v1);
+            if (aligned1) {
+                *reinterpret_cast<uint32_t*>(&dst1[col]) = packed;
+            } else {
+                const ActT *p2 = reinterpret_cast<const ActT*>(&packed);
+                dst1[col]     = p2[0];
+                dst1[col + 1] = p2[1];
+            }
         }
     }
 #endif
@@ -464,6 +480,15 @@ static void tkm_launch_mma64_bwd_dq_inst(const ActT *Q_p, const ActT *K_p, const
         B, Seq, Q_H, KV_H, q_stride, kv_stride, sc, causal, softcap, window, win_2d, grid_w);
 }
 
+static int tkm_mma64_bwd_dq_bin_ok(void) {
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, (const void*)k_gqa_flash_attn_mma64_bwd_dq<64, __half>) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return (attr.binaryVersion >= 80) ? 1 : 0;
+}
+
 int tkm_gpu_launch_flash_attn_tc_bwd_dq(TkmRuntime *rt, const TkmNode *n, int nid,
                                         const __half *Q_p, const __half *K_p, const __half *V_p,
                                         const __half *out_act, const __half *dout, __half *dQ_p,
@@ -471,7 +496,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dq(TkmRuntime *rt, const TkmNode *n, int ni
                                         int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128)) {
+    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128) && tkm_mma64_bwd_dq_bin_ok()) {
         dim3 grid64(grid_q.x, (unsigned int)((Seq + 63) / 64), 1);
         if (hd == 64 && is_bf16) {
             tkm_launch_mma64_bwd_dq_inst<64, __nv_bfloat16>(

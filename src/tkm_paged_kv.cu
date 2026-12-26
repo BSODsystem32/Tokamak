@@ -989,6 +989,7 @@ static void exec_paged_sub_graph(TkmRuntime *rt, const TkmGraph *sg, uint8_t *ar
 
 int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
     if (!rt) return 0;
+    TKM_SET_DEV(rt);
     if (rt->compute_dtype == TKM_DTYPE_BF16) {
         fprintf(stderr, "[TKM API Error] Paged KV-cache does not yet support BF16 runtimes; use FP16.\n");
         return 0;
@@ -1092,6 +1093,11 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
             if (lsz > req_lora_ws) req_lora_ws = lsz;
         }
     }
+    int ws_realloc = (req_w4_ws > rt->w4_dequant_ws_elems || req_lora_ws > rt->lora_tmp_ws_elems);
+    if (ws_realloc) {
+        tkm_gpu_invalidate_step_graphs(rt);
+        tkm_gpu_destroy_kv_graphs(rt);
+    }
     if (req_w4_ws > rt->w4_dequant_ws_elems) {
         if (rt->d_w4_dequant_ws) cudaFree(rt->d_w4_dequant_ws);
         rt->w4_dequant_ws_elems = req_w4_ws;
@@ -1103,6 +1109,9 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         rt->lora_tmp_ws_elems = req_lora_ws;
         CUDA_CHECK(cudaMalloc(&rt->d_lora_tmp_ws, req_lora_ws * sizeof(__half)));
         CUDA_CHECK(cudaMemset(rt->d_lora_tmp_ws, 0, req_lora_ws * sizeof(__half)));
+    }
+    if (ws_realloc) {
+        tkm_gpu_recapture_kv_decode_graph(rt);
     }
 
     for (int l = 0; l < num_kv; l++) {
@@ -1240,6 +1249,7 @@ static void paged_clear_seq_recurrent_state(TkmRuntime *rt, int seq_id) {
 
 int tkm_runtime_paged_alloc_seq(TkmRuntime *rt) {
     if (!rt || !rt->paged.enabled) return -1;
+    TKM_SET_DEV(rt);
     TkmPagedKv *pk = &rt->paged;
     for (int s = 0; s < pk->max_sequences; s++) {
         if (!pk->seq_active[s]) {
@@ -1260,6 +1270,7 @@ int tkm_runtime_paged_alloc_seq(TkmRuntime *rt) {
 
 int tkm_runtime_paged_fork_seq(TkmRuntime *rt, int src_seq_id) {
     if (!rt || !rt->paged.enabled) return -1;
+    TKM_SET_DEV(rt);
     TkmPagedKv *pk = &rt->paged;
     if (src_seq_id < 0 || src_seq_id >= pk->max_sequences || !pk->seq_active[src_seq_id]) return -1;
     int dst = -1;
@@ -1333,6 +1344,7 @@ void tkm_runtime_paged_free_seq(TkmRuntime *rt, int seq_id) {
 
 void tkm_runtime_paged_reset_all(TkmRuntime *rt) {
     if (!rt || !rt->paged.enabled) return;
+    TKM_SET_DEV(rt);
     TkmPagedKv *pk = &rt->paged;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     for (int s = 0; s < pk->max_sequences; s++) {
@@ -1407,6 +1419,7 @@ int tkm_runtime_paged_prefill_seq(
     size_t         logits_capacity) {
     if (out_cached_tokens) *out_cached_tokens = 0;
     if (!rt || !rt->paged.enabled || !h_tokens || prompt_len <= 0) return 0;
+    TKM_SET_DEV(rt);
     TkmPagedKv *pk = &rt->paged;
     if (seq_id < 0 || seq_id >= pk->max_sequences || !pk->seq_active[seq_id]) return 0;
     int start_len = pk->seq_len[seq_id];
@@ -1730,6 +1743,7 @@ int tkm_runtime_paged_decode_batch(
     float         *h_out_logits,
     size_t         logits_capacity) {
     if (!rt || !rt->paged.enabled || !h_out_logits || batch_count <= 0) return 0;
+    TKM_SET_DEV(rt);
     int out_c = rt->paged.batch_graph.nodes[rt->paged.logits_nid].C;
     size_t out_elems = (size_t)batch_count * (size_t)out_c;
     if (logits_capacity < out_elems) return 0;
@@ -1749,6 +1763,7 @@ int tkm_runtime_paged_sample_batch(
     int                    batch_count,
     int32_t               *h_out_next_tokens) {
     if (!rt || !rt->paged.enabled || !h_seq_ids || !h_step_tokens || !h_out_next_tokens || batch_count <= 0) return 0;
+    TKM_SET_DEV(rt);
     TkmPagedKv *pk = &rt->paged;
     if (!paged_exec_decode_batch_internal(rt, h_seq_ids, h_step_tokens, batch_count)) return 0;
 

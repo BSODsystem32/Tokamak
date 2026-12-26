@@ -378,6 +378,14 @@ extern "C" int tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
     }
 
 cleanup:
+    if (shards && h_pin) {
+        for (int s = 0; s < num_shards; s++) {
+            if (shards[s]) {
+                (void)cudaSetDevice(shards[s]->device_id);
+                (void)cudaStreamSynchronize(shards[s]->stream);
+            }
+        }
+    }
     if (h_pin) cudaFreeHost(h_pin);
     if (shards && shards[0]) {
         (void)cudaSetDevice(shards[0]->device_id);
