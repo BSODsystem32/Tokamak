@@ -10,6 +10,11 @@
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
   </p>
   <p>
+    <b>⚡ Interactive Studio Demo (No GPU):</b>
+    <a href="https://bsodsystem32.github.io/Tokamak/"><b>Launch Live Web Demo</b></a> ·
+    <a href="docs/CASE_STUDY_RESEARCH_TO_PROD.md"><b>Case Study: Research to Prod without Triton</b></a>
+  </p>
+  <p>
     <b>📖 Wiki &amp; Cookbook:</b>
     <a href="https://github.com/BSODsystem32/Tokamak/wiki"><b>English</b></a> ·
     <a href="https://github.com/BSODsystem32/Tokamak/wiki/Home-zh-TW"><b>繁體中文</b></a> ·
@@ -21,9 +26,11 @@
 
 ## 💡 Why Tokamak?
 
-Modern deep learning research is locked behind gigabytes of Python, PyTorch, and LLVM compiler infrastructure—forcing researchers who want to test a new attention bias, gating formula, or state-space decay rule to either accept slow eager-mode overhead or hand-write brittle CUDA / Triton kernels.
+Modern deep learning research is trapped between two bad choices: stay in slow, memory-hungry Python eager mode, or sink weeks into **Triton**—a leaky "fake Python, real block-level CUDA" abstraction where researchers must manually manage tiling, SRAM staging, masks, and hand-derived backward passes—only to rewrite the model again in C++ to ship it to production.
 
-**Tokamak (`tkm`)** is an open, self-contained **pure-C deep learning JIT compiler** licensed under **MPL-2.0**. You declare models and custom mathematical formulas in a clean `.tkm` markup language (or visually in the embedded **Tokamak Studio**). Tokamak automatically infers shapes, derives exact symbolic partial derivatives, fuses horizontal GEMMs and vertical pointwise/norm chains, compiles native CUDA C++ in memory via **NVRTC**, and executes the entire forward, backward, and optimizer pipeline inside a **single zero-CPU-overhead `cudaGraphExec_t`**.
+**Tokamak (`tkm`)** is an open, self-contained **pure-C deep learning JIT compiler and runtime** licensed under **MPL-2.0**, built so **researchers can directly ship their architectural ideas from prototype to production in one binary**. You declare models and custom mathematical formulas in a clean `.tkm` markup language (or visually in the embedded **Tokamak Studio**). Tokamak automatically infers shapes, derives exact symbolic partial derivatives, fuses horizontal GEMMs and vertical pointwise/norm chains, plans a deterministic **Static Arena**, compiles native CUDA C++ in memory via **NVRTC**, and executes the entire forward, backward, and optimizer pipeline inside a **single zero-CPU-overhead `cudaGraphExec_t`**—with running smoothly on a 6 GB laptop GPU as a natural side-effect of zero framework overhead.
+
+Read the full walkthrough in **[docs/CASE_STUDY_RESEARCH_TO_PROD.md](docs/CASE_STUDY_RESEARCH_TO_PROD.md)** or try the **[Zero-GPU Interactive Studio Demo](https://bsodsystem32.github.io/Tokamak/)**.
 
 ---
 
@@ -109,6 +116,8 @@ Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6
 | **Stable Diffusion 1.5** (1.03B) | `512x512` FP16 Resident (`20` steps) | **25.08 s** end-to-end | Fits in **6 GB VRAM**; `768x768` via Tiled VAE |
 
 See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture training leaderboard, precision matrix, VLM/MoE/Diffusion tables, and methodology.
+
+> **Have an RTX 4090 / A100 / H100 / B200 or cluster node?** Generate a paste-ready hardware & CUDA Graph benchmark report in one command (`./scripts/bench_report.sh` on Linux or `.\scripts\bench_report.ps1` on Windows) and share it in GitHub Discussions!
 
 ---
 
