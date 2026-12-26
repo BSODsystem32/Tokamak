@@ -547,7 +547,12 @@ static void run_benchmark_suite(void) {
         groups_cnt[i]   = g_shared_graph.num_groups;
 
         char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
-        TkmRuntime *rt = tkm_runtime_ignite(&g_shared_graph, cuda_src);
+        TkmRuntime *rt = cuda_src ? tkm_runtime_ignite(&g_shared_graph, cuda_src) : NULL;
+        if (!rt) {
+            fprintf(stderr, "  [Error] Failed to ignite benchmark runtime for '%s'.\n", bc->name);
+            free(cuda_src);
+            continue;
+        }
 
         tkm_runtime_step(rt, NULL, NULL, 1e-3f);
 
@@ -827,6 +832,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (batch_sz <= 0 || steps <= 0) {
+        fprintf(stderr, "Error: --batch (%d) and --steps (%d) must be positive integers.\n", batch_sz, steps);
+        return 1;
+    }
+
     char *dsl_text = load_text_file(tkm_path);
     int arena_to_stdout = (emit_arena && !strcmp(emit_arena, "-"));
     FILE *log_out = arena_to_stdout ? stderr : stdout;
@@ -838,7 +848,14 @@ int main(int argc, char **argv) {
     tkm_plan_memory_ex(&g_shared_graph, train_plan);
     tkm_dump_summary(&g_shared_graph, log_out);
 
+    int exit_code = 0;
     char *cuda_src = tkm_codegen_cuda_string_ex(&g_shared_graph, train_plan);
+    if (!cuda_src) {
+        fprintf(stderr, "  [Error] Failed to generate CUDA C++ source.\n");
+        free(dsl_text);
+        tkm_graph_free(&g_shared_graph);
+        return 1;
+    }
     if (emit_cu) {
         FILE *f = fopen(emit_cu, "w");
         if (f) {
@@ -847,12 +864,14 @@ int main(int argc, char **argv) {
             fprintf(log_out, "  [Codegen] Emitted NVRTC CUDA C++ source to '%s'\n", emit_cu);
         } else {
             fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_cu);
+            exit_code = 1;
         }
     }
     if (emit_arena) {
         char *arena_json = tkm_graph_export_arena_json(&g_shared_graph, train_plan);
         if (!arena_json) {
             fprintf(stderr, "  [Error] Failed to serialize Arena memory map JSON.\n");
+            exit_code = 1;
         } else if (arena_to_stdout) {
             fputs(arena_json, stdout);
             fflush(stdout);
@@ -864,6 +883,7 @@ int main(int argc, char **argv) {
                 fprintf(log_out, "  [Arena]   Emitted static Arena memory map JSON to '%s'\n", emit_arena);
             } else {
                 fprintf(stderr, "  [Error] Failed to open '%s' for writing.\n", emit_arena);
+                exit_code = 1;
             }
         }
         tkm_free_string(arena_json);
@@ -879,6 +899,13 @@ int main(int argc, char **argv) {
         TkmRuntime *rt = inference_only
             ? tkm_runtime_ignite_inference(&g_shared_graph, cuda_src)
             : tkm_runtime_ignite(&g_shared_graph, cuda_src);
+        if (!rt) {
+            fprintf(stderr, "  [Error] Failed to ignite Tokamak runtime.\n");
+            tkm_free_string(cuda_src);
+            free(dsl_text);
+            tkm_graph_free(&g_shared_graph);
+            return 1;
+        }
         if (load_bin && !tkm_load_weights(rt, load_bin))
             fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
         if (load_st && !tkm_load_safetensors(rt, load_st, NULL, 0))
@@ -924,5 +951,5 @@ int main(int argc, char **argv) {
     tkm_free_string(cuda_src);
     free(dsl_text);
     tkm_graph_free(&g_shared_graph);
-    return 0;
+    return exit_code;
 }

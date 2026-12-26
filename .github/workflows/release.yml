@@ -273,6 +273,15 @@ jobs:
             release-assets/tkm-sdk-windows-x64.zip
             release-assets/tkm-sdk-linux-x64.tar.gz
 
+      - name: Validate Release Tag
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}"
+          if [[ -z "$TAG" ]]; then
+            echo "[Error] workflow_dispatch requires a non-empty release_tag input." >&2
+            exit 1
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:

@@ -3382,7 +3382,12 @@ static int find_ci_header_int(const char *hdr, const char *name, size_t *out_val
         if (match && (p == hdr || p[-1] == '\n')) {
             const char *q = p + nlen;
             while (*q == ' ' || *q == '\t') q++;
-            *out_val = (size_t)strtoull(q, NULL, 10);
+            if (*q < '0' || *q > '9') return -1;
+            char *endp = NULL;
+            unsigned long long v = strtoull(q, &endp, 10);
+            while (endp && (*endp == ' ' || *endp == '\t')) endp++;
+            if (!endp || (*endp != '\r' && *endp != '\n' && *endp != '\0')) return -1;
+            *out_val = (size_t)v;
             return 1;
         }
     }
@@ -3424,7 +3429,9 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
     if (!buf) return 0;
 
     char *hdr_end = NULL;
+    double req_start_ms = hf_now_ms();
     while (!hdr_end) {
+        if (hf_now_ms() - req_start_ms > 15000.0) { free(buf); return 0; }
         if (len + 4096 >= cap) {
             if (cap >= 4 * 1024 * 1024) { free(buf); return 0; }
             cap *= 2;
@@ -3463,7 +3470,12 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
             return 0;
         }
     }
-    find_ci_header_int(buf, "content-length:", &clen);
+    if (find_ci_header_int(buf, "content-length:", &clen) < 0) {
+        const char *r = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(sock, r, (int)strlen(r), 0);
+        free(buf);
+        return 0;
+    }
     find_ci_header_str(buf, "content-type:", content_type, ct_cap);
     if (auth_hdr && auth_cap > 0) find_ci_header_str(buf, "authorization:", auth_hdr, auth_cap);
     if (clen > 32ULL * 1024ULL * 1024ULL) { free(buf); return 0; }
@@ -3479,6 +3491,7 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
     free(buf);
 
     while (have_body < clen) {
+        if (hf_now_ms() - req_start_ms > 15000.0) { free(body); return 0; }
 #ifdef _WIN32
         int n = recv(sock, body + have_body, (int)(clen - have_body), 0);
 #else
@@ -3982,11 +3995,18 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(method, "GET") && !strcmp(path, "/readyz")) {
-            char rbuf[320];
+            char rbuf[512];
+            char esc_model[256];
+            size_t em = 0;
+            for (const char *mp = eng->model_id; *mp && em + 2 < sizeof(esc_model); mp++) {
+                if (*mp == '"' || *mp == '\\') esc_model[em++] = '\\';
+                if ((unsigned char)*mp >= 0x20) esc_model[em++] = *mp;
+            }
+            esc_model[em] = '\0';
             int ready = (!g_srv_stop_requested && (eng->rt != NULL || eng->has_whisper || eng->has_diffusion));
             if (ready) {
                 snprintf(rbuf, sizeof(rbuf), "{\"status\":\"ready\",\"version\":\"%s\",\"model\":\"%s\"}",
-                         tkm_version(), eng->model_id);
+                         tkm_version(), esc_model);
                 send_http_json(csock, 200, "OK", rbuf);
             } else {
                 snprintf(rbuf, sizeof(rbuf), "{\"status\":\"not_ready\",\"version\":\"%s\"}", tkm_version());
@@ -3997,7 +4017,14 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
-            char hbuf[576];
+            char hbuf[768];
+            char esc_model[256];
+            size_t em = 0;
+            for (const char *mp = eng->model_id; *mp && em + 2 < sizeof(esc_model); mp++) {
+                if (*mp == '"' || *mp == '\\') esc_model[em++] = '\\';
+                if ((unsigned char)*mp >= 0x20) esc_model[em++] = *mp;
+            }
+            esc_model[em] = '\0';
             if (eng->paged_kv_enabled && eng->rt) {
                 TkmPagedKvStats pst;
                 tkm_runtime_paged_get_stats(eng->rt, &pst);
@@ -4006,20 +4033,22 @@ int main(int argc, char **argv) {
                          "\"kv_blocks_used\":%d,\"kv_blocks_free\":%d,\"kv_blocks_total\":%d,"
                          "\"active_sequences\":%d,\"prefix_cache_hits\":%zu,\"cow_copies\":%zu,"
                          "\"whisper\":%s,\"diffusion\":%s}",
-                         tkm_version(), eng->model_id, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
+                         tkm_version(), esc_model, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
                          pst.active_sequences, pst.prefix_cache_hits, pst.cow_copies,
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             } else {
                 int slots_used = 0;
+                int kv_pos = 0;
                 srv_mutex_lock(&eng->queue.mu);
                 for (int i = 0; i < eng->num_kv_slots; i++) {
                     if (eng->slots[i].used) slots_used++;
                 }
+                kv_pos = eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0;
                 srv_mutex_unlock(&eng->queue.mu);
                 snprintf(hbuf, sizeof(hbuf),
                          "{\"status\":\"ok\",\"version\":\"%s\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
                          "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s,\"diffusion\":%s}",
-                         tkm_version(), eng->model_id, eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0,
+                         tkm_version(), esc_model, kv_pos,
                          slots_used, eng->num_kv_slots,
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             }

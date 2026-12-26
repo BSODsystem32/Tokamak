@@ -1359,6 +1359,7 @@ static const char *http_status_text(int code) {
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -1425,7 +1426,26 @@ static void studio_host_only(const char *s, char *out, size_t cap) {
 }
 
 static int studio_host_is_loopback(const char *h) {
-    return strcmp(h, "localhost") == 0 || strcmp(h, "::1") == 0 || strncmp(h, "127.", 4) == 0;
+    if (strcmp(h, "localhost") == 0 || strcmp(h, "::1") == 0) return 1;
+    if (strncmp(h, "127.", 4) != 0) return 0;
+    /* Strict IPv4 127.a.b.c check — rejects DNS rebinding hosts like 127.evil.com */
+    const char *p = h + 4;
+    for (int oct = 0; oct < 3; oct++) {
+        if (*p < '0' || *p > '9') return 0;
+        int val = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            p++;
+            digits++;
+            if (digits > 3 || val > 255) return 0;
+        }
+        if (oct < 2) {
+            if (*p != '.') return 0;
+            p++;
+        }
+    }
+    return (*p == '\0') ? 1 : 0;
 }
 
 static int studio_request_origin_ok(const char *host_hdr, const char *origin_hdr, const char *sfs_hdr) {
@@ -1463,6 +1483,8 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
     if (!buf) return;
 
     int has_hdr = 0;
+    int bad_request = 0;
+    double req_start_ms = studio_time_ms();
     size_t body_off = 0;
     size_t content_length = 0;
     int has_content_length = 0;
@@ -1474,6 +1496,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
     char auth_tok[256] = "";
 
     while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 1) {
+        if (studio_time_ms() - req_start_ms > 10000.0) break;
         if (len + 1024 >= cap) {
             size_t ncap = cap * 2;
             if (ncap > TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 16)
@@ -1506,8 +1529,24 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
                         for (size_t k = 0; k < plen; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
                         prefix[plen] = '\0';
                         if (strncmp(prefix, "content-length:", 15) == 0) {
+                            const char *cl_p = p + 15;
+                            while (cl_p < eol && (*cl_p == ' ' || *cl_p == '\t')) cl_p++;
+                            if (cl_p >= eol || *cl_p < '0' || *cl_p > '9') {
+                                bad_request = 1;
+                                break;
+                            }
+                            char *cl_end = NULL;
+                            unsigned long long raw_cl = strtoull(cl_p, &cl_end, 10);
+                            while (cl_end && cl_end < eol && (*cl_end == ' ' || *cl_end == '\t' || *cl_end == '\r')) cl_end++;
+                            if (!cl_end || cl_end != eol) {
+                                bad_request = 1;
+                                break;
+                            }
+                            if (has_content_length && raw_cl != (unsigned long long)content_length) {
+                                bad_request = 1;
+                                break;
+                            }
                             has_content_length = 1;
-                            unsigned long long raw_cl = strtoull(p + 15, NULL, 10);
                             if (raw_cl > (unsigned long long)TKM_STUDIO_MAX_REQ_BODY + 1ULL)
                                 raw_cl = (unsigned long long)TKM_STUDIO_MAX_REQ_BODY + 1ULL;
                             content_length = (size_t)raw_cl;
@@ -1540,6 +1579,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
                     }
                     p = eol + 2;
                 }
+                if (bad_request) break;
                 if (has_content_length && content_length > TKM_STUDIO_MAX_REQ_BODY) {
                     payload_too_large = 1;
                     break;
@@ -1550,6 +1590,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
             }
         }
         if (has_hdr) {
+            if (bad_request) break;
             size_t body_have = len - body_off;
             if (body_have > TKM_STUDIO_MAX_REQ_BODY) {
                 payload_too_large = 1;
@@ -1565,7 +1606,11 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
     size_t resp_len = 0;
     int status = 200;
 
-    if (!has_hdr) {
+    if (bad_request) {
+        StudioBuf eb; sb_init(&eb, 96);
+        sb_append(&eb, "{\"ok\":false,\"error\":\"Invalid Content-Length header.\"}");
+        status = studio_return_json(&eb, 400, &ct, &resp_body, &resp_len);
+    } else if (!has_hdr) {
         if (hdr_too_large) {
             StudioBuf eb; sb_init(&eb, 96);
             sb_append(&eb, "{\"ok\":false,\"error\":\"Request headers exceed limit.\"}");

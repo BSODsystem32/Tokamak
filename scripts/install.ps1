@@ -79,6 +79,7 @@ try {
         throw "Refusing to install into unsafe InstallDir: '$InstallDir'. Use a dedicated subdirectory (e.g. $env:LOCALAPPDATA\Tokamak)."
     }
 
+    $InstallDir = $ResolvedInstall
     Write-Host "[Tokamak] Extracting to $InstallDir..." -ForegroundColor Cyan
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
