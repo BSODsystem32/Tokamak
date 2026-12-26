@@ -77,13 +77,25 @@ if [[ "$TKM_SKIP_VERIFY" != "1" ]]; then
     echo "[Tokamak] SHA256 verified OK."
 fi
 
-case "${TKM_INSTALL_DIR%/}" in
-    ""|"/"|"$HOME"|"/usr"|"/usr/local"|"/opt"|"/home"|"/etc"|"/var")
-        echo "[Error] Refusing to install into unsafe TKM_INSTALL_DIR: '${TKM_INSTALL_DIR}'" >&2
+RESOLVED_INSTALL_DIR="$TKM_INSTALL_DIR"
+if command -v realpath >/dev/null 2>&1; then
+    RESOLVED_INSTALL_DIR="$(realpath -m "$TKM_INSTALL_DIR" 2>/dev/null || echo "$TKM_INSTALL_DIR")"
+elif command -v python3 >/dev/null 2>&1; then
+    RESOLVED_INSTALL_DIR="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$TKM_INSTALL_DIR" 2>/dev/null || echo "$TKM_INSTALL_DIR")"
+fi
+RESOLVED_HOME="$HOME"
+if command -v realpath >/dev/null 2>&1; then
+    RESOLVED_HOME="$(realpath -m "$HOME" 2>/dev/null || echo "$HOME")"
+fi
+
+case "${RESOLVED_INSTALL_DIR%/}" in
+    ""|"/"|"$HOME"|"$RESOLVED_HOME"|"/usr"|"/usr/local"|"/opt"|"/home"|"/etc"|"/var"|"/root"|"/tmp")
+        echo "[Error] Refusing to install into unsafe TKM_INSTALL_DIR: '${TKM_INSTALL_DIR}' (resolved: '${RESOLVED_INSTALL_DIR}')" >&2
         echo "        Use a dedicated subdirectory (e.g. \$HOME/.local/tokamak)." >&2
         exit 1
         ;;
 esac
+TKM_INSTALL_DIR="$RESOLVED_INSTALL_DIR"
 
 echo "[Tokamak] Installing to ${TKM_INSTALL_DIR}..."
 rm -rf "$TKM_INSTALL_DIR"
