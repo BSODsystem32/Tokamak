@@ -6372,8 +6372,39 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
         char expected_ver[64];
         snprintf(expected_ver, sizeof(expected_ver), "\"version\":\"%s\"", TKM_VERSION_STR);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, expected_ver)) {
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, expected_ver) ||
+            !strstr(body, "\"sm_count\":") || !strstr(body, "\"cuda_driver_version\":") ||
+            !strstr(body, "\"nvrtc_version\":") || !strstr(body, "\"auth_required\":false")) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        /* Token authentication on /api/* (401 when missing/wrong, 200 when valid, GET / stays 200) */
+        st = tkm_studio_dispatch_api_ex("GET", "/api/info", NULL, 0, NULL, "tok-secret-42", &ct, &body, &len);
+        if (st != 401 || !body || !strstr(body, "\"auth_required\":true")) {
+            fprintf(stderr, "  [FAIL] GET /api/info without token expected 401, got %d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        st = tkm_studio_dispatch_api_ex("POST", "/api/graph/compile", "{}", 2, "wrong-tok", "tok-secret-42", &ct, &body, &len);
+        if (st != 401) {
+            fprintf(stderr, "  [FAIL] POST /api/graph/compile with wrong token expected 401, got %d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        st = tkm_studio_dispatch_api_ex("GET", "/api/info", NULL, 0, "tok-secret-42", "tok-secret-42", &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"auth_required\":true")) {
+            fprintf(stderr, "  [FAIL] GET /api/info with valid token failed: status=%d\n", st);
+            ok = 0;
+        }
+        free(body); body = NULL;
+
+        st = tkm_studio_dispatch_api_ex("GET", "/", NULL, 0, NULL, "tok-secret-42", &ct, &body, &len);
+        if (st != 200 || !body || !strstr(body, "btn-open-tkm") || !strstr(body, "g-cli-cmd") || !strstr(body, "fallbackCopy")) {
+            fprintf(stderr, "  [FAIL] GET / with auth enabled failed or missing new UI elements: status=%d\n", st);
             ok = 0;
         }
         free(body); body = NULL;

@@ -674,7 +674,7 @@ static void print_usage(const char *prog) {
     printf("  %s numcheck\n", prog);
     printf("  %s bench\n", prog);
     printf("  %s demo\n", prog);
-    printf("  %s studio  [--host 127.0.0.1] [--port 8080] [--open]\n", prog);
+    printf("  %s studio  [--host 127.0.0.1] [--port 8080] [--token SECRET] [--open]\n", prog);
     printf("  %s inspect <model.tkm> [--batch N] [--train|--inference] [--emit out.cu] [--emit-arena map.json|-]\n", prog);
     printf("  %s run     <model.tkm> [--batch N] [--steps S] [--lr LR] [--train|--inference] [--save w.bin] [--load w.bin]\n", prog);
     printf("                 Default mode: auto (training when a loss sink exists, otherwise inference).\n\n");
@@ -766,14 +766,21 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && !strcmp(argv[1], "studio")) {
-        TkmStudioConfig scfg = { "127.0.0.1", 8080, 0 };
+        const char *env_tok = getenv("TKM_STUDIO_TOKEN");
+        TkmStudioConfig scfg = { "127.0.0.1", 8080, 0, (env_tok && env_tok[0]) ? env_tok : NULL };
         for (int i = 2; i < argc; i++) {
             if (!strcmp(argv[i], "--host") && i + 1 < argc) scfg.host = argv[++i];
             else if (!strcmp(argv[i], "--port") && i + 1 < argc) scfg.port = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--token") && i + 1 < argc) scfg.token = argv[++i];
             else if (!strcmp(argv[i], "--open")) scfg.open_browser = 1;
             else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-                printf("Usage: %s studio [--host 127.0.0.1|0.0.0.0] [--port 8080] [--open]\n", argv[0]);
+                printf("Usage: %s studio [--host 127.0.0.1|0.0.0.0] [--port 8080] [--token SECRET] [--open]\n", argv[0]);
+                printf("  Env: TKM_STUDIO_TOKEN  Optional auth token for /api/* (overridden by --token)\n");
                 return 0;
+            } else {
+                fprintf(stderr, "Error: unknown option for 'studio': %s\n", argv[i]);
+                fprintf(stderr, "Usage: %s studio [--host 127.0.0.1|0.0.0.0] [--port 8080] [--token SECRET] [--open]\n", argv[0]);
+                return 1;
             }
         }
         return tkm_studio_run(&scfg);
