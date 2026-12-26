@@ -6348,9 +6348,31 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         free(body); body = NULL;
 
+        /* Single-source version & environment doctor API */
+        if (!tkm_version() || strcmp(tkm_version(), TKM_VERSION_STR) != 0) {
+            fprintf(stderr, "  [FAIL] tkm_version() mismatch: got '%s', expected '%s'\n",
+                    tkm_version() ? tkm_version() : "(null)", TKM_VERSION_STR);
+            ok = 0;
+        }
+        {
+            TkmDoctorReport drep;
+            int dok = tkm_diagnose_env(&drep);
+            if (drep.cuda_runtime_version <= 0 || drep.nvrtc_major <= 0) {
+                fprintf(stderr, "  [FAIL] tkm_diagnose_env missing runtime/nvrtc version (%d / %d.%d)\n",
+                        drep.cuda_runtime_version, drep.nvrtc_major, drep.nvrtc_minor);
+                ok = 0;
+            }
+            if (dok && (drep.gpu_count <= 0 || drep.sm_count <= 0 || drep.vram_total_mb <= 0.0)) {
+                fprintf(stderr, "  [FAIL] tkm_diagnose_env reported ok=1 with invalid GPU metrics\n");
+                ok = 0;
+            }
+        }
+
         /* GET /api/info */
         st = tkm_studio_dispatch_api("GET", "/api/info", NULL, 0, &ct, &body, &len);
-        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"version\":\"14.4.1\"")) {
+        char expected_ver[64];
+        snprintf(expected_ver, sizeof(expected_ver), "\"version\":\"%s\"", TKM_VERSION_STR);
+        if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, expected_ver)) {
             fprintf(stderr, "  [FAIL] GET /api/info returned status=%d body=%s\n", st, body ? body : "(null)");
             ok = 0;
         }

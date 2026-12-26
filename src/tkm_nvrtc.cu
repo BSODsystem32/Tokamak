@@ -1087,3 +1087,109 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill(const char *cuda_src, int stric
     return tkm_audit_nvrtc_verify_zero_spill_ex(cuda_src, 0, strict_ieee, check_all_archs, err_buf, err_cap);
 }
 
+extern "C" int tkm_diagnose_env(TkmDoctorReport *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+
+    int drv_ver = 0, rt_ver = 0;
+    if (cudaDriverGetVersion(&drv_ver) == cudaSuccess) {
+        out->cuda_driver_version = drv_ver;
+    }
+    if (cudaRuntimeGetVersion(&rt_ver) == cudaSuccess && rt_ver > 0) {
+        out->cuda_runtime_version = rt_ver;
+    } else {
+        out->cuda_runtime_version = CUDART_VERSION;
+    }
+
+    int nv_maj = 0, nv_min = 0;
+    if (nvrtcVersion(&nv_maj, &nv_min) == NVRTC_SUCCESS) {
+        out->nvrtc_major = nv_maj;
+        out->nvrtc_minor = nv_min;
+    }
+
+    out->cache_enabled = nvrtc_cache_is_enabled(out->cache_dir, sizeof(out->cache_dir));
+    if (out->cache_enabled && out->cache_dir[0] != '\0') {
+        unsigned long long total_bytes = 0;
+        int n_files = 0;
+#ifdef _WIN32
+        char pattern[600];
+        int pn = snprintf(pattern, sizeof(pattern), "%s\\*.tkmjit*", out->cache_dir);
+        if (pn > 0 && (size_t)pn < sizeof(pattern)) {
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pattern, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                        is_nvrtc_cache_artifact_name(fd.cFileName)) {
+                        n_files++;
+                        ULARGE_INTEGER sz;
+                        sz.LowPart = fd.nFileSizeLow;
+                        sz.HighPart = fd.nFileSizeHigh;
+                        total_bytes += (unsigned long long)sz.QuadPart;
+                    }
+                } while (FindNextFileA(h, &fd));
+                FindClose(h);
+            }
+        }
+#else
+        DIR *dp = opendir(out->cache_dir);
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL) {
+                if (is_nvrtc_cache_artifact_name(de->d_name)) {
+                    n_files++;
+                    char fpath[768];
+                    int fn = snprintf(fpath, sizeof(fpath), "%s/%s", out->cache_dir, de->d_name);
+                    struct stat st;
+                    if (fn > 0 && (size_t)fn < sizeof(fpath) && stat(fpath, &st) == 0) {
+                        total_bytes += (unsigned long long)st.st_size;
+                    }
+                }
+            }
+            closedir(dp);
+        }
+#endif
+        out->cache_files = n_files;
+        out->cache_size_mb = (double)total_bytes / (1024.0 * 1024.0);
+    }
+
+    int dev_count = 0;
+    cudaError_t ce = cudaGetDeviceCount(&dev_count);
+    if (ce == cudaErrorInsufficientDriver ||
+        (out->cuda_driver_version > 0 && out->cuda_driver_version < out->cuda_runtime_version)) {
+        out->driver_ok = 0;
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "CUDA driver (%d.%d) is older than required runtime (%d.%d). Run 'nvidia-smi' and update the NVIDIA driver.",
+                 out->cuda_driver_version / 1000, (out->cuda_driver_version % 1000) / 10,
+                 out->cuda_runtime_version / 1000, (out->cuda_runtime_version % 1000) / 10);
+        return 0;
+    }
+    if (ce != cudaSuccess || dev_count <= 0) {
+        out->driver_ok = 0;
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "No CUDA GPU available (%s).",
+                 (ce != cudaSuccess) ? cudaGetErrorString(ce) : "0 devices detected");
+        return 0;
+    }
+
+    out->gpu_count = dev_count;
+    out->driver_ok = 1;
+    struct cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        snprintf(out->gpu_name, sizeof(out->gpu_name), "%s", prop.name);
+        out->sm_major = prop.major;
+        out->sm_minor = prop.minor;
+        out->sm_count = prop.multiProcessorCount;
+        int sm = prop.major * 10 + prop.minor;
+        out->has_bf16 = (sm >= 80) ? 1 : 0;
+        out->has_fp8  = (sm >= 89) ? 1 : 0;
+        out->vram_total_mb = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        out->vram_free_mb = (double)free_b / (1024.0 * 1024.0);
+        if (total_b > 0) out->vram_total_mb = (double)total_b / (1024.0 * 1024.0);
+    }
+    return 1;
+}
+
