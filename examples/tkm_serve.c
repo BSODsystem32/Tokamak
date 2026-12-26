@@ -464,7 +464,6 @@ static void send_http_json(tkm_sock_t sock, int status_code, const char *status_
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Connection: close\r\n\r\n",
         status_code, status_text, blen);
@@ -480,7 +479,6 @@ static void send_http_text(tkm_sock_t sock, int status_code, const char *status_
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
         "Connection: close\r\n\r\n",
         status_code, status_text, content_type, blen);
     if (hlen > 0) send_all(sock, hdr, (size_t)hlen);
@@ -624,6 +622,10 @@ static int decode_vision_url(const char *url, size_t url_len, TkmImage *out_img)
         (url_len >= 8 && strncmp(url, "https://", 8) == 0)) {
         return 0;
     }
+    /* Security: remote clients must not read server-local files (or UNC/FIFO paths).
+       Local paths are only honored when explicitly enabled by the operator. */
+    const char *allow = getenv("TKM_ALLOW_LOCAL_IMAGES");
+    if (!allow || allow[0] != '1') return 0;
     const char *path = url;
     if (url_len >= 7 && strncmp(url, "file://", 7) == 0) {
         path = url + 7;
@@ -631,6 +633,7 @@ static int decode_vision_url(const char *url, size_t url_len, TkmImage *out_img)
         if (path[0] == '/' && isalpha((unsigned char)path[1]) && path[2] == ':') path++;
 #endif
     }
+    if ((path[0] == '/' && path[1] == '/') || (path[0] == '\\' && path[1] == '\\')) return 0;
     return tkm_image_load_file(path, out_img);
 }
 
@@ -1259,6 +1262,7 @@ static void srv_acquire_kv_slot(SrvEngine *eng, const int32_t *prompt_ids, int n
 static void srv_append_active_tok(SrvEngine *eng, int32_t id) {
     if (eng->active_slot < 0 || eng->active_slot >= eng->num_kv_slots) return;
     SrvKvSlot *s = &eng->slots[eng->active_slot];
+    if (!s->tokens) return;
     if (s->len < eng->max_seq) s->tokens[s->len++] = id;
 }
 
@@ -1644,7 +1648,6 @@ static void process_chat_job(SrvEngine *eng, SrvJob *job) {
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
         send_all(job->sock, sse_hdr, strlen(sse_hdr));
         send_sse_chunk(job->sock, req_id, created, req.model, 1, "", NULL);
@@ -2347,7 +2350,6 @@ static void process_audio_job(SrvEngine *eng, SrvJob *job, int translate_task) {
         int hn = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/plain; charset=utf-8\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n", tlen);
         send_all(job->sock, hdr, (size_t)hn);
@@ -3061,7 +3063,6 @@ static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, i
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
         send_all(sl->sock, sse_hdr, strlen(sse_hdr));
         send_sse_chunk(sl->sock, sl->req_id, sl->created, sl->req.model, 1, "", NULL);
@@ -3449,8 +3450,19 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
         free(buf);
         return 0;
     }
+    { char *q = strchr(path, '?'); if (q) *q = '\0'; }
 
     size_t clen = 0;
+    {
+        char te[64] = "";
+        find_ci_header_str(buf, "transfer-encoding:", te, sizeof(te));
+        if (te[0]) { /* chunked bodies are unsupported; refuse rather than mis-frame */
+            const char *r = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(sock, r, (int)strlen(r), 0);
+            free(buf);
+            return 0;
+        }
+    }
     find_ci_header_int(buf, "content-length:", &clen);
     find_ci_header_str(buf, "content-type:", content_type, ct_cap);
     if (auth_hdr && auth_cap > 0) find_ci_header_str(buf, "authorization:", auth_hdr, auth_cap);
@@ -3598,7 +3610,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--emb-quant") && i + 1 < argc)     emb_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--kv-quant") && i + 1 < argc)      kv_quant_cli = argv[++i];
         else if (!strcmp(argv[i], "--group-size") && i + 1 < argc)    group_override = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc)       max_seq = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-seq") && i + 1 < argc)       { max_seq = atoi(argv[++i]); if (max_seq < 16) { fprintf(stderr, "[Error] --max-seq must be >= 16.\n"); return 1; } }
         else if (!strcmp(argv[i], "--kv-slots") && i + 1 < argc)      kv_slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chunk-seq") && i + 1 < argc)     chunk_seq = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--moe-offload"))                   moe_offload = 1;
@@ -3879,7 +3891,9 @@ int main(int argc, char **argv) {
     if (!strcmp(host, "localhost")) {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     } else if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        fprintf(stderr, "[Error] Invalid --host '%s' (expected IPv4 literal or 'localhost').\n", host);
+        tkm_close_sock(lsock);
+        return 1;
     }
     if (addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK) && !eng->api_key[0]) {
         char bind_ip[INET_ADDRSTRLEN] = "0.0.0.0";
@@ -3914,6 +3928,17 @@ int main(int argc, char **argv) {
         tkm_sock_t csock = accept(lsock, NULL, NULL);
         if (csock == TKM_INVALID_SOCK) continue;
         setsockopt(csock, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt_yes, sizeof(opt_yes));
+        {
+#ifdef _WIN32
+            DWORD to_ms = 10000;
+            setsockopt(csock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to_ms, sizeof(to_ms));
+            setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to_ms, sizeof(to_ms));
+#else
+            struct timeval to_tv; to_tv.tv_sec = 10; to_tv.tv_usec = 0;
+            setsockopt(csock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to_tv, sizeof(to_tv));
+            setsockopt(csock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to_tv, sizeof(to_tv));
+#endif
+        }
 
         char method[16] = "", path[256] = "", content_type[256] = "", auth_hdr[4096] = "";
         char *body = NULL;
@@ -3928,7 +3953,6 @@ int main(int argc, char **argv) {
         if (!strcmp(method, "OPTIONS")) {
             const char *opt_resp =
                 "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Connection: close\r\n\r\n";
@@ -3980,9 +4004,11 @@ int main(int argc, char **argv) {
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             } else {
                 int slots_used = 0;
+                srv_mutex_lock(&eng->queue.mu);
                 for (int i = 0; i < eng->num_kv_slots; i++) {
                     if (eng->slots[i].used) slots_used++;
                 }
+                srv_mutex_unlock(&eng->queue.mu);
                 snprintf(hbuf, sizeof(hbuf),
                          "{\"status\":\"ok\",\"version\":\"%s\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
                          "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s,\"diffusion\":%s}",

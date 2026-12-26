@@ -25,6 +25,8 @@ typedef struct {
     char *rejected;
 } AlignSample;
 
+static void free_align_dataset(AlignSample *arr, int n);
+
 static int parse_json_field_str(const char *json, const char *key, char **out) {
     *out = NULL;
     const char *v = hf_find_json_key_val(json, key);
@@ -110,8 +112,10 @@ static AlignSample *load_align_dataset(const char *jsonl_path, int *out_count) {
             parse_json_field_str(p, "rejected", &rj);
             if (pr && (ch || rj)) {
                 if (n >= cap) {
-                    cap *= 2;
-                    arr = (AlignSample*)realloc(arr, cap * sizeof(AlignSample));
+                    size_t ncap = cap * 2;
+                    AlignSample *narr = (AlignSample*)realloc(arr, ncap * sizeof(AlignSample));
+                    if (!narr) { free(pr); free(ch); free(rj); free(text); free_align_dataset(arr, (int)n); *out_count = 0; return NULL; }
+                    arr = narr; cap = ncap;
                 }
                 arr[n].prompt   = pr;
                 arr[n].chosen   = ch ? ch : tkm_strdup_compat("");
@@ -145,9 +149,9 @@ static void encode_pref_pair(
     int32_t *out_tokens, int32_t *out_labels) {
     size_t p_cap = strlen(prompt_txt) + 256u;
     char *p_fmt = (char*)malloc(p_cap);
-    tkm_chat_format_turn(tok, tmpl, NULL, prompt_txt, 1, p_fmt, p_cap);
-
     char *full_txt = (char*)malloc(p_cap + strlen(resp_txt) + 128u);
+    if (!p_fmt || !full_txt) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
+    tkm_chat_format_turn(tok, tmpl, NULL, prompt_txt, 1, p_fmt, p_cap);
     if (is_qwen3) {
         snprintf(full_txt, p_cap + strlen(resp_txt) + 128u, "%s<think>\n\n</think>\n\n%s", p_fmt, resp_txt);
         snprintf(p_fmt + strlen(p_fmt), p_cap - strlen(p_fmt), "<think>\n\n</think>\n\n");
@@ -157,6 +161,7 @@ static void encode_pref_pair(
 
     int32_t *p_ids = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
     int32_t *f_ids = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+    if (!p_ids || !f_ids) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
     size_t np = tkm_tokenizer_encode(tok, p_fmt, 0, 1, p_ids, (size_t)seq_len);
     size_t nf = tkm_tokenizer_encode(tok, full_txt, 0, 1, f_ids, (size_t)seq_len);
     if (nf < 2) nf = 2;
@@ -394,9 +399,11 @@ int main(int argc, char **argv) {
 
         GrpoDemoCtx rctx = { tok, gcfg.eos_token_id };
         int32_t *p_ids = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+        if (!p_ids) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
         const char *grpo_prompt = "Compute 7 + 8 and enclose your final number in <answer>...</answer>.";
         size_t p_cap = 512;
         char *p_fmt = (char*)malloc(p_cap);
+        if (!p_fmt) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
         tkm_chat_format_turn(tok, tmpl, NULL, grpo_prompt, 1, p_fmt, p_cap);
         if (is_qwen3) {
             snprintf(p_fmt + strlen(p_fmt), p_cap - strlen(p_fmt), "<think>\n\n</think>\n\n<answer>");
@@ -414,10 +421,12 @@ int main(int argc, char **argv) {
     } else if (!strcmp(algo, "sft")) {
         int32_t *c_tok = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
         int32_t *c_lbl = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+        if (!c_tok || !c_lbl) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
         for (int s = 0; s < steps; s++) {
             const AlignSample *ex = &ds[s % num_samples];
             size_t plen = strlen(ex->prompt) + strlen(img_tag) + 8u;
             char *mp = (char*)malloc(plen);
+            if (!mp) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
             snprintf(mp, plen, "%s%s", img_tag, ex->prompt);
             encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->chosen, c_tok, c_lbl);
             free(mp);
@@ -450,11 +459,13 @@ int main(int argc, char **argv) {
         int32_t *c_lbl = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
         int32_t *r_tok = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
         int32_t *r_lbl = (int32_t*)malloc((size_t)seq_len * sizeof(int32_t));
+        if (!c_tok || !c_lbl || !r_tok || !r_lbl) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
 
         for (int s = 0; s < steps; s++) {
             const AlignSample *ex = &ds[s % num_samples];
             size_t plen = strlen(ex->prompt) + strlen(img_tag) + 8u;
             char *mp = (char*)malloc(plen);
+            if (!mp) { fprintf(stderr, "[Error] Out of memory.\n"); exit(1); }
             snprintf(mp, plen, "%s%s", img_tag, ex->prompt);
             encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->chosen,   c_tok, c_lbl);
             encode_pref_pair(tok, tmpl, is_qwen3, seq_len, mp, ex->rejected, r_tok, r_lbl);

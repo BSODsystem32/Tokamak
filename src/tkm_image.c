@@ -161,6 +161,7 @@ static int decode_bmp(const uint8_t *data, size_t len, TkmImage *out) {
     uint16_t bpp    = rd_u16_le(data + 28);
     uint32_t comp   = rd_u32_le(data + 30);
     if (planes != 1 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) return 0;
+    if (h_i == INT32_MIN) return 0;
     int top_down = (h_i < 0);
     int w = w_i;
     int h = top_down ? -h_i : h_i;

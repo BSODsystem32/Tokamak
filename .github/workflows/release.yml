@@ -40,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install CUDA 12.6 on Linux
         if: runner.os == 'Linux'
@@ -82,7 +82,8 @@ jobs:
           cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
           cp src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c dist-sdk/src/
           cp packaging/TokamakConfig.cmake dist-sdk/cmake/
-          cp packaging/tokamak.pc.in dist-sdk/pkgconfig/
+          VER=$(sed -n 's/^#define TKM_VERSION_STR[[:space:]]*"\([^"]*\)".*/\1/p' include/tkm.h)
+          sed -e "s|@PREFIX@|/usr/local|g" -e "s|@CUDA_HOME@|${CUDA_PATH:-/usr/local/cuda}|g" -e "s|@VERSION@|$VER|g" packaging/tokamak.pc.in > dist-sdk/pkgconfig/tokamak.pc
           cp examples/sdk_minimal.c dist-sdk/examples/
           cp libtkm.a dist-sdk/lib/
           cp LICENSE THIRD_PARTY_NOTICES.txt dist-sdk/
@@ -110,7 +111,7 @@ jobs:
 
       - name: Setup MSVC on Windows
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
       - name: Build, Audit & Package Windows Artifacts
         if: runner.os == 'Windows'
@@ -207,13 +208,13 @@ jobs:
           tar -a -c -f tkm-sdk-windows-x64.zip -C dist-sdk *
 
       - name: Upload Artifact to Workflow
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
 
       - name: Upload Static SDK Artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.sdk_artifact_name }}
           path: ${{ matrix.sdk_artifact_name }}
@@ -228,25 +229,25 @@ jobs:
       attestations: write
     steps:
       - name: Download Windows Package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tkm-windows-x64.zip
           path: release-assets
 
       - name: Download Linux Package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tkm-linux-x64.tar.gz
           path: release-assets
 
       - name: Download Windows Static SDK
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tkm-sdk-windows-x64.zip
           path: release-assets
 
       - name: Download Linux Static SDK
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tkm-sdk-linux-x64.tar.gz
           path: release-assets
@@ -262,7 +263,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
             release-assets/tkm-windows-x64.zip
@@ -271,7 +272,7 @@ jobs:
             release-assets/tkm-sdk-linux-x64.tar.gz
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |

@@ -1387,6 +1387,64 @@ static void studio_copy_trimmed(const char *src, size_t len, char *dst, size_t d
     dst[len] = '\0';
 }
 
+static int g_studio_loopback_only = 1;
+
+static int strncasecmp_studio(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int x = tolower((unsigned char)a[i]), y = tolower((unsigned char)b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+/* Exact MIME essence match: "application/json" optionally followed by ';' params. */
+static int studio_ct_is_json(const char *v, size_t len) {
+    while (len > 0 && (*v == ' ' || *v == '\t')) { v++; len--; }
+    const char *m = "application/json";
+    size_t n = strlen(m);
+    if (len < n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (tolower((unsigned char)v[i]) != m[i]) return 0;
+    v += n; len -= n;
+    while (len > 0 && (*v == ' ' || *v == '\t')) { v++; len--; }
+    return len == 0 || *v == ';' || *v == '\r';
+}
+
+/* Extract host part (no port, no brackets) from a Host value or an origin URL. */
+static void studio_host_only(const char *s, char *out, size_t cap) {
+    const char *sc = strstr(s, "://");
+    if (sc) s = sc + 3;
+    size_t n = 0;
+    if (*s == '[') {
+        s++;
+        while (*s && *s != ']' && n + 1 < cap) out[n++] = (char)tolower((unsigned char)*s++);
+    } else {
+        while (*s && *s != ':' && *s != '/' && n + 1 < cap) out[n++] = (char)tolower((unsigned char)*s++);
+    }
+    out[n] = '\0';
+}
+
+static int studio_host_is_loopback(const char *h) {
+    return strcmp(h, "localhost") == 0 || strcmp(h, "::1") == 0 || strncmp(h, "127.", 4) == 0;
+}
+
+static int studio_request_origin_ok(const char *host_hdr, const char *origin_hdr, const char *sfs_hdr) {
+    char h[256];
+    studio_host_only(host_hdr, h, sizeof(h));
+    if (g_studio_loopback_only && !studio_host_is_loopback(h)) return 0;
+    if (sfs_hdr[0] && strcmp(sfs_hdr, "same-origin") != 0 && strcmp(sfs_hdr, "none") != 0) return 0;
+    if (origin_hdr[0]) {
+        if (strcmp(origin_hdr, "null") == 0) return 0;
+        const char *sc = strstr(origin_hdr, "://");
+        const char *oh = sc ? sc + 3 : origin_hdr;
+        /* compare authority (host[:port]) exactly with Host header */
+        size_t n = strcspn(oh, "/");
+        size_t hn = strlen(host_hdr);
+        if (n != hn || strncasecmp_studio(oh, host_hdr, n) != 0) return 0;
+    }
+    return 1;
+}
+
 static void handle_client_socket(tkm_sock_t client, const char *expected_token) {
 #ifdef _WIN32
     DWORD tv = 5000;
@@ -1412,6 +1470,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
     int hdr_too_large = 0;
     int has_json_ct = 0;
     int has_studio_hdr = 0;
+    char host_hdr[256] = "", origin_hdr[256] = "", sfs_hdr[32] = "";
     char auth_tok[256] = "";
 
     while (len < TKM_STUDIO_MAX_HDR_LEN + TKM_STUDIO_MAX_REQ_BODY + 1) {
@@ -1441,7 +1500,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
                     const char *eol = strstr(p, "\r\n");
                     if (!eol || eol > hdr_end) eol = hdr_end;
                     size_t line_len = (size_t)(eol - p);
-                    if (line_len >= 13) {
+                    if (line_len >= 5) {
                         char prefix[20];
                         size_t plen = line_len < 18 ? line_len : 18;
                         for (size_t k = 0; k < plen; k++) prefix[k] = (char)tolower((unsigned char)p[k]);
@@ -1453,8 +1512,14 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
                                 raw_cl = (unsigned long long)TKM_STUDIO_MAX_REQ_BODY + 1ULL;
                             content_length = (size_t)raw_cl;
                         } else if (strncmp(prefix, "content-type:", 13) == 0) {
-                            if (ascii_ci_contains(p + 13, line_len - 13, "application/json"))
+                            if (studio_ct_is_json(p + 13, line_len - 13))
                                 has_json_ct = 1;
+                        } else if (strncmp(prefix, "host:", 5) == 0) {
+                            studio_copy_trimmed(p + 5, line_len - 5, host_hdr, sizeof(host_hdr));
+                        } else if (strncmp(prefix, "origin:", 7) == 0) {
+                            studio_copy_trimmed(p + 7, line_len - 7, origin_hdr, sizeof(origin_hdr));
+                        } else if (strncmp(prefix, "sec-fetch-site:", 15) == 0) {
+                            studio_copy_trimmed(p + 15, line_len - 15, sfs_hdr, sizeof(sfs_hdr));
                         } else if (strncmp(prefix, "x-tokamak-studio:", 17) == 0) {
                             has_studio_hdr = 1;
                         } else if (strncmp(prefix, "x-tokamak-token:", 16) == 0) {
@@ -1527,6 +1592,11 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
             StudioBuf eb; sb_init(&eb, 96);
             sb_append(&eb, "{\"ok\":false,\"error\":\"Incomplete request body.\"}");
             status = studio_return_json(&eb, 400, &ct, &resp_body, &resp_len);
+        } else if (!studio_request_origin_ok(host_hdr, origin_hdr, sfs_hdr)) {
+            /* DNS rebinding / cross-site request guard */
+            StudioBuf eb; sb_init(&eb, 96);
+            sb_append(&eb, "{\"ok\":false,\"error\":\"Forbidden host or origin.\"}");
+            status = studio_return_json(&eb, 403, &ct, &resp_body, &resp_len);
         } else if (strcmp(method, "POST") == 0 && strncmp(path, "/api/", 5) == 0 &&
                    !has_json_ct && !has_studio_hdr) {
             /* Block drive-by localhost CSRF via text/plain / no-cors simple POST */
@@ -1567,6 +1637,7 @@ static void handle_client_socket(tkm_sock_t client, const char *expected_token) 
 int tkm_studio_run(const TkmStudioConfig *cfg) {
     const char *host = (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1";
     int port = (cfg && cfg->port > 0 && cfg->port <= 65535) ? cfg->port : 8080;
+    g_studio_loopback_only = (strcmp(host, "localhost") == 0 || strncmp(host, "127.", 4) == 0 || strcmp(host, "::1") == 0);
     int open_browser = (cfg && cfg->open_browser);
     const char *expected_token = (cfg && cfg->token && cfg->token[0]) ? cfg->token : NULL;
 

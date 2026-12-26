@@ -135,10 +135,10 @@ hf_llm_chat: examples/hf_llm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.
 hf_llm_chat_static: examples/hf_llm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_llm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o libtkm.a $(LDFLAGS) -o hf_llm_chat_static
 
-tkm_serve: examples/tkm_serve.c examples/hf_common.h examples/hf_diffusion_common.h $(EXTRA_OBJS) include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h libtkm.so
+tkm_serve: examples/tkm_serve.c examples/hf_common.h examples/hf_vlm_common.h examples/hf_whisper_common.h examples/hf_diffusion_common.h $(EXTRA_OBJS) include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h libtkm.so
 	$(CC) -O2 -Iinclude examples/tkm_serve.c $(EXTRA_OBJS) -L. -ltkm -lpthread -lm -Wl,-rpath,'$$ORIGIN' -o tkm_serve
 
-tkm_serve_static: examples/tkm_serve.c examples/hf_common.h examples/hf_diffusion_common.h $(EXTRA_OBJS) include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h libtkm.a
+tkm_serve_static: examples/tkm_serve.c examples/hf_common.h examples/hf_vlm_common.h examples/hf_whisper_common.h examples/hf_diffusion_common.h $(EXTRA_OBJS) include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/tkm_serve.c $(EXTRA_OBJS) libtkm.a -Xcompiler -pthread $(LDFLAGS) -o tkm_serve_static
 
 hf_vlm_chat: examples/hf_vlm_chat.c build/tkm_tokenizer.c.o build/tkm_grammar.c.o build/tkm_image.c.o include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h libtkm.so
@@ -238,7 +238,7 @@ install: tkm libtkm.so libtkm.a
 	install -m 755 tkm "$(DESTDIR)$(PREFIX)/bin/tkm"
 	install -m 755 libtkm.so "$(DESTDIR)$(PREFIX)/lib/libtkm.so"
 	install -m 644 libtkm.a "$(DESTDIR)$(PREFIX)/lib/libtkm.a"
-	install -m 644 include/tkm.h "$(DESTDIR)$(PREFIX)/include/tkm.h"
+	install -m 644 include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h "$(DESTDIR)$(PREFIX)/include/"
 	sed -e "s|@PREFIX@|$(PREFIX)|g" \
 	    -e "s|@VERSION@|$(TKM_VERSION)|g" \
 	    -e "s|@CUDA_HOME@|$(CUDA_HOME)|g" \
@@ -251,7 +251,9 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/tkm" \
 	      "$(DESTDIR)$(PREFIX)/lib/libtkm.so" \
 	      "$(DESTDIR)$(PREFIX)/lib/libtkm.a" \
-	      "$(DESTDIR)$(PREFIX)/include/tkm.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm.h" "$(DESTDIR)$(PREFIX)/include/tkm_tokenizer.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_grammar.h" "$(DESTDIR)$(PREFIX)/include/tkm_image.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_audio.h" \
 	      "$(DESTDIR)$(PREFIX)/lib/pkgconfig/tokamak.pc" \
 	      "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak/TokamakConfig.cmake"
 	@rmdir "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak" 2>/dev/null || true

@@ -22,6 +22,12 @@
 #include <string.h>
 
 #ifdef _WIN32
+#define ql_fseek64(f, off) _fseeki64((f), (long long)(off), SEEK_SET)
+#else
+#define ql_fseek64(f, off) fseeko((f), (off_t)(off), SEEK_SET)
+#endif
+
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
@@ -402,7 +408,7 @@ static void ql_inspect_checkpoint(const char *model_dir, QlHfCfg *cfg) {
         FILE *fe = fopen(emb_sh, "rb"), *fh = fopen(head_sh, "rb");
         if (fe && fh) {
             uint8_t b1[256], b2[256];
-            if (fseek(fe, (long)emb_off, SEEK_SET) == 0 && fseek(fh, (long)head_off, SEEK_SET) == 0 &&
+            if (ql_fseek64(fe, emb_off) == 0 && ql_fseek64(fh, head_off) == 0 &&
                 fread(b1, 1, 256, fe) == 256 && fread(b2, 1, 256, fh) == 256 &&
                 memcmp(b1, b2, 256) != 0) {
                 cfg->tie_word_embeddings = 0;
