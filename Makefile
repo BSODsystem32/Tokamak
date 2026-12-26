@@ -9,7 +9,7 @@ ARCH   ?= -arch=sm_86
 NVCC_FLAGS ?=
 SANITIZE ?= 0
 ifeq ($(SANITIZE),1)
-HOST_SANITIZE_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+HOST_SANITIZE_FLAGS := -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
 CFLAGS := -O1 -g -Iinclude -I$(CUDA_HOME)/include $(HOST_SANITIZE_FLAGS)
 NVCC_CFLAGS := -O1 -g -Iinclude -I$(CUDA_HOME)/include
 NVCC_HOST_FLAGS := -Xcompiler "-fPIC $(HOST_SANITIZE_FLAGS)"
