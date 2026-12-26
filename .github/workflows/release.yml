@@ -178,7 +178,9 @@ jobs:
           copy src\tkm_image.c dist-sdk\src\
           copy src\tkm_audio.c dist-sdk\src\
           copy packaging\TokamakConfig.cmake dist-sdk\cmake\
-          copy packaging\tokamak.pc.in dist-sdk\pkgconfig\
+          for /f "tokens=3 delims= " %%V in ('findstr /b /c:"#define TKM_VERSION_STR" include\tkm.h') do set TKM_VER=%%~V
+          powershell -NoProfile -Command "(Get-Content packaging\tokamak.pc.in) -replace '@PREFIX@','/usr/local' -replace '@CUDA_HOME@',($env:CUDA_PATH -replace '\\','/') -replace '@VERSION@',$env:TKM_VER | Set-Content -Encoding ascii dist-sdk\pkgconfig\tokamak.pc"
+          if errorlevel 1 exit /b 1
           copy examples\sdk_minimal.c dist-sdk\examples\
           copy tkm_static.lib dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\cudart.lib" dist-sdk\lib\

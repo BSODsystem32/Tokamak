@@ -3645,6 +3645,13 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    {
+        struct in_addr host_probe;
+        if (strcmp(host, "localhost") != 0 && inet_pton(AF_INET, host, &host_probe) <= 0) {
+            fprintf(stderr, "[Error] Invalid --host '%s' (expected IPv4 literal or 'localhost').\n", host);
+            return 1;
+        }
+    }
     if (port < 1 || port > 65535) {
         fprintf(stderr, "[Error] Invalid port %d (expected 1..65535).\n", port);
         return 1;

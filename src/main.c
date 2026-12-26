@@ -792,6 +792,11 @@ int main(int argc, char **argv) {
     }
 
     const char *mode       = argv[1];
+    if (strcmp(mode, "run") && strcmp(mode, "inspect")) {
+        fprintf(stderr, "Error: unknown command '%s'\n\n", mode);
+        print_usage(argv[0]);
+        return 1;
+    }
     const char *tkm_path   = argv[2];
     const char *emit_cu    = NULL;
     const char *emit_arena = NULL;
@@ -816,6 +821,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load_bin = argv[++i];
         else if (!strcmp(argv[i], "--save-st") && i + 1 < argc) save_st = argv[++i];
         else if (!strcmp(argv[i], "--load-st") && i + 1 < argc) load_st = argv[++i];
+        else {
+            fprintf(stderr, "Error: unknown or incomplete option for '%s': %s\n", mode, argv[i]);
+            return 1;
+        }
     }
 
     char *dsl_text = load_text_file(tkm_path);
