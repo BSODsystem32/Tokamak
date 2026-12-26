@@ -154,6 +154,7 @@ int tkm_run_grammar_audit(int verbose);
 int tkm_audit_grammar_bruteforce_bitmask(struct TkmGrammar *g, uint32_t *out_bitmask, int vocab_size);
 int tkm_run_image_audit(int verbose);
 int tkm_run_audio_audit(int verbose);
+int tkm_run_security_audit(int verbose);
 
 #ifdef __cplusplus
 }

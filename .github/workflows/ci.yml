@@ -180,6 +180,49 @@ jobs:
           align_finetune.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
 
+  asan-ubsan-and-lint:
+    name: ASan + UBSan Audit & Script Lint (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: ShellCheck Scripts
+        run: |
+          shellcheck --severity=warning scripts/*.sh
+
+      - name: Cache CUDA 12.6 on Linux
+        id: cache-cuda-linux
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /usr/local/cuda-12.6
+          key: cuda-12.6-ubuntu2204-min-v1
+
+      - name: Install CUDA 12.6 on Linux
+        if: steps.cache-cuda-linux.outputs.cache-hit != 'true'
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 \
+            cuda-cudart-dev-12-6 \
+            cuda-driver-dev-12-6 \
+            cuda-nvrtc-dev-12-6 \
+            libcublas-dev-12-6
+          sudo ln -sf /usr/local/cuda-12.6/lib64/stubs/libcuda.so /usr/local/cuda-12.6/lib64/stubs/libcuda.so.1
+
+      - name: Build & Run tkm_audit under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1:protect_shadow_gap=0"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          export PATH="/usr/local/cuda-12.6/bin:$PATH"
+          export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
+          make -j SANITIZE=1 CUDA_HOME=/usr/local/cuda-12.6 tkm_audit
+          ./tkm_audit --headless --verbose
+
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
     if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_sanitizer == true

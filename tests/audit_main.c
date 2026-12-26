@@ -126,6 +126,10 @@ static int wrap_audio(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_audio_audit(verbose);
 }
+static int wrap_security(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    return tkm_run_security_audit(verbose);
+}
 
 static void print_help(void) {
     printf("Usage: tkm_audit [options]\n");
@@ -222,6 +226,8 @@ int main(int argc, char **argv) {
                                               wrap_image, strict_ieee, verbose);
             total_fails += tkm_audit_run_case("L2.aud", "Audio mel-spectrogram & WAV audit (audio)",
                                               wrap_audio, strict_ieee, verbose);
+            total_fails += tkm_audit_run_case("L2.sec", "Malformed parser & Studio HTTP/JSON security audit (security, negative)",
+                                              wrap_security, strict_ieee, verbose);
         }
     } else if (run_latest) {
         total_fails += tkm_run_latest_engine_audit(strict_ieee, verbose);
@@ -242,6 +248,8 @@ int main(int argc, char **argv) {
                                               wrap_image, strict_ieee, verbose);
             total_fails += tkm_audit_run_case("L2.aud", "Audio mel-spectrogram & WAV audit (audio)",
                                               wrap_audio, strict_ieee, verbose);
+            total_fails += tkm_audit_run_case("L2.sec", "Malformed parser & Studio HTTP/JSON security audit (security, negative)",
+                                              wrap_security, strict_ieee, verbose);
         }
     }
 

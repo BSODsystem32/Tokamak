@@ -85,6 +85,7 @@ mkdir -p "$TMP_DIR"
 echo "[Tokamak Zero-Spill] Sweeping .cu files across sm_{$ARCHS} (CUDA ${CUDA_MAJOR}.x, nvcc --threads 0)..."
 
 SPILL_FAILS=0
+# shellcheck disable=SC2086
 for src in $FILES; do
     base="$(basename "$src" .cu)"
     out_obj="$TMP_DIR/${base}.o"
