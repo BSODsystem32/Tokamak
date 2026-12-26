@@ -173,6 +173,7 @@ def build_shim_js(snapshot: dict, extra_tpls: list[dict]) -> str:
           b.style.color = '#e9d5ff';
           b.style.background = '#231333';
           b.setAttribute('data-demo-tpl', item.id);
+          b.title = item.label;
           b.textContent = item.label;
           b.onclick = function(){{
             const dslEl = document.getElementById('g-dsl');
