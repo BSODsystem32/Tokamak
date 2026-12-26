@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+# Copyright (c) 2026 BSODsystem32
+#
+# Systemd service unit for Tokamak Pure-C OpenAI Inference Server (tkm_serve)
+#
+# Installation:
+#   sudo make install
+#   sudo install -m 755 tkm_serve /usr/local/bin/tkm_serve
+#   sudo useradd -r -m -s /usr/sbin/nologin tokamak
+#   sudo mkdir -p /etc/tokamak /var/cache/tokamak
+#   sudo chown tokamak:tokamak /var/cache/tokamak
+#   sudo cp deploy/tokamak-serve.service /etc/systemd/system/
+#
+# Create /etc/tokamak/serve.env (chmod 600, owned by root:tokamak):
+#   TKM_MODEL_DIR=/srv/models/Qwen2.5-7B-Instruct
+#   TKM_HOST=0.0.0.0
+#   TKM_PORT=8080
+#   TKM_API_KEY=your-secret-bearer-token
+#
+# Enable & start:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tokamak-serve
+#   sudo journalctl -u tokamak-serve -f
+
+[Unit]
+Description=Tokamak Pure-C OpenAI Inference Server
+Documentation=https://github.com/BSODsystem32/Tokamak
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tokamak
+Group=tokamak
+WorkingDirectory=/var/cache/tokamak
+Environment=HOME=/var/cache/tokamak
+Environment=TKM_HOST=127.0.0.1
+Environment=TKM_PORT=8080
+EnvironmentFile=-/etc/tokamak/serve.env
+ExecStart=/usr/local/bin/tkm_serve --paged-kv
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Security hardening (PrivateDevices remains false so /dev/nvidia* is accessible)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/cache/tokamak
+
+[Install]
+WantedBy=multi-user.target

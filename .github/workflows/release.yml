@@ -72,7 +72,7 @@ jobs:
           ./tkm_audit
           ./tkm_audit --strict-ieee
           mkdir -p dist/include dist/models
-          mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src
+          mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src dist-sdk/cmake dist-sdk/pkgconfig dist-sdk/examples
           cp tkm libtkm.so hf_llm_chat hf_vlm_chat hf_whisper_asr hf_diffusion tiny_diffusion_train tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
           cp include/*.h dist/include/
           cp models/*.tkm dist/models/
@@ -81,6 +81,9 @@ jobs:
           tar -czvf tkm-linux-x64.tar.gz -C dist .
           cp include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h dist-sdk/include/
           cp src/tkm_tokenizer.c src/tkm_grammar.c src/tkm_image.c src/tkm_audio.c dist-sdk/src/
+          cp packaging/TokamakConfig.cmake dist-sdk/cmake/
+          cp packaging/tokamak.pc.in dist-sdk/pkgconfig/
+          cp examples/sdk_minimal.c dist-sdk/examples/
           cp libtkm.a dist-sdk/lib/
           cp LICENSE THIRD_PARTY_NOTICES.txt dist-sdk/
           cp -a /usr/local/cuda-12.6/lib64/lib{cudart,nvrtc,nvrtc-builtins,cublas,cublasLt}.so* dist-sdk/lib/
@@ -161,6 +164,9 @@ jobs:
           mkdir dist-sdk\src
           mkdir dist-sdk\lib
           mkdir dist-sdk\bin
+          mkdir dist-sdk\cmake
+          mkdir dist-sdk\pkgconfig
+          mkdir dist-sdk\examples
           copy include\tkm.h dist-sdk\include\
           copy include\tkm_tokenizer.h dist-sdk\include\
           copy include\tkm_grammar.h dist-sdk\include\
@@ -170,6 +176,9 @@ jobs:
           copy src\tkm_grammar.c dist-sdk\src\
           copy src\tkm_image.c dist-sdk\src\
           copy src\tkm_audio.c dist-sdk\src\
+          copy packaging\TokamakConfig.cmake dist-sdk\cmake\
+          copy packaging\tokamak.pc.in dist-sdk\pkgconfig\
+          copy examples\sdk_minimal.c dist-sdk\examples\
           copy tkm_static.lib dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\cudart.lib" dist-sdk\lib\
           copy "%CUDA_PATH%\lib\x64\nvrtc.lib" dist-sdk\lib\

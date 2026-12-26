@@ -3482,7 +3482,7 @@ static int read_http_request(tkm_sock_t sock, char *method, size_t mcap, char *p
 }
 
 static void print_usage(const char *prog) {
-    printf("Tokamak v12.0.0 Pure-C OpenAI Server (Paged KV Batching, GGUF/mmproj, MoE Offload, Whisper ASR, Diffusion)\n"
+    printf("Tokamak v%s Pure-C OpenAI Server (Paged KV Batching, GGUF/mmproj, MoE Offload, Whisper ASR, Diffusion)\n"
            "Usage: %s --model-dir <dir_or_gguf> [options]\n"
            "Options:\n"
            "  --model-dir <path>        Base HuggingFace model/VLM folder or single-file .gguf (--model alias)\n"
@@ -3493,8 +3493,8 @@ static void print_usage(const char *prog) {
            "  --diffusion-quant <mode>  Diffusion quant: fp16|w8a16|w4a16 (default fp16)\n"
            "  --diffusion-lora <path>   Optional LoRA adapter file for diffusion denoiser\n"
            "  --diffusion-low-vram      Sequential stage loading for <=6 GB VRAM cards\n"
-           "  --host <ip>               Bind host IP (default 127.0.0.1)\n"
-           "  --port <port>             Listen TCP port (default 8080)\n"
+           "  --host <ip>               Bind host IP (default 127.0.0.1, env: TKM_HOST)\n"
+           "  --port <port>             Listen TCP port (default 8080, env: TKM_PORT)\n"
            "  --model-id <name>         Model identifier exposed in /v1/models\n"
            "  --quant <mode>            Weight quant: auto|w4a16|w8a16|fp16\n"
            "  --emb-quant <mode>        Embedding quant: fp16|w8a16|w4a16\n"
@@ -3505,7 +3505,7 @@ static void print_usage(const char *prog) {
            "  --max-batch <B>           Max concurrent sequences in Continuous Batching (default 8, max 64)\n"
            "  --kv-blocks <N>           Physical 16-token KV pages in VRAM pool (default 256)\n"
            "  --prefill-chunk <N>       Chunked Prefill tokens per interleaved tick in Paged-KV mode (default 64, 0=off)\n"
-           "  --api-key <secret>        Require Authorization: Bearer <secret> on /v1/* and /metrics\n"
+           "  --api-key <secret>        Require Authorization: Bearer <secret> on /v1/* and /metrics (env: TKM_API_KEY)\n"
            "  --split                   Enable dynamic VLM high-res tile splitting\n"
            "  --no-split                Force fast 1-crop global VLM encoding (default)\n"
            "  --max-seq <N>             KV-Cache context capacity (default 2048)\n"
@@ -3518,8 +3518,16 @@ static void print_usage(const char *prog) {
            "  --spec-k <N>              Draft lookahead steps (default 5)\n"
            "  --spec-ngram [N]          N-gram prompt-lookup speculation (default N=5)\n"
            "  --no-think                Default Qwen3 fast direct mode\n"
-           "  --max-requests <N>        Exit cleanly after serving N requests\n",
-           prog);
+           "  --max-requests <N>        Exit cleanly after serving N requests\n"
+           "  -v, --version             Print Tokamak server version and exit\n"
+           "  -h, --help                Show this help message and exit\n"
+           "Environment Variables (CLI flags override):\n"
+           "  TKM_MODEL_DIR             Default path for --model-dir\n"
+           "  TKM_HOST                  Default bind host IP\n"
+           "  TKM_PORT                  Default listen TCP port\n"
+           "  TKM_API_KEY               Default Bearer token for /v1/* and /metrics (prefer over --api-key)\n"
+           "Probes (unauthenticated): GET /livez, GET /readyz, GET /health\n",
+           tkm_version(), prog);
 }
 
 int main(int argc, char **argv) {
@@ -3560,6 +3568,16 @@ int main(int argc, char **argv) {
     int         kv_blocks         = 256;
     int         prefill_chunk     = 64;
     const char *api_key_arg       = NULL;
+
+    /* Environment variable defaults (explicit CLI flags override below) */
+    const char *env_model_dir = getenv("TKM_MODEL_DIR");
+    const char *env_host      = getenv("TKM_HOST");
+    const char *env_port      = getenv("TKM_PORT");
+    const char *env_api_key   = getenv("TKM_API_KEY");
+    if (env_model_dir && env_model_dir[0]) model_dir = env_model_dir;
+    if (env_host && env_host[0])           host = env_host;
+    if (env_port && env_port[0])           port = atoi(env_port);
+    if (env_api_key && env_api_key[0])     api_key_arg = env_api_key;
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "--model-dir") || !strcmp(argv[i], "--model")) && i + 1 < argc) model_dir = argv[++i];
@@ -3602,10 +3620,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--split"))                         do_split = 1;
         else if (!strcmp(argv[i], "--no-split"))                      do_split = 0;
         else if (!strcmp(argv[i], "--max-requests") && i + 1 < argc)  max_requests = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-v")) {
+            printf("tkm_serve %s\n", tkm_version());
+            return 0;
+        }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]);
             return 0;
         }
+        else {
+            fprintf(stderr, "[Error] Unknown or incomplete option: %s\nRun '%s --help' for usage.\n", argv[i], argv[0]);
+            return 1;
+        }
+    }
+    if (port < 1 || port > 65535) {
+        fprintf(stderr, "[Error] Invalid port %d (expected 1..65535).\n", port);
+        return 1;
     }
     if (!model_dir && !whisper_dir && !diffusion_dir) {
         print_usage(argv[0]);
@@ -3712,8 +3742,8 @@ int main(int argc, char **argv) {
         eng->tool_open_id  = tkm_tokenizer_token_to_id(eng->tok, "<tool_call>");
         eng->tool_close_id = tkm_tokenizer_token_to_id(eng->tok, "</tool_call>");
 
-        printf("=== [Tokamak v12.0.0 Pure-C OpenAI Server (%s)] ===\n",
-               paged_kv ? "Paged-KV Continuous Batching" : "Multi-Slot KV");
+        printf("=== [Tokamak v%s Pure-C OpenAI Server (%s)] ===\n",
+               tkm_version(), paged_kv ? "Paged-KV Continuous Batching" : "Multi-Slot KV");
         printf("  Model      : %s (%s, %dL, H=%d, V=%d)\n",
                eng->model_id, eng->mcfg.model_type, eng->mcfg.num_hidden_layers,
                eng->mcfg.hidden_size, eng->mcfg.vocab_size);
@@ -3786,7 +3816,7 @@ int main(int argc, char **argv) {
             }
         }
     } else {
-        printf("=== [Tokamak v12.0.0 Pure-C OpenAI Multimodal Server] ===\n");
+        printf("=== [Tokamak v%s Pure-C OpenAI Multimodal Server] ===\n", tkm_version());
     }
 
     if (whisper_dir && whisper_dir[0]) {
@@ -3846,7 +3876,19 @@ int main(int argc, char **argv) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!strcmp(host, "localhost")) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+    if (addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK) && !eng->api_key[0]) {
+        char bind_ip[INET_ADDRSTRLEN] = "0.0.0.0";
+        inet_ntop(AF_INET, &addr.sin_addr, bind_ip, sizeof(bind_ip));
+        fprintf(stderr,
+                "[WARNING] Binding to non-loopback address (%s:%d) without an API key!\n"
+                "          Set TKM_API_KEY or pass --api-key <secret> to protect /v1/* and /metrics.\n",
+                bind_ip, port);
+    }
 
     if (bind(lsock, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(lsock, 64) != 0) {
         fprintf(stderr, "[Error] Failed to bind/listen on %s:%d.\n", host, port);
@@ -3895,17 +3937,45 @@ int main(int argc, char **argv) {
             tkm_close_sock(csock);
             continue;
         }
+        if (!strcmp(method, "GET") && !strcmp(path, "/livez")) {
+            char lbuf[160];
+            if (g_srv_stop_requested) {
+                snprintf(lbuf, sizeof(lbuf), "{\"status\":\"stopping\",\"version\":\"%s\"}", tkm_version());
+                send_http_json(csock, 503, "Service Unavailable", lbuf);
+            } else {
+                snprintf(lbuf, sizeof(lbuf), "{\"status\":\"alive\",\"version\":\"%s\"}", tkm_version());
+                send_http_json(csock, 200, "OK", lbuf);
+            }
+            free(body);
+            tkm_close_sock(csock);
+            continue;
+        }
+        if (!strcmp(method, "GET") && !strcmp(path, "/readyz")) {
+            char rbuf[320];
+            int ready = (!g_srv_stop_requested && (eng->rt != NULL || eng->has_whisper || eng->has_diffusion));
+            if (ready) {
+                snprintf(rbuf, sizeof(rbuf), "{\"status\":\"ready\",\"version\":\"%s\",\"model\":\"%s\"}",
+                         tkm_version(), eng->model_id);
+                send_http_json(csock, 200, "OK", rbuf);
+            } else {
+                snprintf(rbuf, sizeof(rbuf), "{\"status\":\"not_ready\",\"version\":\"%s\"}", tkm_version());
+                send_http_json(csock, 503, "Service Unavailable", rbuf);
+            }
+            free(body);
+            tkm_close_sock(csock);
+            continue;
+        }
         if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
-            char hbuf[512];
+            char hbuf[576];
             if (eng->paged_kv_enabled && eng->rt) {
                 TkmPagedKvStats pst;
                 tkm_runtime_paged_get_stats(eng->rt, &pst);
                 snprintf(hbuf, sizeof(hbuf),
-                         "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":true,"
+                         "{\"status\":\"ok\",\"version\":\"%s\",\"model\":\"%s\",\"paged_kv\":true,"
                          "\"kv_blocks_used\":%d,\"kv_blocks_free\":%d,\"kv_blocks_total\":%d,"
                          "\"active_sequences\":%d,\"prefix_cache_hits\":%zu,\"cow_copies\":%zu,"
                          "\"whisper\":%s,\"diffusion\":%s}",
-                         eng->model_id, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
+                         tkm_version(), eng->model_id, pst.num_blocks_used, pst.num_blocks_free, pst.num_blocks_total,
                          pst.active_sequences, pst.prefix_cache_hits, pst.cow_copies,
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             } else {
@@ -3914,9 +3984,9 @@ int main(int argc, char **argv) {
                     if (eng->slots[i].used) slots_used++;
                 }
                 snprintf(hbuf, sizeof(hbuf),
-                         "{\"status\":\"ok\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
+                         "{\"status\":\"ok\",\"version\":\"%s\",\"model\":\"%s\",\"paged_kv\":false,\"kv_pos\":%d,"
                          "\"kv_slots_used\":%d,\"kv_slots_total\":%d,\"whisper\":%s,\"diffusion\":%s}",
-                         eng->model_id, eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0,
+                         tkm_version(), eng->model_id, eng->rt ? tkm_runtime_get_kv_cache_pos(eng->rt) : 0,
                          slots_used, eng->num_kv_slots,
                          eng->has_whisper ? "true" : "false", eng->has_diffusion ? "true" : "false");
             }
