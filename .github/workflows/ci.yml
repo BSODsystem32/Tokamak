@@ -77,10 +77,16 @@ jobs:
             hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static \
             tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static \
             tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static \
-            align_finetune align_finetune_static dist-sdk-check
+            align_finetune align_finetune_static sdk_minimal sdk_minimal_static dist-sdk-check
           sccache --show-stats || true
 
           sh scripts/check_spills.sh
+          ./sdk_minimal --help > /dev/null
+          ./sdk_minimal --batch 2 --infer
+          make install DESTDIR=/tmp/tkm-stage PREFIX=/usr/local CUDA_HOME=/usr/local/cuda-12.6
+          test -f /tmp/tkm-stage/usr/local/lib/pkgconfig/tokamak.pc
+          test -f /tmp/tkm-stage/usr/local/lib/cmake/Tokamak/TokamakConfig.cmake
+          make uninstall DESTDIR=/tmp/tkm-stage PREFIX=/usr/local
           ./hf_vlm_chat --help > /dev/null
           ./hf_whisper_asr --help > /dev/null
           ./hf_diffusion --help > /dev/null
@@ -149,6 +155,10 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           if not exist generated_tiny_llama.cu exit /b 1
           if not exist generated_tiny_dit.cu exit /b 1
+          sdk_minimal.exe --help >nul
+          if %ERRORLEVEL% neq 0 exit /b 1
+          sdk_minimal.exe --batch 2 --infer
+          if %ERRORLEVEL% neq 0 exit /b 1
           hf_vlm_chat.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
           hf_whisper_asr.exe --help >nul

@@ -1,0 +1,13 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+cuda_home=@CUDA_HOME@
+
+Name: tokamak
+Description: Tokamak Pure-C Zero-Dependency CUDA JIT Compiler & Runtime SDK
+Version: @VERSION@
+URL: https://github.com/BSODsystem32/Tokamak
+Libs: -L${libdir} -ltkm -Wl,-rpath,${libdir}
+Libs.private: -L${cuda_home}/lib64 -L${cuda_home}/lib64/stubs -lcudart -lnvrtc -lcuda -lcublas -lcublasLt -ldl -lpthread -lm -lstdc++
+Cflags: -I${includedir}

@@ -2,6 +2,9 @@ NVCC   := nvcc
 CC     ?= cc
 CC_LAUNCHER ?=
 CUDA_HOME ?= /usr/local/cuda
+PREFIX ?= /usr/local
+DESTDIR ?=
+TKM_VERSION := $(shell sed -n 's/^#define TKM_VERSION_STR[[:space:]]*"\([^"]*\)".*/\1/p' include/tkm.h)
 ARCH   ?= -arch=sm_86
 NVCC_FLAGS ?=
 CFLAGS := -O3 -Iinclude -I$(CUDA_HOME)/include
@@ -180,11 +183,17 @@ hf_diffusion: examples/hf_diffusion.c examples/hf_common.h examples/hf_diffusion
 hf_diffusion_static: examples/hf_diffusion.c examples/hf_common.h examples/hf_diffusion_common.h build/tkm_tokenizer.c.o build/tkm_image.c.o include/tkm.h include/tkm_tokenizer.h include/tkm_image.h libtkm.a
 	$(NVCC) $(CFLAGS) $(ARCH) examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o libtkm.a $(LDFLAGS) -o hf_diffusion_static
 
+sdk_minimal: examples/sdk_minimal.c include/tkm.h libtkm.so
+	$(CC) -O2 -Iinclude examples/sdk_minimal.c -L. -ltkm -Wl,-rpath,'$$ORIGIN' -o sdk_minimal
+
+sdk_minimal_static: examples/sdk_minimal.c include/tkm.h libtkm.a
+	$(NVCC) $(CFLAGS) $(ARCH) examples/sdk_minimal.c libtkm.a $(LDFLAGS) -o sdk_minimal_static
+
 DIST_SDK_LDFLAGS := -L dist-sdk/lib -lcudart -lnvrtc -lcuda -lcublas -lcublasLt -ldl -lpthread -lm -lstdc++ -Wl,-rpath,'$$ORIGIN/lib'
 DIST_SDK_BINS := dist-sdk/mnist_idx_static_sdk dist-sdk/cifar10_bin_static_sdk dist-sdk/hf_llm_chat_static_sdk \
                  dist-sdk/hf_vlm_chat_static_sdk dist-sdk/hf_whisper_asr_static_sdk dist-sdk/tkm_serve_static_sdk \
                  dist-sdk/tiny_llm_train_static_sdk dist-sdk/qlora_finetune_static_sdk dist-sdk/align_finetune_static_sdk \
-                 dist-sdk/tiny_diffusion_train_static_sdk dist-sdk/hf_diffusion_static_sdk
+                 dist-sdk/tiny_diffusion_train_static_sdk dist-sdk/hf_diffusion_static_sdk dist-sdk/sdk_minimal_static_sdk
 
 dist-sdk/lib/libtkm.a: libtkm.a
 	@mkdir -p dist-sdk/include dist-sdk/lib
@@ -215,8 +224,42 @@ dist-sdk/tiny_diffusion_train_static_sdk: examples/tiny_diffusion_train.c build/
 	$(CC) -O2 -I dist-sdk/include examples/tiny_diffusion_train.c build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
 dist-sdk/hf_diffusion_static_sdk: examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a
 	$(CC) -O2 -I dist-sdk/include examples/hf_diffusion.c build/tkm_tokenizer.c.o build/tkm_image.c.o dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
+dist-sdk/sdk_minimal_static_sdk: examples/sdk_minimal.c dist-sdk/lib/libtkm.a
+	$(CC) -O2 -I dist-sdk/include examples/sdk_minimal.c dist-sdk/lib/libtkm.a $(DIST_SDK_LDFLAGS) -o $@
 
 dist-sdk-check: $(DIST_SDK_BINS)
+
+install: tkm libtkm.so libtkm.a
+	@install -d "$(DESTDIR)$(PREFIX)/bin" \
+	            "$(DESTDIR)$(PREFIX)/lib" \
+	            "$(DESTDIR)$(PREFIX)/include" \
+	            "$(DESTDIR)$(PREFIX)/lib/pkgconfig" \
+	            "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak"
+	install -m 755 tkm "$(DESTDIR)$(PREFIX)/bin/tkm"
+	install -m 755 libtkm.so "$(DESTDIR)$(PREFIX)/lib/libtkm.so"
+	install -m 644 libtkm.a "$(DESTDIR)$(PREFIX)/lib/libtkm.a"
+	install -m 644 include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h "$(DESTDIR)$(PREFIX)/include/"
+	sed -e "s|@PREFIX@|$(PREFIX)|g" \
+	    -e "s|@VERSION@|$(TKM_VERSION)|g" \
+	    -e "s|@CUDA_HOME@|$(CUDA_HOME)|g" \
+	    packaging/tokamak.pc.in > "$(DESTDIR)$(PREFIX)/lib/pkgconfig/tokamak.pc"
+	chmod 644 "$(DESTDIR)$(PREFIX)/lib/pkgconfig/tokamak.pc"
+	install -m 644 packaging/TokamakConfig.cmake "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak/TokamakConfig.cmake"
+	@echo "[Tokamak] Installed v$(TKM_VERSION) to $(DESTDIR)$(PREFIX)"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/tkm" \
+	      "$(DESTDIR)$(PREFIX)/lib/libtkm.so" \
+	      "$(DESTDIR)$(PREFIX)/lib/libtkm.a" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_tokenizer.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_grammar.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_image.h" \
+	      "$(DESTDIR)$(PREFIX)/include/tkm_audio.h" \
+	      "$(DESTDIR)$(PREFIX)/lib/pkgconfig/tokamak.pc" \
+	      "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak/TokamakConfig.cmake"
+	@rmdir "$(DESTDIR)$(PREFIX)/lib/cmake/Tokamak" 2>/dev/null || true
+	@echo "[Tokamak] Uninstalled from $(DESTDIR)$(PREFIX)"
 
 gate: tkm tkm_audit
 	sh scripts/check_spills.sh $(if $(filter 1,$(MULTI_SM)),,--lint-only)
@@ -230,6 +273,6 @@ gate: tkm tkm_audit
 	fi
 
 clean:
-	rm -rf build dist-sdk .tkm_cache tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static *.so *.a *.cu.out *.ptx
+	rm -rf build dist-sdk .tkm_cache tkm tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static sdk_minimal sdk_minimal_static *.so *.a *.cu.out *.ptx
 
-.PHONY: all clean gate dist-sdk-check tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
+.PHONY: all clean gate install uninstall dist-sdk-check tkm_audit mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static sdk_minimal sdk_minimal_static
