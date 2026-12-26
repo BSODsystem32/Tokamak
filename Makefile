@@ -7,7 +7,19 @@ DESTDIR ?=
 TKM_VERSION := $(shell sed -n 's/^#define TKM_VERSION_STR[[:space:]]*"\([^"]*\)".*/\1/p' include/tkm.h)
 ARCH   ?= -arch=sm_86
 NVCC_FLAGS ?=
+SANITIZE ?= 0
+ifeq ($(SANITIZE),1)
+HOST_SANITIZE_FLAGS := -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+CFLAGS := -O1 -g -Iinclude -I$(CUDA_HOME)/include $(HOST_SANITIZE_FLAGS)
+NVCC_CFLAGS := -O1 -g -Iinclude -I$(CUDA_HOME)/include
+NVCC_HOST_FLAGS := -Xcompiler "-fPIC $(HOST_SANITIZE_FLAGS)"
+NVCC_LINK_FLAGS := -Xcompiler "$(HOST_SANITIZE_FLAGS)"
+else
 CFLAGS := -O3 -Iinclude -I$(CUDA_HOME)/include
+NVCC_CFLAGS := $(CFLAGS)
+NVCC_HOST_FLAGS := -Xcompiler -fPIC
+NVCC_LINK_FLAGS :=
+endif
 LDFLAGS := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lnvrtc -lcuda -lcublas -lcublasLt -lm -lpthread
 
 LIB_C_SRCS := src/tkm_formula.c \
@@ -55,6 +67,7 @@ AUDIT_C_OBJS := build/tests/tkm_cpu_ref.c.o \
                 build/tests/tkm_audit_grammar.c.o \
                 build/tests/tkm_audit_image.c.o \
                 build/tests/tkm_audit_audio.c.o \
+                build/tests/tkm_audit_security.c.o \
                 build/tests/audit_main.c.o
 
 AUDIT_HDRS := include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h \
@@ -92,7 +105,7 @@ build/main.c.o: src/main.c include/tkm.h src/tkm_studio.h
 
 build/%.cu.o: src/%.cu $(LIB_CU_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC_LAUNCHER) $(NVCC) $(CFLAGS) $(NVCC_FLAGS) -Xcompiler -fPIC $(ARCH) -c $< -o $@
+	$(CC_LAUNCHER) $(NVCC) $(NVCC_CFLAGS) $(NVCC_FLAGS) $(NVCC_HOST_FLAGS) $(ARCH) -c $< -o $@
 
 build/tests/%.c.o: tests/%.c $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
@@ -100,7 +113,7 @@ build/tests/%.c.o: tests/%.c $(AUDIT_HDRS)
 
 build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC_LAUNCHER) $(NVCC) $(CFLAGS) $(NVCC_FLAGS) -Itests -Xcompiler -fPIC $(ARCH) -c $< -o $@
+	$(CC_LAUNCHER) $(NVCC) $(NVCC_CFLAGS) $(NVCC_FLAGS) -Itests $(NVCC_HOST_FLAGS) $(ARCH) -c $< -o $@
 
 AUDIT_CU_OBJS := build/tests/tkm_audit_engine.cu.o \
                  build/tests/tkm_audit_guards.cu.o
@@ -109,13 +122,13 @@ libtkm.a: $(LIB_OBJS)
 	$(NVCC) $(ARCH) --lib $(LIB_OBJS) -o libtkm.a
 
 libtkm.so: $(LIB_OBJS)
-	$(NVCC) $(CFLAGS) -Xcompiler -fPIC -shared $(ARCH) $(LIB_OBJS) $(LDFLAGS) -o libtkm.so
+	$(NVCC) $(NVCC_CFLAGS) $(NVCC_HOST_FLAGS) -shared $(ARCH) $(LIB_OBJS) $(NVCC_LINK_FLAGS) $(LDFLAGS) -o libtkm.so
 
 tkm: build/main.c.o build/tkm_studio.c.o libtkm.a
-	$(NVCC) $(CFLAGS) $(ARCH) build/main.c.o build/tkm_studio.c.o libtkm.a $(LDFLAGS) -o tkm
+	$(NVCC) $(NVCC_CFLAGS) $(ARCH) build/main.c.o build/tkm_studio.c.o libtkm.a $(NVCC_LINK_FLAGS) $(LDFLAGS) -o tkm
 
 tkm_audit: libtkm.a $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) $(AUDIT_CU_OBJS)
-	$(NVCC) $(CFLAGS) $(ARCH) $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) $(AUDIT_CU_OBJS) libtkm.a $(LDFLAGS) -o tkm_audit
+	$(NVCC) $(NVCC_CFLAGS) $(ARCH) $(EXTRA_OBJS) build/tkm_studio.c.o $(AUDIT_C_OBJS) $(AUDIT_CU_OBJS) libtkm.a $(NVCC_LINK_FLAGS) $(LDFLAGS) -o tkm_audit
 
 mnist_idx: examples/mnist_idx.c include/tkm.h libtkm.so
 	$(CC) -O2 -Iinclude examples/mnist_idx.c -L. -ltkm -Wl,-rpath,'$$ORIGIN' -o mnist_idx

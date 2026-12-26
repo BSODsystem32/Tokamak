@@ -357,7 +357,7 @@ $AuditObjs = @()
 if ($WantAudit) {
     $AuditCSrcs = @(
         "tests\tkm_cpu_ref.c", "tests\tkm_audit_math.c", "tests\tkm_audit_grammar.c",
-        "tests\tkm_audit_image.c", "tests\tkm_audit_audio.c", "tests\audit_main.c"
+        "tests\tkm_audit_image.c", "tests\tkm_audit_audio.c", "tests\tkm_audit_security.c", "tests\audit_main.c"
     )
     foreach ($src in $AuditCSrcs) {
         $base = [System.IO.Path]::GetFileNameWithoutExtension($src)

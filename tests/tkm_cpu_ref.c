@@ -3728,8 +3728,20 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
 
     double *x = (double*)malloc(in_elems * sizeof(double));
     double *cot = (double*)malloc(out_elems * sizeof(double));
-    uint8_t labels[64];
-    for (size_t i = 0; i < 64; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph->nodes[last_id].C > 0 ? ref.graph->nodes[last_id].C : 4));
+    size_t label_cap = (size_t)B * (size_t)ref.graph->nodes[0].H * (size_t)ref.graph->nodes[0].W;
+    for (int i = 1; i < ref.graph->num_nodes; i++) {
+        if (!ref.graph->nodes[i].dead &&
+            (ref.graph->nodes[i].op == OP_SOFTMAX_CE ||
+             ref.graph->nodes[i].op == OP_SOFTMAX_FOCAL ||
+             ref.graph->nodes[i].op == OP_SOFTMAX_MSE)) {
+            const TkmNode *pn = &ref.graph->nodes[ref.graph->nodes[i].in0];
+            size_t lc = (size_t)B * (size_t)pn->H * (size_t)pn->W;
+            if (lc > label_cap) label_cap = lc;
+        }
+    }
+    if (label_cap < 64) label_cap = 64;
+    uint8_t *labels = (uint8_t*)malloc(label_cap);
+    for (size_t i = 0; i < label_cap; i++) labels[i] = (uint8_t)((i * 3 + 1) % (ref.graph->nodes[last_id].C > 0 ? ref.graph->nodes[last_id].C : 4));
 
     /* Smooth away-from-kink deterministic inputs & weights */
     if (ref.graph->nodes[0].is_token_input) {
@@ -3863,6 +3875,7 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     }
 
     free(ana_dx);
+    free(labels);
     free(x);
     free(cot);
     tkm_cpu_ref_free(&ref);
