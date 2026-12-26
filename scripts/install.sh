@@ -55,7 +55,7 @@ curl -fsSL -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
 if [[ "$TKM_SKIP_VERIFY" != "1" ]]; then
     echo "[Tokamak] Verifying SHA256 checksum..."
     curl -fsSL -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
-    EXPECTED="$(awk -v f="$ASSET" '$2 == f { print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
+    EXPECTED="$(awk -v f="$ASSET" '{ sub(/^\*/, "", $2); if ($2 == f) print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
     if [[ -z "$EXPECTED" ]]; then
         echo "[Error] Entry for ${ASSET} not found in SHA256SUMS.txt." >&2
         exit 1
@@ -76,6 +76,14 @@ if [[ "$TKM_SKIP_VERIFY" != "1" ]]; then
     fi
     echo "[Tokamak] SHA256 verified OK."
 fi
+
+case "${TKM_INSTALL_DIR%/}" in
+    ""|"/"|"$HOME"|"/usr"|"/usr/local"|"/opt"|"/home"|"/etc"|"/var")
+        echo "[Error] Refusing to install into unsafe TKM_INSTALL_DIR: '${TKM_INSTALL_DIR}'" >&2
+        echo "        Use a dedicated subdirectory (e.g. \$HOME/.local/tokamak)." >&2
+        exit 1
+        ;;
+esac
 
 echo "[Tokamak] Installing to ${TKM_INSTALL_DIR}..."
 rm -rf "$TKM_INSTALL_DIR"

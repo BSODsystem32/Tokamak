@@ -3853,13 +3853,6 @@ int main(int argc, char **argv) {
                eng->diffusion.img_w, eng->diffusion.img_h, diffusion_low_vram ? "ON" : "OFF");
     }
 
-    if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0 && strcmp(host, "::1") != 0 && !eng->api_key[0]) {
-        fprintf(stderr,
-                "[WARNING] Binding to non-loopback address (%s:%d) without an API key!\n"
-                "          Set TKM_API_KEY or pass --api-key <secret> to protect /v1/* and /metrics.\n",
-                host, port);
-    }
-
     printf("  Ready in   : %.1f ms | Endpoints: http://%s:%d/v1/{chat/completions,embeddings,audio/transcriptions,images/generations}\n",
            hf_now_ms() - t0, host, port);
     fflush(stdout);
@@ -3883,7 +3876,19 @@ int main(int argc, char **argv) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!strcmp(host, "localhost")) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+    if (addr.sin_addr.s_addr != htonl(INADDR_LOOPBACK) && !eng->api_key[0]) {
+        char bind_ip[INET_ADDRSTRLEN] = "0.0.0.0";
+        inet_ntop(AF_INET, &addr.sin_addr, bind_ip, sizeof(bind_ip));
+        fprintf(stderr,
+                "[WARNING] Binding to non-loopback address (%s:%d) without an API key!\n"
+                "          Set TKM_API_KEY or pass --api-key <secret> to protect /v1/* and /metrics.\n",
+                bind_ip, port);
+    }
 
     if (bind(lsock, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(lsock, 64) != 0) {
         fprintf(stderr, "[Error] Failed to bind/listen on %s:%d.\n", host, port);

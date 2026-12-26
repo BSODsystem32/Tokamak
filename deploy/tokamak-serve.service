@@ -4,6 +4,8 @@
 # Systemd service unit for Tokamak Pure-C OpenAI Inference Server (tkm_serve)
 #
 # Installation:
+#   sudo make install
+#   sudo install -m 755 tkm_serve /usr/local/bin/tkm_serve
 #   sudo useradd -r -m -s /usr/sbin/nologin tokamak
 #   sudo mkdir -p /etc/tokamak /var/cache/tokamak
 #   sudo chown tokamak:tokamak /var/cache/tokamak

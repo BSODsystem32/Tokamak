@@ -60,6 +60,22 @@ try {
         Write-Host "[Tokamak] SHA256 verified OK." -ForegroundColor Green
     }
 
+    $ResolvedInstall = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+    $DriveRoot = [System.IO.Path]::GetPathRoot($ResolvedInstall).TrimEnd('\', '/')
+    $Forbidden = @(
+        "",
+        $DriveRoot,
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)}
+    ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/').ToLowerInvariant() }
+    if (-not $ResolvedInstall -or ($Forbidden -contains $ResolvedInstall.ToLowerInvariant())) {
+        throw "Refusing to install into unsafe InstallDir: '$InstallDir'. Use a dedicated subdirectory (e.g. $env:LOCALAPPDATA\Tokamak)."
+    }
+
     Write-Host "[Tokamak] Extracting to $InstallDir..." -ForegroundColor Cyan
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force

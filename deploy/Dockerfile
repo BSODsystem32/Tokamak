@@ -27,8 +27,7 @@ RUN apt-get update -qq \
 WORKDIR /src
 COPY . .
 
-RUN make -j"$(nproc)" ARCH="${ARCH}" \
-    && make -j"$(nproc)" ARCH="${ARCH}" tkm_serve \
+RUN make -j"$(nproc)" ARCH="${ARCH}" tkm libtkm.so libtkm.a tkm_serve \
     && make install PREFIX=/usr/local DESTDIR=/out \
     && install -m 755 tkm_serve /out/usr/local/bin/tkm_serve
 
