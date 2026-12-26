@@ -698,6 +698,10 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
                 printf("Usage: %s doctor [--json]\n", argv[0]);
                 return 0;
+            } else {
+                fprintf(stderr, "Error: unknown option for 'doctor': %s\n", argv[i]);
+                fprintf(stderr, "Usage: %s doctor [--json]\n", argv[0]);
+                return 1;
             }
         }
         return run_doctor(json_out);

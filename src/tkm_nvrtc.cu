@@ -1137,11 +1137,12 @@ extern "C" int tkm_diagnose_env(TkmDoctorReport *out) {
             struct dirent *de;
             while ((de = readdir(dp)) != NULL) {
                 if (is_nvrtc_cache_artifact_name(de->d_name)) {
-                    n_files++;
                     char fpath[768];
                     int fn = snprintf(fpath, sizeof(fpath), "%s/%s", out->cache_dir, de->d_name);
                     struct stat st;
-                    if (fn > 0 && (size_t)fn < sizeof(fpath) && stat(fpath, &st) == 0) {
+                    if (fn > 0 && (size_t)fn < sizeof(fpath) &&
+                        stat(fpath, &st) == 0 && S_ISREG(st.st_mode)) {
+                        n_files++;
                         total_bytes += (unsigned long long)st.st_size;
                     }
                 }
@@ -1158,10 +1159,17 @@ extern "C" int tkm_diagnose_env(TkmDoctorReport *out) {
     if (ce == cudaErrorInsufficientDriver ||
         (out->cuda_driver_version > 0 && out->cuda_driver_version < out->cuda_runtime_version)) {
         out->driver_ok = 0;
-        snprintf(out->error_msg, sizeof(out->error_msg),
-                 "CUDA driver (%d.%d) is older than required runtime (%d.%d). Run 'nvidia-smi' and update the NVIDIA driver.",
-                 out->cuda_driver_version / 1000, (out->cuda_driver_version % 1000) / 10,
-                 out->cuda_runtime_version / 1000, (out->cuda_runtime_version % 1000) / 10);
+        if (out->cuda_driver_version == 0) {
+            snprintf(out->error_msg, sizeof(out->error_msg),
+                     "No NVIDIA driver detected (required CUDA runtime %d.%d). Install an NVIDIA GPU driver.",
+                     out->cuda_runtime_version / 1000, (out->cuda_runtime_version % 1000) / 10);
+        } else {
+            snprintf(out->error_msg, sizeof(out->error_msg),
+                     "CUDA driver (%d.%d) is older than required runtime (%d.%d). Run 'nvidia-smi' and update the NVIDIA driver.",
+                     out->cuda_driver_version / 1000, (out->cuda_driver_version % 1000) / 10,
+                     out->cuda_runtime_version / 1000, (out->cuda_runtime_version % 1000) / 10);
+        }
+        (void)cudaGetLastError();
         return 0;
     }
     if (ce != cudaSuccess || dev_count <= 0) {
@@ -1169,13 +1177,18 @@ extern "C" int tkm_diagnose_env(TkmDoctorReport *out) {
         snprintf(out->error_msg, sizeof(out->error_msg),
                  "No CUDA GPU available (%s).",
                  (ce != cudaSuccess) ? cudaGetErrorString(ce) : "0 devices detected");
+        (void)cudaGetLastError();
         return 0;
     }
 
     out->gpu_count = dev_count;
-    out->driver_ok = 1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= dev_count) {
+        (void)cudaGetLastError();
+        dev = 0;
+    }
     struct cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
         snprintf(out->gpu_name, sizeof(out->gpu_name), "%s", prop.name);
         out->sm_major = prop.major;
         out->sm_minor = prop.minor;
@@ -1186,10 +1199,18 @@ extern "C" int tkm_diagnose_env(TkmDoctorReport *out) {
         out->vram_total_mb = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        out->vram_free_mb = (double)free_b / (1024.0 * 1024.0);
-        if (total_b > 0) out->vram_total_mb = (double)total_b / (1024.0 * 1024.0);
+    cudaError_t mem_err = cudaMemGetInfo(&free_b, &total_b);
+    if (mem_err != cudaSuccess) {
+        out->driver_ok = 0;
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "CUDA device %d context/memory query failed (%s).",
+                 dev, cudaGetErrorString(mem_err));
+        (void)cudaGetLastError();
+        return 0;
     }
+    out->driver_ok = 1;
+    out->vram_free_mb = (double)free_b / (1024.0 * 1024.0);
+    if (total_b > 0) out->vram_total_mb = (double)total_b / (1024.0 * 1024.0);
     return 1;
 }
 
