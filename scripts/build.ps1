@@ -49,7 +49,7 @@ function Remove-BuildArtifacts {
             "src\tkm.res",
             "mnist_idx*.exe", "cifar10_bin*.exe", "hf_llm_chat*.exe", "tkm_serve*.exe",
             "hf_vlm_chat*.exe", "hf_whisper_asr*.exe", "tiny_llm_train*.exe", "qlora_finetune*.exe",
-            "align_finetune*.exe", "tiny_diffusion_train*.exe", "hf_diffusion*.exe",
+            "align_finetune*.exe", "tiny_diffusion_train*.exe", "hf_diffusion*.exe", "sdk_minimal*.exe",
             "*.obj"
         )
         foreach ($p in $patterns) {
@@ -396,7 +396,8 @@ $Examples = @(
     [PSCustomObject]@{ Name = "qlora_finetune";       Src = "examples\qlora_finetune.c";       Extra = @("tkm_tokenizer");                                                       Libs = "" },
     [PSCustomObject]@{ Name = "align_finetune";       Src = "examples\align_finetune.c";       Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
     [PSCustomObject]@{ Name = "tiny_diffusion_train"; Src = "examples\tiny_diffusion_train.c"; Extra = @("tkm_image");                                                           Libs = "" },
-    [PSCustomObject]@{ Name = "hf_diffusion";         Src = "examples\hf_diffusion.c";         Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" }
+    [PSCustomObject]@{ Name = "hf_diffusion";         Src = "examples\hf_diffusion.c";         Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
+    [PSCustomObject]@{ Name = "sdk_minimal";          Src = "examples\sdk_minimal.c";          Extra = @();                                                                      Libs = "" }
 )
 
 if ($WantExamples) {
