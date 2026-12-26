@@ -299,6 +299,6 @@ tkm/
 ├── build.bat                   # Windows MSVC Build Entrypoint (all, core, gate, tkm, dll, audit, fast, examples, clean, rebuild)
 ├── Makefile                    # Linux GCC/NVCC Incremental Build Script (tkm, libtkm.so, libtkm.a, tkm_audit, gate)
 ├── CONTRIBUTING.md             # Contributor workflow, CI vs. local GPU gate & PR checklist
-├── CHANGELOG.md                # Release notes (v3.0.0 – v14.4.1)
+├── CHANGELOG.md                # Release notes (v3.0.0 – v14.5.0)
 └── README.MD
 ```

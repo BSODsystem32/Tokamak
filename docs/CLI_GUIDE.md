@@ -4,7 +4,17 @@ Complete reference for `tkm` / `tkm.exe`, `tkm_audit`, and the zero-Python C ABI
 
 ---
 
-## 1. Verification & Inspection (`tkm_audit`, `numcheck`, `inspect`, `demo`, `studio`)
+## 1. Verification & Inspection (`doctor`, `tkm_audit`, `numcheck`, `inspect`, `demo`, `studio`)
+
+### Environment Diagnostics & Version (`doctor`, `--version`, `--help`)
+Check GPU model, compute capability (`sm_XX`), SM count, VRAM, CUDA driver/runtime/NVRTC versions, and persistent CUBIN cache health before running workloads or filing issues:
+
+```bash
+tkm --version            # Print Tokamak version (e.g. tkm 14.5.0)
+tkm --help               # Show CLI usage summary
+tkm doctor               # Human-readable GPU / CUDA / NVRTC / cache diagnostic report
+tkm doctor --json        # Machine-readable JSON output for CI & cluster health scripts
+```
 
 ### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
@@ -55,13 +65,18 @@ tkm.exe numcheck --headless      # CPU-only FP64 Richardson check (no GPU requir
   >>> ALL OPERATORS MATHEMATICALLY VERIFIED AGAINST FINITE-DIFFERENCE CALCULUS! <<<
 ```
 
-### Local Web Studio (`studio`)
-Start the embedded zero-dependency pure-C HTTP Web Studio (no Qt, no Electron, no Python/Node) to build visual DAGs bidirectionally with `.tkm`, plot custom `defop` formulas, run 4th-order Richardson gradchecks, inspect `PlasmaGroup` fusion / deduplication / generated CUDA, and benchmark models live on GPU:
+### Local & Remote Web Studio (`studio`)
+Start the embedded zero-dependency pure-C HTTP Web Studio (no Qt, no Electron, no Python/Node) to build visual DAGs bidirectionally with `.tkm`, open/drag-drop `.tkm` files, export `.tkm` / generated `.cu` / `arena.json`, plot custom `defop` formulas, run 4th-order Richardson gradchecks, and benchmark models live on GPU:
 
 ```bash
-tkm.exe studio --port 8080 --open
-# On a headless remote GPU server (bind 127.0.0.1 for SSH tunnel, or 0.0.0.0 for LAN):
-./tkm studio --host 127.0.0.1 --port 8080
+# Local workstation
+tkm studio --port 8080 --open
+
+# Headless remote GPU server (prints ready-to-copy SSH port-forwarding command)
+tkm studio --host 127.0.0.1 --port 8080
+
+# Shared node or LAN exposure (prefer TKM_STUDIO_TOKEN env var over --token to keep secret out of `ps`)
+TKM_STUDIO_TOKEN="change-me" tkm studio --host 0.0.0.0 --port 8080
 ```
 
 ### Inspect, Export CUDA Source & Arena Map
@@ -176,21 +191,35 @@ hf_diffusion.exe --model ./tiny-sd --init-image input.png --mask mask.png --stre
 
 ---
 
-## 5. Pure-C OpenAI-Compatible Server (`tkm_serve`)
+## 5. Pure-C OpenAI-Compatible Server (`tkm_serve`) & Cluster Deployment
 
-Supports `/health`, `/v1/models`, `/v1/chat/completions` (SSE streaming, prefix KV reuse, hot LoRA swap, `tools`/`tool_choice`, `json_schema`, Vision Base64 `image_url`), `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/images/generations`, and `/v1/images/edits`:
+Supports unauthenticated Kubernetes probes (`/livez`, `/readyz`, `/health`), `/metrics`, `/v1/models`, `/v1/chat/completions` (SSE streaming, prefix KV reuse, hot LoRA swap, `tools`/`tool_choice`, `json_schema`, Vision Base64 `image_url`), `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/images/generations`, and `/v1/images/edits`:
 
 ```bash
-# Multi-slot LLM serving with hot LoRA & prefix cache
-tkm_serve.exe --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --lora-named custom=./qwen3_lora --kv-slots 4 --port 8080
+# Print server version or help
+tkm_serve --version
 
-# Continuous batching with Block-Table Paged KV-Cache & CoW prefix sharing
-tkm_serve.exe --model ./SmolLM2-135M-Instruct-Q8_0.gguf --quant w8a16 --group-size 32 --kv-quant int8 --paged-kv --max-batch 8 --kv-blocks 256 --port 18091
+# Multi-slot LLM serving with hot LoRA & prefix cache
+tkm_serve --model-dir ./Qwen3-0.6B --quant w4a16 --kv-quant int8 --no-think --lora-named custom=./qwen3_lora --kv-slots 4 --port 8080
+
+# Continuous batching with Block-Table Paged KV-Cache & CoW prefix sharing (via env vars; CLI flags override)
+TKM_MODEL_DIR=./SmolLM2-135M-Instruct-Q8_0.gguf TKM_HOST=0.0.0.0 TKM_PORT=8080 TKM_API_KEY="change-me" \
+  tkm_serve --quant w8a16 --group-size 32 --kv-quant int8 --paged-kv --max-batch 8 --kv-blocks 256
 
 # Vision, Whisper ASR, and Diffusion endpoints
-tkm_serve.exe --model-dir ./SmolVLM-256M-Instruct --quant w4a16 --port 8080
-tkm_serve.exe --whisper ./whisper-tiny --port 18092
-tkm_serve.exe --diffusion ./tiny-sd --diffusion-tiled-vae --port 18093
+tkm_serve --model-dir ./SmolVLM-256M-Instruct --quant w4a16 --port 8080
+tkm_serve --whisper ./whisper-tiny --port 18092
+tkm_serve --diffusion ./tiny-sd --diffusion-tiled-vae --port 18093
+```
+
+**Container & systemd Deployment**:
+```bash
+# Build & run multi-stage CUDA 12.6.3 container (includes /livez HEALTHCHECK)
+docker build -f deploy/Dockerfile -t tokamak:latest .
+docker run --gpus all -p 8080:8080 -e TKM_API_KEY="change-me" \
+  -v /path/to/model:/models/model:ro tokamak:latest --model-dir /models/model --paged-kv
+
+# Systemd unit template for Linux GPU servers: see deploy/tokamak-serve.service
 ```
 
 Example API calls:
@@ -210,7 +239,18 @@ curl http://127.0.0.1:18093/v1/images/edits -F image=@input.png -F mask=@mask.pn
 
 ---
 
-## 6. External C ABI Caller Example (`mnist_idx`)
+## 6. External C ABI Caller Examples (`sdk_minimal`, `mnist_idx`) & SDK Install
+
+`examples/sdk_minimal.c` demonstrates zero-runtime-lock-in AOT compilation (`.tkm` → standalone generated `.cu` + static Arena JSON) with only `#include "tkm.h"` (no CUDA headers):
+
+```bash
+# Install binaries, libtkm.so/libtkm.a, include/tkm.h, tokamak.pc, and TokamakConfig.cmake (Linux)
+sudo make install PREFIX=/usr/local
+
+# Link external Pure-C caller via pkg-config (or use CMake find_package(Tokamak REQUIRED))
+cc examples/sdk_minimal.c $(pkg-config --cflags --libs tokamak) -o sdk_minimal
+./sdk_minimal models/tiny_llama_lm.tkm --batch 2 --infer --out-cu out.cu --out-json arena.json
+```
 
 `examples/mnist_idx.c` is a standalone host application that includes only `include/tkm.h` (no CUDA headers) and trains `models/resnet_mnist.tkm` on uncompressed MNIST IDX files:
 
