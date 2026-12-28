@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
 
@@ -1955,8 +1956,8 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
         }
         if (!n->dead && n->op == OP_QKNORM && n->q_c == 0) {
             int hd = n->head_dim == 0 ? 64 : n->head_dim;
-            if (hd < 2 || hd % 2 || n->C <= 0 || n->C % hd || !(n->fval > 0.0f)) {
-                fprintf(stderr, "[TKM Shape Error] QKNorm node #%d requires even head_dim dividing C and positive eps (C=%d, d=%d, eps=%g).\n",
+            if (hd < 2 || hd % 2 || n->C <= 0 || n->C % hd || !isfinite(n->fval) || n->fval <= 0.0f) {
+                fprintf(stderr, "[TKM Shape Error] QKNorm node #%d requires even head_dim dividing C and finite positive eps (C=%d, d=%d, eps=%g).\n",
                         i, n->C, hd, n->fval);
                 exit(1);
             }

@@ -737,11 +737,13 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose) 
 static int test_qknorm_dimensions(int strict_ieee, int verbose) {
     int fails = 0;
     char dsl[512];
-    const int dims[] = {2, 4, 6, 8, 48, 64, 66, 80, 96, 128, 256, 514};
+    const int dims[] = {2, 4, 6, 8, 10, 30, 48, 64, 66, 80, 96, 128, 130, 256, 514};
     for (int hd : dims) {
         snprintf(dsl, sizeof(dsl), "input: 1x5x%d\nflow:\n  x: QKNorm(d=%d)", 3*hd, hd);
         fails += attention_compare_ref(dsl, strict_ieee, verbose);
     }
+    // More than 256 row tiles and a one-row tail, including gamma accumulation.
+    fails += attention_compare_ref("input: 1x4097x60\nflow:\n  x: QKNorm(d=30)", strict_ieee, verbose);
     return fails;
 }
 
