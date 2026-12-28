@@ -115,6 +115,7 @@ jobs:
 
           ./tkm verify-registry
           ./tkm numcheck
+          python3 tests/audit_contract.py
           ./tkm_audit --headless --all-archs --verbose
           ./tkm_audit --headless --layer1 --strict-ieee
 
@@ -163,6 +164,8 @@ jobs:
           tkm.exe verify-registry
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\audit_contract.py
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm_audit.exe --headless --all-archs --verbose
           if %ERRORLEVEL% neq 0 exit /b 1
