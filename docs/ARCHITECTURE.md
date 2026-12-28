@@ -34,7 +34,16 @@ This document details the compiler passes, memory management, GPU execution pipe
 ## 2. Two-Pass Peephole Optimizer
 
 ### 2.1 Horizontal Fusion (Sibling Merge)
-When the fuser detects that multiple parallel branches sharing identical inputs contain linear projections of matching shapes, it merges them into a single matrix multiplication:
+The fuser can combine projections that share an input when each projection and its branch operations have a single live consumer. It preserves shared intermediates. For example, a scale feeding two branches cannot be folded into a second scale on just one branch.
+
+The twin epilogue replays pointwise operations. QKNorm requires a separate per-head reduction.
+
+QKV preparation uses one bias setting for all three branches. Each FC must have exactly one leading Bias when its bias is enabled and none when disabled. An explicit Bias after a biasless FC prevents the QKV merge, preserving the parameter and its gradient even if all three branches specify it. A standalone FC epilogue may still implement that Bias.
+
+After the optional bias, Q and K may apply QKNorm and RoPE in that order. Fused QKNorm needs matching epsilon values and a head width of 64 or 128. Other widths, different epsilon values and additional branch activations use separate operations. The same fallback applies if only one branch normalizes or rotates, or if the RoPE configurations differ.
+
+Examples of supported merges:
+
 * **2-Way SwiGLU Merge**:
   `{ gate: FC(1024) -> SiLU, up: FC(1024) } -> Mul`  
   $\implies$ Single `FC_Twin2x(2048)` GEMM. The NVRTC kernel loads the left and right halves from the single buffer into registers (`vl`, `vr`), applies asymmetric branch activations in-register, and executes `vl * vr` without intermediate VRAM traffic.
@@ -43,6 +52,8 @@ When the fuser detects that multiple parallel branches sharing identical inputs 
   $\implies$ Single `FC_QKV3x(768)` GEMM. The subsequent `QKV-Prep` NVRTC kernel performs in-place Bias addition, per-head sub-warp QK-RMSNorm (storing independent per-head `save_istd[row * num_qk_heads + head]`), and 2D RoPE rotation ($\theta^{-2i/d}$ with optional LLaMA-3 wavelength scaling) in a single pass. Unfused 3-input `GQA`, standalone `Mul`, `RoPE`, and `QKNorm` are also supported directly when horizontal fusion is disabled or bypassed.
 
 ### 2.2 Vertical Plasma Confinement & Topological Launch
+Kernel reuse distinguishes linear and 2D RoPE even when tensor dimensions match. An activation followed by standalone QKNorm ends its group before the normalization.
+
 Fluid pointwise and normalization operators following an anchor are grouped into a `PlasmaGroup`. A group can contain:
 $$\text{Input} \to [\text{Pointwise Pre-Norm}] \to [\le 1\text{ Normalization Barrier}] \to [\text{Pointwise Post-Norm}] \to \text{Output}$$
 Intermediate values are kept strictly inside GPU 32-bit registers (`float2 v`), completely bypassing Global Memory. To preserve SSA dataflow dependencies across multi-branch residual merges (`Add` / `Mul`), each `PlasmaGroup` is scheduled at its terminal `out_node_id`, guaranteeing all sibling input branches have materialized before the fused kernel executes.

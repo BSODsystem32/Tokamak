@@ -1869,7 +1869,7 @@ static int tkm_nodes_struct_equal(const TkmGraph *g, const TkmNode *a, const Tkm
     if (a->no_bias != b->no_bias || a->head_dim != b->head_dim) return 0;
     if (a->q_c != b->q_c || a->k_c != b->k_c || a->v_c != b->v_c) return 0;
     if (a->has_qknorm != b->has_qknorm || a->has_rope != b->has_rope) return 0;
-    if (a->pos2d_mode != b->pos2d_mode) return 0;
+    if (a->pos2d_mode != b->pos2d_mode || a->rope_2d != b->rope_2d) return 0;
     if ((a->in1 >= 0) != (b->in1 >= 0)) return 0;
     if ((a->in2 >= 0) != (b->in2 >= 0)) return 0;
     if (a->attn_score_spec_id != b->attn_score_spec_id ||
@@ -1945,6 +1945,16 @@ void tkm_rebuild_all_group_abis(TkmGraph *g) {
         build_group_abi(g, &g->groups[gid]);
     }
     tkm_dedup_plasma_groups(g);
+}
+
+static void count_live_users(TkmGraph *g) {
+    for (int i = 0; i < g->num_nodes; i++) g->nodes[i].users = 0;
+    for (int i = 0; i < g->num_nodes; i++) {
+        if (g->nodes[i].dead) continue;
+        if (g->nodes[i].in0 >= 0) g->nodes[g->nodes[i].in0].users++;
+        if (g->nodes[i].in1 >= 0) g->nodes[g->nodes[i].in1].users++;
+        if (g->nodes[i].in2 >= 0) g->nodes[g->nodes[i].in2].users++;
+    }
 }
 
 void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_vertical_fusion) {
@@ -2220,11 +2230,15 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
     }
 
     if (enable_peephole) {
+        /* Destructive rewrites require exclusive inputs. Recount after bypasses
+           that can redirect additional consumers to an earlier node. */
+        count_live_users(g);
         for (int i = 0; i < g->num_nodes; i++) {
             if (g->nodes[i].dead) continue;
             for (int r = 0; r < num_rules; r++) {
                 if (rules[r].match(g, i)) {
                     rules[r].apply(g, i);
+                    if (g->nodes[i].dead) count_live_users(g);
                     break;
                 }
             }
@@ -2233,13 +2247,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
 
     tkm_infer_shapes(g);
 
-    for (int i = 0; i < g->num_nodes; i++) g->nodes[i].users = 0;
-    for (int i = 0; i < g->num_nodes; i++) {
-        if (g->nodes[i].dead) continue;
-        if (g->nodes[i].in0 >= 0) g->nodes[g->nodes[i].in0].users++;
-        if (g->nodes[i].in1 >= 0) g->nodes[g->nodes[i].in1].users++;
-        if (g->nodes[i].in2 >= 0) g->nodes[g->nodes[i].in2].users++;
-    }
+    count_live_users(g);
 
     /* v14.2.0: cuBLASLt Epilogue Fusion — absorb standalone OP_BIAS (and OP_BIAS -> OP_RELU / OP_GELU)
      * into OP_FC so Forward runs as a single Tensor Core GEMM+Epilogue and Backward fuses dBias via BGRADA. */
@@ -2300,13 +2308,7 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
             }
         }
         if (epilogue_hits > 0) {
-            for (int i = 0; i < g->num_nodes; i++) g->nodes[i].users = 0;
-            for (int i = 0; i < g->num_nodes; i++) {
-                if (g->nodes[i].dead) continue;
-                if (g->nodes[i].in0 >= 0) g->nodes[g->nodes[i].in0].users++;
-                if (g->nodes[i].in1 >= 0) g->nodes[g->nodes[i].in1].users++;
-                if (g->nodes[i].in2 >= 0) g->nodes[g->nodes[i].in2].users++;
-            }
+            count_live_users(g);
             tkm_core_diag_printf("  [Rule Hit: cuBLASLt Epilogue Fusion] Fused %d FC epilogue(s) (Bias/ReLU/GELU)\n", epilogue_hits);
         }
     }
