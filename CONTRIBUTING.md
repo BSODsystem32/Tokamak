@@ -56,13 +56,15 @@ If your PR adds or modifies any `.cu` / `.cuh` kernel, NVRTC codegen (`src/tkm_c
 
 ## Automated CI vs. Local GPU Verification
 
-GitHub Actions runs on **CPU-only runners** (`ubuntu-22.04` and `windows-2022`) and enforces branch protection on `main`:
+Automatic checks use CPU-only runners with CUDA 12.6 on Ubuntu 22.04 and Windows Server 2022, plus CUDA 13.3 on Ubuntu. Both platforms run the headless NVRTC audit with `--all-archs`. The separate strict IEEE pass uses the fast target list.
+
+For a trusted revision, maintainers can manually dispatch **Tokamak CI** with `run_gpu_sanitizer` enabled on a runner with all three labels `self-hosted`, `linux` and `gpu`. This job requires a visible GPU and Compute Sanitizer. Its log is retained as a workflow artifact for 14 days.
 
 | Check | GitHub Actions (Automatic, CPU) | Local Contributor Gate (GPU) |
 | :--- | :--- | :--- |
 | Full C/CUDA build + 22 examples + SDK link | Linux + Windows | `make -j` / `.\build.bat all` |
 | Static 2D `__shared__` bank-conflict lint | Linux + Windows | `scripts/check_spills.{sh,ps1}` |
-| Multi-SM PTXAS zero-spill sweep (`sm_75..90`) | Linux (`check_spills.sh`) | `MULTI_SM=1` (`sm_75..120` on CUDA 13.x) |
+| Multi-SM PTXAS zero-spill sweep | Linux (`check_spills.sh`) | `MULTI_SM=1` (`sm_75..120` on CUDA 13.x) |
 | Registry, `numcheck`, headless Layer-1 & `--strict-ieee` | Linux + Windows | `tkm_audit --headless --layer1` |
 | QKNorm layout, wide tile compilation and CPU FP64 gradients | Linux + Windows headless audit | `tkm_audit -f qknorm_layout` and `tkm_audit --headless -f fd64` |
 | QKNorm numerical GPU regression | Manual GPU workflow only | `tkm_audit -f qknorm_dimensions --strict-ieee` |
@@ -70,7 +72,7 @@ GitHub Actions runs on **CPU-only runners** (`ubuntu-22.04` and `windows-2022`) 
 | **Live GPU `tkm_audit` (NVRTC SASS, FlashAttn, MoE, GDN, KV)** | *Skipped (no GPU)* | **Required** (`make gate` / `.\build.bat gate`) |
 | **4-Tool `compute-sanitizer` (`memcheck`/`initcheck`/`synccheck`/`racecheck`)** | *Skipped (no GPU)* | **Required** for any kernel/codegen/graph PR |
 
-Because GitHub CI cannot execute CUDA kernels on real hardware, **PRs that modify `.cu`/`.cuh` kernels, `src/tkm_codegen.c`, or CUDA Graph/runtime paths MUST include local GPU verification output** (your GPU model, CUDA version, `tkm_audit` summary, and 4-tool `compute-sanitizer` pass) in the PR description. PRs missing hardware verification evidence for kernel changes will be asked to provide it before code review begins.
+Because automatic PR checks cannot execute CUDA kernels on real hardware, **PRs that modify `.cu`/`.cuh` kernels, `src/tkm_codegen.c`, or CUDA Graph/runtime paths MUST include local GPU verification output** (your GPU model, CUDA version, `tkm_audit` summary, and 4-tool `compute-sanitizer` pass) in the PR description. PRs missing hardware verification evidence for kernel changes will be asked to provide it before code review begins.
 
 ## Pull Request Guidelines
 
