@@ -4782,17 +4782,17 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                         k_v12_spatial_attn_fwd_h<4><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc, is_bf16);
+                            q_stride, kv_stride, out_stride, sc, is_bf16, n->attn_softcap);
                     } else if (hd <= 192) {
                         k_v12_spatial_attn_fwd_h<6><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc, is_bf16);
+                            q_stride, kv_stride, out_stride, sc, is_bf16, n->attn_softcap);
                     } else {
                         k_v12_spatial_attn_fwd_h<16><<<(total_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (__half*)out_ptr, lse_p,
                             NULL, NULL, B, Seq, Seq, n->q_heads, n->kv_heads, hd,
-                            q_stride, kv_stride, out_stride, sc, is_bf16);
+                            q_stride, kv_stride, out_stride, sc, is_bf16, n->attn_softcap);
                     }
                 }
                 break;
@@ -5305,29 +5305,29 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                         k_v12_spatial_attn_bwd_dq_h<4><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                         k_v12_spatial_attn_bwd_dkv_h<4><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                     } else if (hd <= 192) {
                         k_v12_spatial_attn_bwd_dq_h<6><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                         k_v12_spatial_attn_bwd_dkv_h<6><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                     } else {
                         k_v12_spatial_attn_bwd_dq_h<16><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                         k_v12_spatial_attn_bwd_dkv_h<16><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
                     }
                 }
                 break;
