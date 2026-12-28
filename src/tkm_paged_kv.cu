@@ -60,11 +60,11 @@ void k_paged_kv_write_h(const __half * __restrict__ K_src,
                         int B_run, int act_clen, int seq_cap, int max_blocks_per_seq,
                         int KV_H, int hd, int kv_row_stride) {
     int hd2 = hd / 2;
-    int total_h2 = B_run * act_clen * KV_H * hd2;
-    int idx = blockIdx.x * 256 + threadIdx.x;
+    size_t total_h2 = (size_t)B_run * act_clen * KV_H * hd2;
+    size_t idx = (size_t)blockIdx.x * 256 + threadIdx.x;
     if (idx >= total_h2) return;
 
-    int d2   = idx % hd2; int rem = idx / hd2;
+    int d2   = idx % hd2; size_t rem = idx / hd2;
     int kv_h = rem % KV_H; rem /= KV_H;
     int s    = rem % act_clen;
     int b    = rem / act_clen;
@@ -100,12 +100,12 @@ void k_paged_kv_write_q8(const __half * __restrict__ K_src,
     constexpr int E = HEAD_DIM / 32;
     int warp_id  = threadIdx.x >> 5;
     int lane     = threadIdx.x & 31;
-    int head_idx = blockIdx.x * 8 + warp_id;
-    int total_h  = B_run * act_clen * KV_H;
+    size_t head_idx = (size_t)blockIdx.x * 8 + warp_id;
+    size_t total_h  = (size_t)B_run * act_clen * KV_H;
     if (head_idx >= total_h) return;
 
     int kv_h = head_idx % KV_H;
-    int rem  = head_idx / KV_H;
+    size_t rem = head_idx / KV_H;
     int s    = rem % act_clen;
     int b    = rem / act_clen;
 
@@ -173,7 +173,7 @@ void k_gqa_paged_attn_fwd_h(const __half * __restrict__ Q_ptr,
     constexpr int H2_PER_LANE = HEAD_DIM / 64;
     int q_h = blockIdx.x % Q_H;
     int b   = blockIdx.x / Q_H;
-    int s   = blockIdx.y;
+    int s   = tkm_kv_row();
     if (b >= B_run || s >= act_clen) return;
 
     int wid    = threadIdx.x >> 5;
@@ -296,7 +296,7 @@ void k_gqa_paged_attn_fwd_q8(const __half * __restrict__ Q_ptr,
     constexpr int H2_PER_LANE = HEAD_DIM / 64;
     int q_h = blockIdx.x % Q_H;
     int b   = blockIdx.x / Q_H;
-    int s   = blockIdx.y;
+    int s   = tkm_kv_row();
     if (b >= B_run || s >= act_clen) return;
 
     int wid    = threadIdx.x >> 5;
@@ -421,7 +421,7 @@ void k_gqa_paged_attn_generic_h(const __half * __restrict__ Q_ptr,
                                 float scale, int causal, float softcap, int window) {
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
-    int s    = blockIdx.y;
+    int s    = tkm_kv_row();
     int lane = threadIdx.x & 31;
     if (b >= B_run || s >= act_clen) return;
     int seq_id = d_seq_ids[b];
@@ -816,10 +816,10 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
     int q_stride  = fused ? ((n->q_heads + 2 * n->kv_heads) * hd) : (n->q_heads * hd);
     int kv_stride = fused ? q_stride : (n->kv_heads * hd);
     float sc = 1.0f / sqrtf((float)hd);
-    dim3 grid_attn(B_run * n->q_heads, act_clen);
+    dim3 grid_attn = tkm_kv_grid(B_run, n->q_heads, act_clen);
 
     if (pk->kv_quant == TKM_KV_INT8 && (hd == 64 || hd == 128) && pk->d_k_pool_q8[slot]) {
-        int wr_blks = (B_run * act_clen * n->kv_heads + 7) / 8;
+        unsigned wr_blks = tkm_kv_write_blocks((size_t)B_run * act_clen * n->kv_heads, 8);
         if (hd == 64) {
             k_paged_kv_write_q8<64><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
@@ -846,8 +846,8 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
         }
     } else {
-        int tot_h2 = B_run * act_clen * n->kv_heads * (hd / 2);
-        k_paged_kv_write_h<<<(tot_h2 + 255) / 256, 256, 0, rt->stream>>>(
+        unsigned wr_blks = tkm_kv_write_blocks((size_t)B_run * act_clen * n->kv_heads * (hd / 2), 256);
+        k_paged_kv_write_h<<<wr_blks, 256, 0, rt->stream>>>(
             K_p, V_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot],
             pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
             B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, hd, kv_stride);
@@ -871,6 +871,50 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 n->q_heads, n->kv_heads, hd, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
         }
     }
+}
+
+/* Audit only. Bypass prompt chunking on a dedicated, single-sequence cache,
+   but exercise the same block allocator, KV writer and attention dispatch. */
+extern "C" int tkm_audit_paged_step(TkmRuntime *rt, int rows, int hd, TkmKvQuantType quant,
+                                    const __half *values, __half *output) {
+    TkmPagedKv *pk = &rt->paged;
+    if (!pk->enabled || pk->max_sequences != 1 || pk->num_kv_layers != 1 ||
+        pk->kv_layer_heads[0] != 1 || pk->kv_layer_hd[0] != hd || pk->kv_quant != quant ||
+        rows <= 0 || rows > pk->max_seq_len || tkm_runtime_paged_alloc_seq(rt) != 0) return 0;
+
+    // Include a guard row for the extra CTA on an odd two-plane grid.
+    const size_t elems = ((size_t)rows + 1) * hd;
+    const size_t bytes = elems * sizeof(__half);
+    __half *buf = NULL;
+    cudaStream_t stream = rt->stream;
+    // Finish the allocation-time table upload before rewriting the host table.
+    int ok = cudaStreamSynchronize(stream) == cudaSuccess && paged_prepare_write_range(rt, 0, 0, rows);
+    if (ok) {
+        pk->seq_len[0] = rows;
+        ok = cudaMalloc(&buf, 4 * bytes) == cudaSuccess &&
+             cudaMemsetAsync(buf, 0, 2 * bytes, stream) == cudaSuccess &&
+             cudaMemcpyAsync(buf + 2 * elems, values, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemcpyAsync(buf + 3 * elems, output, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemcpyAsync(pk->d_block_table, pk->h_block_table, pk->max_blocks_per_seq * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemsetAsync(pk->d_seq_ids, 0, sizeof(int32_t), stream) == cudaSuccess &&
+             cudaMemsetAsync(pk->d_base_pos, 0, sizeof(int32_t), stream) == cudaSuccess;
+    }
+    if (ok) {
+        TkmNode n = {};
+        n.head_dim = hd;
+        n.q_heads = n.kv_heads = 1;
+        n.causal = n.sliding_window = 1;
+        n.in1 = 0; // separate Q, K and V
+        launch_gqa_paged_step(rt, &n, 0, 1, rows, rows + 1,
+                              buf, buf + elems, buf + 2 * elems, buf + 3 * elems);
+        ok = cudaPeekAtLastError() == cudaSuccess &&
+             cudaMemcpyAsync(output, buf + 3 * elems, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) ok = 0;
+    if (buf && cudaFree(buf) != cudaSuccess) ok = 0;
+    tkm_runtime_paged_free_seq(rt, 0);
+    return ok;
 }
 
 static void exec_paged_sub_graph(TkmRuntime *rt, const TkmGraph *sg, uint8_t *arena,
@@ -1012,6 +1056,7 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         logits_nid = g->nodes[last_id].in0;
     }
     if (logits_nid <= 0 || g->nodes[logits_nid].out_buf_id < 0) return 0;
+    if (!tkm_kv_layout_supported(g, logits_nid)) return 0;
 
     tkm_gpu_free_paged_kv(rt);
     TkmPagedKv *pk = &rt->paged;
@@ -1024,11 +1069,6 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
         if (n->op == OP_GQA_ATTN) {
-            if (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id)) {
-                fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) uses programmable Attention hooks (score/mask/attn_norm), which are not yet supported in Paged-KV decode.\n", i, n->tag);
-                free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
-                return 0;
-            }
             if (n->head_dim <= 0 || n->head_dim > 256) {
                 fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) head_dim=%d exceeds Paged-KV max 256.\n", i, n->tag, n->head_dim);
                 free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;

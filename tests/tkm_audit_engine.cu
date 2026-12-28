@@ -26,6 +26,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <vector>
+#include "../src/tkm_cuda_dispatch.cuh"
 
 size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
 void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
@@ -906,6 +907,186 @@ static int test_fusion_eps(int strict_ieee, int verbose) {
 static int test_rope_dedup(int strict_ieee, int verbose) {
     int fails = 0;
     fails += attention_compare_ref("input: 2x3x64\nflow:\n  a: RoPE(d=64)\n  b: FC(64, bias=false) -> RoPE(d=64, mode=2d)", strict_ieee, verbose);
+    return fails;
+}
+
+static __global__ void audit_kv_rows(int *out, int len) {
+    int row = tkm_kv_row();
+    if (row < len) out[row] = row + 1;
+}
+
+static int test_kv_grid(int strict_ieee, int verbose) {
+    int fails = 0;
+    const size_t bytes = 65537 * sizeof(int);
+    int *buf = NULL;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) return 1;
+    int *host = (int*)malloc(bytes);
+    if (!host) { cudaFree(buf); return 1; }
+    for (int len = 65535; len <= 65537; ++len) {
+        dim3 grid = tkm_kv_grid(1, 1, len);
+        if (grid.y > 65535 || grid.z != (len == 65535 ? 1u : 2u) ||
+            cudaMemset(buf, 0, bytes) != cudaSuccess) { ++fails; continue; }
+        audit_kv_rows<<<grid,1>>>(buf, len);
+        if (cudaMemcpy(host, buf, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { ++fails; continue; }
+        for (int j = 0; j < 65537; ++j)
+            if (host[j] != (j < len ? j+1 : 0)) { ++fails; break; }
+    }
+    free(host);
+    if (cudaFree(buf) != cudaSuccess) ++fails;
+    return fails;
+}
+
+extern "C" int tkm_audit_paged_step(TkmRuntime *rt, int rows, int hd, TkmKvQuantType quant,
+                                    const __half *values, __half *output);
+
+static int test_paged_kv_grid(int strict, int verbose) {
+    int fails = 0;
+    // Cover the generic FP16 kernel and both specialized writer/reader pairs.
+    const struct { int hd; TkmKvQuantType quant; } cases[] = {
+        {80, TKM_KV_FP16}, {64, TKM_KV_FP16}, {64, TKM_KV_INT8},
+        {128, TKM_KV_FP16}, {128, TKM_KV_INT8}
+    };
+    for (const auto &c : cases) {
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl), "input: tokens 1x64\nflow:\n  emb: Embedding(64,64)\n"
+                 "  a: { q: FC(%d,bias=false), k: FC(%d,bias=false), v: FC(%d,bias=false) }"
+                 " -> GQA(q=1,kv=1,d=%d,causal=true,window=1)\n  out: FC(64,bias=false)\n",
+                 c.hd, c.hd, c.hd, c.hd);
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1,1,1,0,strict);
+        if (!rt) { ++fails; continue; }
+        TkmPagedKvCfg cfg = tkm_paged_kv_cfg_default();
+        cfg.max_sequences = 1;
+        cfg.max_seq_len = 65537;
+        cfg.num_blocks = 4097;
+        cfg.enable_prefix_caching = 0;
+        cfg.kv_quant = c.quant;
+        if (!tkm_runtime_enable_paged_kv(rt, &cfg)) {
+            ++fails;
+            tkm_runtime_free(rt);
+            continue;
+        }
+
+        // Window one must reproduce V exactly. A peak of 127 gives INT8
+        // scale one, and the next three columns uniquely encode the row.
+        std::vector<__half> values(65538 * c.hd, __float2half(127.0f));
+        for (int r = 0; r < 65538; ++r)
+            for (int k = 0; k < 3; ++k)
+                values[r*c.hd + k] = __float2half((float)((r >> (6*k)) & 63));
+        for (int rows = 65535; rows <= 65537; ++rows) {
+            std::vector<__half> out((rows + 1) * c.hd, __float2half(-1.0f));
+            int ok = tkm_audit_paged_step(rt, rows, c.hd, c.quant, values.data(), out.data());
+            for (int i = 0; ok && i < (rows + 1) * c.hd; ++i) {
+                float want = i < rows * c.hd ? __half2float(values[i]) : -1.0f;
+                if (__half2float(out[i]) != want) {
+                    printf("  [paged grid] row=%d col=%d got=%g expected=%g\n",
+                           i / c.hd, i % c.hd, __half2float(out[i]), want);
+                    ok = 0;
+                }
+            }
+            if (verbose || !ok)
+                printf("  [paged grid] hd=%d q=%d rows=%d ok=%d\n", c.hd, c.quant, rows, ok);
+            if (!ok) ++fails;
+        }
+        tkm_runtime_free(rt);
+    }
+    return fails;
+}
+
+static int test_kv_long(int strict, int verbose) {
+    /* Window 1 keeps this linear and makes the last token its own reference. */
+    const char *dsl = "input: 1x65537x64\nflow:\n"
+        "  a: { q: FC(64, bias=false), k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true, window=1)\n";
+    float *x = (float*)calloc(65537 * 64, sizeof(float));
+    if (!x) return 1;
+    int fails = 0;
+    for (int q = 0; q <= 2; ++q) {
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1,1,1,0,strict);
+        if (!rt) { ++fails; continue; }
+        int len = q == TKM_KV_INT8 ? 65536 : 65537;
+        float *tail = x + (len-1)*64;
+        for (int i = 0; i < 64; ++i) tail[i] = sinf(0.17f*i + q);
+        float ref[64], out[64];
+        int ok = tkm_runtime_enable_kv_cache_ex(rt, 65537, (TkmKvQuantType)q) &&
+                 tkm_runtime_prefill(rt, tail, 1, ref, 64) == 64;
+        tkm_runtime_reset_kv_cache(rt);
+        ok = ok && tkm_runtime_prefill(rt, x, len, out, 64) == 64 &&
+             tkm_runtime_get_kv_cache_pos(rt) == len;
+        float peak = 0;
+        for (int i = 0; ok && i < 64; ++i) {
+            ok = isfinite(out[i]) && isfinite(ref[i]) && fabsf(out[i]-ref[i]) < 0.01f;
+            peak = fmaxf(peak, fabsf(ref[i]));
+        }
+        if (!ok || peak == 0) ++fails;
+        if (verbose || !ok) printf("  [dispatch] KV=%d len=%d peak=%g ok=%d\n", q, len, peak, ok);
+        tkm_runtime_free(rt);
+    }
+    free(x);
+
+    // Exercise a long prompt through the public, chunked paged API.
+    // Window one makes the final logits independent of the preceding pages.
+    const char *paged = "input: tokens 1x65537\nflow:\n  emb: Embedding(64,64)\n"
+        "  a: { q: FC(64,bias=false), k: FC(64,bias=false), v: FC(64,bias=false) }"
+        " -> GQA(q=1,kv=1,d=64,causal=true,window=1)\n  out: FC(64,bias=false)\n";
+    std::vector<int32_t> ids(65537, 3);
+    ids.back() = 9;
+    for (int q = 0; q < 2; ++q) {
+        TkmRuntime *rt = tkm_audit_compile_dsl(paged, 1,1,1,0,strict);
+        if (!rt) { ++fails; continue; }
+        TkmPagedKvCfg cfg = tkm_paged_kv_cfg_default();
+        cfg.max_seq_len = 65537;
+        cfg.max_sequences = 1;
+        cfg.num_blocks = 4097;
+        cfg.enable_prefix_caching = 0;
+        cfg.kv_quant = q ? TKM_KV_INT8 : TKM_KV_FP16;
+        int seq = tkm_runtime_enable_paged_kv(rt, &cfg) ? tkm_runtime_paged_alloc_seq(rt) : -1;
+        float ref[64] = {}, out[64] = {};
+        int ok = seq >= 0 && tkm_runtime_paged_prefill_seq(rt, seq, &ids.back(), 1, NULL, ref, 64);
+        if (ok) {
+            tkm_runtime_paged_free_seq(rt, seq);
+            seq = tkm_runtime_paged_alloc_seq(rt);
+            ok = seq >= 0 && tkm_runtime_paged_prefill_seq(rt, seq, ids.data(), 65537, NULL, out, 64)
+                 && tkm_runtime_paged_seq_len(rt, seq) == 65537;
+        }
+        float peak = 0;
+        for (int i = 0; ok && i < 64; ++i) {
+            ok = isfinite(out[i]) && isfinite(ref[i]) && fabsf(out[i]-ref[i]) < 0.01f;
+            peak = fmaxf(peak, fabsf(ref[i]));
+        }
+        if (!ok || peak == 0) ++fails;
+        if (verbose || !ok) printf("  [paged KV] q=%d len=65537 peak=%g ok=%d\n", q, peak, ok);
+        tkm_runtime_free(rt);
+    }
+    return fails;
+}
+
+static int test_kv_layout(int strict_ieee, int verbose) {
+    int fails = 0;
+    const char *layouts[] = {
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, score=Shift)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, mask=LowerTri)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, attn_norm=SigNorm)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false, window_2d=2)",
+        "  a: { q: FC(64)->RoPE(d=64, mode=2d), k: FC(64)->RoPE(d=64, mode=2d), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false)",
+        "  a: RoPE(d=64, mode=2d)\n  b: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)"
+    };
+    for (const char *layout : layouts) {
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl),
+                 "defop Shift(s) = s + 0.25\n"
+                 "defop LowerTri(q,k) = where(q >= k, 1.0, 0.0)\n"
+                 "defop SigNorm(s,seq) = sigmoid(s - log(seq))\n"
+                 "input: tokens 2x3\nflow:\n  emb: Embedding(32, 64)\n%s\n", layout);
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1,1,1,0,strict_ieee);
+        if (!rt) { ++fails; continue; }
+        float tokens[6] = {1,2,3,4,5,6}, out[384];
+        int kv = tkm_runtime_enable_kv_cache(rt, 16);
+        int paged = tkm_runtime_enable_paged_kv(rt, NULL);
+        bool ok = !kv && !paged && tkm_runtime_forward(rt, tokens, out, 384) == 384;
+        for (int j = 0; ok && j < 384; ++j) ok = isfinite(out[j]);
+        if (!ok || verbose) printf("  [KV layout %s] %s\n", ok ? "PASS" : "FAIL", layout);
+        fails += !ok;
+        tkm_runtime_free(rt);
+    }
     return fails;
 }
 
@@ -8708,6 +8889,10 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8755,6 +8940,10 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");

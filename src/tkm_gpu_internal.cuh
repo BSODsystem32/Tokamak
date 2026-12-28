@@ -5,6 +5,7 @@
 #define TKM_GPU_INTERNAL_CUH
 
 #include "tkm.h"
+#include "tkm_cuda_dispatch.cuh"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>

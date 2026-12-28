@@ -49,6 +49,7 @@ LIB_C_HDRS := include/tkm.h \
 
 LIB_CU_HDRS := $(LIB_C_HDRS) \
                src/tkm_gpu_internal.cuh \
+               src/tkm_cuda_dispatch.cuh \
                src/tkm_fa2_mma.cuh \
                src/tkm_sampling_helpers.cuh \
                src/tkm_v11_kernels.cuh \
@@ -111,7 +112,7 @@ build/tests/%.c.o: tests/%.c $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -Itests -fPIC -c $< -o $@
 
-build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS)
+build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS) src/tkm_cuda_dispatch.cuh
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(NVCC) $(NVCC_CFLAGS) $(NVCC_FLAGS) -Itests $(NVCC_HOST_FLAGS) $(ARCH) -c $< -o $@
 
