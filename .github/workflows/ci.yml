@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_gpu_sanitizer:
-        description: Run full hardware GPU & compute-sanitizer suite on a self-hosted GPU runner
+        description: Run full hardware GPU & compute-sanitizer suite on a self-hosted Linux GPU runner
         required: false
         default: false
         type: boolean
@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   build-and-verify:
-    name: Build & Multi-Tier Verify (${{ matrix.os }})
+    name: Build & Multi-Tier Verify (${{ matrix.os }}${{ matrix.suffix }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -30,34 +30,43 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
+            cuda: '12.6'
+            suffix: ''
+          - os: ubuntu-22.04
+            cuda: '13.3'
+            suffix: ', CUDA 13.3'
           - os: windows-2022
+            cuda: '12.6'
+            suffix: ''
 
     steps:
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # ================= Linux Workflow =================
-      - name: Cache CUDA 12.6 on Linux
+      - name: Cache CUDA ${{ matrix.cuda }} on Linux
         if: runner.os == 'Linux'
         id: cache-cuda-linux
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: /usr/local/cuda-12.6
-          key: cuda-12.6-ubuntu2204-min-v1
+          path: /usr/local/cuda-${{ matrix.cuda }}
+          key: cuda-${{ matrix.cuda }}-ubuntu2204-min-v1
 
-      - name: Install CUDA 12.6 on Linux
+      - name: Install CUDA ${{ matrix.cuda }} on Linux
         if: runner.os == 'Linux' && steps.cache-cuda-linux.outputs.cache-hit != 'true'
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
+          version="${{ matrix.cuda }}"
+          pkg="${version/./-}"
           sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-6 \
-            cuda-cudart-dev-12-6 \
-            cuda-driver-dev-12-6 \
-            cuda-nvrtc-dev-12-6 \
-            libcublas-dev-12-6
-          sudo ln -sf /usr/local/cuda-12.6/lib64/stubs/libcuda.so /usr/local/cuda-12.6/lib64/stubs/libcuda.so.1
+            "cuda-nvcc-$pkg" \
+            "cuda-cudart-dev-$pkg" \
+            "cuda-driver-dev-$pkg" \
+            "cuda-nvrtc-dev-$pkg" \
+            "libcublas-dev-$pkg"
+          sudo ln -sf /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so.1
 
       - name: Setup sccache on Linux
         if: runner.os == 'Linux'
@@ -68,10 +77,12 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          export PATH="/usr/local/cuda-12.6/bin:$PATH"
-          export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
-          make -j CC_LAUNCHER=sccache CUDA_HOME=/usr/local/cuda-12.6
-          make -j CC_LAUNCHER=sccache CUDA_HOME=/usr/local/cuda-12.6 \
+          export CUDA_HOME="/usr/local/cuda-${{ matrix.cuda }}"
+          export PATH="$CUDA_HOME/bin:$PATH"
+          nvcc --version
+          export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib64/stubs:$LD_LIBRARY_PATH"
+          make -j CC_LAUNCHER=sccache
+          make -j CC_LAUNCHER=sccache \
             mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static \
             hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static \
             hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static \
@@ -83,7 +94,7 @@ jobs:
           sh scripts/check_spills.sh
           ./sdk_minimal --help > /dev/null
           ./sdk_minimal --batch 2 --infer
-          make install DESTDIR=/tmp/tkm-stage PREFIX=/usr/local CUDA_HOME=/usr/local/cuda-12.6
+          make install DESTDIR=/tmp/tkm-stage PREFIX=/usr/local
           test -f /tmp/tkm-stage/usr/local/lib/pkgconfig/tokamak.pc
           test -f /tmp/tkm-stage/usr/local/lib/cmake/Tokamak/TokamakConfig.cmake
           if command -v pkg-config >/dev/null 2>&1; then
@@ -105,7 +116,7 @@ jobs:
           ./tkm verify-registry
           ./tkm numcheck
           ./tkm_audit --headless --all-archs --verbose
-          ./tkm_audit --layer1 --strict-ieee
+          ./tkm_audit --headless --layer1 --strict-ieee
 
           ./tkm inspect models/tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           ./tkm inspect models/tiny_dit_flow.tkm --batch 2 --emit generated_tiny_dit.cu
@@ -155,7 +166,7 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm_audit.exe --headless --all-archs --verbose
           if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --layer1 --strict-ieee
+          tkm_audit.exe --headless --layer1 --strict-ieee
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe inspect models\tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -226,16 +237,32 @@ jobs:
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
     if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_sanitizer == true
-    runs-on: [ self-hosted, gpu ]
+    runs-on: [ self-hosted, linux, gpu ]
     timeout-minutes: 30
     steps:
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build & Execute Full GPU + Multi-SM Spill + 4-Tool Sanitizer Gate
+        shell: bash
         run: |
-          make -j
-          make gate MULTI_SM=1
+          set -euo pipefail
+          {
+            command -v compute-sanitizer
+            compute-sanitizer --version
+            nvcc --version
+            make -j
+            # This mode fails if the CUDA runtime cannot access a GPU.
+            ./tkm_audit --sanitizer-fast
+            make gate MULTI_SM=1
+            ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose
+            ./tkm_audit -f spill --all-archs -v
+          } 2>&1 | tee "$RUNNER_TEMP/tokamak-gpu-gate.log"
 
-      - name: Verify QKNorm outputs and gradients on hardware (strict IEEE)
-        run: ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose
+      - name: Preserve hardware verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gpu-gate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tokamak-gpu-gate.log
+          retention-days: 14
