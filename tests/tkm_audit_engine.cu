@@ -634,6 +634,57 @@ static int compare_fused_vs_unfused(const char *name, const char *dsl, int batch
     return ok ? 0 : 1;
 }
 
+static int test_literal_precision(int strict_ieee, int verbose) {
+    int dev, major;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return 1;
+    int fails = 0;
+    for (int bf = 0; bf <= (major >= 8); ++bf) {
+        const char *dtype = bf ? "bf16" : "fp16";
+        char dsl[192];
+        float input[514], output[514];
+        for (int c : {64, 128, 514}) {
+            for (float eps : {1e-9f, 3.125e-8f}) {
+                snprintf(dsl, sizeof(dsl), "dtype: %s\ninput: 1x1x%d\nflow:\n  x: RMSNorm(eps=%.9e)\n",
+                         dtype, c, eps);
+                TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+                if (!rt) { ++fails; continue; }
+                // The smallest normal half is exact in both formats. Its square
+                // is comparable to eps, so substituting another positive eps fails.
+                for (float x : {0.0f, 1.0f / 16384.0f}) {
+                    for (int i = 0; i < c; ++i) input[i] = (i & 1) ? -x : x;
+                    if (tkm_runtime_forward(rt, input, output, c) != (size_t)c) {
+                        ++fails;
+                        continue;
+                    }
+                    double inv = 1.0 / sqrt((double)x * x + eps);
+                    for (int i = 0; i < c; ++i) {
+                        double ref = input[i] * inv;
+                        if (!isfinite(output[i]) || fabs(output[i] - ref) > fabs(ref) * (bf ? 0.005 : 0.001)) {
+                            printf("  [literal] %s C=%d eps=%g i=%d got=%g ref=%g\n",
+                                   dtype, c, eps, i, output[i], ref);
+                            ++fails;
+                            break;
+                        }
+                    }
+                }
+                tkm_runtime_free(rt);
+            }
+        }
+        // -2^-26 would print as -0.000000 with a fixed six-digit format.
+        snprintf(dsl, sizeof(dsl), "dtype: %s\ninput: 1x1x64\nflow:\n  x: Scale(-1.4901161193847656e-8)\n", dtype);
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict_ieee);
+        if (!rt) { ++fails; continue; }
+        for (int i = 0; i < 64; ++i) input[i] = 16384.0f;
+        if (tkm_runtime_forward(rt, input, output, 64) != 64 || output[0] != -1.0f / 4096.0f)
+            ++fails;
+        tkm_runtime_free(rt);
+        if (verbose) printf("  [literal] checked RMSNorm and signed Scale (%s)\n", dtype);
+    }
+    return fails;
+}
+
 static int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */
@@ -8323,6 +8374,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.22", "v14.2 Perf kernels (perf, norm, conv)", test_1_22_v14_2_perf_kernels, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23", "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8362,6 +8414,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.22",  "v14.2 Perf kernels (perf, norm, conv)", test_1_22_v14_2_perf_kernels, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23",  "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
