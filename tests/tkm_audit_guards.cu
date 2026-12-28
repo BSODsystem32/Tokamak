@@ -148,7 +148,7 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
 
 static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
     static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
-    enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 4 };
+    enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 5 };
     TkmSpillJob jobs[NUM_C * NUM_TPL * 2];
     char labels[NUM_C * NUM_TPL * 2][96];
     int nj = 0, fails = 0;
@@ -182,6 +182,13 @@ static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
                              "  temb: @input -> TimeEmbed(32) -> FC(64) -> SiLU -> FC(64)\n"
                              "  a: { x: @input, mod: @temb -> SiLU -> FC(%d) } -> AdaLN(1e-6) -> GELU\n",
                              C, dtype, 2 * C);
+                    break;
+                case 3: /* Complete heads spanning partial or multiple warps. */
+                    if (ci >= 3) continue;
+                    tname = "GenericQKNorm";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x5x%d\ndtype: %s\nflow:\n  x: QKNorm(d=%d)\n",
+                             C, dtype, ci == 2 ? 256 : (ci == 1 ? 2 : 24));
                     break;
                 default: /* Twin-branch GLU (horizontal twin FC merge + dual-track epilogue) */
                     tname = "TwinGLU";
@@ -452,6 +459,10 @@ static int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
         { "pixelshuffle",   "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" },
         { "mrope_sum",      "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" },
         { "moe_topk",       "input: tokens 1x8\nflow:\n  e: Embedding(32, 64)\n  m: MoE(experts=4, top_k=5, interm=64)\n" },
+        { "qkn_partial",    "input: 1x4x96\nflow:\n  x: QKNorm\n" },
+        { "qkn_eps",        "input: 1x4x64\nflow:\n  x: QKNorm(d=64, eps=-1)\n" },
+        { "qkn_odd",        "input: 1x4x96\nflow:\n  x: QKNorm(d=3)\n" },
+        { "qkn_too_wide",   "input: 1x4x64\nflow:\n  x: QKNorm(d=128)\n" },
         { "rope2d_odd",     "input: 1x5x80\nflow:\n  r: RoPE(mode=2d, d=80)\n" },
         { "conv1d_groups",  "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" },
         { "gdn_hd",         "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" },

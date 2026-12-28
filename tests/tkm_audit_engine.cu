@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <vector>
 
 size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
 void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
@@ -681,6 +682,65 @@ static int test_literal_precision(int strict_ieee, int verbose) {
             ++fails;
         tkm_runtime_free(rt);
         if (verbose) printf("  [literal] checked RMSNorm and signed Scale (%s)\n", dtype);
+    }
+    return fails;
+}
+
+/* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
+static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose) {
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
+    if (!rt) return 1;
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    int last = g->num_nodes - 1;
+    while (last > 0 && g->nodes[last].dead) --last;
+    size_t n = tkm_runtime_input_elements(rt);
+    if (n != (size_t)g->nodes[last].H * g->nodes[last].W * g->nodes[last].C) {
+        tkm_runtime_free(rt);
+        return 1;
+    }
+    TkmCpuRef ref;
+    tkm_cpu_ref_init(&ref, g);
+    if (!tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1)) {
+        tkm_cpu_ref_free(&ref);
+        tkm_runtime_free(rt);
+        return 1;
+    }
+    std::vector<float> xbuf(n), dybuf(n);
+    std::vector<double> xref(n), dyref(n), result(n);
+    float *x = xbuf.data(), *dy = dybuf.data();
+    double *xd = xref.data(), *dyd = dyref.data(), *got = result.data();
+    for (size_t i = 0; i < n; ++i) {
+        xd[i] = x[i] = __half2float(__float2half(sinf(0.071f*i) + 0.3f));
+        dyd[i] = dy[i] = __half2float(__float2half(0.5f*cosf(0.123f*i)));
+    }
+    int fails = !tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1u, NULL);
+    tkm_cpu_ref_forward(&ref, xd, NULL, 0);
+    tkm_cpu_ref_backward(&ref, NULL, dyd);
+    int checks = g->nodes[last].op == OP_QKNORM ? 3 : 2;
+    for (int k = 0; k < checks; ++k) {
+        size_t count = k == 2 ? g->nodes[last].C : n;
+        const double *expected = k == 2 ? ref.params[last].dw_vec : (k ? ref.grads[0] : ref.acts[last]);
+        int ok = k == 2 ? tkm_audit_pull_node_grads(rt, last, NULL, NULL, got, NULL)
+                        : tkm_audit_pull_arena_tensor(rt, k ? 0 : last, k, got, count);
+        TkmDiffStats st = {};
+        if (ok && expected) tkm_compute_diff_stats(got, expected, count, &st);
+        if (!ok || !expected || !tkm_stats_pass(&st, 1e-2, 2e-2, 0.999)) {
+            printf("  [attention FAIL] check=%d abs=%.4g %s\n", k, st.max_abs_err, dsl);
+            ++fails;
+        } else if (verbose) printf("  [attention FP64] check=%d abs=%.4g\n", k, st.max_abs_err);
+    }
+    tkm_cpu_ref_free(&ref);
+    tkm_runtime_free(rt);
+    return fails;
+}
+
+static int test_qknorm_dimensions(int strict_ieee, int verbose) {
+    int fails = 0;
+    char dsl[512];
+    const int dims[] = {2, 4, 6, 8, 48, 64, 66, 80, 96, 128, 256, 514};
+    for (int hd : dims) {
+        snprintf(dsl, sizeof(dsl), "input: 1x5x%d\nflow:\n  x: QKNorm(d=%d)", 3*hd, hd);
+        fails += attention_compare_ref(dsl, strict_ieee, verbose);
     }
     return fails;
 }
@@ -8443,6 +8503,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.23", "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8484,6 +8545,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.23",  "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");

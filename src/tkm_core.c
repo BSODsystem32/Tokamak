@@ -1953,6 +1953,14 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 exit(1);
             }
         }
+        if (!n->dead && n->op == OP_QKNORM && n->q_c == 0) {
+            int hd = n->head_dim == 0 ? 64 : n->head_dim;
+            if (hd < 2 || hd % 2 || n->C <= 0 || n->C % hd || !(n->fval > 0.0f)) {
+                fprintf(stderr, "[TKM Shape Error] QKNorm node #%d requires even head_dim dividing C and positive eps (C=%d, d=%d, eps=%g).\n",
+                        i, n->C, hd, n->fval);
+                exit(1);
+            }
+        }
         if (!n->dead && n->op == OP_GQA_ATTN) {
             int wmma_hd = (n->head_dim == 64 || n->head_dim == 80 || n->head_dim == 96 || n->head_dim == 128);
             int spatial_hd = (!n->causal && n->window_2d == 0 && n->sliding_window == 0 &&

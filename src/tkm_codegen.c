@@ -330,6 +330,81 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
     sb_printf(sb, "        din_img[off] = __float2half(__half2float(din_img[off]) + __half2float(dout_img[off]));\n    }\n}\n#endif\n\n");
 }
 
+/* One whole warp per (row, head). All lanes participate, including lanes
+   without a pair in the last iteration. Keep the existing 256-thread ABI. */
+static void emit_qknorm_generic(const PlasmaGroup *pg, StrBuf *sb, int backward,
+                                int rows, int hd, float eps) {
+    const int heads = pg->C / hd;
+    for (int bwd = 0; bwd <= (backward != 0); ++bwd) {
+        if (bwd) sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
+        emit_sig(sb, bwd ? &pg->bwd_sig : &pg->fwd_sig);
+        sb_printf(sb,
+            "    const int pairs = %d, heads = %d;\n"
+            "    int lane = threadIdx.x & 31;\n"
+            "    const int rows = %d, tile = %d;\n", hd / 2, heads, rows, TKM_ROWS_PER_CTA);
+        if (bwd) {
+            /* One thread owns a gamma pair across this CTA's tiles. Keep
+               accumulator storage constant even for arbitrary head widths. */
+            sb_printf(sb,
+                "    for (int k = threadIdx.x; k < heads*pairs; k += 256) {\n"
+                "        float2 dw = make_float2(0.f,0.f);\n"
+                "        for (int first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
+                "            for (int r = first; r < first+tile && r < rows; ++r) {\n"
+                "                size_t i = (size_t)r*heads*pairs+k;\n"
+                "                float2 x = __half22float2(save_xhat_s0[i]);\n"
+                "                float2 dy = __half22float2(dout_0[i]);\n"
+                "                dw.x += dy.x*x.x; dw.y += dy.y*x.y;\n"
+                "            }\n"
+                "        }\n"
+                "        atomicAdd(&dw_vec_s0[2*k], dw.x);\n"
+                "        atomicAdd(&dw_vec_s0[2*k+1], dw.y);\n"
+                "    }\n");
+        }
+        sb_printf(sb,
+            "    for (int first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
+            "      for (int t = threadIdx.x / 32; t < tile * heads; t += 8) {\n"
+            "        int row = first + t / heads;\n"
+            "        if (row >= rows) break;\n"
+            "        int head = t %% heads;\n"
+            "        size_t stat = (size_t)row * heads + head;\n"
+            "        size_t base = stat * pairs;\n"
+            "        float sum = 0.0f;\n"
+            "        for (int j = lane; j < pairs; j += 32) {\n");
+        if (!bwd) {
+            sb_printf(sb,
+                "            float2 v = __half22float2(in_0[base+j]);\n"
+                "            sum += v.x*v.x + v.y*v.y;\n"
+                "        }\n"
+                "        float inv = rsqrtf(subwarp_reduce_sum(sum,16) / %d.0f + %.9ef);\n"
+                "        if (!lane) save_istd_s0[stat] = inv;\n"
+                "        for (int j = lane; j < pairs; j += 32) {\n"
+                "            float2 v = __half22float2(in_0[base+j]);\n"
+                "            float2 w = w_vec_s0[head*pairs+j];\n"
+                "            float2 x = make_float2(v.x*inv, v.y*inv);\n"
+                "            save_xhat_s0[base+j] = __float22half2_rn(x);\n"
+                "            out_0[base+j] = __floats2half2_rn(x.x*w.x, x.y*w.y);\n", hd, eps);
+        } else {
+            sb_printf(sb,
+                "            int k = head*pairs+j;\n"
+                "            float2 x = __half22float2(save_xhat_s0[base+j]);\n"
+                "            float2 dy = __half22float2(dout_0[base+j]);\n"
+                "            float2 w = w_vec_s0[k];\n"
+                "            sum += dy.x*w.x*x.x + dy.y*w.y*x.y;\n"
+                "        }\n"
+                "        float m = subwarp_reduce_sum(sum,16) / %d.0f;\n"
+                "        float inv = save_istd_s0[stat];\n"
+                "        for (int j = lane; j < pairs; j += 32) {\n"
+                "            float2 x = __half22float2(save_xhat_s0[base+j]);\n"
+                "            float2 dy = __half22float2(dout_0[base+j]);\n"
+                "            float2 w = w_vec_s0[head*pairs+j];\n"
+                "            float2 prev = __half22float2(din_0[base+j]);\n"
+                "            din_0[base+j] = __floats2half2_rn(prev.x+inv*(dy.x*w.x-x.x*m), prev.y+inv*(dy.y*w.y-x.y*m));\n", hd);
+        }
+        sb_printf(sb, "        }\n      }\n    }\n}\n\n");
+        if (bwd) sb_printf(sb, "#endif\n");
+    }
+}
+
 static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *sb, int include_backward) {
     const TkmNode *n = &g->nodes[pg->node_ids[0]];
     const int slot = 0;
@@ -345,6 +420,10 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     int hd = (n->head_dim > 0) ? n->head_dim : 64;
     int hd2 = hd / 2;
     int is_pow2_hd2 = (hd2 > 0) && ((hd2 & (hd2 - 1)) == 0);
+    if (!is_fused_qkv && (!is_pow2_hd2 || hd2 > 64 || hd2 == 1)) {
+        emit_qknorm_generic(pg, sb, include_backward, rows, hd, eps_val);
+        return;
+    }
     int num_qk_heads = (qk_c2 > 0 && hd2 > 0) ? (qk_c2 / hd2) : 1;
     if (num_qk_heads < 1) num_qk_heads = 1;
     int shfl_span = (hd2 <= 32) ? (hd2 / 2) : 16;
