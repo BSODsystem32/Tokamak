@@ -236,3 +236,6 @@ jobs:
         run: |
           make -j
           make gate MULTI_SM=1
+
+      - name: Verify QKNorm outputs and gradients on hardware (strict IEEE)
+        run: ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose

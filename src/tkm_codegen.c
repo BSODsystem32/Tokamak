@@ -341,15 +341,16 @@ static void emit_qknorm_generic(const PlasmaGroup *pg, StrBuf *sb, int backward,
         sb_printf(sb,
             "    const int pairs = %d, heads = %d;\n"
             "    int lane = threadIdx.x & 31;\n"
-            "    const int rows = %d, tile = %d;\n", hd / 2, heads, rows, TKM_ROWS_PER_CTA);
+            "    const size_t rows = %d, tile = %d, work = %lluULL;\n",
+            hd / 2, heads, rows, TKM_ROWS_PER_CTA, (unsigned long long)TKM_ROWS_PER_CTA * heads);
         if (bwd) {
             /* One thread owns a gamma pair across this CTA's tiles. Keep
                accumulator storage constant even for arbitrary head widths. */
             sb_printf(sb,
                 "    for (int k = threadIdx.x; k < heads*pairs; k += 256) {\n"
                 "        float2 dw = make_float2(0.f,0.f);\n"
-                "        for (int first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
-                "            for (int r = first; r < first+tile && r < rows; ++r) {\n"
+                "        for (size_t first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
+                "            for (size_t r = first; r < first+tile && r < rows; ++r) {\n"
                 "                size_t i = (size_t)r*heads*pairs+k;\n"
                 "                float2 x = __half22float2(save_xhat_s0[i]);\n"
                 "                float2 dy = __half22float2(dout_0[i]);\n"
@@ -361,11 +362,11 @@ static void emit_qknorm_generic(const PlasmaGroup *pg, StrBuf *sb, int backward,
                 "    }\n");
         }
         sb_printf(sb,
-            "    for (int first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
-            "      for (int t = threadIdx.x / 32; t < tile * heads; t += 8) {\n"
-            "        int row = first + t / heads;\n"
+            "    for (size_t first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
+            "      for (size_t t = threadIdx.x / 32; t < work; t += 8) {\n"
+            "        size_t row = first + t / heads;\n"
             "        if (row >= rows) break;\n"
-            "        int head = t %% heads;\n"
+            "        int head = (int)(t %% heads);\n"
             "        size_t stat = (size_t)row * heads + head;\n"
             "        size_t base = stat * pairs;\n"
             "        float sum = 0.0f;\n"

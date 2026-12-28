@@ -687,12 +687,23 @@ static int test_literal_precision(int strict_ieee, int verbose) {
 }
 
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
-static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose) {
+static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
     if (!rt) return 1;
     const TkmGraph *g = tkm_runtime_get_graph(rt);
     int last = g->num_nodes - 1;
     while (last > 0 && g->nodes[last].dead) --last;
+    if (test_grid) {
+        // This private audit runtime launches directly from these signatures.
+        // Leave the normal launch policy untouched and force another row tile.
+        if (g->num_groups != 1 || g->nodes[last].op != OP_QKNORM ||
+            g->groups[0].fwd_sig.grid_x <= test_grid || g->groups[0].bwd_sig.grid_x <= test_grid) {
+            tkm_runtime_free(rt);
+            return 1;
+        }
+        g->groups[0].fwd_sig.grid_x = g->groups[0].bwd_sig.grid_x = test_grid;
+        if (verbose) printf("  [QKNorm] grid-stride forward/backward with %d blocks\n", test_grid);
+    }
     size_t n = tkm_runtime_input_elements(rt);
     if (n != (size_t)g->nodes[last].H * g->nodes[last].W * g->nodes[last].C) {
         tkm_runtime_free(rt);
@@ -742,7 +753,12 @@ static int test_qknorm_dimensions(int strict_ieee, int verbose) {
         snprintf(dsl, sizeof(dsl), "input: 1x5x%d\nflow:\n  x: QKNorm(d=%d)", 3*hd, hd);
         fails += attention_compare_ref(dsl, strict_ieee, verbose);
     }
-    // More than 256 row tiles and a one-row tail, including gamma accumulation.
+    const char *after_act = "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)";
+    fails += compare_fused_vs_unfused("SiLU before QKNorm", after_act, 1, strict_ieee, verbose);
+    fails += attention_compare_ref(after_act, strict_ieee, verbose);
+    // Five tiles on two blocks require multiple passes, including a one-row tail.
+    fails += attention_compare_ref("input: 1x65x60\nflow:\n  x: QKNorm(c=60, d=30)", strict_ieee, verbose, 2);
+    // Also retain the large input under the production launch policy.
     fails += attention_compare_ref("input: 1x4097x60\nflow:\n  x: QKNorm(d=30)", strict_ieee, verbose);
     return fails;
 }

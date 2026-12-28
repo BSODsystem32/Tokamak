@@ -11,6 +11,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
+#include <limits.h>
 #include <setjmp.h>
 #include <stdarg.h>
 
@@ -119,6 +120,19 @@ static void read_label_ident(const char **p, char *out, int max_len) {
 
 static float read_num(const char **p) {
     skip_ws(p); char *end; float v = strtof(*p, &end); *p = end; return v;
+}
+
+/* Parse dimensions before narrowing to float or int. A missing d remains
+   available for GQA inference, whereas an explicit zero is invalid. */
+static int read_qknorm_dimension(const char **p, const char *key) {
+    skip_ws(p);
+    char *end;
+    double v = strtod(*p, &end);
+    if (end == *p || !isfinite(v) || v < 1 || v > INT_MAX || v != floor(v) ||
+        (*end && *end != ',' && *end != ')' && *end != '#' && !isspace((unsigned char)*end)))
+        tkm_core_fatal("[TKM Parse Error] QKNorm %s must be a positive integer within int range.\n", key);
+    *p = end;
+    return (int)v;
 }
 
 static void join_scope(char *dst, size_t cap, const char *parent, const char *child) {
@@ -512,6 +526,11 @@ static void parse_args(TkmGraph *g, const char **p, TkmNode *n) {
                 char bv[32];
                 read_label_ident(p, bv, sizeof(bv));
                 n->rope_2d = (!strcmp(bv, "true") || !strcmp(bv, "1")) ? 1 : 0;
+            } else if (n->op == OP_QKNORM && !strcmp(key, "d")) {
+                n->head_dim = read_qknorm_dimension(p, key);
+            } else if (n->op == OP_QKNORM &&
+                       (!strcmp(key, "c") || !strcmp(key, "out") || !strcmp(key, "dim"))) {
+                n->c_out = read_qknorm_dimension(p, key);
             } else {
                 float v = read_num(p);
                 if (!strcmp(key, "c") || !strcmp(key, "out") || (!strcmp(key, "dim") && n->op != OP_MOE_FFN && n->op != OP_GATED_DELTANET)) n->c_out = (int)v;
@@ -1534,6 +1553,9 @@ void tkm_infer_shapes(TkmGraph *g) {
                 n->C = n->c_out;
                 break;
             case OP_QKNORM:
+                if (!n->q_c && n->c_out > 0 && n->c_out != in0->C)
+                    tkm_core_fatal("[TKM Shape Error] QKNorm node #%d must preserve input C=%d (got %d).\n",
+                                   i, in0->C, n->c_out);
                 if (n->c_out > 0) n->C = n->c_out;
                 break;
             case OP_MUL:
@@ -1748,7 +1770,7 @@ void tkm_compute_plasma_group_launch_dims(const TkmGraph *g, const PlasmaGroup *
             }
         } else {
             int rows_per_blk = subwarp_mode ? (256 / C2) : TKM_ROWS_PER_CTA;
-            fg = (rows + rows_per_blk - 1) / rows_per_blk;
+            fg = rows / rows_per_blk + (rows % rows_per_blk != 0);
             bg = fg;
             if (subwarp_mode && bg > 256)
                 bg = 256;
@@ -2362,6 +2384,9 @@ void tkm_optimize_and_bind_ex(TkmGraph *g, int enable_peephole, int enable_verti
                 if (cn->dead || cn->plasma_grp >= 0) break;
                 if (cn->ckpt_id != n->ckpt_id) break;
                 if (cn->cat != CAT_NORM && cn->cat != CAT_FLUID) break;
+                /* QKNorm needs its own per-head reduction, even after an
+                   unfused FC bias or an activation in a Q/K branch. */
+                if (cn->op == OP_QKNORM) break;
                 if ((cn->C % 2) != 0) break;
                 if ((cn->op == OP_ADD || cn->op == OP_MUL) && cn->in1 >= 0 &&
                     (g->nodes[cn->in0].H != g->nodes[cn->in1].H || g->nodes[cn->in0].W != g->nodes[cn->in1].W)) break;
