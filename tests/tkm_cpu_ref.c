@@ -2113,10 +2113,10 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                         double log_py = (zr[lbl] - mx) - log(sum);
                         total_loss += -log_py * inv_rows;
                     } else if (n->op == OP_SOFTMAX_FOCAL) {
-                        double py = exp((zr[lbl] - mx) - log(sum));
-                        double py_clamp = fmax(py, 1e-12);
+                        double log_py = (zr[lbl] - mx) - log(sum);
+                        double py = exp(log_py);
                         double fw = pow(fmax(1.0 - py, 0.0), gamma);
-                        total_loss += -fw * log(py_clamp) * inv_rows;
+                        total_loss += -fw * log_py * inv_rows;
                     } else {
                         for (int c = 0; c < in_cols; c++) {
                             double pc = exp((zr[c] - mx) - log(sum));
@@ -2233,12 +2233,15 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                     double focal_scale = 1.0;
                     if (n->op == OP_SOFTMAX_FOCAL) {
                         double one_minus_py = fmax(1.0 - py, 0.0);
-                        if (one_minus_py <= 1e-15) {
+                        /* Match tkm_focal_scale: p log(p) tends to zero as p -> 0. */
+                        if (gamma == 0.0 || py == 0.0) {
+                            focal_scale = 1.0;
+                        } else if (one_minus_py == 0.0) {
                             focal_scale = 0.0;
                         } else {
-                            double py_c = fmax(py, 1e-12);
+                            double log_py = (zr[lbl] - mx) - log(sum);
                             focal_scale = pow(one_minus_py, gamma)
-                                        - gamma * py_c * pow(one_minus_py, gamma - 1.0) * log(py_c);
+                                        - gamma * py * pow(one_minus_py, gamma - 1.0) * log_py;
                         }
                     }
 
@@ -4114,6 +4117,25 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         }
         fails += fail;
         free(x); free(cvec); free(cot); free(ana_dc);
+        tkm_cpu_ref_free(&cref);
+    }
+
+    /* 5. A zero-probability target has infinite focal loss but a finite
+       limiting gradient. Finite differences cannot check this endpoint. */
+    {
+        tkm_parse_dsl(g, "input: 1x1x2\nflow:\n  s: SoftmaxFocal(2.0)", 1);
+        tkm_infer_shapes(g);
+        TkmCpuRef cref;
+        tkm_cpu_ref_init(&cref, g);
+        const double logits[] = {0.0, -INFINITY};
+        const uint8_t label = 1;
+        double loss = tkm_cpu_ref_forward(&cref, logits, &label, 0);
+        tkm_cpu_ref_backward(&cref, &label, NULL);
+        const double *dx = cref.grads[0];
+        if (loss != INFINITY || dx[0] != 1.0 || dx[1] != -1.0) {
+            printf("  [SoftmaxFocal FAIL] target=-inf loss=%g dx=(%g,%g)\n", loss, dx[0], dx[1]);
+            ++fails;
+        }
         tkm_cpu_ref_free(&cref);
     }
 
