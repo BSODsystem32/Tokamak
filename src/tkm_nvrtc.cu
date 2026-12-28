@@ -628,8 +628,38 @@ static void nvrtc_dump_compile_log(nvrtcProgram prog, const char *uname) {
 
 } /* anonymous namespace */
 
+/* The audit supplies a restricted list to exercise the real PTX path on a
+   newer GPU without installing a second toolkit or changing device state. */
+int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
+                                const char *cuda_src, const char *unit_name, CUmodule *out_mod,
+                                const int *supported, int count);
+
 int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
                                      const char *cuda_src, const char *unit_name, CUmodule *out_mod) {
+    int count = 0;
+    nvrtcResult status = nvrtcGetNumSupportedArchs(&count);
+    if (status != NVRTC_SUCCESS || count <= 0) {
+        fprintf(stderr, "[NVRTC Error] Cannot query supported targets: %s (count=%d)\n",
+                nvrtcGetErrorString(status), count);
+        return 0;
+    }
+    int *supported = (int*)malloc((size_t)count * sizeof(int));
+    if (!supported) return 0;
+    status = nvrtcGetSupportedArchs(supported);
+    int ok = 0;
+    if (status == NVRTC_SUCCESS) {
+        ok = tkm_compile_nvrtc_for_archs(strict_ieee, dtype, infer_only, cuda_src, unit_name,
+                                          out_mod, supported, count);
+    } else {
+        fprintf(stderr, "[NVRTC Error] Cannot enumerate supported targets: %s\n", nvrtcGetErrorString(status));
+    }
+    free(supported);
+    return ok;
+}
+
+int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
+                                const char *cuda_src, const char *unit_name, CUmodule *out_mod,
+                                const int *supported, int count) {
     if (!cuda_src || !out_mod) {
         fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
         return 0;
@@ -645,16 +675,30 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     snprintf(full_src, full_len, "%s%s%s\n%s", dtype_hdr, infer_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
     size_t src_bytes = strlen(full_src);
 
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int major = 8, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-
-    int nvrtc_maj = 0, nvrtc_min = 0;
-    nvrtcVersion(&nvrtc_maj, &nvrtc_min);
-    int drv_ver = 0;
-    cuDriverGetVersion(&drv_ver);
+    int dev = 0, major = 0, minor = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[NVRTC Error] Cannot query device architecture: %s\n", cudaGetErrorString(err));
+        free(full_src);
+        return 0;
+    }
+    int device_sm = major * 10 + minor;
+    int target = tkm_nvrtc_target(device_sm, dtype, supported, count);
+    if (!target) {
+        fprintf(stderr, "[NVRTC Error] No compatible %s target for sm_%d.\n",
+                dtype == TKM_DTYPE_BF16 ? "BF16" : "FP16", device_sm);
+        free(full_src);
+        return 0;
+    }
+    int nvrtc_maj = 0, nvrtc_min = 0, drv_ver = 0;
+    if (nvrtcVersion(&nvrtc_maj, &nvrtc_min) != NVRTC_SUCCESS ||
+        cuDriverGetVersion(&drv_ver) != CUDA_SUCCESS) {
+        fprintf(stderr, "[NVRTC Error] Cannot determine NVRTC or CUDA driver version.\n");
+        free(full_src);
+        return 0;
+    }
 
     char cache_dir[960];
     char cache_file[1152];
@@ -664,7 +708,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
         sha256_init(&hctx);
         const char *tag = "TKM_JIT_CACHE_V1";
         sha256_update(&hctx, tag, strlen(tag) + 1);
-        int32_t meta[6] = { nvrtc_maj, nvrtc_min, drv_ver, major, minor, strict_ieee ? 1 : 0 };
+        int32_t meta[7] = { nvrtc_maj, nvrtc_min, drv_ver, major, minor, strict_ieee ? 1 : 0, target };
         sha256_update(&hctx, meta, sizeof(meta));
         sha256_update(&hctx, full_src, src_bytes);
         uint8_t key[32];
@@ -696,7 +740,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     uint32_t is_cubin = 0;
 
 #if CUDA_VERSION >= 11010
-    {
+    if (target == device_sm) {
         nvrtcProgram prog_sm;
         NVRTC_CHECK(nvrtcCreateProgram(&prog_sm, full_src, uname, 0, NULL, NULL));
         char sm_opt[32];
@@ -734,7 +778,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
             return 0;
         }
         char arch_opt[32];
-        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", major, minor);
+        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", target);
         const char *opts_fast[]   = { arch_opt, "--use_fast_math", "-std=c++14" };
         const char *opts_strict[] = { arch_opt, "-std=c++14" };
         const char **opts = strict_ieee ? opts_strict : opts_fast;
@@ -762,18 +806,19 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     }
     free(full_src);
 
-    if (use_cache && bin_buf && bin_sz > 0) {
-        nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
-    }
-
     CUresult cr = cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0);
-    free(bin_buf);
     if (cr != CUDA_SUCCESS) {
         const char *es = NULL;
         cuGetErrorString(cr, &es);
-        fprintf(stderr, "[NVRTC Error] cuModuleLoadDataEx failed: %s\n", es ? es : "unknown");
+        fprintf(stderr, "[NVRTC Error] %s: cannot load %s_%d on sm_%d (driver %d): %s\n",
+                uname, is_cubin ? "sm" : "compute", target, device_sm, drv_ver, es ? es : "unknown");
+        free(bin_buf);
         return 0;
     }
+    if (use_cache && bin_sz > 0) {
+        nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
+    }
+    free(bin_buf);
     return 1;
 }
 

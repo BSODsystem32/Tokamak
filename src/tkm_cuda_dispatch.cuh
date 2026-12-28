@@ -54,3 +54,15 @@ static inline bool tkm_kv_layout_supported(const TkmGraph *g, int last) {
     }
     return true;
 }
+
+/* Generic compute_XY targets only. Never round up or cross a dtype floor. */
+static inline int tkm_nvrtc_target(int device_sm, TkmDType dtype, const int *supported, int count) {
+    if (!supported || count <= 0) return 0;
+    int floor_sm = dtype == TKM_DTYPE_BF16 ? 80 : 75;
+    int best = 0;
+    for (int i = 0; i < count; ++i) {
+        int sm = supported[i];
+        if (sm >= floor_sm && sm <= device_sm && sm > best) best = sm;
+    }
+    return best;
+}

@@ -27,6 +27,10 @@
 #include <cuda_bf16.h>
 #include <vector>
 #include "../src/tkm_cuda_dispatch.cuh"
+#include <cuda.h>
+#include <nvrtc.h>
+
+int tkm_compile_nvrtc_for_archs(int, TkmDType, int, const char *, const char *, CUmodule *, const int *, int);
 
 size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
 void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
@@ -1087,6 +1091,55 @@ static int test_kv_layout(int strict_ieee, int verbose) {
         fails += !ok;
         tkm_runtime_free(rt);
     }
+    return fails;
+}
+
+static int audit_nvrtc_arch_probe(int strict, int target, int *buf, int verbose) {
+    const char *src = "extern \"C\" __global__ void audit_nvrtc_arch(int *out) { *out = __CUDA_ARCH__; }\n";
+    CUmodule mod = NULL;
+    if (!tkm_compile_nvrtc_for_archs(strict, TKM_DTYPE_FP16, 1, src, "audit_nvrtc_target.cu", &mod, &target, 1)) return 1;
+    CUfunction fn;
+    void *args[] = {&buf};
+    int value = -1;
+    int ok = cuModuleGetFunction(&fn, mod, "audit_nvrtc_arch") == CUDA_SUCCESS &&
+             cuLaunchKernel(fn, 1,1,1, 1,1,1, 0,NULL,args,NULL) == CUDA_SUCCESS &&
+             cudaMemcpy(&value, buf, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             value == 10 * target;
+    if (verbose || !ok) printf("  [dispatch] target=%d __CUDA_ARCH__=%d\n", target, value);
+    return cuModuleUnload(mod) != CUDA_SUCCESS || !ok;
+}
+
+static int test_nvrtc_targets(int strict_ieee, int verbose) {
+    int fails = 0;
+    const int archs[] = {89, 75, 90, 80};
+    if (tkm_nvrtc_target(120, TKM_DTYPE_FP16, archs, 4) != 90 ||
+        tkm_nvrtc_target(86, TKM_DTYPE_BF16, archs, 4) != 80 ||
+        tkm_nvrtc_target(75, TKM_DTYPE_BF16, archs, 4) != 0 ||
+        tkm_nvrtc_target(70, TKM_DTYPE_FP16, archs, 4) != 0) ++fails;
+    int dev, count;
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+        nvrtcGetNumSupportedArchs(&count) != NVRTC_SUCCESS || count < 1) return 1;
+    int *supported = (int*)malloc(count * sizeof(int));
+    if (!supported || nvrtcGetSupportedArchs(supported) != NVRTC_SUCCESS) { free(supported); return 1; }
+    int sm = 10 * prop.major + prop.minor;
+    int top = tkm_nvrtc_target(sm, TKM_DTYPE_FP16, supported, count);
+    int lower = tkm_nvrtc_target(top-1, TKM_DTYPE_FP16, supported, count);
+    free(supported);
+    const size_t bytes = sizeof(int);
+    int *buf = NULL;
+    if (!top || cudaMalloc(&buf, bytes) != cudaSuccess) return 1;
+    size_t h0, m0, h1, m1;
+    tkm_nvrtc_cache_get_stats(&h0, &m0);
+    fails += audit_nvrtc_arch_probe(strict_ieee, top, buf, verbose);
+    if (lower) {
+        fails += audit_nvrtc_arch_probe(strict_ieee, lower, buf, verbose);
+        // Revisit the original target with identical source after a fallback.
+        fails += audit_nvrtc_arch_probe(strict_ieee, top, buf, verbose);
+    }
+    tkm_nvrtc_cache_get_stats(&h1, &m1);
+    if (verbose) printf("  [NVRTC probe] hits=%zu misses=%zu\n", h1-h0, m1-m0);
+    if (cudaFree(buf) != cudaSuccess) ++fails;
     return fails;
 }
 
@@ -8893,6 +8946,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8944,6 +8998,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
