@@ -1813,6 +1813,17 @@ __global__ void k_count_valid_labels_i32(const int32_t * __restrict__ labels, in
     }
 }
 
+/* Keep log(p) in logit space even when exp(log_p) underflows. */
+static __device__ __forceinline__ float tkm_focal_scale(float log_p, float gamma, float &loss) {
+    float p = expf(log_p);
+    float q = fmaxf(0.0f, -expm1f(log_p));
+    float weight = gamma == 0.0f ? 1.0f : powf(q, gamma);
+    loss = -weight * log_p;
+    if (gamma == 0.0f || p == 0.0f) return 1.0f;
+    if (q == 0.0f) return 0.0f;
+    return weight * (1.0f - gamma * p * log_p / q);
+}
+
 /* Warp-cooperative Softmax Loss (1 warp = 1 row; 8 rows/CTA): handles arbitrary vocab cols (2 .. 200k+),
    both uint8_t & int32_t labels, ignore_index < 0 masking, and in-graph dynamic loss_scale! */
 __global__ __launch_bounds__(256, 4)
@@ -1870,15 +1881,10 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
     float lscale   = (d_loss_scale != NULL) ? (*d_loss_scale) : 1.0f;
 
     float inv_sum = 1.0f / sum;
-    float raw_target_prob = expf(tkm_ld_act(&z_row[lbl], is_bf16) - mx) * inv_sum;
-    float target_prob = (raw_target_prob < 1e-7f) ? 1e-7f : raw_target_prob;
-    float one_minus_p = (raw_target_prob > 1.0f) ? 0.0f : (1.0f - raw_target_prob);
-    float focal_weight = powf(one_minus_p, gamma);
-    float focal_grad_scale = 1.0f;
+    float focal_loss = 0.0f, focal_grad_scale = 1.0f;
     if (loss_kind == 1) {
-        focal_grad_scale = (one_minus_p <= 1e-7f)
-            ? 0.0f
-            : (focal_weight - gamma * target_prob * powf(one_minus_p, gamma - 1.0f) * logf(target_prob));
+        float log_py = (tkm_ld_act(&z_row[lbl], is_bf16) - mx) - logf(sum);
+        focal_grad_scale = tkm_focal_scale(log_py, gamma, focal_loss);
     }
     float brier_dot = 0.0f;
     if (loss_kind == 2) {
@@ -1894,7 +1900,7 @@ void k_softmax_loss_fwd_bwd_h(const __half * __restrict__ logits,
             float log_py = (tkm_ld_act(&z_row[lbl], is_bf16) - mx) - logf(sum);
             atomicAdd(loss_acc, -log_py * inv_rows);
         } else if (loss_kind == 1) {
-            atomicAdd(loss_acc, -focal_weight * logf(target_prob) * inv_rows);
+            atomicAdd(loss_acc, focal_loss * inv_rows);
         }
     }
 
@@ -2205,17 +2211,12 @@ static void k_softmax_loss_cta_fwd_bwd_t(const ActT * __restrict__ logits,
     }
 
     /* Focal (loss_kind == 1) & MSE/Brier (loss_kind == 2) */
-    float raw_target_prob = expf(tkm_sm_ld1<ActT>(&z_row[lbl]) - mx) * inv_sum;
-    float target_prob = (raw_target_prob < 1e-7f) ? 1e-7f : raw_target_prob;
-    float one_minus_p = (raw_target_prob > 1.0f) ? 0.0f : (1.0f - raw_target_prob);
-    float focal_weight = powf(one_minus_p, gamma);
-    float focal_grad_scale = 1.0f;
+    float focal_loss = 0.0f, focal_grad_scale = 1.0f;
     if (loss_kind == 1) {
-        focal_grad_scale = (one_minus_p <= 1e-7f)
-            ? 0.0f
-            : (focal_weight - gamma * target_prob * powf(one_minus_p, gamma - 1.0f) * logf(target_prob));
+        float log_py = (tkm_sm_ld1<ActT>(&z_row[lbl]) - mx) - logf(sum);
+        focal_grad_scale = tkm_focal_scale(log_py, gamma, focal_loss);
         if (tid == 0 && loss_acc) {
-            atomicAdd(loss_acc, -focal_weight * logf(target_prob) * inv_rows);
+            atomicAdd(loss_acc, focal_loss * inv_rows);
         }
         if (!dz_row) return;
         float fscale = focal_grad_scale * out_scale;

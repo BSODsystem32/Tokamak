@@ -2113,10 +2113,10 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
                         double log_py = (zr[lbl] - mx) - log(sum);
                         total_loss += -log_py * inv_rows;
                     } else if (n->op == OP_SOFTMAX_FOCAL) {
-                        double py = exp((zr[lbl] - mx) - log(sum));
-                        double py_clamp = fmax(py, 1e-12);
+                        double log_py = (zr[lbl] - mx) - log(sum);
+                        double py = exp(log_py);
                         double fw = pow(fmax(1.0 - py, 0.0), gamma);
-                        total_loss += -fw * log(py_clamp) * inv_rows;
+                        total_loss += -fw * log_py * inv_rows;
                     } else {
                         for (int c = 0; c < in_cols; c++) {
                             double pc = exp((zr[c] - mx) - log(sum));
@@ -2233,12 +2233,14 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
                     double focal_scale = 1.0;
                     if (n->op == OP_SOFTMAX_FOCAL) {
                         double one_minus_py = fmax(1.0 - py, 0.0);
-                        if (one_minus_py <= 1e-15) {
+                        if (gamma == 0.0) {
+                            focal_scale = 1.0;
+                        } else if (one_minus_py == 0.0) {
                             focal_scale = 0.0;
                         } else {
-                            double py_c = fmax(py, 1e-12);
+                            double log_py = (zr[lbl] - mx) - log(sum);
                             focal_scale = pow(one_minus_py, gamma)
-                                        - gamma * py_c * pow(one_minus_py, gamma - 1.0) * log(py_c);
+                                        - gamma * py * pow(one_minus_py, gamma - 1.0) * log_py;
                         }
                     }
 

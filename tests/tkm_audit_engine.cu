@@ -737,6 +737,65 @@ static int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     return fails;
 }
 
+// With logits [0, z, -120, ...] and label 1, the remaining terms
+// contribute less than 3e-50 to the denominator for C <= 512.
+static double focal_binary_loss(double z, double gamma) {
+    double ce = log1p(exp(-z));
+    return gamma == 0.0 ? ce : ce * pow(1.0 / (1.0 + exp(z)), gamma);
+}
+
+static int test_focal_extremes(int strict_ieee, int verbose) {
+    int dev, major;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return 1;
+    int fails = 0;
+    for (int bf = 0; bf <= (major >= 8); ++bf) {
+        const char *dtype = bf ? "bf16" : "fp16";
+        for (int c : {2, 512}) {
+            for (double gamma : {0.0, 0.5, 2.0}) {
+                char dsl[192];
+                snprintf(dsl, sizeof(dsl), "dtype: %s\ninput: 1x1x%d\nflow:\n  x: SoftmaxFocal(%g)\n",
+                         dtype, c, gamma);
+                TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
+                if (!rt) { ++fails; continue; }
+                float input[512] = {};
+                for (int i = 2; i < c; ++i) input[i] = -120.0f;
+                uint8_t label = 1;
+                for (float z : {-120.0f, -2.0f, 0.0f, 4.0f, 120.0f}) {
+                    input[1] = z;
+                    float loss = 0.0f;
+                    double grad[512];
+                    if (!tkm_audit_exec_fwd_bwd_only(rt, input, &label, NULL, 1, 1u, &loss) ||
+                        !tkm_audit_pull_arena_tensor(rt, 0, 1, grad, c)) {
+                        ++fails;
+                        break;
+                    }
+                    // Differentiate the scalar loss independently of the GPU
+                    // gradient formula. Gamma zero is ordinary cross entropy.
+                    const double h = 1e-4;
+                    double ref = focal_binary_loss(z, gamma);
+                    double dz = (focal_binary_loss(z + h, gamma) - focal_binary_loss(z - h, gamma)) / (2*h);
+                    double tol = 1e-7 + (bf ? 0.005 : 0.001) * fabs(dz);
+                    if (!isfinite(loss) || fabs(loss - ref) > 1e-8 + 1e-5 * ref ||
+                        !isfinite(grad[0]) || !isfinite(grad[1]) ||
+                        fabs(grad[0] + dz) > tol || fabs(grad[1] - dz) > tol) {
+                        printf("  [focal] %s C=%d gamma=%g z=%g loss=%g ref=%g dx=(%g,%g) dz=%g\n",
+                               dtype, c, gamma, z, loss, ref, grad[0], grad[1], dz);
+                        ++fails;
+                    }
+                    for (int i = 2; i < c; ++i) {
+                        if (grad[i] != 0.0) { ++fails; break; }
+                    }
+                }
+                tkm_runtime_free(rt);
+            }
+        }
+        if (verbose) printf("  [focal] checked loss and finite differences (%s)\n", dtype);
+    }
+    return fails;
+}
+
 /* =========================================================================
    Pillar 1.3: Gradient Accumulation (+=) & Non-Aligned Dimension Sweep
    ========================================================================= */
@@ -8316,6 +8375,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("  LAYER 1 (LATEST): v13.0-v14.4 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
     printf("=========================================================================================\n");
     int fails = 0;
+    fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.18", "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.19", "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.20", "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);
@@ -8355,6 +8415,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.15",  "v12.1 NVRTC cache, dynamic IR & grad accum (cache, accum)", test_1_15_v12_1_cache_dynir_and_grad_accum, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.16",  "v12.2 Checkpointing, asym Conv & diffusion ex (checkpoint, conv)", test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.17",  "v12.3 Chunked prefill, spec mask & LoRA export (prefill, lora)", test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.18",  "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.19",  "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.20",  "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);
