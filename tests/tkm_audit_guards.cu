@@ -775,8 +775,38 @@ static int test_kv_grid_limits(int, int) {
            tkm_kv_write_blocks(257, 256) != 2;
 }
 
+static int test_kv_layout_guard(int, int) {
+    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    if (!g) return 1;
+    const char *dsl = "input: 2x3x64\nflow:\n  a: { q: FC(64)->RoPE(d=64),"
+                      " k: FC(64)->RoPE(d=64), v: FC(64) } -> GQA(q=1,kv=1,d=64,window=2)";
+    char err[256] = {};
+    bool ok = tkm_parse_dsl_safe(g, dsl, 1, err, sizeof(err)) &&
+              tkm_optimize_and_bind_safe(g, err, sizeof(err));
+    int last = g->num_nodes - 1;
+    while (last > 0 && g->nodes[last].dead) --last;
+    if (ok && last > 0 && g->nodes[last].op == OP_GQA_ATTN && g->nodes[last].in0 >= 0) {
+        TkmNode &a = g->nodes[last];
+        TkmNode &prep = g->nodes[a.in0];
+        ok = prep.has_rope && tkm_kv_layout_supported(g, last);
+        prep.rope_2d = 1;
+        ok = ok && !tkm_kv_layout_supported(g, last);
+        prep.rope_2d = 0;
+        a.window_2d = 2;
+        ok = ok && !tkm_kv_layout_supported(g, last);
+        a.window_2d = 0;
+        a.attn_mask_spec_id = 0;
+        ok = ok && !tkm_kv_layout_supported(g, last);
+    } else ok = false;
+    if (!ok) printf("  [KV layout guard FAIL] %s\n", err);
+    tkm_graph_free(g);
+    free(g);
+    return !ok;
+}
+
 extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
     int fails = 0;
+    fails += tkm_audit_run_case("L1.39h", "KV decode eligibility (kv_layout_guard)", test_kv_layout_guard, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38h", "KV launch bounds (kv_grid_limits)", test_kv_grid_limits, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.32h", "Compiler decisions (fusion_contracts)",

@@ -1012,6 +1012,7 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         logits_nid = g->nodes[last_id].in0;
     }
     if (logits_nid <= 0 || g->nodes[logits_nid].out_buf_id < 0) return 0;
+    if (!tkm_kv_layout_supported(g, logits_nid)) return 0;
 
     tkm_gpu_free_paged_kv(rt);
     TkmPagedKv *pk = &rt->paged;
@@ -1024,11 +1025,6 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
         if (n->op == OP_GQA_ATTN) {
-            if (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id)) {
-                fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) uses programmable Attention hooks (score/mask/attn_norm), which are not yet supported in Paged-KV decode.\n", i, n->tag);
-                free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;
-                return 0;
-            }
             if (n->head_dim <= 0 || n->head_dim > 256) {
                 fprintf(stderr, "[TKM Paged-KV Error] Node #%d (%s) head_dim=%d exceeds Paged-KV max 256.\n", i, n->tag, n->head_dim);
                 free(pk->node_to_kv_slot); pk->node_to_kv_slot = NULL;

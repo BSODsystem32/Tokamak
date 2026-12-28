@@ -1003,6 +1003,37 @@ static int test_kv_long(int strict, int verbose) {
     return fails;
 }
 
+static int test_kv_layout(int strict_ieee, int verbose) {
+    int fails = 0;
+    const char *layouts[] = {
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, score=Shift)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, mask=LowerTri)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, attn_norm=SigNorm)",
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false, window_2d=2)",
+        "  a: { q: FC(64)->RoPE(d=64, mode=2d), k: FC(64)->RoPE(d=64, mode=2d), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false)",
+        "  a: RoPE(d=64, mode=2d)\n  b: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)"
+    };
+    for (const char *layout : layouts) {
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl),
+                 "defop Shift(s) = s + 0.25\n"
+                 "defop LowerTri(q,k) = where(q >= k, 1.0, 0.0)\n"
+                 "defop SigNorm(s,seq) = sigmoid(s - log(seq))\n"
+                 "input: tokens 2x3\nflow:\n  emb: Embedding(32, 64)\n%s\n", layout);
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1,1,1,0,strict_ieee);
+        if (!rt) { ++fails; continue; }
+        float tokens[6] = {1,2,3,4,5,6}, out[384];
+        int kv = tkm_runtime_enable_kv_cache(rt, 16);
+        int paged = tkm_runtime_enable_paged_kv(rt, NULL);
+        bool ok = !kv && !paged && tkm_runtime_forward(rt, tokens, out, 384) == 384;
+        for (int j = 0; ok && j < 384; ++j) ok = isfinite(out[j]);
+        if (!ok || verbose) printf("  [KV layout %s] %s\n", ok ? "PASS" : "FAIL", layout);
+        fails += !ok;
+        tkm_runtime_free(rt);
+    }
+    return fails;
+}
+
 static int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */
@@ -8804,6 +8835,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8853,6 +8885,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
