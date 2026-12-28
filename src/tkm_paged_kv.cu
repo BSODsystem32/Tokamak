@@ -873,6 +873,50 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
     }
 }
 
+/* Audit only. Bypass prompt chunking on a dedicated, single-sequence cache,
+   but exercise the same block allocator, KV writer and attention dispatch. */
+extern "C" int tkm_audit_paged_step(TkmRuntime *rt, int rows, int hd, TkmKvQuantType quant,
+                                    const __half *values, __half *output) {
+    TkmPagedKv *pk = &rt->paged;
+    if (!pk->enabled || pk->max_sequences != 1 || pk->num_kv_layers != 1 ||
+        pk->kv_layer_heads[0] != 1 || pk->kv_layer_hd[0] != hd || pk->kv_quant != quant ||
+        rows <= 0 || rows > pk->max_seq_len || tkm_runtime_paged_alloc_seq(rt) != 0) return 0;
+
+    // Include a guard row for the extra CTA on an odd two-plane grid.
+    const size_t elems = ((size_t)rows + 1) * hd;
+    const size_t bytes = elems * sizeof(__half);
+    __half *buf = NULL;
+    cudaStream_t stream = rt->stream;
+    // Finish the allocation-time table upload before rewriting the host table.
+    int ok = cudaStreamSynchronize(stream) == cudaSuccess && paged_prepare_write_range(rt, 0, 0, rows);
+    if (ok) {
+        pk->seq_len[0] = rows;
+        ok = cudaMalloc(&buf, 4 * bytes) == cudaSuccess &&
+             cudaMemsetAsync(buf, 0, 2 * bytes, stream) == cudaSuccess &&
+             cudaMemcpyAsync(buf + 2 * elems, values, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemcpyAsync(buf + 3 * elems, output, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemcpyAsync(pk->d_block_table, pk->h_block_table, pk->max_blocks_per_seq * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaMemsetAsync(pk->d_seq_ids, 0, sizeof(int32_t), stream) == cudaSuccess &&
+             cudaMemsetAsync(pk->d_base_pos, 0, sizeof(int32_t), stream) == cudaSuccess;
+    }
+    if (ok) {
+        TkmNode n = {};
+        n.head_dim = hd;
+        n.q_heads = n.kv_heads = 1;
+        n.causal = n.sliding_window = 1;
+        n.in1 = 0; // separate Q, K and V
+        launch_gqa_paged_step(rt, &n, 0, 1, rows, rows + 1,
+                              buf, buf + elems, buf + 2 * elems, buf + 3 * elems);
+        ok = cudaPeekAtLastError() == cudaSuccess &&
+             cudaMemcpyAsync(output, buf + 3 * elems, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) ok = 0;
+    if (buf && cudaFree(buf) != cudaSuccess) ok = 0;
+    tkm_runtime_paged_free_seq(rt, 0);
+    return ok;
+}
+
 static void exec_paged_sub_graph(TkmRuntime *rt, const TkmGraph *sg, uint8_t *arena,
                                  const CUfunction *fwd_funcs,
                                  int B_run, int act_clen, int seq_cap,
