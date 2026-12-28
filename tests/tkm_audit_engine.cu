@@ -762,7 +762,7 @@ static int test_focal_extremes(int strict_ieee, int verbose) {
                 float input[512] = {};
                 for (int i = 2; i < c; ++i) input[i] = -120.0f;
                 uint8_t label = 1;
-                for (float z : {-120.0f, -2.0f, 0.0f, 4.0f, 120.0f}) {
+                for (float z : {-INFINITY, -120.0f, -2.0f, 0.0f, 4.0f, 120.0f}) {
                     input[1] = z;
                     float loss = 0.0f;
                     double grad[512];
@@ -770,6 +770,17 @@ static int test_focal_extremes(int strict_ieee, int verbose) {
                         !tkm_audit_pull_arena_tensor(rt, 0, 1, grad, c)) {
                         ++fails;
                         break;
+                    }
+                    for (int i = 2; i < c; ++i) {
+                        if (grad[i] != 0.0) { ++fails; break; }
+                    }
+                    if (z == -INFINITY) {
+                        if (loss != INFINITY || grad[0] != 1.0 || grad[1] != -1.0) {
+                            printf("  [focal] %s C=%d gamma=%g z=-inf loss=%g dx=(%g,%g)\n",
+                                   dtype, c, gamma, loss, grad[0], grad[1]);
+                            ++fails;
+                        }
+                        continue;
                     }
                     // Differentiate the scalar loss independently of the GPU
                     // gradient formula. Gamma zero is ordinary cross entropy.
@@ -783,9 +794,6 @@ static int test_focal_extremes(int strict_ieee, int verbose) {
                         printf("  [focal] %s C=%d gamma=%g z=%g loss=%g ref=%g dx=(%g,%g) dz=%g\n",
                                dtype, c, gamma, z, loss, ref, grad[0], grad[1], dz);
                         ++fails;
-                    }
-                    for (int i = 2; i < c; ++i) {
-                        if (grad[i] != 0.0) { ++fails; break; }
                     }
                 }
                 tkm_runtime_free(rt);
