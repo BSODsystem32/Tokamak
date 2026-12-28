@@ -37,8 +37,17 @@ You do not need to run the entire audit suite while iterating on a single kernel
 
 ## CUDA Kernel & Safety Requirements
 
+The minimum supported source-build toolkit is CUDA 12.6. The default static spill sweeps use the following targets. Cross-compiling a kernel checks register allocation for that toolkit and target. Record the GPU actually used for execution separately.
+
+| Toolkit | Static sweep targets |
+| --- | --- |
+| CUDA 12.6 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90` |
+| CUDA 13.x | All of the above plus `sm_100`, `sm_120` |
+
+The NVRTC audit intersects its target list with the architectures the installed NVRTC supports. BF16 tests start at `sm_80`. Use `tkm_audit -f spill --all-archs` for the full JIT matrix even when `MULTI_SM=1` is set for the static sweep.
+
 If your PR adds or modifies any `.cu` / `.cuh` kernel, NVRTC codegen (`src/tkm_codegen.c`), or CUDA Graph / memory arena logic:
-- **Zero-Spill Gate (Static `.cu` & NVRTC JIT)**: Every kernel in the repository must compile with `0 bytes spill stores, 0 bytes spill loads` across supported architectures (`sm_75`–`sm_90` in Linux CI with CUDA 12.6; `sm_75`–`sm_120` on CUDA 13.x) with **zero legacy exemptions**. Run `scripts/check_spills.sh` (Linux) or `scripts/check_spills.ps1` (Windows) and `./tkm_audit -f spill`.
+- **Zero-Spill Gate (Static `.cu` & NVRTC JIT)**: Every kernel in the repository must compile with `0 bytes spill stores, 0 bytes spill loads` across supported architectures (`sm_75`–`sm_90` in Linux CI with CUDA 12.6; `sm_75`–`sm_120` on CUDA 13.x) with **zero legacy exemptions**. Run `scripts/check_spills.sh` (Linux) or `scripts/check_spills.ps1` (Windows) and `./tkm_audit -f spill --all-archs`.
 - **Shared Memory Bank-Conflict Lint**: Pad 2D `__shared__` arrays whose innermost dimension is a multiple of 16 (e.g. `[8][33]` instead of `[8][32]`) unless warp lanes strictly access rows with zero stride conflicts, in which case annotate the declaration with `/* smem-row-only */`.
 - **Sanitizer Zero-Error Gate**: Run `compute-sanitizer --error-exitcode 1` across `memcheck`, `initcheck`, `synccheck`, and `racecheck` (`build.bat gate` / `make gate` automates this on `--sanitizer-fast`, plus run on any specific `-f <case>` you touched).
 - **Dynamic `sm_count` & Sub-Graph ABI Safety**: Any dispatch threshold depending on `rt->sm_count` must be covered across `sm_count ∈ {20, 30, 80, 132, 192}` (`L1.24`). Never duplicate `PlasmaGroup` launch-dimension math outside `tkm_compute_plasma_group_launch_dims` (`L1.26`).
