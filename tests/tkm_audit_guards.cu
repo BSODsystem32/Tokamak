@@ -31,6 +31,7 @@
 #include <unistd.h>
 #endif
 #include <cuda_runtime.h>
+#include "../src/tkm_cuda_dispatch.cuh"
 
 extern "C" int  tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
                                                      int strict_ieee, int check_all_archs,
@@ -762,8 +763,21 @@ static int test_fusion_contracts(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_kv_grid_limits(int, int) {
+    const int lengths[] = {1, 65535, 65536, 65537, 131071, INT_MAX};
+    for (int len : lengths) {
+        dim3 grid = tkm_kv_grid(2, 3, len);
+        size_t capacity = (size_t)grid.y * grid.z;
+        if (grid.x != 6 || !grid.y || !grid.z || grid.y > 65535 || grid.z > 65535 ||
+            capacity < (size_t)len || capacity - len >= grid.z) return 1;
+    }
+    return tkm_kv_write_blocks((size_t)INT_MAX * 8, 8) != INT_MAX ||
+           tkm_kv_write_blocks(257, 256) != 2;
+}
+
 extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
     int fails = 0;
+    fails += tkm_audit_run_case("L1.38h", "KV launch bounds (kv_grid_limits)", test_kv_grid_limits, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.32h", "Compiler decisions (fusion_contracts)",
                                 test_fusion_contracts, strict_ieee, verbose);

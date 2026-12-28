@@ -15,13 +15,14 @@ void k_kvcache_write_h(const __half * __restrict__ K_src,
                        const int32_t * __restrict__ d_dyn_clen,
                        int B, int chunk_len, int seq_cap, int max_seq_len,
                        int KV_H, int hd, int kv_row_stride) {
-    int total_h2 = B * chunk_len * KV_H * (hd / 2);
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total_h2 = (size_t)B * chunk_len * KV_H * (hd / 2);
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_h2) return;
     int act_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
     int base_pos = *d_base_pos;
     int hd2 = hd / 2;
-    int d2 = idx % hd2, rem = idx / hd2;
+    int d2 = idx % hd2;
+    size_t rem = idx / hd2;
     int kv_h = rem % KV_H; rem /= KV_H;
     int s = rem % chunk_len;
     int b = rem / chunk_len;
@@ -49,7 +50,7 @@ void k_gqa_kvcache_attn_fwd_h(const __half * __restrict__ Q_ptr,
     constexpr int H2_PER_LANE = HEAD_DIM / 64;
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
-    int s    = blockIdx.y;
+    int s    = tkm_kv_row();
     int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
     if (eff_clen < 1) eff_clen = 1;
     if (eff_clen > chunk_len) eff_clen = chunk_len;
@@ -209,12 +210,12 @@ void k_kvcache_write_q8(const __half * __restrict__ K_src,
     constexpr int E = HEAD_DIM / 32;
     int warp_id  = threadIdx.x >> 5;
     int lane     = threadIdx.x & 31;
-    int head_idx = blockIdx.x * 8 + warp_id;
-    int total_h  = B * chunk_len * KV_H;
+    size_t head_idx = (size_t)blockIdx.x * 8 + warp_id;
+    size_t total_h  = (size_t)B * chunk_len * KV_H;
     if (head_idx >= total_h) return;
 
     int kv_h = head_idx % KV_H;
-    int rem  = head_idx / KV_H;
+    size_t rem = head_idx / KV_H;
     int s    = rem % chunk_len;
     int b    = rem / chunk_len;
     int act_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
@@ -278,7 +279,7 @@ void k_gqa_kvcache_attn_fwd_q8(const __half * __restrict__ Q_ptr,
     constexpr int H2_PER_LANE = HEAD_DIM / 64;
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
-    int s    = blockIdx.y;
+    int s    = tkm_kv_row();
     int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
     if (eff_clen < 1) eff_clen = 1;
     if (eff_clen > chunk_len) eff_clen = chunk_len;
@@ -415,12 +416,12 @@ void k_kvcache_write_q4(const __half * __restrict__ K_src,
     constexpr int NG = HEAD_DIM / 32;
     int warp_id  = threadIdx.x >> 5;
     int lane     = threadIdx.x & 31;
-    int head_idx = blockIdx.x * 8 + warp_id;
-    int total_h  = B * chunk_len * KV_H;
+    size_t head_idx = (size_t)blockIdx.x * 8 + warp_id;
+    size_t total_h  = (size_t)B * chunk_len * KV_H;
     if (head_idx >= total_h) return;
 
     int kv_h = head_idx % KV_H;
-    int rem  = head_idx / KV_H;
+    size_t rem = head_idx / KV_H;
     int s    = rem % chunk_len;
     int b    = rem / chunk_len;
     int act_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
@@ -528,7 +529,7 @@ void k_gqa_kvcache_attn_fwd_q4(const __half * __restrict__ Q_ptr,
     constexpr int NG = HEAD_DIM / 32;
     int q_h  = blockIdx.x % Q_H;
     int b    = blockIdx.x / Q_H;
-    int s    = blockIdx.y;
+    int s    = tkm_kv_row();
     int eff_clen = d_dyn_clen ? *d_dyn_clen : chunk_len;
     if (eff_clen < 1) eff_clen = 1;
     if (eff_clen > chunk_len) eff_clen = chunk_len;
@@ -1135,11 +1136,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
     int kv_stride = fused ? q_stride : (n->kv_heads * hd);
     float sc = 1.0f / sqrtf((float)hd);
     int n_splits = rt->kv.splitkv_num_splits;
-    int use_split = (n_splits > 1 && clen <= rt->kv.splitkv_max_clen &&
+    dim3 grid_kv = tkm_kv_grid(B, n->q_heads, clen);
+    int use_split = (n_splits > 1 && grid_kv.z == 1 && clen <= rt->kv.splitkv_max_clen &&
                      rt->kv.d_splitkv_ml && rt->kv.d_splitkv_acc) ? 1 : 0;
 
     if (rt->kv.kv_quant == TKM_KV_INT8) {
-        int wr_blks = (B * clen * n->kv_heads + 7) / 8;
+        unsigned wr_blks = tkm_kv_write_blocks((size_t)B * clen * n->kv_heads, 8);
         if (hd == 64) {
             k_kvcache_write_q8<64><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
@@ -1154,8 +1156,8 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 n->kv_heads, kv_stride);
         }
         if (use_split) {
-            dim3 g_part(B * n->q_heads, clen, n_splits);
-            dim3 g_red(B * n->q_heads, clen);
+            dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
+            dim3 g_red = grid_kv;
             if (hd == 64) {
                 k_gqa_splitkv_part_q8<64, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
@@ -1182,7 +1184,6 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
             }
         } else {
-            dim3 grid_kv(B * n->q_heads, clen);
             if (hd == 64) {
                 k_gqa_kvcache_attn_fwd_q8<64, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
@@ -1200,7 +1201,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
             }
         }
     } else if (rt->kv.kv_quant == TKM_KV_INT4) {
-        int wr_blks = (B * clen * n->kv_heads + 7) / 8;
+        unsigned wr_blks = tkm_kv_write_blocks((size_t)B * clen * n->kv_heads, 8);
         if (hd == 64) {
             k_kvcache_write_q4<64><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1219,8 +1220,8 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 n->kv_heads, kv_stride);
         }
         if (use_split) {
-            dim3 g_part(B * n->q_heads, clen, n_splits);
-            dim3 g_red(B * n->q_heads, clen);
+            dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
+            dim3 g_red = grid_kv;
             if (hd == 64) {
                 k_gqa_splitkv_part_q4<64, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1251,7 +1252,6 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
             }
         } else {
-            dim3 grid_kv(B * n->q_heads, clen);
             if (hd == 64) {
                 k_gqa_kvcache_attn_fwd_q4<64, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1273,14 +1273,14 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
             }
         }
     } else {
-        int wr_h2 = B * clen * n->kv_heads * (hd / 2);
-        k_kvcache_write_h<<<(wr_h2 + 255) / 256, 256, 0, rt->stream>>>(
+        unsigned wr_blks = tkm_kv_write_blocks((size_t)B * clen * n->kv_heads * (hd / 2), 256);
+        k_kvcache_write_h<<<wr_blks, 256, 0, rt->stream>>>(
             K_p, V_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
             rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
             n->kv_heads, hd, kv_stride);
         if (use_split) {
-            dim3 g_part(B * n->q_heads, clen, n_splits);
-            dim3 g_red(B * n->q_heads, clen);
+            dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
+            dim3 g_red = grid_kv;
             if (hd == 64) {
                 k_gqa_splitkv_part_h<64, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
@@ -1305,7 +1305,6 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
             }
         } else {
-            dim3 grid_kv(B * n->q_heads, clen);
             if (hd == 64) {
                 k_gqa_kvcache_attn_fwd_h<64, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
