@@ -686,6 +686,62 @@ static int test_literal_precision(int strict_ieee, int verbose) {
     return fails;
 }
 
+// Check each packed projection separately. A large dV must not hide a
+// missing dQ or dK, and dX alone can conceal cancellation across branches.
+static int check_gqa_grads(TkmRuntime *rt, TkmCpuRef &ref, int last, const double *dy, int verbose) {
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    const TkmNode &a = g->nodes[last];
+    int packed = a.in0;
+    if (packed < 0 || a.in1 >= 0 || a.in2 >= 0) return 1;
+    const TkmNode &p = g->nodes[packed];
+    int fc = p.op == OP_QKNORM ? p.in0 : packed;
+    if (fc < 0 || g->nodes[fc].op != OP_FC_QKV_FUSED) return 1;
+    int q = a.q_heads * a.head_dim, kv = a.kv_heads * a.head_dim;
+    int stride = q + 2 * kv, in = 0, out = 0;
+    tkm_audit_get_node_dims(rt, fc, &in, &out);
+    if (p.C != stride || out != stride || in <= 0 || in != ref.params[fc].in_dim ||
+        out != ref.params[fc].out_dim || !ref.grads[packed] || !ref.params[fc].dW) return 1;
+    // The end-to-end output and dX were checked against the independent
+    // FP64 graph. Recompute the reference backward at the actual packed
+    // input: rounding before tanh(score / cap) matters near saturation.
+    size_t tokens = (size_t)g->batch_size * p.H * p.W;
+    if (!ref.acts[packed] ||
+        !tkm_audit_pull_arena_tensor(rt, packed, 0, ref.acts[packed], tokens * stride)) return 1;
+    tkm_cpu_ref_backward(&ref, NULL, dy);
+    int fails = 0;
+    const bool bf = g->compute_dtype == TKM_DTYPE_BF16;
+    for (int weight = 0; weight <= 1; ++weight) {
+        int rows = weight ? in : g->batch_size * p.H * p.W;
+        std::vector<double> got((size_t)rows * stride);
+        const double *want = weight ? ref.params[fc].dW : ref.grads[packed];
+        if (!(weight ? tkm_audit_pull_node_grads(rt, fc, got.data(), NULL, NULL, NULL)
+                     : tkm_audit_pull_arena_tensor(rt, packed, 1, got.data(), got.size()))) return 1;
+        const int offsets[] = {0, q, q + kv, stride};
+        for (int b = 0; b < 3; ++b) {
+            double peak = 0, err = 0, norm2 = 0, diff2 = 0;
+            for (int r = 0; r < rows; ++r) {
+                for (int j = offsets[b]; j < offsets[b+1]; ++j) {
+                    size_t i = (size_t)r * stride + j;
+                    double delta = got[i] - want[i];
+                    peak = fmax(peak, fabs(want[i]));
+                    err = fmax(err, fabs(delta));
+                    norm2 += want[i] * want[i];
+                    diff2 += delta * delta;
+                }
+            }
+            double rel = sqrt(diff2 / fmax(norm2, 1e-24));
+            bool ok = isfinite(rel) && isfinite(norm2) && err <= (bf ? 0.02 : 0.01) &&
+                      (rel <= (bf ? 0.06 : 0.02) || err <= 1e-5);
+            if (verbose || !ok)
+                printf("  [GQA %s] %s d=%d cap=%g d%s%c peak=%.4g abs=%.4g rel=%.4g\n",
+                       ok ? "FP64" : "FAIL", bf ? "bf16" : "fp16", a.head_dim,
+                       a.attn_softcap, weight ? "W" : "", "QKV"[b], peak, err, rel);
+            fails += !ok;
+        }
+    }
+    return fails;
+}
+
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
 static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
@@ -743,9 +799,13 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     std::vector<double> xref(n), dyref(n), result(n);
     float *x = xbuf.data(), *dy = dybuf.data();
     double *xd = xref.data(), *dyd = dyref.data(), *got = result.data();
+    bool bf = g->compute_dtype == TKM_DTYPE_BF16;
+    auto round_input = [bf](float v) {
+        return bf ? __bfloat162float(__float2bfloat16(v)) : __half2float(__float2half(v));
+    };
     for (size_t i = 0; i < n; ++i) {
-        xd[i] = x[i] = __half2float(__float2half(sinf(0.071f*i) + 0.3f));
-        dyd[i] = dy[i] = __half2float(__float2half(0.5f*cosf(0.123f*i)));
+        xd[i] = x[i] = round_input(sinf(0.071f*i) + 0.3f);
+        dyd[i] = dy[i] = round_input(0.5f*cosf(0.123f*i));
     }
     int fails = !tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1u, NULL);
     tkm_cpu_ref_forward(&ref, xd, NULL, 0);
@@ -758,7 +818,7 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
                         : tkm_audit_pull_arena_tensor(rt, k ? 0 : last, k, got, count);
         TkmDiffStats st = {};
         if (ok && expected) tkm_compute_diff_stats(got, expected, count, &st);
-        if (!ok || !expected || !tkm_stats_pass(&st, 1e-2, 2e-2, 0.999)) {
+        if (!ok || !expected || !tkm_stats_pass(&st, bf ? 0.02 : 0.01, 0.02, 0.999)) {
             printf("  [attention FAIL] check=%d abs=%.4g %s\n", k, st.max_abs_err, dsl);
             ++fails;
         } else if (verbose) printf("  [attention FP64] check=%d abs=%.4g\n", k, st.max_abs_err);
@@ -775,6 +835,10 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
             printf("  [dBias FAIL] abs=%.4g cos=%.6g %s\n", st.max_abs_err, st.cosine_sim, dsl);
             ++fails;
         } else if (verbose) printf("  [dBias FP64] abs=%.4g cos=%.6g\n", st.max_abs_err, st.cosine_sim);
+    } else if (g->nodes[last].op == OP_GQA_ATTN) {
+        int grad_fails = check_gqa_grads(rt, ref, last, dyd, verbose);
+        if (grad_fails) printf("  [GQA gradient FAIL] %s\n", dsl);
+        fails += grad_fails;
     }
     tkm_cpu_ref_free(&ref);
     tkm_runtime_free(rt);
@@ -1018,6 +1082,35 @@ static int test_focal_extremes(int strict_ieee, int verbose) {
 /* =========================================================================
    Pillar 1.3: Gradient Accumulation (+=) & Non-Aligned Dimension Sweep
    ========================================================================= */
+static int test_spatial_softcap(int strict_ieee, int verbose) {
+    int dev, major;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return 1;
+    // D64 and D128 exercise standard attention against the same FP64 oracle.
+    // The remaining widths cover all three spatial template sizes.
+    const struct { int d, q; float cap; int kv; } cases[] = {
+        {40, 2, 0.25f, 1}, {64, 2, 0.25f, 1}, {128, 2, 0.25f, 1},
+        {160, 1, 0.25f, 1}, {160, 2, 0.25f, 1}, {192, 2, 0.25f, 1}, {256, 2, 0.25f, 1},
+        {160, 2, 0.0f, 1}, {160, 2, 0.001f, 1}, {160, 2, 1000.0f, 1},
+        {40, 4, 0.25f, 2}, // Two independent pairs of query heads sharing K/V.
+    };
+    int fails = 0;
+    for (int bf = 0; bf <= (major >= 8); ++bf) {
+        for (const auto &tc : cases) {
+            int c = tc.q * tc.d, kv_width = tc.kv * tc.d;
+            char dsl[384];
+            snprintf(dsl, sizeof(dsl),
+                     "dtype: %s\ninput: 1x5x%d\nflow:\n"
+                     "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
+                     " -> GQA(q=%d, kv=%d, d=%d, causal=false, softcap=%g)\n",
+                     bf ? "bf16" : "fp16", c, c, kv_width, kv_width, tc.q, tc.kv, tc.d, tc.cap);
+            fails += attention_compare_ref(dsl, strict_ieee, verbose);
+        }
+    }
+    return fails;
+}
+
 static int test_1_3_accumulation_and_nonaligned_dims(int strict_ieee, int verbose) {
     int fails = 0;
 
@@ -8601,6 +8694,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     int fails = 0;
     fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.37", "Spatial softcap gradients (spatial_softcap)", test_spatial_softcap, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.18", "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.19", "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.20", "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);
@@ -8647,6 +8741,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.16",  "v12.2 Checkpointing, asym Conv & diffusion ex (checkpoint, conv)", test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.17",  "v12.3 Chunked prefill, spec mask & LoRA export (prefill, lora)", test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.37", "Spatial softcap gradients (spatial_softcap)", test_spatial_softcap, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.18",  "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.19",  "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.20",  "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);

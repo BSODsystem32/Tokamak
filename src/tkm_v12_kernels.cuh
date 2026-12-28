@@ -824,7 +824,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
                               int B, int q_len_cap, int kv_len_cap,
                               int q_heads, int kv_heads, int hd,
                               int q_stride, int kv_stride, int out_stride, float scale,
-                              int is_bf16) {
+                              int is_bf16, float softcap = 0.0f) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
 
@@ -871,6 +871,7 @@ void k_v12_spatial_attn_fwd_h(const __half * __restrict__ Q,
             if (d < hd) dot = fmaf(q_reg[c], tkm_ld_act(&k_vec[d], is_bf16), dot);
         }
         dot = v12_warp_sum(dot) * scale;
+        if (softcap > 0.0f) dot = softcap * tanhf(dot / softcap);
         float m_new = fmaxf(m_prev, dot);
         float alpha = expf(m_prev - m_new);
         float p     = expf(dot    - m_new);
@@ -910,7 +911,7 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
                                  int B, int q_len, int kv_len_cap,
                                  int q_heads, int kv_heads, int hd,
                                  int q_stride, int kv_stride, int out_stride,
-                                 float scale, int accum_dq, int is_bf16) {
+                                 float scale, int accum_dq, int is_bf16, float softcap = 0.0f) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int total_warps = B * q_len * q_heads;
@@ -961,8 +962,14 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
         }
         dot = v12_warp_sum(dot) * scale;
         dov = v12_warp_sum(dov);
+        float slope = 1.0f;
+        if (softcap > 0.0f) {
+            float th = tanhf(dot / softcap);
+            dot = softcap * th;
+            slope = 1.0f - th * th;
+        }
         float p  = expf(dot - lse);
-        float ds = p * (dov - D_val) * scale;
+        float ds = p * (dov - D_val) * scale * slope;
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
@@ -995,7 +1002,7 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   int B, int q_len, int kv_len_cap,
                                   int q_heads, int kv_heads, int hd,
                                   int q_stride, int kv_stride, int out_stride,
-                                  float scale, int accum_dkv, int is_bf16) {
+                                  float scale, int accum_dkv, int is_bf16, float softcap = 0.0f) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
@@ -1044,10 +1051,17 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
             }
             dot   = v12_warp_sum(dot) * scale;
             dov   = v12_warp_sum(dov);
+            size_t row = ((size_t)b * q_len + qi) * q_heads + qh;
             D_val = v12_warp_sum(D_val);
-            float lse = lse_in[((size_t)b * (size_t)q_len + (size_t)qi) * (size_t)q_heads + (size_t)qh];
+            float lse = lse_in[row];
+            float slope = 1.0f;
+            if (softcap > 0.0f) {
+                float th = tanhf(dot / softcap);
+                dot = softcap * th;
+                slope = 1.0f - th * th;
+            }
             float p   = expf(dot - lse);
-            float ds  = p * (dov - D_val) * scale;
+            float ds  = p * (dov - D_val) * scale * slope;
             #pragma unroll
             for (int c = 0; c < MAX_CPR; c++) {
                 int d = lane + c * 32;

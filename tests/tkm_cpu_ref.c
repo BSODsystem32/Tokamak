@@ -3922,6 +3922,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         { "Twin-FC Fused GLU",  "input: 1x1x6\nflow:\n  m: { g: FC(6) -> SiLU -> LayerScale(0.3), u: FC(6) -> DyT(0.5) } -> Mul", 1, 0 },
         { "SiLU + QKNorm D30",  "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)", 1, 0 },
         { "GQA + QKNorm + RoPE","input: 1x4x128\nflow:\n  a: { q: FC(128)->QKNorm->RoPE, k: FC(64)->QKNorm->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true)", 1, 0 },
+        { "Spatial GQA SoftCap", "input: 1x5x80\nflow:\n  a: { q: FC(80), k: FC(40), v: FC(40) } -> GQA(q=2, kv=1, d=40, causal=false, softcap=0.25)", 1, 0 },
         { "GQA SoftCap+Win+QK1e-6","input: 1x6x128\nflow:\n  a: { q: FC(128)->QKNorm(1e-6, d=64)->RoPE, k: FC(64)->QKNorm(1e-6, d=64)->RoPE, v: FC(64) } -> GQA(q=2, kv=1, d=64, causal=true, softcap=30.0, window=4)", 1, 0 },
         { "Softmax (Standalone)","input: 1x2x6\nflow:\n  s: Softmax", 0, 0 },
         { "SoftmaxCE Sink",     "input: 1x2x6\nflow:\n  s: SoftmaxCE", 0, 1 },
