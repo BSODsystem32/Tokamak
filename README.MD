@@ -6,7 +6,7 @@
   <p>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/release-v14.6.0-blue" alt="Release v14.6.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-orange" alt="MPL-2.0 License" /></a>
-    <img src="https://img.shields.io/badge/CUDA-11.6%20~%2013.x-76B900" alt="CUDA 11.6 to 13.x" />
+    <img src="https://img.shields.io/badge/CUDA-12.6%20%2F%2013.x-76B900" alt="CUDA 12.6 and 13.x" />
     <img src="https://img.shields.io/badge/compute--sanitizer-0%20errors-brightgreen" alt="compute-sanitizer 0 errors" />
   </p>
   <p>
@@ -129,14 +129,17 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture
 > - Or download directly from **[GitHub Releases](https://github.com/BSODsystem32/Tokamak/releases/latest)** (`tkm-windows-x64.zip` bundles CUDA runtime DLLs; `tkm-linux-x64.tar.gz` is ~22 MB; SHA256-verified via `SHA256SUMS.txt`). Run `tkm doctor` and `tkm studio --open` immediately.
 
 ### 1. Build (Optional, from Source)
-**Windows (MSVC x64 + CUDA 11.6–13.x — Parallel & Incremental):**
+
+Use **CUDA Toolkit 12.6** (the CI baseline) or **CUDA 13.x**. Earlier toolkits are unverified. In particular, the build includes `cuda_fp8.h`, [introduced with CUDA 11.8](https://docs.nvidia.com/cuda/archive/11.8.0/cuda-toolkit-release-notes/index.html). These requirements apply to source builds. See the [CUDA checks](CONTRIBUTING.md#cuda-kernel--safety-requirements) for architecture coverage.
+
+**Windows (MSVC x64 + CUDA 12.6 or 13.x — Parallel & Incremental):**
 ```cmd
 build.bat          # Full incremental build (tkm.exe, tkm.dll, tkm_static.lib, examples, tkm_audit.exe)
 build.bat core     # Fast dev loop (tkm_static.lib, tkm.exe, tkm_audit.exe only)
 build.bat gate     # One-command pre-PR gate (core build + SMEM lint + audit + 4-tool compute-sanitizer)
 build.bat rebuild  # Clean object cache and full rebuild
 ```
-**Linux (GCC + CUDA 11.6–13.x):**
+**Linux (GCC + CUDA 12.6 or 13.x):**
 ```bash
 make -j
 make gate          # One-command pre-PR gate (add MULTI_SM=1 for cross-arch .cu PTXAS zero-spill sweep)
