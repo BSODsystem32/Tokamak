@@ -35,6 +35,8 @@ static void sb_init(StrBuf *sb) {
     }
 }
 
+/* Emit FP32 constants with %.9ef: fixed decimal places can round small
+   positive parameters (notably normalization epsilon) to literal zero. */
 static void sb_printf(StrBuf *sb, const char *fmt, ...) {
     if (!sb || sb->oom || !sb->buf) return;
     va_list ap;
@@ -129,17 +131,17 @@ static void emit_rope_rotation(StrBuf *sb, const TkmNode *n, int hd_override,
     int freq_hd = n->rope_2d ? (hd / 2 > 0 ? hd / 2 : 1) : hd;
     const char *lane_var = n->rope_2d ? "lane_2d" : "lane";
     float theta = n->rope_theta > 0.0f ? n->rope_theta : 10000.0f;
-    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ff) * (2.0f * (float)%s) / %d.0f);\n",
+    sb_printf(sb, "                float inv_freq = __expf(-logf(%.9ef) * (2.0f * (float)%s) / %d.0f);\n",
               theta, lane_var, freq_hd);
     if (n->rope_scale > 1.0f) {
         sb_printf(sb,
                   "                float wavelen = 6.283185307179586f / inv_freq;\n"
-                  "                float low_wavelen = %.9ff / %.9ff;\n"
-                  "                float high_wavelen = %.9ff / %.9ff;\n"
-                  "                if (wavelen > low_wavelen) inv_freq /= %.9ff;\n"
+                  "                float low_wavelen = %.9ef / %.9ef;\n"
+                  "                float high_wavelen = %.9ef / %.9ef;\n"
+                  "                if (wavelen > low_wavelen) inv_freq /= %.9ef;\n"
                   "                else if (wavelen >= high_wavelen) {\n"
-                  "                    float smooth = (%.9ff / wavelen - %.9ff) / (%.9ff - %.9ff);\n"
-                  "                    inv_freq *= 1.0f - smooth * (1.0f - 1.0f / %.9ff);\n"
+                  "                    float smooth = (%.9ef / wavelen - %.9ef) / (%.9ef - %.9ef);\n"
+                  "                    inv_freq *= 1.0f - smooth * (1.0f - 1.0f / %.9ef);\n"
                   "                }\n",
                   n->rope_original_context_length, n->rope_low_freq_factor,
                   n->rope_original_context_length, n->rope_high_freq_factor,
@@ -250,7 +252,7 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
     emit_sig(sb, &pg->fwd_sig);
     sb_printf(sb, "    int img_id = blockIdx.x;\n");
     sb_printf(sb, "    const int H = %d, W = %d, C = %d;\n", H, W, C);
-    sb_printf(sb, "    const float cx = %.4ff, cy = %.4ff;\n", (W - 1) * 0.5f, (H - 1) * 0.5f);
+    sb_printf(sb, "    const float cx = %.9ef, cy = %.9ef;\n", (W - 1) * 0.5f, (H - 1) * 0.5f);
     sb_printf(sb, "    const __half* src_img = in_img  + (size_t)img_id * %d;\n", HWC);
     sb_printf(sb, "    __half*       dst_img = out_img + (size_t)img_id * %d;\n", HWC);
     sb_printf(sb, "    uint32_t base_seed = *d_seed;\n");
@@ -264,7 +266,7 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
         if (!spec || (spec->res_flags & (RES_AUG_PIXEL | RES_AUG_COLOR)) || n->op == OP_BORDER_REFLECT) continue;
         const char *rng_s = tkm_rng_struct_name(n->rng_type);
         sb_printf(sb, "        { // [Coord Brick #%d: %s]\n", n->id, spec->dsl_name);
-        sb_printf(sb, "          const float fval = %.6ff, fval2 = %.6ff; (void)fval; (void)fval2;\n", n->fval, n->fval2);
+        sb_printf(sb, "          const float fval = %.9ef, fval2 = %.9ef; (void)fval; (void)fval2;\n", n->fval, n->fval2);
         sb_printf(sb, "          %s img_rng; rng_init(&img_rng, base_seed ^ %du, (uint32_t)img_id);\n", rng_s, n->id * 19937 + 1);
         sb_printf(sb, "          %s\n        }\n", spec->fwd_cuda);
     }
@@ -280,7 +282,7 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
             if (spec->res_flags & RES_AUG_COLOR) {
                 sb_printf(sb, "        { // [Color Brick #%d: %s]\n", n->id, spec->dsl_name);
                 sb_printf(sb, "          float3 rgb = make_float3(pix[0], pix[1], pix[2]);\n");
-                sb_printf(sb, "          const float fval = %.6ff, fval2 = %.6ff;\n", n->fval, n->fval2);
+                sb_printf(sb, "          const float fval = %.9ef, fval2 = %.9ef;\n", n->fval, n->fval2);
                 sb_printf(sb, "          %s img_rng; rng_init(&img_rng, base_seed ^ %du, (uint32_t)img_id);\n", rng_s, n->id * 19937 + 1);
                 sb_printf(sb, "          (void)fval; (void)fval2; (void)img_rng;\n");
                 sb_printf(sb, "          %s\n", spec->fwd_cuda);
@@ -289,7 +291,7 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
                 sb_printf(sb, "        for (int ch = 0; ch < 3; ch++) {\n");
                 sb_printf(sb, "          float val = pix[ch];\n");
                 sb_printf(sb, "          { // [Pixel Brick #%d: %s]\n", n->id, spec->dsl_name);
-                sb_printf(sb, "            const float fval = %.6ff, fval2 = %.6ff;\n", n->fval, n->fval2);
+                sb_printf(sb, "            const float fval = %.9ef, fval2 = %.9ef;\n", n->fval, n->fval2);
                 sb_printf(sb, "            %s img_rng; rng_init(&img_rng, base_seed ^ %du, (uint32_t)img_id);\n", rng_s, n->id * 19937 + 1);
                 sb_printf(sb, "            %s pix_rng; rng_init(&pix_rng, base_seed ^ %du, (uint32_t)((img_id * %d + pix_id) * 3 + ch));\n", rng_s, n->id * 31337 + 7, HW);
                 sb_printf(sb, "            (void)fval; (void)fval2; (void)img_rng; (void)pix_rng;\n");
@@ -307,7 +309,7 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
             if (!spec || !(spec->res_flags & RES_AUG_PIXEL)) continue;
             const char *rng_s = tkm_rng_struct_name(n->rng_type);
             sb_printf(sb, "            { // [Pixel Brick #%d: %s]\n", n->id, spec->dsl_name);
-            sb_printf(sb, "              const float fval = %.6ff, fval2 = %.6ff;\n", n->fval, n->fval2);
+            sb_printf(sb, "              const float fval = %.9ef, fval2 = %.9ef;\n", n->fval, n->fval2);
             sb_printf(sb, "              %s img_rng; rng_init(&img_rng, base_seed ^ %du, (uint32_t)img_id);\n", rng_s, n->id * 19937 + 1);
             sb_printf(sb, "              %s pix_rng; rng_init(&pix_rng, base_seed ^ %du, (uint32_t)((img_id * %d + pix_id) * C + ch));\n",
                       rng_s, n->id * 31337 + 7, HW);
@@ -381,7 +383,7 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
         } else {
             sb_printf(sb, "            float sq = subwarp_reduce_sum(v.x * v.x + v.y * v.y, %d);\n", shfl_span);
         }
-        sb_printf(sb, "            float istd = rsqrtf(sq * %.8ff + %.8ff);\n", 1.0f / (float)hd, eps_val);
+        sb_printf(sb, "            float istd = rsqrtf(sq * %.9ef + %.9ef);\n", 1.0f / (float)hd, eps_val);
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float2 xh = make_float2(v.x * istd, v.y * istd);\n");
         sb_printf(sb, "                save_xhat_s%d[idx2] = __float22half2_rn(xh);\n", slot);
@@ -439,10 +441,10 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
             sb_printf(sb, "            float m2 = subwarp_reduce_sum(local_m2, 16);\n");
             sb_printf(sb, "            if ((threadIdx.x & 31) == 0) s_qkn_w[threadIdx.x >> 5] = m2;\n");
             sb_printf(sb, "            __syncthreads();\n");
-            sb_printf(sb, "            m2 = (s_qkn_w[(threadIdx.x >> 5) & ~1] + s_qkn_w[(threadIdx.x >> 5) | 1]) * %.8ff;\n", 1.0f / (float)hd);
+            sb_printf(sb, "            m2 = (s_qkn_w[(threadIdx.x >> 5) & ~1] + s_qkn_w[(threadIdx.x >> 5) | 1]) * %.9ef;\n", 1.0f / (float)hd);
             sb_printf(sb, "            __syncthreads();\n");
         } else {
-            sb_printf(sb, "            float m2 = subwarp_reduce_sum(dxh.x * xh.x + dxh.y * xh.y, %d) * %.8ff;\n", shfl_span, 1.0f / (float)hd);
+            sb_printf(sb, "            float m2 = subwarp_reduce_sum(dxh.x * xh.x + dxh.y * xh.y, %d) * %.9ef;\n", shfl_span, 1.0f / (float)hd);
         }
         sb_printf(sb, "            if (active && tid < %d) {\n", qk_c2);
         sb_printf(sb, "                float istd = save_istd_s%d[row * %d + (tid / %d)];\n", slot, num_qk_heads, hd2);
@@ -594,7 +596,7 @@ static void emit_node_fwd_pointwise_or_subwarp(const TkmGraph *g, StrBuf *sb, co
     uint32_t f = spec->res_flags;
 
     sb_printf(sb, "            { // [Op s%d: %s]\n", slot, spec->dsl_name);
-    sb_printf(sb, "              float2 v = %s; const float fval = %.6ff; (void)fval;\n", var_name, n->fval);
+    sb_printf(sb, "              float2 v = %s; const float fval = %.9ef; (void)fval;\n", var_name, n->fval);
     if (f & RES_PARAM_BIAS)   sb_printf(sb, "              const float2* b_vec = b_vec_s%d;\n", slot);
     if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              const float2* w_vec = w_vec_s%d;\n", slot);
     if (f & RES_PARAM_BETA)   sb_printf(sb, "              const float2* beta_vec = beta_vec_s%d;\n", slot);
@@ -779,7 +781,7 @@ static void emit_node_bwd_pointwise_or_subwarp(const TkmGraph *g, StrBuf *sb, co
     uint32_t f = spec->res_flags;
 
     sb_printf(sb, "            { // [Bwd Op s%d: %s]\n", slot, spec->dsl_name);
-    sb_printf(sb, "              float2 dy = %s, pre = %s; const float fval = %.6ff; (void)pre; (void)fval;\n", grad_var, pre_var, n->fval);
+    sb_printf(sb, "              float2 dy = %s, pre = %s; const float fval = %.9ef; (void)pre; (void)fval;\n", grad_var, pre_var, n->fval);
     if (f & RES_PARAM_BIAS)   sb_printf(sb, "              float2 acc_db = acc_db_s%d%s;\n", slot, acc_suffix);
     if (f & RES_PARAM_WEIGHT) sb_printf(sb, "              const float2* w_vec = w_vec_s%d; float2 acc_dw = acc_dw_s%d%s;\n", slot, slot, acc_suffix);
     if (f & RES_PARAM_BETA)   sb_printf(sb, "              const float2* beta_vec = beta_vec_s%d; float2 acc_dbeta = acc_dbeta_s%d%s; (void)beta_vec;\n", slot, slot, acc_suffix);
@@ -925,7 +927,7 @@ static void emit_replay_step(const TkmGraph *g, StrBuf *sb, const TkmNode *n, in
         }
     } else if (n->op == OP_DROP) {
         sb_printf(sb, "            if (active) {\n"
-                      "              uint16_t m = save_mask_s%d[idx2]; float ikp = 1.0f / (1.0f - %.6ff);\n"
+                      "              uint16_t m = save_mask_s%d[idx2]; float ikp = 1.0f / (1.0f - %.9ef);\n"
                       "              %s.x = (m & 0xFF) ? (%s.x * ikp) : 0.0f;\n"
                       "              %s.y = (m >> 8)   ? (%s.y * ikp) : 0.0f;\n            }\n",
                   slot, n->fval, vn, vn, vn, vn);
@@ -957,7 +959,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
 
     /* --- Forward Kernel: 1 Warp = 1 Row (8 rows/CTA, 128-bit uint4/float4, zero __syncthreads()) --- */
     emit_sig(sb, &pg->fwd_sig);
-    sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef;\n", 1.0f / (float)C);
     sb_printf(sb, "    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n");
     sb_printf(sb, "    int row = blockIdx.x * 8 + wid;\n");
     sb_printf(sb, "    if (row >= %d) return;\n", rows);
@@ -986,7 +988,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
 
     if (is_rms) {
         sb_printf(sb, "    float sq = subwarp_reduce_sum(loc_sq, 16);\n"
-                      "    float istd = rsqrtf(sq * inv_C + %.8ff);\n"
+                      "    float istd = rsqrtf(sq * inv_C + %.9ef);\n"
                       "    if (lane == 0) save_istd_s0[row] = istd;\n", n->fval);
     } else {
         sb_printf(sb, "    float m = subwarp_reduce_sum(loc_s, 16) * inv_C;\n"
@@ -1001,7 +1003,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
         if (!exact_warp) sb_printf(sb, "        }\n");
         sb_printf(sb, "    }\n"
                       "    float vr = subwarp_reduce_sum(loc_vr, 16) * inv_C;\n"
-                      "    float istd = rsqrtf(vr + %.8ff);\n"
+                      "    float istd = rsqrtf(vr + %.9ef);\n"
                       "    if (lane == 0) save_istd_s0[row] = istd;\n", n->fval);
     }
 
@@ -1045,7 +1047,7 @@ static void emit_warp_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGrou
     if (f & (RES_PARAM_WEIGHT | RES_PARAM_BETA)) {
         sb_printf(sb, "    __shared__ float s_acc[8][4][32];\n"); /* smem-row-only */
     }
-    sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n");
     sb_printf(sb, "    const uint4* dout_v4 = (const uint4*)dout_0;\n");
     sb_printf(sb, "    const uint4* xhat_v4 = (const uint4*)save_xhat_s0;\n");
@@ -1227,7 +1229,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
     /* --- Forward Kernel (128-bit uint4/float4 vectorized, adaptive 128/256-thread CTA) --- */
     emit_sig(sb, &pg->fwd_sig);
     sb_printf(sb, "    __shared__ float s_red[%d];\n", bx / 32);
-    sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef;\n", 1.0f / (float)C);
     sb_printf(sb, "    int row = blockIdx.x;\n");
     sb_printf(sb, "    if (row >= %d) return;\n", rows);
     sb_printf(sb, "    const uint4* in_v4 = (const uint4*)in_0;\n");
@@ -1255,7 +1257,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
 
     if (is_rms) {
         sb_printf(sb, "    float sq = %s(loc_sq, s_red);\n"
-                      "    float istd = rsqrtf(sq * inv_C + %.8ff);\n"
+                      "    float istd = rsqrtf(sq * inv_C + %.9ef);\n"
                       "    if (threadIdx.x == 0) save_istd_s0[row] = istd;\n", red_fn, n->fval);
     } else {
         sb_printf(sb, "    float m = %s(loc_s, s_red) * inv_C;\n"
@@ -1269,7 +1271,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
                       "                    + v2[k].x*v2[k].x + v2[k].y*v2[k].y + v3[k].x*v3[k].x + v3[k].y*v3[k].y;\n"
                       "        }\n    }\n"
                       "    float vr = %s(loc_vr, s_red) * inv_C;\n"
-                      "    float istd = rsqrtf(vr + %.8ff);\n"
+                      "    float istd = rsqrtf(vr + %.9ef);\n"
                       "    if (threadIdx.x == 0) save_istd_s0[row] = istd;\n",
                   red_fn, k_v4, bx, C8, red_fn, n->fval);
     }
@@ -1312,7 +1314,7 @@ static void emit_cta_norm_vec4_plasma_group(const TkmGraph *g, const PlasmaGroup
     /* --- Backward Kernel (128-bit uint4/float4 vectorized, Grid-Stride Over Rows, Hoisted Weights) --- */
     emit_sig_bounds(sb, &pg->bwd_sig, (k_v4 >= 4) ? 1 : ((k_v4 >= 2) ? 2 : 4));
     sb_printf(sb, "    __shared__ float s_red[%d];\n", bx / 32);
-    sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    const uint4* dout_v4 = (const uint4*)dout_0;\n");
     sb_printf(sb, "    const uint4* xhat_v4 = (const uint4*)save_xhat_s0;\n");
     sb_printf(sb, "    uint4* din_v4 = (uint4*)din_0;\n");
@@ -1461,7 +1463,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     /* --- Forward Kernel (1 CTA = 1 Row, Full Cross-Warp & Cross-Chunk Reduction) --- */
     emit_sig_bounds(sb, &pg->fwd_sig, (k_vec >= 8) ? 2 : 4);
     sb_printf(sb, "    __shared__ float s_red[8];\n");
-    sb_printf(sb, "    const float inv_C = %.8ff;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef;\n", 1.0f / (float)C);
     sb_printf(sb, "    int row = blockIdx.x;\n");
     sb_printf(sb, "    if (row >= %d) return;\n", rows);
     (void)seq_len;
@@ -1484,7 +1486,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
             snprintf(cv_name, sizeof(cv_name), "cur_v%s", idx_suf);
             sb_printf(sb, "        cur_v%s = make_float2(0.f, 0.f);\n"
                           "        if (active) {\n"
-                          "          const float fval = %.6ff; (void)fval;\n", idx_suf, mul_n->fval);
+                          "          const float fval = %.9ef; (void)fval;\n", idx_suf, mul_n->fval);
             if (mspec->res_flags & RES_PARAM_WEIGHT)
                 sb_printf(sb, "          float2 w_m0 = w_vec_s0[tid];\n");
             emit_multivar_pair_fwd(sb, mspec, cv_name, "vl", "vr", NULL,
@@ -1513,7 +1515,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                               "            if (tid < %d) loc_sq += cur_v%s.x * cur_v%s.x + cur_v%s.y * cur_v%s.y;\n"
                               "        }\n"
                               "        float sq = block_reduce_sum_256(loc_sq, s_red);\n"
-                              "        float istd = rsqrtf(sq * inv_C + %.8ff);\n"
+                              "        float istd = rsqrtf(sq * inv_C + %.9ef);\n"
                               "        if (threadIdx.x == 0) save_istd_s%d[row] = istd;\n"
                               "        #pragma unroll\n"
                               "        for (int k = 0; k < %d; k++) {\n"
@@ -1548,7 +1550,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                               "            }\n"
                               "        }\n"
                               "        float vr = block_reduce_sum_256(loc_vr, s_red) * inv_C;\n"
-                              "        float istd = rsqrtf(vr + %.8ff);\n"
+                              "        float istd = rsqrtf(vr + %.9ef);\n"
                               "        if (threadIdx.x == 0) save_istd_s%d[row] = istd;\n"
                               "        #pragma unroll\n"
                               "        for (int k = 0; k < %d; k++) {\n"
@@ -1587,7 +1589,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     /* --- Backward Kernel (Grid-Stride Over Rows, 1 CTA = 1 Row per Iteration) --- */
     emit_sig_bounds(sb, &pg->bwd_sig, (k_vec >= 8) ? 1 : ((k_vec >= 4) ? 2 : 4));
     sb_printf(sb, "    __shared__ float s_red[8];\n");
-    sb_printf(sb, "    const float inv_C = %.8ff; (void)replay_in_0;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef; (void)replay_in_0;\n", 1.0f / (float)C);
     for (int i = 0; i < pg->bwd_sig.num_args; i++) {
         if (pg->bwd_sig.args[i].kind == KARG_BIAS) sb_printf(sb, "    (void)%s;\n", pg->bwd_sig.args[i].c_name);
     }
@@ -1629,7 +1631,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                 snprintf(vp_name, sizeof(vp_name), "vp_0%s", idx_suf);
                 sb_printf(sb, "                vp_0%s = make_float2(0.f, 0.f);\n"
                               "                if (active) {\n"
-                              "                  const float fval = %.6ff; (void)fval;\n", idx_suf, mul_n->fval);
+                              "                  const float fval = %.9ef; (void)fval;\n", idx_suf, mul_n->fval);
                 if (mspec->res_flags & RES_PARAM_WEIGHT)
                     sb_printf(sb, "                  float2 w_m0 = w_vec_s0[tid];\n");
                 emit_multivar_pair_fwd(sb, mspec, vp_name, "vl", "vr", NULL,
@@ -1766,7 +1768,7 @@ static void emit_cta_norm_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
                 snprintf(dw_name, sizeof(dw_name), "acc_dw_s0%s", idx_suf);
                 sb_printf(sb, "                float2 dvl = make_float2(0.f, 0.f), dvr = make_float2(0.f, 0.f);\n"
                               "                if (active) {\n"
-                              "                  const float fval = %.6ff; (void)fval;\n", mul_n->fval);
+                              "                  const float fval = %.9ef; (void)fval;\n", mul_n->fval);
                 if (mspec->res_flags & RES_PARAM_WEIGHT)
                     sb_printf(sb, "                  float2 w_m0 = w_vec_s0[tid];\n");
                 emit_multivar_pair_bwd(sb, mspec, cdy_name, vl_name, vr_name, NULL,
@@ -1833,7 +1835,7 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
     int aligned_c2 = ((C2 + 255) / 256) * 256;
 
     emit_sig(sb, &pg->fwd_sig);
-    sb_printf(sb, "    const float inv_C = %.8ff; (void)inv_C;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef; (void)inv_C;\n", 1.0f / (float)C);
     sb_printf(sb, "    #define row_reduce_sum(val) subwarp_reduce_sum((val), %d)\n", shfl_span);
     (void)seq_len;
 
@@ -1895,7 +1897,7 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
             if (mul_n->op == OP_USER_FLUID && mspec && mspec->fwd_expr) {
                 sb_printf(sb, "            float2 cur_v = make_float2(0.f, 0.f);\n"
                               "            if (active) {\n"
-                              "              const float fval = %.6ff; (void)fval;\n", mul_n->fval);
+                              "              const float fval = %.9ef; (void)fval;\n", mul_n->fval);
                 if (mspec->res_flags & RES_PARAM_WEIGHT)
                     sb_printf(sb, "              float2 w_m0 = w_vec_s0[tid];\n");
                 emit_multivar_pair_fwd(sb, mspec, "cur_v", "vl", "vr", NULL,
@@ -1915,7 +1917,7 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
     if (!include_backward) return;
     sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
     emit_sig(sb, &pg->bwd_sig);
-    sb_printf(sb, "    const float inv_C = %.8ff; (void)inv_C; (void)replay_in_0;\n", 1.0f / (float)C);
+    sb_printf(sb, "    const float inv_C = %.9ef; (void)inv_C; (void)replay_in_0;\n", 1.0f / (float)C);
     sb_printf(sb, "    #define row_reduce_sum(val) subwarp_reduce_sum((val), %d)\n", shfl_span);
     for (int i = 0; i < pg->bwd_sig.num_args; i++) {
         if (pg->bwd_sig.args[i].kind == KARG_BIAS) sb_printf(sb, "    (void)%s;\n", pg->bwd_sig.args[i].c_name);
@@ -1970,7 +1972,7 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
             snprintf(vrn, sizeof(vrn), "vr_%d", mul_n->right_len);
             sb_printf(sb, "            float2 vp_0 = make_float2(0.f, 0.f); (void)vp_0;\n"
                           "            if (active) {\n"
-                          "              const float fval = %.6ff; (void)fval;\n", mul_n->fval);
+                          "              const float fval = %.9ef; (void)fval;\n", mul_n->fval);
             if (mspec->res_flags & RES_PARAM_WEIGHT)
                 sb_printf(sb, "              float2 w_m0 = w_vec_s0[tid];\n");
             emit_multivar_pair_fwd(sb, mspec, "vp_0", vln, vrn, NULL,
@@ -1995,7 +1997,7 @@ static void emit_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, StrBuf *
             snprintf(vrn, sizeof(vrn), "vr_%d", mul_n->right_len);
             sb_printf(sb, "            float2 dvl = make_float2(0.f, 0.f), dvr = make_float2(0.f, 0.f);\n"
                           "            if (active) {\n"
-                          "              const float fval = %.6ff; (void)fval;\n", mul_n->fval);
+                          "              const float fval = %.9ef; (void)fval;\n", mul_n->fval);
             if (mspec->res_flags & RES_PARAM_WEIGHT)
                 sb_printf(sb, "              float2 w_m0 = w_vec_s0[tid];\n");
             emit_multivar_pair_bwd(sb, mspec, "cur_dy", vln, vrn, NULL,
@@ -2084,7 +2086,7 @@ static void emit_attn_hook_eval(StrBuf *sb, const TkmOpSpec *spec,
     const char *asgns[1] = { assign };
     char *code = tkm_formula_emit_cuda_vars_cse(exprs, dsts, asgns, 1, vnames, cnames, nv, indent);
     if (code) {
-        sb_printf(sb, "%s{ const float fval = %.6ff; (void)fval;\n%s\n%s}\n",
+        sb_printf(sb, "%s{ const float fval = %.9ef; (void)fval;\n%s\n%s}\n",
                   indent, spec->default_fval, code, indent);
         free(code);
     }
@@ -2164,8 +2166,8 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "    int r_own = lane & 15; int c_half = lane >> 4;\n"
             "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
             "    int out_stride = Q_H * HD;\n"
-            "    float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
-            "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
+            "    float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
+            "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
             "    __shared__ __half s_q[32][%d];\n"
             "%s"
             "    __shared__ float  s_scores[2][16][%d];\n"
@@ -2370,8 +2372,8 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    int r_own = lane & 15; int c_half = lane >> 4;\n"
                 "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
                 "    int out_stride = Q_H * HD;\n"
-                "    float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
-                "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
+                "    float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
+                "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
                 "    __shared__ __half s_q[32][%d];\n"
                 "    __shared__ __half s_do[32][%d];\n"
                 "%s"
@@ -2642,8 +2644,8 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    __syncthreads();\n"
                 "    for (int g = 0; g < group_g; g++) {\n"
                 "        int q_h = kv_h * group_g + g;\n"
-                "        float w_score = hook_w  ? hook_w[q_h]  : %.6ff; (void)w_score;\n"
-                "        float w_norm  = hook_w2 ? hook_w2[q_h] : %.6ff; (void)w_norm;\n"
+                "        float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
+                "        float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
                 "        const __half *b_q  = Q_ptr    + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
                 "        const __half *b_o  = Out_ptr  + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "        const __half *b_do = dOut_ptr + (size_t)b * Seq * out_stride + q_h * HD;\n"
@@ -3124,8 +3126,8 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             "    for (int i = 0; i < D; i++) s_col[i] = (load_state && st_ptr%s) ? st_ptr[(size_t)i * (size_t)D + (size_t)tid] : 0.0f;\n"
             "    int inner = H * D; float inv_sqrt_d = rsqrtf((float)D);\n"
             "    float bias_beta = b_ba ? b_ba[h] : -1.0f; float bias_alpha = b_ba ? b_ba[H + h] : 2.0f;\n"
-            "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
-            "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
+            "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.9ef; (void)w_dec;\n"
+            "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.9ef; (void)w_bet;\n"
             "    int num_chk = (T_cap + 15) / 16;\n"
             "    for (int t = 0; t < act_t; t++) {\n"
             "        if (chk_states && (t & 15) == 0%s) {\n"
@@ -3161,14 +3163,14 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             red_fn, red_arg, red_fn, red_arg, if_tid, sync_stmt);
 
         if (sp_beta) {
-            sb_printf(sb, "        float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
+            sb_printf(sb, "        float beta = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_beta->default_fval);
             emit_ssm_scalar_hook(sb, sp_beta, sp_beta->fwd_expr, "beta", "=", "raw_b", "w_bet", "        ");
             sb_printf(sb, "        }\n");
         } else {
             sb_printf(sb, "        float beta = tkm_sigmoidf(raw_b);\n");
         }
         if (sp_decay) {
-            sb_printf(sb, "        float gamma = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_decay->default_fval);
+            sb_printf(sb, "        float gamma = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_decay->default_fval);
             emit_ssm_scalar_hook(sb, sp_decay, sp_decay->fwd_expr, "gamma", "=", "raw_a", "w_dec", "        ");
             sb_printf(sb, "        }\n");
         } else {
@@ -3185,7 +3187,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
         }
         sb_printf(sb, "            float o_val = 0.0f;\n");
         if (sp_state) {
-            sb_printf(sb, "            { const float fval = %.6ff; (void)fval;\n"
+            sb_printf(sb, "            { const float fval = %.9ef; (void)fval;\n"
                           "            for (int i = 0; i < D; i++) {\n"
                           "                float s_prev_i = s_col[i]; float k_i = s_k[i]; float ns = 0.0f;\n",
                           sp_state->default_fval);
@@ -3255,8 +3257,8 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "    if (b >= B) return;\n"
                 "    int inner = H * D; float inv_sqrt_d = rsqrtf((float)D);\n"
                 "    float bias_beta = b_ba ? b_ba[h] : -1.0f; float bias_alpha = b_ba ? b_ba[H + h] : 2.0f;\n"
-                "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
-                "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
+                "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.9ef; (void)w_dec;\n"
+                "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.9ef; (void)w_bet;\n"
                 "    int num_chk = (T + 15) / 16;\n"
                 "    size_t head_state_elems = (size_t)D * (size_t)D;\n",
                 sp_decay ? sp_decay->default_fval : 1.0f,
@@ -3311,14 +3313,14 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 red_fn, red_arg, if_tid, sync_stmt);
 
             if (sp_beta) {
-                sb_printf(sb, "                float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
+                sb_printf(sb, "                float beta = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_beta->default_fval);
                 emit_ssm_scalar_hook(sb, sp_beta, sp_beta->fwd_expr, "beta", "=", "raw_b", "w_bet", "                ");
                 sb_printf(sb, "                }\n");
             } else {
                 sb_printf(sb, "                float beta = tkm_sigmoidf(raw_b);\n");
             }
             if (sp_decay) {
-                sb_printf(sb, "                float gamma = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_decay->default_fval);
+                sb_printf(sb, "                float gamma = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_decay->default_fval);
                 emit_ssm_scalar_hook(sb, sp_decay, sp_decay->fwd_expr, "gamma", "=", "raw_a", "w_dec", "                ");
                 sb_printf(sb, "                }\n");
             } else {
@@ -3340,7 +3342,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 sb_printf(sb, "                    float u_raw = 0.0f; (void)u_raw;\n");
             }
             if (sp_state) {
-                sb_printf(sb, "                    { const float fval = %.6ff; (void)fval;\n"
+                sb_printf(sb, "                    { const float fval = %.9ef; (void)fval;\n"
                               "                    for (int i = 0; i < D; i++) {\n"
                               "                        float sp = %s; float ki = s_k[i]; float ns = 0.0f;\n",
                               sp_state->default_fval,
@@ -3394,14 +3396,14 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 red_fn, red_arg, red_fn, red_arg, if_tid, sync_stmt);
 
             if (sp_beta) {
-                sb_printf(sb, "            float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
+                sb_printf(sb, "            float beta = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_beta->default_fval);
                 emit_ssm_scalar_hook(sb, sp_beta, sp_beta->fwd_expr, "beta", "=", "raw_b", "w_bet", "            ");
                 sb_printf(sb, "            }\n");
             } else {
                 sb_printf(sb, "            float beta = tkm_sigmoidf(raw_b);\n");
             }
             if (sp_decay) {
-                sb_printf(sb, "            float gamma = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_decay->default_fval);
+                sb_printf(sb, "            float gamma = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_decay->default_fval);
                 emit_ssm_scalar_hook(sb, sp_decay, sp_decay->fwd_expr, "gamma", "=", "raw_a", "w_dec", "            ");
                 sb_printf(sb, "            }\n");
             } else {
@@ -3425,7 +3427,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 if (state_needs_du) {
                     sb_printf(sb,
                         "            float du_j = 0.0f, dv_j = 0.0f, dbeta_part = 0.0f, dgamma_part = 0.0f;\n"
-                        "            { const float fval = %.6ff; (void)fval;\n"
+                        "            { const float fval = %.9ef; (void)fval;\n"
                         "            %s{\n"
                         "                for (int i = 0; i < D; i++) {\n"
                         "                    float sp = prev_s[(size_t)i * (size_t)D + (size_t)tid]; float ki = s_k[i];\n"
@@ -3441,7 +3443,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 } else {
                     sb_printf(sb,
                         "            float dv_j = 0.0f, dbeta_part = 0.0f, dgamma_part = 0.0f;\n"
-                        "            { const float fval = %.6ff; (void)fval;\n",
+                        "            { const float fval = %.9ef; (void)fval;\n",
                         sp_state->default_fval);
                 }
                 if ((D & 3) == 0) {
@@ -3646,7 +3648,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "            float dgamma = %s(dgamma_part%s);\n",
                 red_fn, red_arg, red_fn, red_arg);
             if (sp_beta) {
-                sb_printf(sb, "            float draw_b = 0.0f; { const float fval = %.6ff; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
+                sb_printf(sb, "            float draw_b = 0.0f; { const float fval = %.9ef; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
                 emit_ssm_scalar_hook(sb, sp_beta, d_beta_db, "db_dr", "=", "raw_b", "w_bet", "            ");
                 sb_printf(sb, "            draw_b = dbeta * db_dr;\n");
                 if (beta_has_w && d_beta_dw) {
@@ -3659,7 +3661,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 sb_printf(sb, "            float draw_b = dbeta * beta * (1.0f - beta);\n");
             }
             if (sp_decay) {
-                sb_printf(sb, "            float draw_a = 0.0f; { const float fval = %.6ff; (void)fval; float dg_dr = 0.0f;\n", sp_decay->default_fval);
+                sb_printf(sb, "            float draw_a = 0.0f; { const float fval = %.9ef; (void)fval; float dg_dr = 0.0f;\n", sp_decay->default_fval);
                 emit_ssm_scalar_hook(sb, sp_decay, d_decay_da, "dg_dr", "=", "raw_a", "w_dec", "            ");
                 sb_printf(sb, "            draw_a = dgamma * dg_dr;\n");
                 if (decay_has_w && d_decay_dw) {
@@ -3745,20 +3747,20 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                 "    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;\n"
                 "    float raw_b = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)h])) + bias_beta;\n"
                 "    float raw_a = __half2float(__ldg(&BA_h[row * (size_t)(2 * H) + (size_t)(H + h)])) + bias_alpha;\n"
-                "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
-                "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n",
+                "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.9ef; (void)w_dec;\n"
+                "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.9ef; (void)w_bet;\n",
                 nid, nid,
                 sp_decay ? sp_decay->default_fval : 1.0f,
                 sp_beta  ? sp_beta->default_fval  : 1.0f);
             if (sp_beta) {
-                sb_printf(sb, "    float beta = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_beta->default_fval);
+                sb_printf(sb, "    float beta = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_beta->default_fval);
                 emit_ssm_scalar_hook(sb, sp_beta, sp_beta->fwd_expr, "beta", "=", "raw_b", "w_bet", "    ");
                 sb_printf(sb, "    }\n");
             } else {
                 sb_printf(sb, "    float beta = tkm_sigmoidf(raw_b);\n");
             }
             if (sp_decay) {
-                sb_printf(sb, "    float gamma = 0.0f; { const float fval = %.6ff; (void)fval;\n", sp_decay->default_fval);
+                sb_printf(sb, "    float gamma = 0.0f; { const float fval = %.9ef; (void)fval;\n", sp_decay->default_fval);
                 emit_ssm_scalar_hook(sb, sp_decay, sp_decay->fwd_expr, "gamma", "=", "raw_a", "w_dec", "    ");
                 sb_printf(sb, "    }\n");
             } else {
@@ -3785,8 +3787,8 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     "    if (b >= B) return;\n"
                     "    float bias_beta  = b_ba ? b_ba[h]     : -1.0f;\n"
                     "    float bias_alpha = b_ba ? b_ba[H + h] :  2.0f;\n"
-                    "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.6ff; (void)w_dec;\n"
-                    "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.6ff; (void)w_bet;\n"
+                    "    float w_dec = hook_w_decay ? hook_w_decay[h] : %.9ef; (void)w_dec;\n"
+                    "    float w_bet = hook_w_beta  ? hook_w_beta[h]  : %.9ef; (void)w_bet;\n"
                     "    float db_b_acc = 0.0f, db_a_acc = 0.0f, dw_dec_acc = 0.0f, dw_bet_acc = 0.0f;\n"
                     "    for (int t = threadIdx.x; t < T; t += blockDim.x) {\n"
                     "        size_t row  = (size_t)b * (size_t)T + (size_t)t;\n"
@@ -3799,7 +3801,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     sp_decay ? sp_decay->default_fval : 1.0f,
                     sp_beta  ? sp_beta->default_fval  : 1.0f);
                 if (sp_beta) {
-                    sb_printf(sb, "        float draw_b = 0.0f; { const float fval = %.6ff; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
+                    sb_printf(sb, "        float draw_b = 0.0f; { const float fval = %.9ef; (void)fval; float db_dr = 0.0f;\n", sp_beta->default_fval);
                     emit_ssm_scalar_hook(sb, sp_beta, d_beta_db, "db_dr", "=", "raw_b", "w_bet", "        ");
                     sb_printf(sb, "        draw_b = dbeta * db_dr;\n");
                     if (beta_has_w && d_beta_dw) {
@@ -3812,7 +3814,7 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                     sb_printf(sb, "        float beta = tkm_sigmoidf(raw_b); float draw_b = dbeta * beta * (1.0f - beta);\n");
                 }
                 if (sp_decay) {
-                    sb_printf(sb, "        float draw_a = 0.0f; { const float fval = %.6ff; (void)fval; float dg_dr = 0.0f;\n", sp_decay->default_fval);
+                    sb_printf(sb, "        float draw_a = 0.0f; { const float fval = %.9ef; (void)fval; float dg_dr = 0.0f;\n", sp_decay->default_fval);
                     emit_ssm_scalar_hook(sb, sp_decay, d_decay_da, "dg_dr", "=", "raw_a", "w_dec", "        ");
                     sb_printf(sb, "        draw_a = dgamma * dg_dr;\n");
                     if (decay_has_w && d_decay_dw) {
