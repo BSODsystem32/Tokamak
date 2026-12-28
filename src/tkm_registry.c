@@ -1406,10 +1406,13 @@ static void apply_twin_branch_rule(TkmGraph *g, int nid) {
 /* --- Rule 2: 3-Way GQA QKV + Optional QKNorm + RoPE Horizontal Merge --- */
 /* The prep emitter implements exactly Bias? -> QKNorm? -> RoPE? on Q/K,
    and Bias? on V. Leave all other chains intact for ordinary codegen. */
-static int qkv_chain_supported(const TkmGraph *g, const int *chain, int len,
+static int qkv_chain_supported(const TkmGraph *g, int fc, const int *chain, int len,
                                int hd, int is_v, const TkmNode **norm, const TkmNode **rope) {
-    int i = 0;
-    if (i < len && g->nodes[chain[i]].op == OP_BIAS) ++i;
+    /* Prep uses the FC bias flag. An explicit Bias after a biasless FC
+       owns a separate parameter and must survive as an ordinary operation. */
+    int has_bias = len > 0 && g->nodes[chain[0]].op == OP_BIAS;
+    if (has_bias != (g->nodes[fc].no_bias == 0)) return 0;
+    int i = has_bias;
     if (is_v) return i == len;
     if (i < len && g->nodes[chain[i]].op == OP_QKNORM) {
         *norm = &g->nodes[chain[i++]];
@@ -1442,9 +1445,9 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
         trace_fc_chain(g, n->in1, &kf, kc, &kl) &&
         trace_fc_chain(g, n->in2, &vf, vc, &vl)) {
         const TkmNode *qn = NULL, *kn = NULL, *qr = NULL, *kr = NULL;
-        if (!qkv_chain_supported(g, qc, ql, n->head_dim, 0, &qn, &qr) ||
-            !qkv_chain_supported(g, kc, kl, n->head_dim, 0, &kn, &kr) ||
-            !qkv_chain_supported(g, vc, vl, n->head_dim, 1, NULL, NULL) ||
+        if (!qkv_chain_supported(g, qf, qc, ql, n->head_dim, 0, &qn, &qr) ||
+            !qkv_chain_supported(g, kf, kc, kl, n->head_dim, 0, &kn, &kr) ||
+            !qkv_chain_supported(g, vf, vc, vl, n->head_dim, 1, NULL, NULL) ||
             (qn == NULL) != (kn == NULL) || (qn && qn->fval != kn->fval) ||
             !qkv_rope_matches(qr, kr)) return 0;
         if (g->nodes[qf].tie_nid >= 0 || g->nodes[kf].tie_nid >= 0 || g->nodes[vf].tie_nid >= 0 ||

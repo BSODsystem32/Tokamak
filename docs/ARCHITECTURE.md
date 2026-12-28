@@ -36,7 +36,11 @@ This document details the compiler passes, memory management, GPU execution pipe
 ### 2.1 Horizontal Fusion (Sibling Merge)
 The fuser can combine projections that share an input when each projection and its branch operations have a single live consumer. It preserves shared intermediates. For example, a scale feeding two branches cannot be folded into a second scale on just one branch.
 
-The twin epilogue replays pointwise operations. QKNorm requires a separate per-head reduction. QKV preparation supports an optional bias on each branch, followed on Q and K by optional QKNorm and RoPE in that order. Fused QKNorm needs matching epsilon values and a head width of 64 or 128. Other widths, different epsilon values and additional branch activations use separate operations. The same fallback applies if only one branch normalizes or rotates, or if the RoPE configurations differ.
+The twin epilogue replays pointwise operations. QKNorm requires a separate per-head reduction.
+
+QKV preparation uses one bias setting for all three branches. Each FC must have exactly one leading Bias when its bias is enabled and none when disabled. An explicit Bias after a biasless FC prevents the QKV merge, preserving the parameter and its gradient even if all three branches specify it. A standalone FC epilogue may still implement that Bias.
+
+After the optional bias, Q and K may apply QKNorm and RoPE in that order. Fused QKNorm needs matching epsilon values and a head width of 64 or 128. Other widths, different epsilon values and additional branch activations use separate operations. The same fallback applies if only one branch normalizes or rotates, or if the RoPE configurations differ.
 
 Examples of supported merges:
 

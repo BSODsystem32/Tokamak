@@ -687,7 +687,7 @@ static int test_literal_precision(int strict_ieee, int verbose) {
 }
 
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
-static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0) {
+static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
     if (!rt) return 1;
     const TkmGraph *g = tkm_runtime_get_graph(rt);
@@ -716,6 +716,29 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
         tkm_runtime_free(rt);
         return 1;
     }
+    int bias = -1;
+    if (check_bias) {
+        // Exactly one explicit Bias, either standalone or folded into an FC.
+        for (int i = 1; i <= last; ++i) {
+            const TkmNode &node = g->nodes[i];
+            if (node.dead || !(node.op == OP_BIAS ||
+                (node.op == OP_FC && node.cublaslt_epilogue == TKM_EPILOGUE_BIAS))) continue;
+            if (bias >= 0) { bias = -1; break; }
+            bias = i;
+        }
+        bool ok = bias >= 0 && ref.params[bias].bias && ref.params[bias].dbias;
+        if (ok) {
+            for (int c = 0; c < g->nodes[bias].C; ++c)
+                ref.params[bias].bias[c] = ((c % 13) - 6) / 16.0;
+            ok = tkm_audit_push_node_params(rt, bias, &ref.params[bias]);
+        }
+        if (!ok) {
+            printf("  [FAIL] Missing explicit projection bias: %s\n", dsl);
+            tkm_cpu_ref_free(&ref);
+            tkm_runtime_free(rt);
+            return 1;
+        }
+    }
     std::vector<float> xbuf(n), dybuf(n);
     std::vector<double> xref(n), dyref(n), result(n);
     float *x = xbuf.data(), *dy = dybuf.data();
@@ -739,6 +762,19 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
             printf("  [attention FAIL] check=%d abs=%.4g %s\n", k, st.max_abs_err, dsl);
             ++fails;
         } else if (verbose) printf("  [attention FP64] check=%d abs=%.4g\n", k, st.max_abs_err);
+    }
+    if (check_bias) {
+        int width = g->nodes[bias].C;
+        std::vector<double> db(width);
+        TkmDiffStats st = {};
+        int ok = tkm_audit_pull_node_grads(rt, bias, NULL, db.data(), NULL, NULL);
+        tkm_compute_diff_stats(db.data(), ref.params[bias].dbias, width, &st);
+        double peak = 0;
+        for (int c = 0; c < width; ++c) peak = fmax(peak, fabs(ref.params[bias].dbias[c]));
+        if (!ok || peak < 1e-5 || st.cosine_sim < 0.999 || !tkm_stats_pass(&st, 0.01, 0.02, 0.999)) {
+            printf("  [dBias FAIL] abs=%.4g cos=%.6g %s\n", st.max_abs_err, st.cosine_sim, dsl);
+            ++fails;
+        } else if (verbose) printf("  [dBias FP64] abs=%.4g cos=%.6g\n", st.max_abs_err, st.cosine_sim);
     }
     tkm_cpu_ref_free(&ref);
     tkm_runtime_free(rt);
@@ -772,6 +808,11 @@ static int test_scale_users(int strict_ieee, int verbose) {
 
 static int test_fusion_chains(int strict_ieee, int verbose) {
     int fails = 0;
+    fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> Bias, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
+    fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> Bias -> QKNorm(d=64), k: FC(64, bias=false) -> QKNorm(d=64), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
+    fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> Bias -> RoPE(d=64), k: FC(64, bias=false) -> RoPE(d=64), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
+    fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> QKNorm(d=64), k: FC(64, bias=false) -> Bias -> QKNorm(d=64), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
+    fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false), k: FC(64, bias=false), v: FC(64, bias=false) -> Bias } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
     fails += compare_fused_vs_unfused("QKV branch activations",
         "input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false)->SiLU, k: FC(64, bias=false), v: FC(64, bias=false)->Tanh } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
     fails += compare_fused_vs_unfused("QKNorm after activation",
@@ -6535,21 +6576,27 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
         }
         tkm_graph_free(&g);
 
-        /* Cross-TU fusion rule error (asymmetric Q/K RoPE in rule_3way_gqa_qkv) must be trapped cleanly */
+        /* A missing head dimension is a shape error, independent of RoPE. */
         err[0] = '\0';
-        const char *bad_gqa_dsl =
-            "input: 1x16x128\n"
-            "flow:\n"
-            "  attn: {\n"
-            "    q: FC(128, bias=false) -> RoPE\n"
-            "    k: FC(128, bias=false)\n"
-            "    v: FC(128, bias=false)\n"
-            "  } -> GQA(heads=2, kv_heads=2, causal=true)\n";
-        if (!tkm_parse_dsl_safe(&g, bad_gqa_dsl, 2, err, sizeof(err))) {
-            fprintf(stderr, "  [FAIL] tkm_parse_dsl_safe unexpectedly rejected bad_gqa_dsl: %s\n", err);
+        const char *missing_d =
+            "input: 1x16x128\nflow:\n"
+            "  attn: { q: FC(128), k: FC(128), v: FC(128) } -> GQA(q=2, kv=2, causal=true)\n";
+        if (!tkm_parse_dsl_safe(&g, missing_d, 2, err, sizeof(err)) ||
+            tkm_optimize_and_bind_safe(&g, err, sizeof(err)) || !strstr(err, "requires head_dim")) {
+            fprintf(stderr, "  [FAIL] Expected missing GQA head dimension diagnostic: %s\n", err);
             ok = 0;
-        } else if (tkm_optimize_and_bind_safe(&g, err, sizeof(err)) != 0 || err[0] == '\0') {
-            fprintf(stderr, "  [FAIL] tkm_optimize_and_bind_safe did not trap cross-TU GQA RoPE mismatch.\n");
+        }
+        tkm_graph_free(&g);
+
+        /* A valid asymmetric RoPE graph must survive the failed optimization. */
+        err[0] = '\0';
+        const char *q_only =
+            "input: 1x16x128\nflow:\n"
+            "  attn: { q: FC(128, bias=false) -> RoPE, k: FC(128, bias=false),"
+            " v: FC(128, bias=false) } -> GQA(q=2, kv=2, d=64, causal=true)\n";
+        if (!tkm_parse_dsl_safe(&g, q_only, 2, err, sizeof(err)) ||
+            !tkm_optimize_and_bind_safe(&g, err, sizeof(err))) {
+            fprintf(stderr, "  [FAIL] Valid Q-only RoPE rejected: %s\n", err);
             ok = 0;
         }
         tkm_graph_free(&g);
