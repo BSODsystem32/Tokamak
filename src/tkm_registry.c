@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <ctype.h>
 
-extern void tkm_core_fatal(const char *fmt, ...);
 
 const char *tkm_rng_name(TkmRngType r) {
     switch (r) {
@@ -1326,14 +1325,14 @@ static int trace_fc_chain(const TkmGraph *g, int end_id, int *out_fc_id, int *ch
     int target_ckpt = (end_id >= 0 && end_id < g->num_nodes) ? g->nodes[end_id].ckpt_id : 0;
     while (cur >= 0 && cnt < TKM_MAX_CHAIN) {
         const TkmNode *n = &g->nodes[cur];
-        if (n->ckpt_id != target_ckpt) return 0;
+        if (n->dead || n->users != 1 || n->ckpt_id != target_ckpt) return 0;
         if (n->op == OP_FC) {
             *out_fc_id = cur;
             *len = cnt;
             for (int i = 0; i < cnt; i++) chain_nodes[i] = stack[cnt - 1 - i];
             return 1;
         }
-        if (n->cat != CAT_FLUID && n->op != OP_QKNORM) return 0;
+        if (n->in1 >= 0 || n->in2 >= 0 || (n->cat != CAT_FLUID && n->op != OP_QKNORM)) return 0;
         stack[cnt++] = cur;
         cur = n->in0;
     }
@@ -1360,6 +1359,9 @@ static int match_twin_branch_rule(const TkmGraph *g, int nid) {
     int l_fc = -1, r_fc = -1, l_c[TKM_MAX_CHAIN], r_c[TKM_MAX_CHAIN], ll = 0, rl = 0;
     if (trace_fc_chain(g, n->in0, &l_fc, l_c, &ll) &&
         trace_fc_chain(g, n->in1, &r_fc, r_c, &rl)) {
+        /* Twin epilogues replay pointwise operations only. */
+        for (int j = 0; j < ll; ++j) if (g->nodes[l_c[j]].op == OP_QKNORM) return 0;
+        for (int j = 0; j < rl; ++j) if (g->nodes[r_c[j]].op == OP_QKNORM) return 0;
         if (g->nodes[l_fc].tie_nid >= 0 || g->nodes[r_fc].tie_nid >= 0 ||
             g->nodes[l_fc].tie_target[0] || g->nodes[r_fc].tie_target[0]) return 0;
         if (g->nodes[l_fc].quant_type != g->nodes[r_fc].quant_type ||
@@ -1402,6 +1404,36 @@ static void apply_twin_branch_rule(TkmGraph *g, int nid) {
 }
 
 /* --- Rule 2: 3-Way GQA QKV + Optional QKNorm + RoPE Horizontal Merge --- */
+/* The prep emitter implements exactly Bias? -> QKNorm? -> RoPE? on Q/K,
+   and Bias? on V. Leave all other chains intact for ordinary codegen. */
+static int qkv_chain_supported(const TkmGraph *g, const int *chain, int len,
+                               int hd, int is_v, const TkmNode **norm, const TkmNode **rope) {
+    int i = 0;
+    if (i < len && g->nodes[chain[i]].op == OP_BIAS) ++i;
+    if (is_v) return i == len;
+    if (i < len && g->nodes[chain[i]].op == OP_QKNORM) {
+        *norm = &g->nodes[chain[i++]];
+        if ((*norm)->head_dim != hd || (hd != 64 && hd != 128)) return 0;
+    }
+    if (i < len && g->nodes[chain[i]].op == OP_ROPE) {
+        *rope = &g->nodes[chain[i++]];
+        if ((*rope)->head_dim != hd) return 0;
+    }
+    return i == len;
+}
+
+/* QKV prep stores one RoPE configuration for both branches. */
+static int qkv_rope_matches(const TkmNode *q, const TkmNode *k) {
+    if (!q || !k) return q == k;
+    return q->rope_theta == k->rope_theta &&
+           q->rope_scale == k->rope_scale &&
+           q->rope_low_freq_factor == k->rope_low_freq_factor &&
+           q->rope_high_freq_factor == k->rope_high_freq_factor &&
+           q->rope_original_context_length == k->rope_original_context_length &&
+           q->rope_2d == k->rope_2d &&
+           memcmp(q->mrope_sections, k->mrope_sections, sizeof(q->mrope_sections)) == 0;
+}
+
 static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
     const TkmNode *n = &g->nodes[nid];
     if (n->op != OP_GQA_ATTN || n->in0 < 0 || n->in1 < 0 || n->in2 < 0) return 0;
@@ -1409,6 +1441,12 @@ static int match_qkv_3way_rule(const TkmGraph *g, int nid) {
     if (trace_fc_chain(g, n->in0, &qf, qc, &ql) &&
         trace_fc_chain(g, n->in1, &kf, kc, &kl) &&
         trace_fc_chain(g, n->in2, &vf, vc, &vl)) {
+        const TkmNode *qn = NULL, *kn = NULL, *qr = NULL, *kr = NULL;
+        if (!qkv_chain_supported(g, qc, ql, n->head_dim, 0, &qn, &qr) ||
+            !qkv_chain_supported(g, kc, kl, n->head_dim, 0, &kn, &kr) ||
+            !qkv_chain_supported(g, vc, vl, n->head_dim, 1, NULL, NULL) ||
+            (qn == NULL) != (kn == NULL) || (qn && qn->fval != kn->fval) ||
+            !qkv_rope_matches(qr, kr)) return 0;
         if (g->nodes[qf].tie_nid >= 0 || g->nodes[kf].tie_nid >= 0 || g->nodes[vf].tie_nid >= 0 ||
             g->nodes[qf].tie_target[0] || g->nodes[kf].tie_target[0] || g->nodes[vf].tie_target[0]) return 0;
         if (g->nodes[qf].no_bias != g->nodes[kf].no_bias || g->nodes[kf].no_bias != g->nodes[vf].no_bias) return 0;
@@ -1432,34 +1470,16 @@ static void apply_qkv_3way_rule(TkmGraph *g, int nid) {
     trace_fc_chain(g, n->in1, &kf, kc, &kl);
     trace_fc_chain(g, n->in2, &vf, vc, &vl);
 
-    int q_has_qkn = 0, k_has_qkn = 0;
     int q_qkn_id = -1, k_qkn_id = -1;
-    const TkmNode *q_rope_cfg = NULL, *k_rope_cfg = NULL;
+    const TkmNode *q_rope_cfg = NULL;
     for (int m = 0; m < ql; m++) {
-        if (g->nodes[qc[m]].op == OP_QKNORM) { q_has_qkn = 1; q_qkn_id = qc[m]; }
+        if (g->nodes[qc[m]].op == OP_QKNORM) q_qkn_id = qc[m];
         if (g->nodes[qc[m]].op == OP_ROPE) q_rope_cfg = &g->nodes[qc[m]];
     }
     for (int m = 0; m < kl; m++) {
-        if (g->nodes[kc[m]].op == OP_QKNORM) { k_has_qkn = 1; k_qkn_id = kc[m]; }
-        if (g->nodes[kc[m]].op == OP_ROPE) k_rope_cfg = &g->nodes[kc[m]];
+        if (g->nodes[kc[m]].op == OP_QKNORM) k_qkn_id = kc[m];
     }
-    if (q_has_qkn != k_has_qkn ||
-        (q_rope_cfg == NULL) != (k_rope_cfg == NULL) ||
-        (q_rope_cfg && (q_rope_cfg->rope_theta != k_rope_cfg->rope_theta ||
-                        q_rope_cfg->rope_scale != k_rope_cfg->rope_scale ||
-                        q_rope_cfg->rope_low_freq_factor != k_rope_cfg->rope_low_freq_factor ||
-                        q_rope_cfg->rope_high_freq_factor != k_rope_cfg->rope_high_freq_factor ||
-                        q_rope_cfg->rope_original_context_length != k_rope_cfg->rope_original_context_length ||
-                        q_rope_cfg->mrope_sections[0] != k_rope_cfg->mrope_sections[0] ||
-                        q_rope_cfg->mrope_sections[1] != k_rope_cfg->mrope_sections[1] ||
-                        q_rope_cfg->mrope_sections[2] != k_rope_cfg->mrope_sections[2] ||
-                        q_rope_cfg->rope_2d != k_rope_cfg->rope_2d))) {
-        tkm_core_fatal("[TKM Shape Error] Fused GQA requires matching Q/K QKNorm and RoPE configurations.\n");
-    }
-    if (q_has_qkn && n->head_dim != 64 && n->head_dim != 128) {
-        tkm_core_fatal("[TKM Shape Error] QKNorm currently supports 64- or 128-dimensional GQA heads only.\n");
-    }
-    int has_qkn = q_has_qkn, has_rp = q_rope_cfg != NULL;
+    int has_qkn = q_qkn_id >= 0, has_rp = q_rope_cfg != NULL;
     TkmNode rope_cfg_copy;
     if (q_rope_cfg) rope_cfg_copy = *q_rope_cfg;
     const TkmNode *rope_cfg = has_rp ? &rope_cfg_copy : NULL;
@@ -1560,7 +1580,7 @@ static int match_scale_fold_rule(const TkmGraph *g, int nid) {
     const TkmNode *n = &g->nodes[nid];
     if (n->op != OP_SCALE || n->in0 < 0) return 0;
     const TkmNode *prev = &g->nodes[n->in0];
-    return (!prev->dead && prev->op == OP_SCALE && prev->ckpt_id == n->ckpt_id);
+    return (!prev->dead && prev->users == 1 && prev->op == OP_SCALE && prev->ckpt_id == n->ckpt_id);
 }
 
 static void apply_scale_fold_rule(TkmGraph *g, int nid) {

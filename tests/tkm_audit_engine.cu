@@ -763,6 +763,47 @@ static int test_qknorm_dimensions(int strict_ieee, int verbose) {
     return fails;
 }
 
+static int test_scale_users(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += compare_fused_vs_unfused("Shared scale",
+        "input: 1x4x64\nflow:\n  a: Scale(2) -> { x: Scale(3), y: SiLU } -> Add", 1, strict_ieee, verbose);
+    return fails;
+}
+
+static int test_fusion_chains(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += compare_fused_vs_unfused("QKV branch activations",
+        "input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false)->SiLU, k: FC(64, bias=false), v: FC(64, bias=false)->Tanh } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("QKNorm after activation",
+        "input: 1x5x160\nflow:\n  x: SiLU -> QKNorm(d=80)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("Twin QKNorm",
+        "input: 1x5x64\nflow:\n  x: { l: FC(64, bias=false)->QKNorm, r: FC(64, bias=false) } -> Mul", 1, strict_ieee, verbose);
+    return fails;
+}
+
+static int test_fusion_eps(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += compare_fused_vs_unfused("Q-only norm",
+        "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->QKNorm, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("Q-only RoPE",
+        "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("RoPE theta",
+        "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(theta=10000), k: FC(64, bias=false)->RoPE(theta=500000), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("RoPE scale",
+        "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(scale=2), k: FC(64, bias=false)->RoPE(scale=1), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("RoPE mode",
+        "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(mode=2d), k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    fails += compare_fused_vs_unfused("QKV distinct eps",
+        "input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false)->QKNorm(eps=1e-5), k: FC(64, bias=false)->QKNorm(eps=0.5), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
+    return fails;
+}
+
+static int test_rope_dedup(int strict_ieee, int verbose) {
+    int fails = 0;
+    fails += attention_compare_ref("input: 2x3x64\nflow:\n  a: RoPE(d=64)\n  b: FC(64, bias=false) -> RoPE(d=64, mode=2d)", strict_ieee, verbose);
+    return fails;
+}
+
 static int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */
@@ -8522,6 +8563,10 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.32", "Shared scale folding (scale_users, fusion_guard)", test_scale_users, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8564,6 +8609,10 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.32", "Shared scale folding (scale_users, fusion_guard)", test_scale_users, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");

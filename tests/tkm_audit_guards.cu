@@ -701,9 +701,64 @@ static int test_qknorm_layout(int strict_ieee, int verbose) {
     return fails;
 }
 
+/* Check optimizer decisions even on hosted runners without a GPU. */
+static int test_fusion_contracts(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    const struct {
+        const char *name, *dsl;
+        int scales, qkv, twin, norms, rope_kernels;
+    } cases[] = {
+        {"exclusive scale", "input: 1x4x64\nflow:\n  a: Scale(2) -> Scale(3)", 1,0,0,0,0},
+        {"shared after bypass", "input: 1x4x64\nflow:\n  a: Scale(2) -> Drop(0) -> { x: Scale(3), y: SiLU } -> Add", 2,0,0,0,0},
+        {"pointwise twin", "input: 1x5x64\nflow:\n  a: { l: FC(64, bias=false)->SiLU, r: FC(64, bias=false) } -> Mul", 0,0,1,0,0},
+        {"twin norm", "input: 1x5x64\nflow:\n  a: { l: FC(64, bias=false)->QKNorm, r: FC(64, bias=false) } -> Mul", 0,0,0,1,0},
+        {"matching QK", "input: 1x5x64\nflow:\n  a: { q: FC(64)->QKNorm, k: FC(64)->QKNorm, v: FC(64) } -> GQA(q=1, kv=1, d=64)", 0,1,0,0,0},
+        {"different eps", "input: 1x5x64\nflow:\n  a: { q: FC(64)->QKNorm, k: FC(64)->QKNorm(eps=0.5), v: FC(64) } -> GQA(q=1, kv=1, d=64)", 0,0,0,2,0},
+        {"generic QK", "input: 1x5x80\nflow:\n  a: { q: FC(80)->QKNorm, k: FC(80)->QKNorm, v: FC(80) } -> GQA(q=1, kv=1, d=80)", 0,0,0,2,0},
+        {"V activation", "input: 1x5x64\nflow:\n  a: { q: FC(64), k: FC(64), v: FC(64)->Tanh } -> GQA(q=1, kv=1, d=64)", 0,0,0,0,0},
+        {"Q-only norm", "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->QKNorm, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 0,0,0,1,0},
+        {"Q-only RoPE", "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 0,0,0,0,1},
+        {"RoPE theta", "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(theta=10000), k: FC(64, bias=false)->RoPE(theta=500000), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 0,0,0,0,2},
+        {"RoPE scale", "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(scale=2), k: FC(64, bias=false)->RoPE(scale=1), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 0,0,0,0,2},
+        {"RoPE mode", "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->RoPE(mode=2d), k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 0,0,0,0,2},
+        {"mixed RoPE", "input: 2x3x64\nflow:\n  a: RoPE(d=64)\n  b: FC(64, bias=false) -> RoPE(d=64, mode=2d)", 0,0,0,0,2},
+    };
+    int fails = 0;
+    for (const auto &tc : cases) {
+        TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        if (!g) return fails + 1;
+        char err[320] = {};
+        int ok = tkm_parse_dsl_safe(g, tc.dsl, 1, err, sizeof(err)) &&
+                 tkm_optimize_and_bind_safe(g, err, sizeof(err));
+        int scales = 0, qkv = 0, twin = 0, norms = 0, rope_kernels = 0;
+        for (int i = 0; ok && i < g->num_nodes; ++i) {
+            const TkmNode &n = g->nodes[i];
+            if (n.dead) continue;
+            scales += n.op == OP_SCALE;
+            qkv += n.op == OP_FC_QKV_FUSED;
+            twin += n.op == OP_FC_TWIN_FUSED;
+            if (n.op == OP_QKNORM && !n.q_c && n.plasma_grp >= 0)
+                norms += g->groups[n.plasma_grp].is_qkv_prep != 0;
+            if (n.op == OP_ROPE && n.plasma_grp >= 0)
+                rope_kernels += g->groups[n.plasma_grp].dup_of_group < 0;
+        }
+        if (!ok || scales != tc.scales || qkv != tc.qkv || twin != tc.twin ||
+            norms != tc.norms || rope_kernels != tc.rope_kernels) {
+            printf("  [fusion FAIL] %s scales=%d QKV=%d twin=%d norms=%d RoPE=%d %s\n",
+                   tc.name, scales, qkv, twin, norms, rope_kernels, err);
+            ++fails;
+        } else if (verbose) printf("  [fusion PASS] %s\n", tc.name);
+        tkm_graph_free(g);
+        free(g);
+    }
+    return fails;
+}
+
 extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
     int fails = 0;
     fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.32h", "Compiler decisions (fusion_contracts)",
+                                test_fusion_contracts, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.25", "NVRTC multi-arch SASS zero-spill matrix (spill, bf16, large-C)",
                                 test_1_25_nvrtc_multi_arch_zero_spill, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.26", "KV / Paged-KV sub-graph launch ABI parity (kv, abi)",
