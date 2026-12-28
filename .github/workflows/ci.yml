@@ -104,7 +104,7 @@ jobs:
 
           ./tkm verify-registry
           ./tkm numcheck
-          ./tkm_audit --verbose
+          ./tkm_audit --headless --all-archs --verbose
           ./tkm_audit --layer1 --strict-ieee
 
           ./tkm inspect models/tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
@@ -153,7 +153,7 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --verbose
+          tkm_audit.exe --headless --all-archs --verbose
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm_audit.exe --layer1 --strict-ieee
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -236,3 +236,6 @@ jobs:
         run: |
           make -j
           make gate MULTI_SM=1
+
+      - name: Verify QKNorm outputs and gradients on hardware (strict IEEE)
+        run: ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose

@@ -148,7 +148,7 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
 
 static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
     static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
-    enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 4 };
+    enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 5 };
     TkmSpillJob jobs[NUM_C * NUM_TPL * 2];
     char labels[NUM_C * NUM_TPL * 2][96];
     int nj = 0, fails = 0;
@@ -182,6 +182,13 @@ static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
                              "  temb: @input -> TimeEmbed(32) -> FC(64) -> SiLU -> FC(64)\n"
                              "  a: { x: @input, mod: @temb -> SiLU -> FC(%d) } -> AdaLN(1e-6) -> GELU\n",
                              C, dtype, 2 * C);
+                    break;
+                case 3: /* Complete heads spanning partial or multiple warps. */
+                    if (ci >= 3) continue;
+                    tname = "GenericQKNorm";
+                    snprintf(dsl, sizeof(dsl),
+                             "input: 1x5x%d\ndtype: %s\nflow:\n  x: QKNorm(d=%d)\n",
+                             C, dtype, ci == 2 ? 256 : (ci == 1 ? 2 : 24));
                     break;
                 default: /* Twin-branch GLU (horizontal twin FC merge + dual-track epilogue) */
                     tname = "TwinGLU";
@@ -452,6 +459,24 @@ static int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
         { "pixelshuffle",   "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" },
         { "mrope_sum",      "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" },
         { "moe_topk",       "input: tokens 1x8\nflow:\n  e: Embedding(32, 64)\n  m: MoE(experts=4, top_k=5, interm=64)\n" },
+        { "qkn_grow",       "input: 1x5x60\nflow:\n  x: QKNorm(c=120, d=30)\n" },
+        { "qkn_shrink",     "input: 1x5x120\nflow:\n  x: QKNorm(out=60, d=30)\n" },
+        { "qkn_dim",        "input: 1x5x60\nflow:\n  x: QKNorm(dim=30, d=30)\n" },
+        { "qkn_d_zero",     "input: 1x5x64\nflow:\n  x: QKNorm(d=0)\n" },
+        { "qkn_d_frac",     "input: 1x5x60\nflow:\n  x: QKNorm(d=6.5)\n" },
+        { "qkn_d_round",    "input: 1x5x60\nflow:\n  x: QKNorm(d=6.0000001)\n" },
+        { "qkn_d_suffix",   "input: 1x5x60\nflow:\n  x: QKNorm(d=6x)\n" },
+        { "qkn_d_neg",      "input: 1x5x60\nflow:\n  x: QKNorm(d=-6)\n" },
+        { "qkn_d_nan",      "input: 1x5x64\nflow:\n  x: QKNorm(d=nan)\n" },
+        { "qkn_d_inf",      "input: 1x5x64\nflow:\n  x: QKNorm(d=inf)\n" },
+        { "qkn_d_range",    "input: 1x5x64\nflow:\n  x: QKNorm(d=2147483648)\n" },
+        { "qkn_partial",    "input: 1x4x96\nflow:\n  x: QKNorm\n" },
+        { "qkn_zero_eps",   "input: 1x4x64\nflow:\n  x: QKNorm(eps=0)\n" },
+        { "qkn_nan_eps",    "input: 1x4x64\nflow:\n  x: QKNorm(eps=nan)\n" },
+        { "qkn_inf_eps",    "input: 1x4x64\nflow:\n  x: QKNorm(eps=1e50)\n" },
+        { "qkn_eps",        "input: 1x4x64\nflow:\n  x: QKNorm(d=64, eps=-1)\n" },
+        { "qkn_odd",        "input: 1x4x96\nflow:\n  x: QKNorm(d=3)\n" },
+        { "qkn_too_wide",   "input: 1x4x64\nflow:\n  x: QKNorm(d=128)\n" },
         { "rope2d_odd",     "input: 1x5x80\nflow:\n  r: RoPE(mode=2d, d=80)\n" },
         { "conv1d_groups",  "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" },
         { "gdn_hd",         "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" },
@@ -647,8 +672,38 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
 /* =========================================================================
    Public entry points
    ========================================================================= */
+static int test_qknorm_layout(int strict_ieee, int verbose) {
+    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    if (!g) return 1;
+    char err[512] = {};
+    const char *dsl = "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)";
+    int ok = tkm_parse_dsl_safe(g, dsl, 1, err, sizeof(err)) &&
+             tkm_optimize_and_bind_safe(g, err, sizeof(err));
+    int fails = 0;
+    if (!ok || g->num_groups != 2 || !g->groups[1].is_qkv_prep ||
+        g->groups[1].count != 1 || g->nodes[g->groups[1].node_ids[0]].op != OP_QKNORM) {
+        printf("  [QKNorm FAIL] missing dedicated reduction after SiLU: %s\n", err);
+        ++fails;
+    }
+    tkm_graph_free(g);
+    free(g);
+
+    // 16 rows per tile x 2^27 heads exceeds INT_MAX. Compile without allocating
+    // the huge GPU arena or executing a kernel with a deliberately large shape.
+    char *src = guard_codegen_from_dsl("input: 1x1x268435456\nflow:\n  x: QKNorm(d=2)", 1);
+    if (!src || !strstr(src, "2147483648ULL") ||
+        !tkm_audit_nvrtc_verify_zero_spill_ex(src, 0, strict_ieee, 0, err, sizeof(err))) {
+        printf("  [QKNorm FAIL] wide tile code generation: %s\n", err);
+        ++fails;
+    }
+    if (src) tkm_free_string(src);
+    if (verbose && !fails) printf("  [QKNorm] isolated reduction and wide tile verified\n");
+    return fails;
+}
+
 extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
     int fails = 0;
+    fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.25", "NVRTC multi-arch SASS zero-spill matrix (spill, bf16, large-C)",
                                 test_1_25_nvrtc_multi_arch_zero_spill, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.26", "KV / Paged-KV sub-graph launch ABI parity (kv, abi)",

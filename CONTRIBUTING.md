@@ -64,6 +64,8 @@ GitHub Actions runs on **CPU-only runners** (`ubuntu-22.04` and `windows-2022`) 
 | Static 2D `__shared__` bank-conflict lint | Linux + Windows | `scripts/check_spills.{sh,ps1}` |
 | Multi-SM PTXAS zero-spill sweep (`sm_75..90`) | Linux (`check_spills.sh`) | `MULTI_SM=1` (`sm_75..120` on CUDA 13.x) |
 | Registry, `numcheck`, headless Layer-1 & `--strict-ieee` | Linux + Windows | `tkm_audit --headless --layer1` |
+| QKNorm layout, wide tile compilation and CPU FP64 gradients | Linux + Windows headless audit | `tkm_audit -f qknorm_layout` and `tkm_audit --headless -f fd64` |
+| QKNorm numerical GPU regression | Manual GPU workflow only | `tkm_audit -f qknorm_dimensions --strict-ieee` |
 | CodeQL static security & UB analysis | Linux | — |
 | **Live GPU `tkm_audit` (NVRTC SASS, FlashAttn, MoE, GDN, KV)** | *Skipped (no GPU)* | **Required** (`make gate` / `.\build.bat gate`) |
 | **4-Tool `compute-sanitizer` (`memcheck`/`initcheck`/`synccheck`/`racecheck`)** | *Skipped (no GPU)* | **Required** for any kernel/codegen/graph PR |
