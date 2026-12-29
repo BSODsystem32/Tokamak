@@ -257,6 +257,7 @@ jobs:
             ./tkm_audit --sanitizer-fast
             make gate MULTI_SM=1
             ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose
+            TKM_NO_CACHE=1 ./tkm_audit -f nvrtc_targets --verbose
             ./tkm_audit -f spill --all-archs -v
           } 2>&1 | tee "$RUNNER_TEMP/tokamak-gpu-gate.log"
 

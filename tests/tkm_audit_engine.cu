@@ -12,8 +12,10 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <errno.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
 #define tkm_test_mkdir(d) _mkdir(d)
 #define tkm_test_rmdir(d) _rmdir(d)
 #else
@@ -27,6 +29,8 @@
 #include <cuda_bf16.h>
 #include <vector>
 #include "../src/tkm_cuda_dispatch.cuh"
+#include <cuda.h>
+#include <nvrtc.h>
 
 size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
 void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
@@ -1087,6 +1091,125 @@ static int test_kv_layout(int strict_ieee, int verbose) {
         fails += !ok;
         tkm_runtime_free(rt);
     }
+    return fails;
+}
+
+struct AuditNvrtcImage {
+    int calls;
+    const char *format;
+};
+
+static void audit_nvrtc_image(const char *image, size_t bytes, uint32_t is_cubin, void *context) {
+    AuditNvrtcImage *seen = (AuditNvrtcImage*)context;
+    ++seen->calls;
+    // Check the bytes passed to the loader independently of the cache header.
+    bool elf = bytes >= 4 && memcmp(image, "\177ELF", 4) == 0;
+    bool ptx = bytes && !elf && image[bytes - 1] == '\0' &&
+               strstr(image, ".version") && strstr(image, ".target");
+    seen->format = elf && is_cubin == 1 ? "CUBIN" : ptx && is_cubin == 0 ? "PTX" : "invalid";
+}
+
+static int audit_nvrtc_arch_probe(int strict, int sm, int target, int *buf, const char *dir,
+                                  bool expect_hit, bool reject, int verbose) {
+    const char *src = "extern \"C\" __global__ void audit_nvrtc_arch(int *out) { *out = __CUDA_ARCH__; }\n";
+    AuditNvrtcImage seen = {0, "none"};
+    TkmNvrtcProbe probe = {dir, audit_nvrtc_image, &seen, reject};
+    CUmodule mod = NULL;
+    size_t h0, m0, h1, m1;
+    tkm_nvrtc_cache_get_stats(&h0, &m0);
+    int loaded = tkm_compile_nvrtc_for_archs(strict, TKM_DTYPE_FP16, 1, src,
+                                             "audit_nvrtc_target.cu", &mod, &target, 1, &probe);
+    tkm_nvrtc_cache_get_stats(&h1, &m1);
+    const char *expected = target == sm ? "CUBIN" : "PTX";
+    bool ok = seen.calls == 1 && strcmp(seen.format, expected) == 0 &&
+              h1 - h0 == (size_t)expect_hit && m1 - m0 == (size_t)!expect_hit;
+    int value = -1;
+    if (reject) {
+        // Only this probe owns dir. A rejected fresh image must leave no entry or temporary file.
+        int files = tkm_nvrtc_cache_clear(dir);
+        if (files) fprintf(stderr, "[L1.40] Rejected image left %d cache files\n", files);
+        ok = ok && !loaded && !mod && files == 0;
+    } else {
+        CUfunction fn;
+        void *args[] = {&buf};
+        ok = ok && loaded && mod &&
+             cuModuleGetFunction(&fn, mod, "audit_nvrtc_arch") == CUDA_SUCCESS &&
+             cudaMemset(buf, 0, sizeof(int)) == cudaSuccess &&
+             cuLaunchKernel(fn, 1,1,1, 1,1,1, 0,NULL,args,NULL) == CUDA_SUCCESS &&
+             cudaMemcpy(&value, buf, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             value == 10 * target;
+    }
+    if (mod && cuModuleUnload(mod) != CUDA_SUCCESS) ok = false;
+    if (verbose || !ok)
+        printf("  [dispatch %s] target=%d expected=%s/%s image=%s loads=%d hits=%zu misses=%zu "
+               "__CUDA_ARCH__=%d\n", reject ? "reject" : "run", target, expected,
+               expect_hit ? "hit" : "miss", seen.format, seen.calls, h1-h0, m1-m0, value);
+    return !ok;
+}
+
+static bool audit_nvrtc_temp_dir(char *dir, size_t cap) {
+#ifdef _WIN32
+    const char *root = getenv("TEMP");
+    int pid = _getpid();
+#else
+    const char *root = getenv("TMPDIR");
+    int pid = (int)getpid();
+#endif
+    for (int i = 0; i < 32; ++i) {
+        int n = snprintf(dir, cap, "%s/tkm_nvrtc_%d_%d", root && *root ? root : ".", pid, i);
+        if (n <= 0 || (size_t)n >= cap) return false;
+        if (tkm_test_mkdir(dir) == 0) return true;
+        if (errno != EEXIST) return false;
+    }
+    return false;
+}
+
+static int test_nvrtc_targets(int strict_ieee, int verbose) {
+    int fails = 0;
+    const int archs[] = {89, 75, 90, 80};
+    if (tkm_nvrtc_target(120, TKM_DTYPE_FP16, archs, 4) != 90 ||
+        tkm_nvrtc_target(86, TKM_DTYPE_BF16, archs, 4) != 80 ||
+        tkm_nvrtc_target(75, TKM_DTYPE_BF16, archs, 4) != 0 ||
+        tkm_nvrtc_target(70, TKM_DTYPE_FP16, archs, 4) != 0) ++fails;
+    int dev, count;
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+        nvrtcGetNumSupportedArchs(&count) != NVRTC_SUCCESS || count < 1) return 1;
+    int *supported = (int*)malloc(count * sizeof(int));
+    if (!supported || nvrtcGetSupportedArchs(supported) != NVRTC_SUCCESS) { free(supported); return 1; }
+    int sm = 10 * prop.major + prop.minor;
+    int top = tkm_nvrtc_target(sm, TKM_DTYPE_FP16, supported, count);
+    int lower = tkm_nvrtc_target(top-1, TKM_DTYPE_FP16, supported, count);
+    free(supported);
+    const size_t bytes = sizeof(int);
+    int *buf = NULL;
+    if (!top || cudaMalloc(&buf, bytes) != cudaSuccess) return 1;
+    char dir[960];
+    if (!audit_nvrtc_temp_dir(dir, sizeof(dir))) {
+        fprintf(stderr, "[L1.40] Cannot create isolated NVRTC cache directory\n");
+        cudaFree(buf);
+        return 1;
+    }
+    const char *off = getenv("TKM_NO_CACHE");
+    bool cached = !(off && (!strcmp(off, "1") || !strcmp(off, "true") || !strcmp(off, "TRUE")));
+    if (verbose || !lower || top < sm)
+        printf("  [L1.40 %s] device=%d top=%d native=%s lower=%s cache=%s\n",
+               !lower || top < sm ? "PARTIAL" : "coverage", sm, top,
+               top == sm ? "yes" : "unavailable", lower ? "yes" : "unavailable",
+               cached ? "enabled" : "disabled");
+
+    fails += audit_nvrtc_arch_probe(strict_ieee, sm, top, buf, dir, false, true, verbose);
+    for (int pass = 0; pass < 2; ++pass) {
+        bool hit = cached && pass == 1;
+        fails += audit_nvrtc_arch_probe(strict_ieee, sm, top, buf, dir, hit, false, verbose);
+        if (lower) fails += audit_nvrtc_arch_probe(strict_ieee, sm, lower, buf, dir, hit, false, verbose);
+    }
+    int files = tkm_nvrtc_cache_clear(dir);
+    if (tkm_test_rmdir(dir) != 0 || files != (cached ? (lower ? 2 : 1) : 0)) {
+        fprintf(stderr, "[L1.40] Unexpected cache contents or cleanup failure (%d files)\n", files);
+        ++fails;
+    }
+    if (cudaFree(buf) != cudaSuccess) ++fails;
     return fails;
 }
 
@@ -8893,6 +9016,7 @@ extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Latest Engine Summary: %d failure(s)\n", fails);
@@ -8944,6 +9068,7 @@ extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
     fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
+    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
     fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");

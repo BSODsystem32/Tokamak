@@ -479,14 +479,14 @@ static std::atomic<size_t> g_nvrtc_cache_hits{0};
 static std::atomic<size_t> g_nvrtc_cache_misses{0};
 static std::atomic<uint64_t> g_nvrtc_tmp_seq{0};
 
-static int nvrtc_cache_is_enabled(char *out_dir, size_t dir_cap) {
+static int nvrtc_cache_is_enabled(char *out_dir, size_t dir_cap, const char *override_dir = NULL) {
     const char *no_cache = getenv("TKM_NO_CACHE");
     if (no_cache && (strcmp(no_cache, "1") == 0 ||
                      strcmp(no_cache, "true") == 0 ||
                      strcmp(no_cache, "TRUE") == 0)) {
         return 0;
     }
-    const char *env_dir = getenv("TKM_CACHE_DIR");
+    const char *env_dir = override_dir ? override_dir : getenv("TKM_CACHE_DIR");
     const char *dir = (env_dir && env_dir[0] != '\0') ? env_dir : ".tkm_cache";
     size_t dlen = strlen(dir);
     while (dlen > 1 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\')) dlen--;
@@ -518,7 +518,17 @@ static void nvrtc_ensure_dir_recursive(const char *dir_path) {
 #endif
 }
 
-static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mod) {
+static CUresult nvrtc_load_image(CUmodule *out_mod, const char *image, size_t bytes,
+                                 uint32_t is_cubin, const TkmNvrtcProbe *probe) {
+    if (probe) {
+        probe->inspect(image, bytes, is_cubin, probe->context);
+        if (probe->reject_load) return CUDA_ERROR_INVALID_IMAGE;
+    }
+    return cuModuleLoadDataEx(out_mod, image, 0, 0, 0);
+}
+
+static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mod,
+                                        const TkmNvrtcProbe *probe) {
     FILE *fp = fopen(cache_file, "rb");
     if (!fp) return 0;
     TkmJitCacheHeader hdr;
@@ -553,7 +563,7 @@ static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mo
         return 0;
     }
 
-    CUresult cr = cuModuleLoadDataEx(out_mod, buf, 0, 0, 0);
+    CUresult cr = nvrtc_load_image(out_mod, buf, sz, hdr.is_cubin, probe);
     free(buf);
     if (cr != CUDA_SUCCESS) {
         remove(cache_file);
@@ -630,6 +640,33 @@ static void nvrtc_dump_compile_log(nvrtcProgram prog, const char *uname) {
 
 int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
                                      const char *cuda_src, const char *unit_name, CUmodule *out_mod) {
+    int count = 0;
+    nvrtcResult status = nvrtcGetNumSupportedArchs(&count);
+    if (status != NVRTC_SUCCESS || count <= 0) {
+        fprintf(stderr, "[NVRTC Error] Cannot query supported targets: %s (count=%d)\n",
+                nvrtcGetErrorString(status), count);
+        return 0;
+    }
+    int *supported = (int*)malloc((size_t)count * sizeof(int));
+    if (!supported) return 0;
+    status = nvrtcGetSupportedArchs(supported);
+    int ok = 0;
+    if (status == NVRTC_SUCCESS) {
+        ok = tkm_compile_nvrtc_for_archs(strict_ieee, dtype, infer_only, cuda_src, unit_name,
+                                         out_mod, supported, count, NULL);
+    } else {
+        fprintf(stderr, "[NVRTC Error] Cannot enumerate supported targets: %s\n", nvrtcGetErrorString(status));
+    }
+    free(supported);
+    return ok;
+}
+
+/* The audit supplies a restricted list to exercise the real PTX path on a
+   newer GPU without installing a second toolkit or changing device state. */
+int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
+                                const char *cuda_src, const char *unit_name, CUmodule *out_mod,
+                                const int *supported, int count, const TkmNvrtcProbe *probe) {
+    if (probe && (!probe->inspect || !probe->cache_dir || !*probe->cache_dir)) return 0;
     if (!cuda_src || !out_mod) {
         fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
         return 0;
@@ -645,26 +682,40 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     snprintf(full_src, full_len, "%s%s%s\n%s", dtype_hdr, infer_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
     size_t src_bytes = strlen(full_src);
 
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int major = 8, minor = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-
-    int nvrtc_maj = 0, nvrtc_min = 0;
-    nvrtcVersion(&nvrtc_maj, &nvrtc_min);
-    int drv_ver = 0;
-    cuDriverGetVersion(&drv_ver);
+    int dev = 0, major = 0, minor = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[NVRTC Error] Cannot query device architecture: %s\n", cudaGetErrorString(err));
+        free(full_src);
+        return 0;
+    }
+    int device_sm = major * 10 + minor;
+    int target = tkm_nvrtc_target(device_sm, dtype, supported, count);
+    if (!target) {
+        fprintf(stderr, "[NVRTC Error] No compatible %s target for sm_%d.\n",
+                dtype == TKM_DTYPE_BF16 ? "BF16" : "FP16", device_sm);
+        free(full_src);
+        return 0;
+    }
+    int nvrtc_maj = 0, nvrtc_min = 0, drv_ver = 0;
+    if (nvrtcVersion(&nvrtc_maj, &nvrtc_min) != NVRTC_SUCCESS ||
+        cuDriverGetVersion(&drv_ver) != CUDA_SUCCESS) {
+        fprintf(stderr, "[NVRTC Error] Cannot determine NVRTC or CUDA driver version.\n");
+        free(full_src);
+        return 0;
+    }
 
     char cache_dir[960];
     char cache_file[1152];
-    int use_cache = nvrtc_cache_is_enabled(cache_dir, sizeof(cache_dir));
+    int use_cache = nvrtc_cache_is_enabled(cache_dir, sizeof(cache_dir), probe ? probe->cache_dir : NULL);
     if (use_cache) {
         TkmSha256Ctx hctx;
         sha256_init(&hctx);
         const char *tag = "TKM_JIT_CACHE_V1";
         sha256_update(&hctx, tag, strlen(tag) + 1);
-        int32_t meta[6] = { nvrtc_maj, nvrtc_min, drv_ver, major, minor, strict_ieee ? 1 : 0 };
+        int32_t meta[7] = { nvrtc_maj, nvrtc_min, drv_ver, major, minor, strict_ieee ? 1 : 0, target };
         sha256_update(&hctx, meta, sizeof(meta));
         sha256_update(&hctx, full_src, src_bytes);
         uint8_t key[32];
@@ -679,7 +730,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
         hex[64] = '\0';
         int pn = snprintf(cache_file, sizeof(cache_file), "%s/%s.tkmjit", cache_dir, hex);
         if (pn > 0 && (size_t)pn < sizeof(cache_file)) {
-            if (nvrtc_try_load_cached_module(cache_file, out_mod)) {
+            if (nvrtc_try_load_cached_module(cache_file, out_mod, probe)) {
                 g_nvrtc_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 free(full_src);
                 return 1;
@@ -696,7 +747,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     uint32_t is_cubin = 0;
 
 #if CUDA_VERSION >= 11010
-    {
+    if (target == device_sm) {
         nvrtcProgram prog_sm;
         NVRTC_CHECK(nvrtcCreateProgram(&prog_sm, full_src, uname, 0, NULL, NULL));
         char sm_opt[32];
@@ -734,7 +785,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
             return 0;
         }
         char arch_opt[32];
-        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", major, minor);
+        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d", target);
         const char *opts_fast[]   = { arch_opt, "--use_fast_math", "-std=c++14" };
         const char *opts_strict[] = { arch_opt, "-std=c++14" };
         const char **opts = strict_ieee ? opts_strict : opts_fast;
@@ -762,18 +813,21 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     }
     free(full_src);
 
-    if (use_cache && bin_buf && bin_sz > 0) {
-        nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
-    }
-
-    CUresult cr = cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0);
-    free(bin_buf);
+    CUresult cr = nvrtc_load_image(out_mod, bin_buf, bin_sz, is_cubin, probe);
     if (cr != CUDA_SUCCESS) {
-        const char *es = NULL;
-        cuGetErrorString(cr, &es);
-        fprintf(stderr, "[NVRTC Error] cuModuleLoadDataEx failed: %s\n", es ? es : "unknown");
+        if (!probe || !probe->reject_load) {
+            const char *es = NULL;
+            cuGetErrorString(cr, &es);
+            fprintf(stderr, "[NVRTC Error] %s: cannot load %s_%d on sm_%d (driver %d): %s\n",
+                    uname, is_cubin ? "sm" : "compute", target, device_sm, drv_ver, es ? es : "unknown");
+        }
+        free(bin_buf);
         return 0;
     }
+    if (use_cache && bin_sz > 0) {
+        nvrtc_store_cached_module(cache_dir, cache_file, bin_buf, bin_sz, is_cubin);
+    }
+    free(bin_buf);
     return 1;
 }
 

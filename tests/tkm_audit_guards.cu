@@ -804,8 +804,23 @@ static int test_kv_layout_guard(int, int) {
     return !ok;
 }
 
+static int test_nvrtc_target_policy(int, int) {
+    // Unsorted, with holes, duplicates and a target above the device.
+    const int archs[] = {90, 75, 80, 80, 120};
+    return tkm_nvrtc_target(86, TKM_DTYPE_FP16, archs, 5) != 80 ||
+           tkm_nvrtc_target(75, TKM_DTYPE_FP16, archs, 5) != 75 ||
+           tkm_nvrtc_target(75, TKM_DTYPE_BF16, archs, 5) != 0 ||
+           tkm_nvrtc_target(80, TKM_DTYPE_BF16, archs, 5) != 80 ||
+           tkm_nvrtc_target(100, TKM_DTYPE_BF16, archs, 5) != 90 ||
+           tkm_nvrtc_target(130, TKM_DTYPE_FP16, archs, 5) != 120 ||
+           tkm_nvrtc_target(70, TKM_DTYPE_FP16, archs, 5) != 0 ||
+           tkm_nvrtc_target(86, TKM_DTYPE_FP16, archs, 0) != 0 ||
+           tkm_nvrtc_target(86, TKM_DTYPE_FP16, NULL, 1) != 0;
+}
+
 extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
     int fails = 0;
+    fails += tkm_audit_run_case("L1.40h", "NVRTC host target selection (nvrtc_policy)", test_nvrtc_target_policy, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.39h", "KV decode eligibility (kv_layout_guard)", test_kv_layout_guard, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.38h", "KV launch bounds (kv_grid_limits)", test_kv_grid_limits, strict_ieee, verbose);
     fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
