@@ -58,6 +58,32 @@ Builds inherit `CUDA_HOME`, `CUDA_PATH`, `PATH` and `LD_LIBRARY_PATH`.
 Driver stubs are for hosted headless jobs only. The self-hosted GPU gate
 continues to use the installed driver and toolkit.
 
+## Windows toolkit and Linux compiler cache
+
+The Windows job restores a separate CUDA 12.6.3 archive under
+`RUNNER_TEMP/tkm-cuda-win-v2`. It checks the nvcc toolchain, libdevice,
+headers, import libraries and runtime DLLs including the NVRTC builtins.
+Only the primary `nvrtc64_120_0.dll` satisfies the CUDA 12.6 runtime
+check, even when `nvrtc64_120_0.alt.dll` is present. An incomplete
+restore stays separate from the installation under Program Files. The
+network installer runs only when that installation also fails verification.
+Download, installer and validation failures stop the job. A main push can
+stage a fresh toolkit for caching. Publication follows a successful build
+and audit. The job can still use a verified system copy if staging fails.
+
+Linux builds use `nproc` to bound Make parallelism. `CC_LAUNCHER` is
+optional and only prefixes compilation of C and CUDA objects. Link commands,
+the CodeQL compiler and the multi-SM spill sweep run directly. Compare the
+cumulative sccache counters after the core and SDK phases. A compiler
+cache hit counts one compiler operation and does not replace a spill check.
+
+Inspect the commands without executing a build on Linux.
+
+```sh
+make -nB -j2 all
+make -nB -j2 CC_LAUNCHER=sccache all
+```
+
 Run the helper tests from the repository root with Python 3.
 
 ```sh

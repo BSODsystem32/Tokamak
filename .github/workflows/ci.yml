@@ -71,17 +71,22 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
         run: |
           nvcc --version
+          jobs="$(nproc)"
+          echo "GNU Make build limit: $jobs jobs"
           python3 scripts/ci/metrics.py phase "Core build"
-          make -j CC_LAUNCHER=sccache
+          make -j"$jobs" CC_LAUNCHER=sccache
+          echo "Cumulative sccache counters after core build"
+          sccache --show-stats || echo "::warning::Unable to read sccache counters"
           python3 scripts/ci/metrics.py phase "Examples and SDK link"
-          make -j CC_LAUNCHER=sccache \
+          make -j"$jobs" CC_LAUNCHER=sccache \
             mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static \
             hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static \
             hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static \
             tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static \
             tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static \
             align_finetune align_finetune_static sdk_minimal sdk_minimal_static dist-sdk-check
-          sccache --show-stats || true
+          echo "Cumulative sccache counters after examples and SDK"
+          sccache --show-stats || echo "::warning::Unable to read sccache counters"
 
           python3 scripts/ci/metrics.py phase "Static multi-SM spill"
           sh scripts/check_spills.sh
@@ -122,31 +127,27 @@ jobs:
           test -s generated_tiny_dit.cu
 
       # ================= Windows Workflow =================
-      - name: Cache CUDA 12.6 on Windows
+      - name: Restore CUDA 12.6 on Windows
         if: runner.os == 'Windows'
         id: cache-cuda-win
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6
-          key: cuda-12.6.3-win-min-v1
+          path: ${{ runner.temp }}/tkm-cuda-win-v2
+          key: cuda-v2-windows2022-${{ runner.arch }}-12.6.3-full-${{ hashFiles('scripts/ci/setup_cuda_windows.py') }}
 
-      - name: Install CUDA 12.6 on Windows
+      - name: Check or install CUDA 12.6 on Windows
         if: runner.os == 'Windows'
+        id: cuda-windows
         shell: pwsh
+        env:
+          EXACT_HIT: ${{ steps.cache-cuda-win.outcome == 'success' && steps.cache-cuda-win.outputs.cache-hit == 'true' }}
+          PUBLISH_CUDA: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-cuda-win.outcome == 'success' }}
         run: |
           python scripts/ci/metrics.py phase "CUDA setup and MSVC"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
-          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) {
-            Write-Host "Downloading NVIDIA CUDA 12.6.3 Network Installer..."
-            curl.exe -sSL -o cuda_net.exe "https://developer.download.nvidia.com/compute/cuda/12.6.3/network_installers/cuda_12.6.3_windows_network.exe"
-            Write-Host "Installing minimal CUDA sub-packages (nvcc, cudart, nvrtc, cublas)..."
-            Start-Process -FilePath ".\cuda_net.exe" -ArgumentList "-s -n nvcc_12.6 cudart_12.6 nvrtc_12.6 nvrtc_dev_12.6 cublas_12.6 cublas_dev_12.6" -Wait -NoNewWindow
-          } else {
-            Write-Host "Restored CUDA 12.6 from cache."
-          }
-          echo "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          echo "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          python -B scripts/ci/setup_cuda_windows.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Setup MSVC on Windows
         if: runner.os == 'Windows'
@@ -205,9 +206,19 @@ jobs:
         if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
         env:
           CI_JOB_STATUS: ${{ job.status }}
-          CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit || steps.cache-cuda-win.outputs.cache-hit }}
-          CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source }}
+          CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit || steps.cuda-windows.outputs.cache-hit }}
+          CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source || steps.cuda-windows.outputs.source }}
         run: python scripts/ci/metrics.py report
+
+      - name: Publish validated Windows toolkit
+        if: >-
+          runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.cuda-windows.outputs.source == 'staged' && steps.cache-cuda-win.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tkm-cuda-win-v2
+          key: ${{ steps.cache-cuda-win.outputs.cache-primary-key }}
 
   asan-ubsan-and-lint:
     name: ASan + UBSan Audit & Script Lint (ubuntu-22.04)
@@ -238,7 +249,7 @@ jobs:
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
           python3 scripts/ci/metrics.py phase "Sanitized build"
-          make -j SANITIZE=1 tkm_audit
+          make -j"$(nproc)" SANITIZE=1 tkm_audit
           python3 scripts/ci/metrics.py phase "Sanitized audit"
           ./tkm_audit --headless --verbose
 
@@ -267,7 +278,7 @@ jobs:
             command -v compute-sanitizer
             compute-sanitizer --version
             nvcc --version
-            make -j
+            make -j"$(nproc)"
             python3 tests/audit_contract.py --gpu
             # This mode fails if the CUDA runtime cannot access a GPU.
             ./tkm_audit --sanitizer-fast
