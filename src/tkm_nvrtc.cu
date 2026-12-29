@@ -479,14 +479,14 @@ static std::atomic<size_t> g_nvrtc_cache_hits{0};
 static std::atomic<size_t> g_nvrtc_cache_misses{0};
 static std::atomic<uint64_t> g_nvrtc_tmp_seq{0};
 
-static int nvrtc_cache_is_enabled(char *out_dir, size_t dir_cap) {
+static int nvrtc_cache_is_enabled(char *out_dir, size_t dir_cap, const char *override_dir = NULL) {
     const char *no_cache = getenv("TKM_NO_CACHE");
     if (no_cache && (strcmp(no_cache, "1") == 0 ||
                      strcmp(no_cache, "true") == 0 ||
                      strcmp(no_cache, "TRUE") == 0)) {
         return 0;
     }
-    const char *env_dir = getenv("TKM_CACHE_DIR");
+    const char *env_dir = override_dir ? override_dir : getenv("TKM_CACHE_DIR");
     const char *dir = (env_dir && env_dir[0] != '\0') ? env_dir : ".tkm_cache";
     size_t dlen = strlen(dir);
     while (dlen > 1 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\')) dlen--;
@@ -518,7 +518,17 @@ static void nvrtc_ensure_dir_recursive(const char *dir_path) {
 #endif
 }
 
-static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mod) {
+static CUresult nvrtc_load_image(CUmodule *out_mod, const char *image, size_t bytes,
+                                 uint32_t is_cubin, const TkmNvrtcProbe *probe) {
+    if (probe) {
+        probe->inspect(image, bytes, is_cubin, probe->context);
+        if (probe->reject_load) return CUDA_ERROR_INVALID_IMAGE;
+    }
+    return cuModuleLoadDataEx(out_mod, image, 0, 0, 0);
+}
+
+static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mod,
+                                        const TkmNvrtcProbe *probe) {
     FILE *fp = fopen(cache_file, "rb");
     if (!fp) return 0;
     TkmJitCacheHeader hdr;
@@ -553,7 +563,7 @@ static int nvrtc_try_load_cached_module(const char *cache_file, CUmodule *out_mo
         return 0;
     }
 
-    CUresult cr = cuModuleLoadDataEx(out_mod, buf, 0, 0, 0);
+    CUresult cr = nvrtc_load_image(out_mod, buf, sz, hdr.is_cubin, probe);
     free(buf);
     if (cr != CUDA_SUCCESS) {
         remove(cache_file);
@@ -628,12 +638,6 @@ static void nvrtc_dump_compile_log(nvrtcProgram prog, const char *uname) {
 
 } /* anonymous namespace */
 
-/* The audit supplies a restricted list to exercise the real PTX path on a
-   newer GPU without installing a second toolkit or changing device state. */
-int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
-                                const char *cuda_src, const char *unit_name, CUmodule *out_mod,
-                                const int *supported, int count);
-
 int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_only,
                                      const char *cuda_src, const char *unit_name, CUmodule *out_mod) {
     int count = 0;
@@ -649,7 +653,7 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     int ok = 0;
     if (status == NVRTC_SUCCESS) {
         ok = tkm_compile_nvrtc_for_archs(strict_ieee, dtype, infer_only, cuda_src, unit_name,
-                                          out_mod, supported, count);
+                                         out_mod, supported, count, NULL);
     } else {
         fprintf(stderr, "[NVRTC Error] Cannot enumerate supported targets: %s\n", nvrtcGetErrorString(status));
     }
@@ -657,9 +661,12 @@ int tkm_gpu_compile_nvrtc_module_ex2(int strict_ieee, TkmDType dtype, int infer_
     return ok;
 }
 
+/* The audit supplies a restricted list to exercise the real PTX path on a
+   newer GPU without installing a second toolkit or changing device state. */
 int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
                                 const char *cuda_src, const char *unit_name, CUmodule *out_mod,
-                                const int *supported, int count) {
+                                const int *supported, int count, const TkmNvrtcProbe *probe) {
+    if (probe && (!probe->inspect || !probe->cache_dir || !*probe->cache_dir)) return 0;
     if (!cuda_src || !out_mod) {
         fprintf(stderr, "[NVRTC Error] Null cuda_src or out_mod passed to tkm_gpu_compile_nvrtc_module.\n");
         return 0;
@@ -702,7 +709,7 @@ int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
 
     char cache_dir[960];
     char cache_file[1152];
-    int use_cache = nvrtc_cache_is_enabled(cache_dir, sizeof(cache_dir));
+    int use_cache = nvrtc_cache_is_enabled(cache_dir, sizeof(cache_dir), probe ? probe->cache_dir : NULL);
     if (use_cache) {
         TkmSha256Ctx hctx;
         sha256_init(&hctx);
@@ -723,7 +730,7 @@ int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
         hex[64] = '\0';
         int pn = snprintf(cache_file, sizeof(cache_file), "%s/%s.tkmjit", cache_dir, hex);
         if (pn > 0 && (size_t)pn < sizeof(cache_file)) {
-            if (nvrtc_try_load_cached_module(cache_file, out_mod)) {
+            if (nvrtc_try_load_cached_module(cache_file, out_mod, probe)) {
                 g_nvrtc_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 free(full_src);
                 return 1;
@@ -806,12 +813,14 @@ int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
     }
     free(full_src);
 
-    CUresult cr = cuModuleLoadDataEx(out_mod, bin_buf, 0, 0, 0);
+    CUresult cr = nvrtc_load_image(out_mod, bin_buf, bin_sz, is_cubin, probe);
     if (cr != CUDA_SUCCESS) {
-        const char *es = NULL;
-        cuGetErrorString(cr, &es);
-        fprintf(stderr, "[NVRTC Error] %s: cannot load %s_%d on sm_%d (driver %d): %s\n",
-                uname, is_cubin ? "sm" : "compute", target, device_sm, drv_ver, es ? es : "unknown");
+        if (!probe || !probe->reject_load) {
+            const char *es = NULL;
+            cuGetErrorString(cr, &es);
+            fprintf(stderr, "[NVRTC Error] %s: cannot load %s_%d on sm_%d (driver %d): %s\n",
+                    uname, is_cubin ? "sm" : "compute", target, device_sm, drv_ver, es ? es : "unknown");
+        }
         free(bin_buf);
         return 0;
     }

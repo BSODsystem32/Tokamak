@@ -2,6 +2,7 @@
 #pragma once
 
 #include "tkm.h"
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <limits.h>
 #include <stdio.h>
@@ -66,3 +67,15 @@ static inline int tkm_nvrtc_target(int device_sm, TkmDType dtype, const int *sup
     }
     return best;
 }
+
+/* Per-call audit hook. Production passes NULL and uses the normal cache and driver. */
+struct TkmNvrtcProbe {
+    const char *cache_dir;
+    void (*inspect)(const char *image, size_t bytes, uint32_t is_cubin, void *context);
+    void *context;
+    bool reject_load;
+};
+
+int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
+                                const char *cuda_src, const char *unit_name, CUmodule *out_mod,
+                                const int *supported, int count, const TkmNvrtcProbe *probe);
