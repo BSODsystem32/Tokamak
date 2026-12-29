@@ -115,9 +115,8 @@ jobs:
 
           ./tkm verify-registry
           ./tkm numcheck
-          python3 tests/audit_contract.py
-          ./tkm_audit --headless --all-archs --verbose
-          ./tkm_audit --headless --layer1 --strict-ieee
+          python3 tests/test_audit_contract.py
+          python3 tests/audit_contract.py --ci
 
           ./tkm inspect models/tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           ./tkm inspect models/tiny_dit_flow.tkm --batch 2 --emit generated_tiny_dit.cu
@@ -165,11 +164,9 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
-          python tests\audit_contract.py
+          python tests\test_audit_contract.py
           if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --headless --all-archs --verbose
-          if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --headless --layer1 --strict-ieee
+          python tests\audit_contract.py --ci
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe inspect models\tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -255,6 +252,7 @@ jobs:
             compute-sanitizer --version
             nvcc --version
             make -j
+            python3 tests/audit_contract.py --gpu
             # This mode fails if the CUDA runtime cannot access a GPU.
             ./tkm_audit --sanitizer-fast
             make gate MULTI_SM=1
