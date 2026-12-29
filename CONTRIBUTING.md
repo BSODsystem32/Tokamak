@@ -56,6 +56,8 @@ If your PR adds or modifies any `.cu` / `.cuh` kernel, NVRTC codegen (`src/tkm_c
 
 ## Automated CI vs. Local GPU Verification
 
+See [CI diagnostics and toolkit checks](docs/CI.md) for phase timings, cache validation and local helper tests.
+
 Automatic checks use CPU-only runners with CUDA 12.6 on Ubuntu 22.04 and Windows Server 2022, plus CUDA 13.3 on Ubuntu. Both platforms run the headless NVRTC audit with `--all-archs`. The separate strict IEEE pass uses the fast target list.
 
 For a trusted revision, maintainers can manually dispatch **Tokamak CI** with `run_gpu_sanitizer` enabled on a runner with all three labels `self-hosted`, `linux` and `gpu`. This job requires a visible GPU and Compute Sanitizer. Its log is retained as a workflow artifact for 14 days.

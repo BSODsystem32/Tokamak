@@ -43,6 +43,10 @@ jobs:
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Start phase timing
+        id: timing
+        run: python scripts/ci/metrics.py begin "CUDA restore"
+
       # ================= Linux Workflow =================
       - name: Cache CUDA ${{ matrix.cuda }} on Linux
         if: runner.os == 'Linux'
@@ -55,6 +59,7 @@ jobs:
       - name: Install CUDA ${{ matrix.cuda }} on Linux
         if: runner.os == 'Linux' && steps.cache-cuda-linux.outputs.cache-hit != 'true'
         run: |
+          python3 scripts/ci/metrics.py phase "CUDA install"
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
@@ -67,6 +72,12 @@ jobs:
             "cuda-nvrtc-dev-$pkg" \
             "libcublas-dev-$pkg"
           sudo ln -sf /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so.1
+
+      - name: Check Linux toolkit
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/ci/metrics.py phase "Toolkit check and sccache setup"
+          python3 scripts/ci/cuda_toolkit.py "/usr/local/cuda-${{ matrix.cuda }}" "${{ matrix.cuda }}" full
 
       - name: Setup sccache on Linux
         if: runner.os == 'Linux'
@@ -81,7 +92,9 @@ jobs:
           export PATH="$CUDA_HOME/bin:$PATH"
           nvcc --version
           export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib64/stubs:$LD_LIBRARY_PATH"
+          python3 scripts/ci/metrics.py phase "Core build"
           make -j CC_LAUNCHER=sccache
+          python3 scripts/ci/metrics.py phase "Examples and SDK link"
           make -j CC_LAUNCHER=sccache \
             mnist_idx mnist_idx_static cifar10_bin cifar10_bin_static \
             hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static \
@@ -91,7 +104,9 @@ jobs:
             align_finetune align_finetune_static sdk_minimal sdk_minimal_static dist-sdk-check
           sccache --show-stats || true
 
+          python3 scripts/ci/metrics.py phase "Static multi-SM spill"
           sh scripts/check_spills.sh
+          python3 scripts/ci/metrics.py phase "SDK packaging and CLI"
           ./sdk_minimal --help > /dev/null
           ./sdk_minimal --batch 2 --infer
           make install DESTDIR=/tmp/tkm-stage PREFIX=/usr/local
@@ -113,11 +128,15 @@ jobs:
           ./tkm_serve --help > /dev/null
           ./align_finetune --help > /dev/null
 
+          python3 scripts/ci/metrics.py phase "Registry and numeric checks"
           ./tkm verify-registry
           ./tkm numcheck
+          python3 -B -m unittest discover -s tests -p 'test_ci_*.py'
           python3 tests/test_audit_contract.py
+          python3 scripts/ci/metrics.py phase "Headless and strict audits"
           python3 tests/audit_contract.py --ci
 
+          python3 scripts/ci/metrics.py phase "Code generation"
           ./tkm inspect models/tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           ./tkm inspect models/tiny_dit_flow.tkm --batch 2 --emit generated_tiny_dit.cu
           test -s generated_tiny_llama.cu
@@ -136,6 +155,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          python scripts/ci/metrics.py phase "CUDA setup and MSVC"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
           if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) {
             Write-Host "Downloading NVIDIA CUDA 12.6.3 Network Installer..."
@@ -156,7 +177,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: |
+          python scripts\ci\metrics.py phase "Core and SDK build"
+          if %ERRORLEVEL% neq 0 exit /b 1
           call build.bat
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python scripts\ci\metrics.py phase "Static lint and numeric checks"
           if %ERRORLEVEL% neq 0 exit /b 1
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_spills.ps1 -LintOnly
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -164,9 +189,15 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
+          python -B -m unittest discover -s tests -p "test_ci_*.py"
+          if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_contract.py
           if %ERRORLEVEL% neq 0 exit /b 1
+          python scripts\ci\metrics.py phase "Headless and strict audits"
+          if %ERRORLEVEL% neq 0 exit /b 1
           python tests\audit_contract.py --ci
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python scripts\ci\metrics.py phase "Code generation and CLI"
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe inspect models\tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -191,6 +222,14 @@ jobs:
           align_finetune.exe --help >nul
           if %ERRORLEVEL% neq 0 exit /b 1
 
+      - name: Summarize build phases
+        if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
+        env:
+          CI_JOB_STATUS: ${{ job.status }}
+          CI_CUDA_CACHE_HIT: ${{ steps.cache-cuda-linux.outputs.cache-hit || steps.cache-cuda-win.outputs.cache-hit }}
+          CUDA_HOME: ${{ runner.os == 'Linux' && format('/usr/local/cuda-{0}', matrix.cuda) || env.CUDA_PATH }}
+        run: python scripts/ci/metrics.py report
+
   asan-ubsan-and-lint:
     name: ASan + UBSan Audit & Script Lint (ubuntu-22.04)
     runs-on: ubuntu-22.04
@@ -203,6 +242,10 @@ jobs:
         run: |
           shellcheck --severity=warning scripts/*.sh
 
+      - name: Start phase timing
+        id: timing
+        run: python3 scripts/ci/metrics.py begin "CUDA restore"
+
       - name: Cache CUDA 12.6 on Linux
         id: cache-cuda-linux
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -213,6 +256,7 @@ jobs:
       - name: Install CUDA 12.6 on Linux
         if: steps.cache-cuda-linux.outputs.cache-hit != 'true'
         run: |
+          python3 scripts/ci/metrics.py phase "CUDA install"
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
@@ -229,10 +273,21 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1:protect_shadow_gap=0"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
+          python3 scripts/ci/metrics.py phase "Toolkit check and sanitized build"
+          python3 scripts/ci/cuda_toolkit.py /usr/local/cuda-12.6 12.6 full
           export PATH="/usr/local/cuda-12.6/bin:$PATH"
           export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
           make -j SANITIZE=1 CUDA_HOME=/usr/local/cuda-12.6 tkm_audit
+          python3 scripts/ci/metrics.py phase "Sanitized audit"
           ./tkm_audit --headless --verbose
+
+      - name: Summarize sanitizer phases
+        if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
+        env:
+          CI_JOB_STATUS: ${{ job.status }}
+          CI_CUDA_CACHE_HIT: ${{ steps.cache-cuda-linux.outputs.cache-hit }}
+          CUDA_HOME: /usr/local/cuda-12.6
+        run: python3 scripts/ci/metrics.py report
 
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
