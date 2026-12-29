@@ -78,31 +78,31 @@ all: tkm libtkm.so libtkm.a tkm_audit
 
 build/%.c.o: src/%.c $(LIB_C_HDRS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/tkm_tokenizer.c.o: src/tkm_tokenizer.c include/tkm.h include/tkm_tokenizer.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/tkm_grammar.c.o: src/tkm_grammar.c include/tkm.h include/tkm_grammar.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/tkm_image.c.o: src/tkm_image.c include/tkm.h include/tkm_image.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/tkm_audio.c.o: src/tkm_audio.c include/tkm.h include/tkm_audio.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/tkm_studio.c.o: src/tkm_studio.c $(LIB_C_HDRS) src/tkm_studio.h src/tkm_studio_ui.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/main.c.o: src/main.c include/tkm.h src/tkm_studio.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -fPIC -c $< -o $@
+	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 build/%.cu.o: src/%.cu $(LIB_CU_HDRS)
 	@mkdir -p $(dir $@)
