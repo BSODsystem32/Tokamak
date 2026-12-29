@@ -174,6 +174,10 @@ int main(int argc, char **argv) {
 
     tkm_core_set_quiet_diag(!verbose);
     int has_gpu = force_headless ? 0 : tkm_audit_has_gpu();
+    if (run_latest && !has_gpu) {
+        fprintf(stderr, "[Error] --latest requires a CUDA GPU.\n");
+        return 1;
+    }
     double t_total_0 = tkm_audit_now_ms();
 
     printf("#########################################################################################\n");
@@ -260,6 +264,11 @@ int main(int argc, char **argv) {
 
     if (g_filter_substr && g_cases_run == 0) {
         printf(">>> [AUDIT RESULT: FAIL] Filter '%s' matched 0 audit cases! <<<\n", g_filter_substr);
+        return 1;
+    }
+
+    if (g_cases_run == 0) {
+        printf(">>> [AUDIT RESULT: FAIL] No audit cases executed! <<<\n");
         return 1;
     }
 
