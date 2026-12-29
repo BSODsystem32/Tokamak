@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 # scripts/check_spills.sh -- Native Zero-Spill Multi-SM Gate & Static SMEM Bank-Conflict Lint
-# Zero external dependencies (POSIX sh + awk + nvcc).
+# Serial default: POSIX sh + awk + nvcc. Parallel Linux mode also uses Python 3.
 
 set -eu
 
@@ -75,6 +75,14 @@ fi
 
 # --- 2. Multi-SM Cross-Arch PTXAS Zero-Spill Sweep ---
 export LC_ALL=C
+jobs=${TKM_SPILL_JOBS-1}
+threads=${TKM_SPILL_THREADS-0}
+case "$jobs:$threads" in
+    *[!0-9:]*|*:*:*|0*|:*|*:|*:0?*) invalid "invalid spill jobs or threads" ;;
+esac
+[ "$jobs" -le 16 ] && [ "$threads" -le 64 ] &&
+    { [ "$jobs" -eq 1 ] || [ "$threads" -gt 0 ]; } ||
+    invalid "use 1..16 spill jobs and 1..64 threads (0 only for a single job)"
 version_text=$(nvcc --version 2>&1) || invalid "nvcc --version failed (exit $?): $version_text"
 version=$(printf '%s\n' "$version_text" | awk '
     /release[[:space:]]/ {
@@ -118,22 +126,52 @@ fi
 
 mkdir -p build
 tmp=$(mktemp -d build/spill_check.XXXXXXXX)
-trap 'rm -rf "$tmp"' EXIT
+supervisor=
+cleanup() {
+    trap '' HUP INT TERM
+    if [ -n "$supervisor" ]; then
+        kill -TERM "$supervisor" 2>/dev/null || :
+        wait "$supervisor" || :
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-echo "[Tokamak Zero-Spill] $SCOPE sweep of $# file(s) across sm_{$ARCHS} (CUDA $version, nvcc --threads 0)..."
+echo "[Tokamak Zero-Spill] $SCOPE sweep of $# file(s) across sm_{$ARCHS} (CUDA $version, jobs=$jobs, nvcc --threads $threads)..."
+
+# File names remain separate arguments. Only the validated numeric options
+# and the fixed compiler flags below go through shell word splitting.
+common="-Xptxas=-v -Iinclude -Xcompiler -fPIC $GENCODE"
+worker_error=0
+if [ "$jobs" -gt 1 ]; then
+    # shellcheck disable=SC2086
+    python3 -B scripts/ci/spill_queue.py "$tmp" "$jobs" "$#" "$@" nvcc -O3 --threads "$threads" $common &
+    supervisor=$!
+    wait "$supervisor" || worker_error=1
+    supervisor=
+    if [ "$worker_error" -eq 0 ] && [ -f "$tmp/serial" ]; then
+        jobs=1
+        threads=0
+    fi
+fi
 
 scan_file() {
     src=$1
     dir=$2
-    mkdir "$dir" || return 1
-    # shellcheck disable=SC2086
-    nvcc -O3 --threads 0 -Xptxas=-v -Iinclude -Xcompiler -fPIC $GENCODE \
-        -c "$src" -o "$dir/out.o" >"$dir/nvcc.log" 2>&1 || {
-        rc=$?
+    rc=0
+    if [ "$jobs" -eq 1 ]; then
+        mkdir "$dir" || return 1
+        # shellcheck disable=SC2086
+        nvcc -O3 --threads "$threads" $common -c "$src" -o "$dir/out.o" >"$dir/nvcc.log" 2>&1 || rc=$?
+    elif [ ! -s "$dir/status" ] || ! read -r rc <"$dir/status" || [ ! -f "$dir/nvcc.log" ]; then
+        echo "  [INCONCLUSIVE] $src missing worker result"
+        return 1
+    fi
+    if [ "$rc" != 0 ]; then
         echo "  [COMPILE FAIL] $src (nvcc exit $rc)"
         tail -n 25 "$dir/nvcc.log"
-        return "$rc"
-    }
+        return 1
+    fi
     awk -v src="${src#./}" -v archs="$ARCHS" -v verbose="${TKM_SPILL_VERBOSE:-0}" \
         -v inventory=scripts/spill_entries.txt -v full="$default_files" \
         -f scripts/spill_report.awk "$dir/nvcc.log"
@@ -145,8 +183,8 @@ for src do
     index=$((index + 1))
     scan_file "$src" "$tmp/$index" || failed=$((failed + 1))
 done
-if [ "$failed" -gt 0 ] || [ "$FAILS" -gt 0 ]; then
-    echo "[FAIL] Zero-spill / lint gate failed (lint=$FAILS, failed files=$failed)."
+if [ "$failed" -gt 0 ] || [ "$FAILS" -gt 0 ] || [ "$worker_error" -ne 0 ]; then
+    echo "[FAIL] Zero-spill / lint gate failed (lint=$FAILS, failed files=$failed, queue=$worker_error)."
     exit 1
 fi
 echo "[PASS] Zero-spill $SCOPE sweep verified $# file(s) across sm_{$ARCHS}."

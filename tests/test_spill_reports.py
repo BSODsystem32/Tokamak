@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 """Exercise the POSIX spill gate with synthetic reports and an nvcc stand-in."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +76,7 @@ printf '%s\n' "$*" >> "$TRACE"
 names=k
 for arg do
     case "$arg" in
+        broken.cu) exit 19 ;;
         src/*.cu) names=$(awk -v file="$arg" '$1 == file {print $2}' scripts/spill_entries.txt) ;;
     esac
 done
@@ -112,7 +116,7 @@ class SpillReports(unittest.TestCase):
                     self.assertIn(expected, out)
                     self.assertNotIn("[0-SPILL]", out)
 
-    def sweep(self, *args, ok=True, version="13.3", **settings):
+    def sweep(self, *args, ok=True, version="13.3", omit_worker=False, **settings):
         (ROOT / "build").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
             shim = Path(temp) / "nvcc"
@@ -120,7 +124,16 @@ class SpillReports(unittest.TestCase):
             shim.chmod(0o755)
             trace = Path(temp) / "args"
             env = os.environ.copy()
-            env.pop("TKM_EXPECTED_CUDA", None)
+            if omit_worker or os.name == "nt":
+                # MSYS can resolve python3 to the Windows Store alias. Use the
+                # interpreter running the suite, unless simulating a lost result.
+                env["TEST_PYTHON"] = Path(sys.executable).as_posix()
+                command = "exit 0" if omit_worker else 'exec "$TEST_PYTHON" "$@"'
+                supervisor = Path(temp) / "python3"
+                supervisor.write_bytes(f"#!/bin/sh\n{command}\n".encode("ascii"))
+                supervisor.chmod(0o755)
+            for key in ("TKM_EXPECTED_CUDA", "TKM_SPILL_JOBS", "TKM_SPILL_THREADS"):
+                env.pop(key, None)
             env.update(PATH=temp + os.pathsep + env["PATH"], VERSION=version,
                        VERSION_RC="0", COMPILE_RC="0", DROP="", OMIT="", TKM_SPILL_VERBOSE="1",
                        TRACE=trace.relative_to(ROOT).as_posix())
@@ -198,6 +211,49 @@ class SpillReports(unittest.TestCase):
                 _, calls = self.sweep(*argv, ok=False, **env)
                 self.assertEqual(calls, [])
 
+    def test_bounded_settings(self):
+        for jobs, threads in [("", "1"), ("0", "2"), ("-2", "1"), ("17", "1"),
+                              ("2", "0"), ("2", "01"), ("1", "65"), ("2", "1 -c")]:
+            with self.subTest(jobs=jobs, threads=threads):
+                _, calls = self.sweep("a.cu", ok=False, TKM_SPILL_JOBS=jobs, TKM_SPILL_THREADS=threads)
+                self.assertEqual(calls, [])
+
+    def test_isolated_sweeps(self):
+        def scan(_):
+            return self.sweep("--skip-lint", "--archs", "75,86", "one/a.cu", "two/a.cu", "one/a.cu",
+                              TKM_SPILL_JOBS="2", TKM_SPILL_THREADS="1")
+
+        objects = set()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for output, calls in pool.map(scan, range(2)):
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(re.findall(r"\[0-SPILL\] (\S+)", output),
+                                 ["one/a.cu", "two/a.cu", "one/a.cu"])
+                self.assertEqual(output.count("stores=0 loads=0"), 6)
+                fallback = "serial fallback" in output
+                for call in calls:
+                    self.assertIn("--threads 0 " if fallback else "--threads 1 ", call)
+                    path = call.split(" -o ")[1]
+                    self.assertFalse((ROOT / path).parent.exists())
+                    objects.add(path)
+        self.assertEqual(len(objects), 6)
+
+    def test_failed_worker_does_not_mask_other_results(self):
+        out, calls = self.sweep("--skip-lint", "--archs", "86", "a.cu", "broken.cu", "c.cu",
+                                ok=False, TKM_SPILL_JOBS="2", TKM_SPILL_THREADS="1")
+        self.assertEqual(len(calls), 3)
+        self.assertIn("[COMPILE FAIL] broken.cu (nvcc exit 19)", out)
+        self.assertIn("[0-SPILL] c.cu", out)
+        self.assertNotIn("[PASS] Zero-spill", out)
+        for call in calls:
+            self.assertFalse((ROOT / call.split(" -o ")[1]).parent.exists())
+
+    def test_missing_worker_result(self):
+        output, _ = self.sweep("--skip-lint", "a.cu", ok=False, omit_worker=True,
+                               TKM_SPILL_JOBS="2", TKM_SPILL_THREADS="1")
+        self.assertIn("missing worker result", output)
+        self.assertNotIn("[PASS] Zero-spill", output)
+
     def test_missing_target_and_compiler_error(self):
         out, _ = self.sweep("--archs", "86", "a.cu", DROP="sm_86", ok=False)
         self.assertIn("no complete kernel for sm_86", out)
@@ -206,6 +262,55 @@ class SpillReports(unittest.TestCase):
         self.assertIn("no complete kernel for sm_120", out)
         out, _ = self.sweep("a.cu", COMPILE_RC="42", ok=False)
         self.assertIn("[COMPILE FAIL] a.cu (nvcc exit 42)", out)
+
+
+if sys.platform == "linux":
+    sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+    from spill_queue import capacity
+
+    class LinuxWorkers(unittest.TestCase):
+        """Exercise real process groups through the same shell used in CI."""
+
+        def test_cancel_and_cleanup(self):
+            cpus, free = capacity()
+            if cpus < 2 or free < 2 * 1024**3:
+                self.skipTest("requires enough capacity for two compiler processes")
+            (ROOT / "build").mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
+                shim = Path(temp) / "nvcc"
+                shim.write_bytes(b"""#!/bin/sh
+if [ "$1" = --version ]; then echo 'release 13.3, V13.3.73'; exit 0; fi
+printf '%s|%s\\n' "$$" "$TMPDIR" >> "$TRACE"
+exec sleep 20
+""")
+                shim.chmod(0o755)
+                trace = Path(temp) / "started"
+                env = dict(os.environ, TKM_SPILL_JOBS="2", TKM_SPILL_THREADS="1", TRACE=str(trace),
+                           PATH=temp + os.pathsep + os.environ["PATH"])
+                env.pop("TKM_EXPECTED_CUDA", None)
+                args = ["sh", "scripts/check_spills.sh", "--skip-lint", "--archs", "86",
+                        "a.cu", "b.cu", "c.cu"]
+                with subprocess.Popen(args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT) as proc:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not trace.exists() or len(trace.read_text().splitlines()) < 2:
+                            if proc.poll() is not None or time.monotonic() > deadline:
+                                self.fail("two worker processes did not start")
+                            time.sleep(0.02)
+                        proc.terminate()
+                        output, _ = proc.communicate(timeout=5)
+                        self.assertNotEqual(proc.returncode, 0, output)
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=25)
+                workers = [row.split("|") for row in trace.read_text().splitlines()]
+                self.assertEqual(len(workers), 2)
+                for pid, path in workers:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid), 0)
+                    self.assertFalse(Path(path).exists())
 
 
 if __name__ == "__main__":
