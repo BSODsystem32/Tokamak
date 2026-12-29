@@ -29,11 +29,13 @@ tkm_audit.exe --jobs 8               # Parallel Layer-2 CPU FP64 worker threads 
 tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
 tkm_audit.exe --layer2               # Run Layer 2 (FP64/GPU math & codecs) only
 tkm_audit.exe --strict-ieee          # Strict IEEE-754 tolerances
-tkm_audit.exe --latest --verbose     # Run latest release feature audits only
+tkm_audit.exe --latest --verbose     # Run latest release feature audits only (GPU required)
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
 On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
+
+`--latest` and `--sanitizer-fast` require a visible CUDA GPU, including with `--list`. Both return a nonzero status with `--headless` or when no GPU is available. An execution that runs zero cases fails.
 
 For a single-command pre-PR verification (incremental core build, static 2D `__shared__` bank-conflict lint, `tkm verify-registry`, full `tkm_audit`, and 4-tool `compute-sanitizer --error-exitcode 1` on `--sanitizer-fast`), run:
 

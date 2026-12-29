@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+"""Check audit selection and optionally verify the two hosted CI executions."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HOST = set("L1.0 L1.40h L1.39h L1.38h L1.31h L1.32h L1.25 L1.26 L1.27 L1.28".split())
+MATH = set("L2.math L2.tok L2.gram L2.img L2.aud L2.sec".split())
+SAN = {"L1.24", "L1.24b"}
+RECENT = set(("L1.36 L1.37 L1.18 L1.19 L1.20 L1.21 L1.22 L1.23 L1.23b L1.29 L1.31 "
+              "L1.32 L1.33 L1.34 L1.35 L1.38 L1.38b L1.38c L1.39 L1.40 L1.23c").split())
+GPU = HOST | SAN | RECENT | {"L1.1a", "L1.1b"} | {f"L1.{i}" for i in range(2, 18)}
+SPILL = {"L1.25", "L1.27"}
+
+
+def command(exe, *options, success=True, env=None):
+    result = subprocess.run([str(exe), *options], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding="utf-8", errors="replace", env=env, timeout=60)
+    if (result.returncode == 0) != success:
+        raise AssertionError(f"{options}: exit {result.returncode}\n{result.stdout[-750:]}")
+    return result.stdout
+
+
+def check_list(exe, expected, *options):
+    log = command(exe, "--list", *options)
+    rows = re.findall(r"(?m)^\s*(L\d\S*)[ \t]+", log)
+    totals = re.findall(r"Total matching audit cases: (\d+)", log)
+    if set(rows) != expected or len(rows) != len(expected) or totals != [str(len(expected))]:
+        raise AssertionError(f"{options}: missing {expected-set(rows)}, extra {set(rows)-expected}, "
+                             f"listed {len(rows)}, totals {totals}")
+    if "[AUDIT RESULT:" in log:
+        raise AssertionError("listing unexpectedly executed a suite")
+
+
+def check_execution(log, expected, strict):
+    mode = "Strict IEEE-754" if strict else "Default --use_fast_math"
+    banners = re.findall(r"\(Mode=(.*?) \| NVRTC=(.*?) \| Jobs=\d+\)", log)
+    if banners != [("Headless CI (Compiler+NVRTC+FP64)", mode)]:
+        raise AssertionError(f"expected headless {mode}, got {banners}")
+    rows = re.findall(r"(?m)^[ \t]*\[PASS\] +\([ \d.]+ ms\) +(L\d\S*)[ \t]+", log)
+    if set(rows) != expected or len(rows) != len(expected) or re.search(r"\[(?:FAIL|SKIP(?:PED)?)\]", log):
+        raise AssertionError(f"{mode}: expected {sorted(expected)}, got {rows}")
+    results = re.findall(r"\[AUDIT RESULT: PASS\] 0 failures across (\d+) case\(s\)", log)
+    if log.count("[AUDIT RESULT:") != 1 or results != [str(len(expected))]:
+        raise AssertionError(f"{mode}: expected a single PASS for {len(expected)} cases, got {results}")
+
+
+def run_ci(exe):
+    # Consume the existing CI runs once. Verbose output includes one row per completed callback.
+    for strict, expected, options in ((False, HOST | MATH, ("--all-archs",)),
+                                      (True, HOST, ("--layer1", "--strict-ieee"))):
+        result = subprocess.run([str(exe), "--headless", *options, "--verbose"], stdout=subprocess.PIPE)
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+        result.check_returncode()
+        check_execution(result.stdout.decode("utf-8", errors="replace"), expected, strict)
+
+
+def check(exe, gpu):
+    check_list(exe, HOST | MATH, "--headless")
+    check_list(exe, HOST, "--headless", "--layer1", "--strict-ieee")
+    check_list(exe, MATH, "--headless", "--layer2")
+    check_list(exe, SPILL, "--headless", "-f", "SpIlL")
+    check_list(exe, {"L1.38h"}, "--headless", "--filter", "kv_grid_limits")
+    miss = command(exe, "--headless", "-f", "no-such-audit-case", success=False)
+    if "matched 0 audit cases" not in miss:
+        raise AssertionError("missing zero-match diagnostic")
+    hidden = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
+    for options, env in ((("--headless", "--latest"), None), (("--latest",), hidden)):
+        for extra in ((), ("--list",)):
+            rejected = command(exe, *options, *extra, env=env, success=False)
+            if "--latest requires a CUDA GPU" not in rejected or "[AUDIT RESULT: PASS]" in rejected:
+                raise AssertionError(f"{options + extra}: expected GPU requirement, got {rejected[-500:]}")
+    smoke = command(exe, "--headless", "--jobs", "1", "-f", "kv_layout_guard")
+    if "Jobs=1" not in smoke or "L1.39h" not in smoke or "0 failures across 1 case(s)" not in smoke:
+        raise AssertionError("headless single-case execution changed")
+    if gpu:
+        check_list(exe, GPU | MATH)
+        check_list(exe, GPU, "--layer1")
+        check_list(exe, MATH, "--layer2")
+        check_list(exe, RECENT | (HOST - {"L1.0"}) | SAN | {"L2.img"}, "--latest")
+        check_list(exe, SAN, "--sanitizer-fast")
+        check_list(exe, SPILL, "-f", "spill")
+    print(f"Audit contract OK: headless={len(HOST|MATH)}, GPU={len(GPU|MATH) if gpu else 'not requested'}",
+          flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gpu", action="store_true", help="also require the full hardware lists")
+    parser.add_argument("--ci", action="store_true", help="run and verify full and strict headless audits")
+    args = parser.parse_args()
+    exe = Path("tkm_audit.exe" if os.name == "nt" else "tkm_audit").resolve(strict=True)
+    check(exe, args.gpu)
+    if args.ci:
+        run_ci(exe)
