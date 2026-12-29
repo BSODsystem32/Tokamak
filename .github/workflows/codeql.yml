@@ -34,28 +34,16 @@ jobs:
         id: timing
         run: python3 scripts/ci/metrics.py begin "CUDA restore"
 
-      - name: Cache CUDA 12.6 Headers
-        id: cache-cuda-linux
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up CUDA headers
+        id: cuda-linux
+        uses: ./.github/actions/setup-cuda-linux
         with:
-          path: /usr/local/cuda-12.6
-          key: cuda-12.6-ubuntu2204-min-v1
+          version: '12.6'
+          profile: headers
+          publish: 'true'
 
-      - name: Install CUDA 12.6 Headers
-        if: steps.cache-cuda-linux.outputs.cache-hit != 'true'
-        run: |
-          python3 scripts/ci/metrics.py phase "CUDA install"
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-6 \
-            cuda-cudart-dev-12-6
-
-      - name: Check CodeQL toolkit
-        run: |
-          python3 scripts/ci/metrics.py phase "Toolkit check and CodeQL init"
-          python3 scripts/ci/cuda_toolkit.py /usr/local/cuda-12.6 12.6 headers
+      - name: Time CodeQL initialization
+        run: python3 scripts/ci/metrics.py phase "CodeQL init"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
@@ -70,7 +58,7 @@ jobs:
           mkdir -p /tmp/codeql-objs
           for f in src/*.c examples/*.c; do
             echo "Compiling $f"
-            gcc -O2 -Iinclude -I/usr/local/cuda-12.6/include -fPIC -c "$f" -o "/tmp/codeql-objs/$(basename "$f").o"
+            gcc -O2 -Iinclude -I"$CUDA_HOME/include" -fPIC -c "$f" -o "/tmp/codeql-objs/$(basename "$f").o"
           done
 
           python3 scripts/ci/metrics.py phase "CodeQL analysis"
@@ -84,6 +72,6 @@ jobs:
         if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
         env:
           CI_JOB_STATUS: ${{ job.status }}
-          CI_CUDA_CACHE_HIT: ${{ steps.cache-cuda-linux.outputs.cache-hit }}
-          CUDA_HOME: /usr/local/cuda-12.6
+          CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit }}
+          CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source }}
         run: python3 scripts/ci/metrics.py report

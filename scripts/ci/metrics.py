@@ -21,9 +21,11 @@ def compiler_version(root):
     return match[1] if match else "unavailable"
 
 
-def summary(events, end, status, cache_hit, version):
+def summary(events, end, status, cache_hit, version, source=""):
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     restored = "exact hit" if cache_hit == "true" else "no exact hit"
+    if source:
+        restored += f" ({source})"
     lines = [
         f"### {platform.system()} {platform.machine()} / {cpus} CPUs / nvcc {version}",
         f"CUDA cache: {restored}. Job status before summary: {status}.",
@@ -57,7 +59,8 @@ def main():
         events = [json.loads(line) for line in inp]
     report = summary(events, now, os.getenv("CI_JOB_STATUS", "unknown"),
                      os.getenv("CI_CUDA_CACHE_HIT", ""),
-                     compiler_version(os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH")))
+                     compiler_version(os.getenv("CUDA_HOME") or os.getenv("CUDA_PATH")),
+                     os.getenv("CI_CUDA_SOURCE", ""))
     print(report, end="")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as out:
         out.write(report)

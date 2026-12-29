@@ -48,36 +48,18 @@ jobs:
         run: python scripts/ci/metrics.py begin "CUDA restore"
 
       # ================= Linux Workflow =================
-      - name: Cache CUDA ${{ matrix.cuda }} on Linux
+      - name: Set up CUDA ${{ matrix.cuda }} on Linux
         if: runner.os == 'Linux'
-        id: cache-cuda-linux
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cuda-linux
+        uses: ./.github/actions/setup-cuda-linux
         with:
-          path: /usr/local/cuda-${{ matrix.cuda }}
-          key: cuda-${{ matrix.cuda }}-ubuntu2204-min-v1
+          version: ${{ matrix.cuda }}
+          profile: full
+          publish: 'true'
 
-      - name: Install CUDA ${{ matrix.cuda }} on Linux
-        if: runner.os == 'Linux' && steps.cache-cuda-linux.outputs.cache-hit != 'true'
-        run: |
-          python3 scripts/ci/metrics.py phase "CUDA install"
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update -qq
-          version="${{ matrix.cuda }}"
-          pkg="${version/./-}"
-          sudo apt-get install -y --no-install-recommends \
-            "cuda-nvcc-$pkg" \
-            "cuda-cudart-dev-$pkg" \
-            "cuda-driver-dev-$pkg" \
-            "cuda-nvrtc-dev-$pkg" \
-            "libcublas-dev-$pkg"
-          sudo ln -sf /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so /usr/local/cuda-${{ matrix.cuda }}/lib64/stubs/libcuda.so.1
-
-      - name: Check Linux toolkit
+      - name: Time compiler cache setup
         if: runner.os == 'Linux'
-        run: |
-          python3 scripts/ci/metrics.py phase "Toolkit check and sccache setup"
-          python3 scripts/ci/cuda_toolkit.py "/usr/local/cuda-${{ matrix.cuda }}" "${{ matrix.cuda }}" full
+        run: python3 scripts/ci/metrics.py phase "sccache setup"
 
       - name: Setup sccache on Linux
         if: runner.os == 'Linux'
@@ -88,10 +70,7 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
         run: |
-          export CUDA_HOME="/usr/local/cuda-${{ matrix.cuda }}"
-          export PATH="$CUDA_HOME/bin:$PATH"
           nvcc --version
-          export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib64/stubs:$LD_LIBRARY_PATH"
           python3 scripts/ci/metrics.py phase "Core build"
           make -j CC_LAUNCHER=sccache
           python3 scripts/ci/metrics.py phase "Examples and SDK link"
@@ -226,8 +205,8 @@ jobs:
         if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
         env:
           CI_JOB_STATUS: ${{ job.status }}
-          CI_CUDA_CACHE_HIT: ${{ steps.cache-cuda-linux.outputs.cache-hit || steps.cache-cuda-win.outputs.cache-hit }}
-          CUDA_HOME: ${{ runner.os == 'Linux' && format('/usr/local/cuda-{0}', matrix.cuda) || env.CUDA_PATH }}
+          CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit || steps.cache-cuda-win.outputs.cache-hit }}
+          CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source }}
         run: python scripts/ci/metrics.py report
 
   asan-ubsan-and-lint:
@@ -246,38 +225,20 @@ jobs:
         id: timing
         run: python3 scripts/ci/metrics.py begin "CUDA restore"
 
-      - name: Cache CUDA 12.6 on Linux
-        id: cache-cuda-linux
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Set up CUDA 12.6 on Linux
+        id: cuda-linux
+        uses: ./.github/actions/setup-cuda-linux
         with:
-          path: /usr/local/cuda-12.6
-          key: cuda-12.6-ubuntu2204-min-v1
-
-      - name: Install CUDA 12.6 on Linux
-        if: steps.cache-cuda-linux.outputs.cache-hit != 'true'
-        run: |
-          python3 scripts/ci/metrics.py phase "CUDA install"
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-12-6 \
-            cuda-cudart-dev-12-6 \
-            cuda-driver-dev-12-6 \
-            cuda-nvrtc-dev-12-6 \
-            libcublas-dev-12-6
-          sudo ln -sf /usr/local/cuda-12.6/lib64/stubs/libcuda.so /usr/local/cuda-12.6/lib64/stubs/libcuda.so.1
+          version: '12.6'
+          profile: full
 
       - name: Build & Run tkm_audit under ASan + UBSan
         env:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1:protect_shadow_gap=0"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          python3 scripts/ci/metrics.py phase "Toolkit check and sanitized build"
-          python3 scripts/ci/cuda_toolkit.py /usr/local/cuda-12.6 12.6 full
-          export PATH="/usr/local/cuda-12.6/bin:$PATH"
-          export LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:/usr/local/cuda-12.6/lib64/stubs:$LD_LIBRARY_PATH"
-          make -j SANITIZE=1 CUDA_HOME=/usr/local/cuda-12.6 tkm_audit
+          python3 scripts/ci/metrics.py phase "Sanitized build"
+          make -j SANITIZE=1 tkm_audit
           python3 scripts/ci/metrics.py phase "Sanitized audit"
           ./tkm_audit --headless --verbose
 
@@ -285,8 +246,8 @@ jobs:
         if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
         env:
           CI_JOB_STATUS: ${{ job.status }}
-          CI_CUDA_CACHE_HIT: ${{ steps.cache-cuda-linux.outputs.cache-hit }}
-          CUDA_HOME: /usr/local/cuda-12.6
+          CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit }}
+          CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source }}
         run: python3 scripts/ci/metrics.py report
 
   gpu-sanitizer-audit:
