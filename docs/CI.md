@@ -93,3 +93,43 @@ python -B -m unittest discover -s tests -p "test_ci_*.py" -v
 The tests use temporary fixtures and do not install CUDA. Hosted jobs still
 run the real compiler and audit suites. See [CONTRIBUTING.md](../CONTRIBUTING.md)
 for the separate hardware checks.
+
+## Linux static spill evidence
+
+The Linux jobs pass the matrix release as `TKM_EXPECTED_CUDA` to
+`scripts/check_spills.sh`. The gate checks the installed nvcc before
+compiling. Each of the 12 files must contain the exact kernel set in
+[`scripts/spill_entries.txt`](../scripts/spill_entries.txt) on every SM.
+
+| CUDA | Targets | File / SM pairs | Entry reports |
+| --- | --- | ---: | ---: |
+| 12.6 | 75, 80, 86, 89, 90 | 60 | 1,330 |
+| 13.3 | 75, 80, 86, 89, 90, 100, 120 | 84 | 1,862 |
+
+Each target has 266 entries across all files. An entry needs matching
+function properties, both spill counters and a register summary. A device
+helper can have spill counts of its own. Those counts must also be zero,
+and helpers cannot satisfy a missing entry. Stack frame bytes are separate
+from spill bytes. A compiler failure, incomplete evidence or any nonzero
+spill fails the scan. The Windows gate and hardware tests run separately.
+
+The initial list was checked against the serial Linux reports at
+[`d0da374`](https://github.com/BSODsystem32/Tokamak/commit/d0da37476e98830543b54a5a0a4c1dfa41fe85e1),
+201 kernel definitions including the included headers, and the entry
+symbols in the compiled SM 86 objects. Nine signatures use `size_t` or
+`uint64_t` with different Windows and Linux encodings. Keep the exact
+Linux x86-64 names. When kernels or templates change, review the source
+and launch sites, compare the objects with `cuobjdump -symbols` and
+inspect serial reports for both toolkits. Update the affected rows, test
+counts and table together. Never generate the expected set from the log
+being checked.
+
+```sh
+python3 -B tests/test_spill_reports.py
+TKM_SPILL_VERBOSE=1 sh scripts/check_spills.sh
+sh scripts/check_spills.sh --archs 86 src/tkm_multigpu.cu
+```
+
+The last command checks a subset. Ad hoc files outside the inventory get
+structural and spill checks only. The hosted invocation rejects subsets
+and requires the static shared-memory lint.
