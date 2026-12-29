@@ -145,3 +145,32 @@ sh scripts/check_spills.sh --archs 86 src/tkm_multigpu.cu
 The last command checks a subset. Ad hoc files outside the inventory get
 structural and spill checks only. The hosted invocation rejects subsets
 and requires the static shared-memory lint.
+
+### Choosing a spill schedule
+
+By default the script runs one compiler at a time with `nvcc --threads 0`.
+Zero lets nvcc use the host CPU count (see the [12.6](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-compiler-driver-nvcc/index.html)
+and [13.3](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-compiler-driver-nvcc/index.html)
+compiler guides). For a bounded Linux run, set both variables on the
+same command. The following profiles each request four threads.
+
+```sh
+TKM_SPILL_JOBS=2 TKM_SPILL_THREADS=2 sh scripts/check_spills.sh
+TKM_SPILL_JOBS=4 TKM_SPILL_THREADS=1 sh scripts/check_spills.sh
+```
+
+`TKM_SPILL_JOBS` accepts 1 through 16 files. `TKM_SPILL_THREADS` accepts
+1 through 64 threads per compiler, or 0 for one file at a time. Remove
+both overrides to return to the serial schedule.
+
+Only the optional queue needs Python 3. It checks the CPU affinity,
+available memory and cgroup v2 limits. If the requested thread budget
+exceeds available CPUs, or if less than 1 GiB is available per compiler,
+the log records a serial fallback before compilation. Peak memory use can still
+vary by source file.
+
+Each compiler has a private directory. Results are checked in source
+order even when files finish out of order. A compiler failure, lost status
+or interrupted queue fails the sweep. Compare the effective schedule,
+exact entry records, complete workflow wall time and total runner time
+when evaluating changes.
