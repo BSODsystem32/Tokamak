@@ -90,6 +90,7 @@ jobs:
 
           python3 scripts/ci/metrics.py phase "Static multi-SM spill"
           python3 -B tests/test_spill_reports.py
+          TKM_SPILL_JOBS=4 TKM_SPILL_THREADS=1 \
           TKM_EXPECTED_CUDA='${{ matrix.cuda }}' TKM_SPILL_VERBOSE=1 sh scripts/check_spills.sh
           python3 scripts/ci/metrics.py phase "SDK packaging and CLI"
           ./sdk_minimal --help > /dev/null
