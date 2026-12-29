@@ -14,6 +14,19 @@ import metrics
 
 
 class PhaseTests(unittest.TestCase):
+    @patch("metrics.platform.system", return_value="Linux")
+    def test_cpu_description(self, system):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = Path(tmp) / "cpuinfo"
+            info.write_text("processor : 0\nmodel name :  Example  CPU  \nserial : private\n",
+                            encoding="utf-8")
+            self.assertEqual(metrics.cpu_description(info), "Example CPU")
+            with patch("metrics.platform.processor", return_value=""):
+                self.assertEqual(metrics.cpu_description(info.with_name("missing")), "unavailable")
+            system.return_value = "Windows"
+            with patch("metrics.platform.processor", return_value="Family  6"):
+                self.assertEqual(metrics.cpu_description(info), "Family 6")
+
     def test_partial_job_and_cache_outcomes(self):
         events = [("Build", 1000000000), ("Audit", 3500000000)]
         for hit, expected in (("true", "exact hit"), ("false", "no exact hit"), ("", "no exact hit")):

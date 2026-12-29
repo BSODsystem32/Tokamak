@@ -7,6 +7,18 @@ core and SDK because the build script compiles them in a single invocation.
 
 ## Interpreting timings
 
+The summary includes the CPU model reported by Linux or the processor
+description available on other hosts. Runners with the same number of
+logical CPUs can have different throughput even with identical cache hits.
+
+For a breakdown of the combined headless phase, look for two `[CI audit]`
+lines in the build log. Each reports the mode, wall time of the child
+process in milliseconds, exit code, verified cases and NVRTC worker count.
+The combined phase also covers selection checks and the Python wrapper.
+An audit that exits successfully but fails the output contract records
+zero verified cases and still fails CI. A failed or missing first mode
+cannot be paired with a result from a different job or attempt.
+
 The first marker resets a job-local file in `RUNNER_TEMP`. Each later marker
 ends the previous phase using the runner's monotonic clock. The last phase
 ends at the summary step. Timing includes intervening step overhead and

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 HOST = set("L1.0 L1.40h L1.39h L1.38h L1.31h L1.32h L1.25 L1.26 L1.27 L1.28".split())
 MATH = set("L2.math L2.tok L2.gram L2.img L2.aud L2.sec".split())
@@ -37,8 +38,9 @@ def check_list(exe, expected, *options):
 
 def check_execution(log, expected, strict):
     mode = "Strict IEEE-754" if strict else "Default --use_fast_math"
-    banners = re.findall(r"\(Mode=(.*?) \| NVRTC=(.*?) \| Jobs=\d+\)", log)
-    if banners != [("Headless CI (Compiler+NVRTC+FP64)", mode)]:
+    banners = re.findall(r"\(Mode=(.*?) \| NVRTC=(.*?) \| Jobs=(\d+)\)", log)
+    if (len(banners) != 1 or banners[0][:2] != ("Headless CI (Compiler+NVRTC+FP64)", mode)
+            or int(banners[0][2]) < 1):
         raise AssertionError(f"expected headless {mode}, got {banners}")
     rows = re.findall(r"(?m)^[ \t]*\[PASS\] +\([ \d.]+ ms\) +(L\d\S*)[ \t]+", log)
     if set(rows) != expected or len(rows) != len(expected) or re.search(r"\[(?:FAIL|SKIP(?:PED)?)\]", log):
@@ -46,17 +48,30 @@ def check_execution(log, expected, strict):
     results = re.findall(r"\[AUDIT RESULT: PASS\] 0 failures across (\d+) case\(s\)", log)
     if log.count("[AUDIT RESULT:") != 1 or results != [str(len(expected))]:
         raise AssertionError(f"{mode}: expected a single PASS for {len(expected)} cases, got {results}")
+    return len(rows), int(banners[0][2])
+
+
+def run_mode(exe, strict, expected, options):
+    mode = "strict" if strict else "default"
+    start = time.monotonic_ns()
+    result = subprocess.run([str(exe), "--headless", *options, "--verbose"], stdout=subprocess.PIPE)
+    elapsed_ms = (time.monotonic_ns() - start) / 1_000_000
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.buffer.flush()
+    verified, jobs = 0, "unknown"
+    try:
+        result.check_returncode()
+        verified, jobs = check_execution(result.stdout.decode("utf-8", errors="replace"), expected, strict)
+    finally:
+        print(f"[CI audit] mode={mode} elapsed_ms={elapsed_ms:.3f} exit={result.returncode} "
+              f"verified={verified}/{len(expected)} jobs={jobs}", flush=True)
 
 
 def run_ci(exe):
     # Consume the existing CI runs once. Verbose output includes one row per completed callback.
     for strict, expected, options in ((False, HOST | MATH, ("--all-archs",)),
                                       (True, HOST, ("--layer1", "--strict-ieee"))):
-        result = subprocess.run([str(exe), "--headless", *options, "--verbose"], stdout=subprocess.PIPE)
-        sys.stdout.buffer.write(result.stdout)
-        sys.stdout.buffer.flush()
-        result.check_returncode()
-        check_execution(result.stdout.decode("utf-8", errors="replace"), expected, strict)
+        run_mode(exe, strict, expected, options)
 
 
 def check(exe, gpu):

@@ -9,6 +9,20 @@ import time
 from pathlib import Path
 
 
+def cpu_description(cpuinfo=Path("/proc/cpuinfo")):
+    """Record the processor family without a host name or machine identifier."""
+    if platform.system() == "Linux":
+        try:
+            with cpuinfo.open(encoding="utf-8", errors="replace") as data:
+                for line in data:
+                    name, _, model = line.partition(":")
+                    if name.strip() == "model name" and model.strip():
+                        return " ".join(model.split())
+        except OSError:
+            pass
+    return " ".join(platform.processor().split()) or "unavailable"
+
+
 def compiler_version(root):
     if not root:
         return "unavailable"
@@ -28,6 +42,8 @@ def summary(events, end, status, cache_hit, version, source=""):
         restored += f" ({source})"
     lines = [
         f"### {platform.system()} {platform.machine()} / {cpus} CPUs / nvcc {version}",
+        f"Runner CPU: {cpu_description()}",
+        "",
         f"CUDA cache: {restored}. Job status before summary: {status}.",
         "", "| Phase | Elapsed (s) |", "| --- | ---: |",
     ]
