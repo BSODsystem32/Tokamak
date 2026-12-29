@@ -2,6 +2,7 @@
 """Exercise the POSIX spill gate with synthetic reports and an nvcc stand-in."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ SPILL = "[SPILL FAIL]"
 # name, requested architectures, log, expected outcome
 CASES = [
     ("clean", "86", CLEAN, "OK"),
+    ("CUDA 13 barriers", "86", CLEAN.replace("registers,", "registers, used 0 barriers,"), "OK"),
     ("crlf", "86", CLEAN.replace("\n", "\r\n"), "OK"),
     ("two targets", "75,86", PAIR, "OK"),
     ("device helper", "86", CLEAN + HELPER, "OK"),
@@ -32,6 +34,10 @@ CASES = [
     ("duplicate entry", "86", CLEAN + CLEAN, BAD),
     ("distinct entry", "86", CLEAN + CLEAN.replace("'k'", "'K'").replace("for k", "for K"), "OK"),
     ("missing properties", "86", ENTRY + COUNTS + USED, BAD),
+    ("repeated properties", "86", CLEAN + PROPS + COUNTS, BAD),
+    ("truncated helper", "86", CLEAN + "ptxas info    : Function properties for", BAD),
+    ("late orphan counts", "86", CLEAN + COUNTS, BAD),
+    ("orphan helper", "86", HELPER + CLEAN, BAD),
     ("wrong name", "86", ENTRY + HELPER + USED, BAD),
     ("missing counts", "86", ENTRY + PROPS + USED, BAD),
     ("truncated", "86", ENTRY + PROPS + COUNTS, BAD),
@@ -54,6 +60,7 @@ FILES = [
     "gdn_chunk", "audio_gpu", "gpu", "quant_moe_kernels", "kv_infer",
     "paged_kv", "diffusion", "multigpu",
 ]
+ENTRIES = [12, 12, 12, 20, 9, 2, 131, 44, 3, 12, 8, 1]
 TARGETS = {"12.6": [75, 80, 86, 89, 90], "13.3": [75, 80, 86, 89, 90, 100, 120]}
 NVCC = r"""#!/bin/sh
 set -eu
@@ -63,15 +70,24 @@ if [ "$1" = --version ]; then
 fi
 printf '%s\n' "$*" >> "$TRACE"
 [ "$COMPILE_RC" -eq 0 ] || exit "$COMPILE_RC"
+names=k
+for arg do
+    case "$arg" in
+        src/*.cu) names=$(awk -v file="$arg" '$1 == file {print $2}' scripts/spill_entries.txt) ;;
+    esac
+done
 for arg do
     case "$arg" in
         arch=compute_*,code=sm_*)
             sm=${arg##*=}
             [ "$sm" != "$DROP" ] || continue
-            echo "ptxas info    : Compiling entry function 'k' for '$sm'"
-            echo "ptxas info    : Function properties for k"
-            echo "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
-            echo "ptxas info    : Used 20 registers, 360 bytes cmem[0]"
+            for name in $names; do
+                [ "$name" != "$OMIT" ] || continue
+                echo "ptxas info    : Compiling entry function '$name' for '$sm'"
+                echo "ptxas info    : Function properties for $name"
+                echo "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+                echo "ptxas info    : Used 20 registers, 360 bytes cmem[0]"
+            done
             ;;
     esac
 done
@@ -106,7 +122,7 @@ class SpillReports(unittest.TestCase):
             env = os.environ.copy()
             env.pop("TKM_EXPECTED_CUDA", None)
             env.update(PATH=temp + os.pathsep + env["PATH"], VERSION=version,
-                       VERSION_RC="0", COMPILE_RC="0", DROP="", TKM_SPILL_VERBOSE="1",
+                       VERSION_RC="0", COMPILE_RC="0", DROP="", OMIT="", TKM_SPILL_VERBOSE="1",
                        TRACE=trace.relative_to(ROOT).as_posix())
             env.update(settings)
             p = subprocess.run(["sh", "scripts/check_spills.sh", *args], env=env,
@@ -117,18 +133,48 @@ class SpillReports(unittest.TestCase):
 
     def test_matrix(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("TKM_EXPECTED_CUDA='${{ matrix.cuda }}'", workflow)
+        releases = re.findall(r"- os: ubuntu-22\.04\s+cuda: '([0-9.]+)'", workflow)
+        self.assertCountEqual(releases, TARGETS)
+        self.assertRegex(workflow, r"TKM_EXPECTED_CUDA='\$\{\{ matrix.cuda \}\}'[^\n]* sh scripts/check_spills\.sh")
         for version, targets in TARGETS.items():
             with self.subTest(version=version):
-                self.assertIn("cuda: '" + version + "'", workflow)
                 out, calls = self.sweep(version=version, TKM_EXPECTED_CUDA=version)
                 self.assertEqual(len(calls), len(FILES))
-                self.assertEqual(out.count("[ENTRY]"), len(FILES) * len(targets))
+                self.assertEqual(out.count("[ENTRY]"), sum(ENTRIES) * len(targets))
                 flags = " ".join(f"-gencode arch=compute_{sm},code=sm_{sm}" for sm in targets)
                 for name, call in zip(FILES, calls):
                     self.assertEqual(call.split(" -o ")[0],
                                      f"-O3 --threads 0 -Xptxas=-v -Iinclude -Xcompiler -fPIC "
                                      f"{flags} -c src/tkm_{name}.cu")
+
+    def test_inventory(self):
+        expected = {f"src/tkm_{f}.cu": set() for f in FILES}
+        rows = (ROOT / "scripts/spill_entries.txt").read_text(encoding="ascii").splitlines()
+        for row in rows:
+            if row and not row.startswith("#"):
+                src, entry = row.split()
+                self.assertNotIn(entry, expected[src])
+                expected[src].add(entry)
+        self.assertEqual([len(s) for s in expected.values()], ENTRIES)
+
+        # Leave 11 valid kernels on the same target, with no truncated record.
+        src = "src/tkm_flash_attn_fwd.cu"
+        missing = min(expected[src])
+        out, _ = self.sweep("--archs", "86", src, OMIT=missing, ok=False)
+        self.assertIn(f"missing entry sm_86 {missing}", out)
+        self.assertNotIn("[0-SPILL]", out)
+
+    def test_wrong_or_missing_inventory(self):
+        for src, reason in [("src/tkm_multigpu.cu", "unexpected entry sm_86 k"),
+                            ("src/tkm_missing.cu", "missing inventory")]:
+            with self.subTest(src=src):
+                p = subprocess.run(
+                    ["awk", "-v", f"src={src}", "-v", "archs=86", "-v", "full=1",
+                     "-v", "inventory=scripts/spill_entries.txt", "-f", "scripts/spill_report.awk"],
+                    input=CLEAN, text=True, cwd=ROOT, capture_output=True,
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(reason, p.stdout)
 
     def test_scope(self):
         out, calls = self.sweep("--strict", "--skip-lint", "--archs", "sm_86,89", "a b.cu")
@@ -153,6 +199,9 @@ class SpillReports(unittest.TestCase):
                 self.assertEqual(calls, [])
 
     def test_missing_target_and_compiler_error(self):
+        out, _ = self.sweep("--archs", "86", "a.cu", DROP="sm_86", ok=False)
+        self.assertIn("no complete kernel for sm_86", out)
+        self.assertNotIn("[0-SPILL]", out)
         out, _ = self.sweep("a.cu", DROP="sm_120", ok=False)
         self.assertIn("no complete kernel for sm_120", out)
         out, _ = self.sweep("a.cu", COMPILE_RC="42", ok=False)

@@ -106,7 +106,9 @@ GENCODE=$(awk -v list="$ARCHS" 'BEGIN {
     }
 }') || invalid "invalid or duplicate target in --archs $ARCHS"
 
+default_files=0
 if [ $# -eq 0 ]; then
+    default_files=1
     set -- src/tkm_flash_attn_fwd.cu src/tkm_flash_attn_bwd_dq.cu \
         src/tkm_flash_attn_bwd_dkv.cu src/tkm_kv_kernels.cu \
         src/tkm_gdn_chunk.cu src/tkm_audio_gpu.cu src/tkm_gpu.cu \
@@ -132,7 +134,8 @@ scan_file() {
         tail -n 25 "$dir/nvcc.log"
         return "$rc"
     }
-    awk -v src="$src" -v archs="$ARCHS" -v verbose="${TKM_SPILL_VERBOSE:-0}" \
+    awk -v src="${src#./}" -v archs="$ARCHS" -v verbose="${TKM_SPILL_VERBOSE:-0}" \
+        -v inventory=scripts/spill_entries.txt -v full="$default_files" \
         -f scripts/spill_report.awk "$dir/nvcc.log"
 }
 
