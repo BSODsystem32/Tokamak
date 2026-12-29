@@ -17,6 +17,8 @@ FULL = HEADERS + (
 def verify(root, version, profile):
     required = {"headers": HEADERS, "full": FULL}[profile]
     missing = [name for name in required if not (root / name).is_file()]
+    if profile == "full" and not any(p.is_file() for p in (root / "lib64").glob("libnvrtc-builtins.so*")):
+        missing.append("lib64/libnvrtc-builtins.so*")
     if missing:
         raise ValueError("missing CUDA files: " + ", ".join(missing))
     if profile == "full":

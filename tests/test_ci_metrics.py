@@ -23,6 +23,8 @@ class PhaseTests(unittest.TestCase):
             self.assertIn("nvcc 13.3.33", report)
             self.assertIn("| Build | 2.50 |", report)
             self.assertIn("| Audit | 0.50 |", report)
+        self.assertIn("no exact hit (repaired)",
+                      metrics.summary(events, 4000000000, "success", "false", "12.6", "repaired"))
         with self.assertRaises(ValueError):
             metrics.summary(events, 1, "success", "true", "13.3.33")
 
@@ -57,7 +59,7 @@ class ToolkitTests(unittest.TestCase):
             path.touch()
 
     def full(self):
-        self.add_files(cuda_toolkit.FULL)
+        self.add_files((*cuda_toolkit.FULL, "lib64/libnvrtc-builtins.so.12.6"))
         stub = self.root / "lib64/stubs/libcuda.so"
         alias = self.root / "lib64/stubs/libcuda.so.1"
         alias.unlink()
@@ -82,6 +84,9 @@ class ToolkitTests(unittest.TestCase):
 
     def test_broken_stub_and_missing_files(self):
         self.add_files(cuda_toolkit.FULL)
+        with self.assertRaisesRegex(ValueError, "libnvrtc-builtins"):
+            cuda_toolkit.verify(self.root, "12.6", "full")
+        self.add_files(["lib64/libnvrtc-builtins.so.12.6"])
         with self.assertRaisesRegex(ValueError, "driver stub"):
             cuda_toolkit.verify(self.root, "12.6", "full")
         self.full()

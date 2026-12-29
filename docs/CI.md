@@ -26,6 +26,38 @@ the runtime library and the driver stub with its `libcuda.so.1` alias.
 The compiler banner must match the selected toolkit. A cache hit alone
 cannot establish that the installation is usable.
 
+## Linux cache v2
+
+The hosted Ubuntu 22.04 jobs restore a toolkit under `RUNNER_TEMP/tkm-cuda-v2`.
+The key separates runner architecture, CUDA version and profile. A hash of
+the local action, installer and validator invalidates stale layouts. There
+are no fallback keys for the previous system-directory caches.
+
+| Consumer | Profile | Publishes on a push to main |
+| --- | --- | --- |
+| Linux matrix 12.6 and 13.3 | full, one key per version | Yes |
+| ASan and UBSan 12.6 | full, shared with the 12.6 build | No |
+| CodeQL 12.6 | headers | Yes |
+
+Pull requests, schedules and manual runs only consume the shared cache.
+An initial PR for a new key therefore takes the cold path. The first push
+to main seeds it. The next matching run should report **restored** and
+verify the compiler and package manifest without installing packages.
+
+On a miss, **installed** means the job installed the selected packages,
+copied the toolkit as the runner user, and validated the copy. On a damaged
+or partial hit, **repaired** means a fresh installation passed in an
+isolated directory. It never overwrites the existing cache. For a persistent
+bad entry, invalidate the affected key after diagnosing the failed probe.
+Installation or validation failures stop the job. Only cache transport
+failures are optional.
+
+The full probe compiles and links a small CUDA program without running it.
+CodeQL compiles a C translation unit with the relocated runtime headers.
+Builds inherit `CUDA_HOME`, `CUDA_PATH`, `PATH` and `LD_LIBRARY_PATH`.
+Driver stubs are for hosted headless jobs only. The self-hosted GPU gate
+continues to use the installed driver and toolkit.
+
 Run the helper tests from the repository root with Python 3.
 
 ```sh

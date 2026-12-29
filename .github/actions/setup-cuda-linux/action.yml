@@ -1,0 +1,50 @@
+name: Set up CUDA on hosted Linux
+description: Restore or install a validated CUDA toolkit in the runner's temporary directory.
+inputs:
+  version:
+    description: CUDA major.minor
+    required: true
+  profile:
+    description: full for build jobs or headers for CodeQL
+    required: true
+  publish:
+    description: Designate the writer for this profile on main pushes
+    default: 'false'
+outputs:
+  cache-hit:
+    description: True only after validation of an exact cache hit
+    value: ${{ steps.setup.outputs.cache-hit }}
+  source:
+    description: restored, installed or repaired
+    value: ${{ steps.setup.outputs.source }}
+runs:
+  using: composite
+  steps:
+    - name: Restore CUDA toolkit
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/tkm-cuda-v2
+        key: cuda-v2-ubuntu2204-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.profile }}-${{ hashFiles('scripts/ci/setup_cuda_linux.py', 'scripts/ci/cuda_toolkit.py', '.github/actions/setup-cuda-linux/action.yml') }}
+
+    - name: Validate or install CUDA
+      id: setup
+      shell: bash
+      env:
+        CUDA_VERSION: ${{ inputs.version }}
+        CUDA_PROFILE: ${{ inputs.profile }}
+        EXACT_HIT: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true' }}
+      run: |
+        python3 -B scripts/ci/setup_cuda_linux.py "$CUDA_VERSION" "$CUDA_PROFILE"
+
+    - name: Publish verified CUDA toolkit
+      if: >-
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        inputs.publish == 'true' && steps.restore.outcome == 'success' &&
+        steps.setup.outputs.source == 'installed' && steps.restore.outputs.cache-primary-key != ''
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/tkm-cuda-v2
+        key: ${{ steps.restore.outputs.cache-primary-key }}
