@@ -45,6 +45,15 @@ Supply at most one worker count. Unknown options, invalid values and conflicting
 modes exit with code 2 before CUDA initialization.
 Executing zero cases fails.
 
+Use `--subcases --case L2.math` to list child IDs in GPU mode, or add
+`--headless` for host-only math. `--case L2.2` runs the identity group,
+`--case L2.2.RMSNorm` runs just one identity and `--case L2.8.WeightedBwd`
+runs the signed-gradient check. Other examples include `L1.18.Loader`,
+`L1.31.QKNorm.PartialWarp` and `L1.25.QKNorm`. Each child uses its owner's
+setup and counts as one selected case. A selected child that is never reached
+is an error. Normal suites, tags, substring searches and `--list` retain
+top-level counts. A spill subcase does not certify the complete matrix.
+
 `--plan` shows capabilities, tags and approximate cost classes for the selected
 cases without running them. Cost classes use one RTX 3060 Laptop GPU baseline
 (low below 100 ms, medium below 1 s, high otherwise). Headless execution and
