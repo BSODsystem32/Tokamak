@@ -106,10 +106,51 @@ The tests use temporary fixtures and do not install CUDA. Hosted jobs still
 run the real compiler and audit suites. See [CONTRIBUTING.md](../CONTRIBUTING.md)
 for the separate hardware checks.
 
+## Verification reports
+
+Each hosted build runs the independent selector checks once with
+`tests/audit_contract.py`. The `ci` and `ci-strict` profiles then run
+the two measured audits, checking 16 and 10 IDs respectively. For local
+command-only timing, `python3 tests/audit_contract.py --ci` runs that
+pair without saving a profile. Running it alongside both profiles would
+repeat the same audits.
+
+Compare the JIT module and SM pairs in `manifest.json` with the
+per-module `zero_spill` lists in `audit.json`. The static column counts
+compiled kernel entries from a separate check.
+
+| Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
+| --- | ---: | ---: | --- |
+| Linux CUDA 12.6 | 306 | 238 | 1,330 entries |
+| Linux CUDA 13.3 | 442 | 306 | 1,862 entries |
+| Windows CUDA 12.6 | 306 | 238 | Shared-memory lint only |
+
+On these builds L1.25 covers 68 modules. L1.27 must separately detect
+its deliberate spill. Headless coverage cannot establish that a kernel
+ran on hardware.
+
+A run and attempt have a fresh report root under `RUNNER_TEMP`. The two
+Linux builds each upload `static`, `ci` and `ci-strict`. Windows uploads
+`lint`, `ci` and `ci-strict`. The sanitizer job uploads `asan` from the
+instrumented Linux binary. The optional hardware job keeps its own
+reports and log. Report upload runs on failure too. A missing report or a
+failed command invalidates that profile even if the upload succeeds.
+
+For each [profile](CLI_GUIDE.md#verification-profiles), compare the
+manifest SHA with the run's checked-out commit. On a pull request this
+can be the temporary merge revision. Verify the Toolkit, command, exit
+status and hashes against the files in the same artifact. Compare the
+case IDs and per-module targets with the command log and JSON. The
+standalone profiles exclude results from a reuse round.
+
+Both release audits check both layers with 16 IDs. The strict release
+profile includes Layer 2. The separate reports stay outside the four
+release artifact downloads.
+
 ## Linux static spill evidence
 
-The Linux jobs pass the matrix release as `TKM_EXPECTED_CUDA` to
-`scripts/check_spills.sh`. The gate checks the installed nvcc before
+The Linux jobs pass the matrix release as `TKM_EXPECTED_CUDA` through
+the `static` profile to `scripts/check_spills.sh`. The gate checks the installed nvcc before
 compiling. Each of the 12 files must contain the exact kernel set in
 [`scripts/spill_entries.txt`](../scripts/spill_entries.txt) on every SM.
 
