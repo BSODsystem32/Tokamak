@@ -499,6 +499,30 @@ void k_paged_record_history(const int32_t * __restrict__ d_seq_ids,
     }
 }
 
+__global__ __launch_bounds__(TKM_MAX_PAGED_SEQS)
+void k_paged_publish_step(const TkmPagedStep * __restrict__ steps,
+                            int32_t * __restrict__ seq_ids, int32_t * __restrict__ positions,
+                            int32_t * __restrict__ tokens, int32_t * __restrict__ rope,
+                            int32_t * __restrict__ history, int32_t * __restrict__ lengths,
+                            int32_t * __restrict__ table, int pitch, int batch, int cap, int max_len) {
+    int b = threadIdx.x;
+    if (b == 0) rope[0] = -1;
+    if (b >= cap) return;
+    if (b >= batch) {
+        tokens[b] = rope[b + 1] = 0;
+        return;
+    }
+    TkmPagedStep step = steps[b];
+    int sid = step.sid, pos = step.position;
+    seq_ids[b] = sid;
+    positions[b] = rope[b + 1] = pos;
+    tokens[b] = step.token;
+    if (step.dirty_block >= 0)
+        table[(size_t)sid * pitch + pos / TKM_PAGED_BLOCK_SIZE] = step.dirty_block;
+    history[(size_t)sid * max_len + pos] = step.token;
+    lengths[b] = pos + 1;
+}
+
 __global__ __launch_bounds__(256, 2)
 void k_paged_sample_batch_f32(const float * __restrict__ d_logits,
                               float * __restrict__ d_ws,
@@ -589,6 +613,7 @@ void tkm_gpu_free_paged_kv(TkmRuntime *rt) {
     if (pk->d_prefill_arena) cudaFree(pk->d_prefill_arena);
     if (pk->d_batch_arena)   cudaFree(pk->d_batch_arena);
     if (pk->d_block_table)   cudaFree(pk->d_block_table);
+    if (pk->h_steps)         cudaFreeHost(pk->h_steps);
     if (pk->d_rope_pos)      cudaFree(pk->d_rope_pos);
     if (pk->d_seq_ids)       cudaFree(pk->d_seq_ids);
     if (pk->d_base_pos)      cudaFree(pk->d_base_pos);
@@ -1241,6 +1266,18 @@ int tkm_runtime_enable_paged_kv(TkmRuntime *rt, const TkmPagedKvCfg *cfg) {
 
     int out_c = g->nodes[logits_nid].C;
     pk->mask_words = (out_c + 31) / 32;
+    // Keep direct copies for tables no larger than a full batch of
+    // descriptors (64 x 16 bytes). Larger tables only publish active rows.
+    if (bt_elems * sizeof(int32_t) > TKM_MAX_PAGED_SEQS * sizeof(TkmPagedStep)) {
+        // With UVA, cudaMallocHost returns the same address on host and device.
+        // Each lane loads one aligned 16-byte record, once. Keep the bulk
+        // path where mapped host memory is unavailable.
+        int uva = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, rt->device_id));
+        if (uva) {
+            CUDA_CHECK(cudaMallocHost(&pk->h_steps, pk->max_sequences * sizeof(TkmPagedStep)));
+        }
+    }
     CUDA_CHECK(cudaMalloc(&pk->d_rope_pos,      (size_t)(1 + pk->max_sequences) * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&pk->d_seq_ids,       (size_t)pk->max_sequences * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&pk->d_base_pos,      (size_t)pk->max_sequences * sizeof(int32_t)));
@@ -1700,12 +1737,6 @@ static int paged_exec_decode_batch_internal(
     if (batch_count > pk->max_sequences) return 0;
 
     uint8_t seen_seq[TKM_MAX_PAGED_SEQS] = {0};
-    int32_t h_sids[TKM_MAX_PAGED_SEQS] = {0};
-    int32_t h_bpos[TKM_MAX_PAGED_SEQS] = {0};
-    int32_t h_hlen[TKM_MAX_PAGED_SEQS] = {0};
-    int32_t h_rope[1 + TKM_MAX_PAGED_SEQS] = {0};
-    h_rope[0] = -1;
-
     int32_t prep_slot[TKM_MAX_PAGED_SEQS];
     int32_t prep_prev_blk[TKM_MAX_PAGED_SEQS];
     for (int b = 0; b < batch_count; b++) {
@@ -1713,10 +1744,6 @@ static int paged_exec_decode_batch_internal(
         if (sid < 0 || sid >= pk->max_sequences || !pk->seq_active[sid] || seen_seq[sid]) return 0;
         if (pk->seq_len[sid] >= pk->max_seq_len) return 0;
         seen_seq[sid] = 1;
-        h_sids[b]     = (int32_t)sid;
-        h_bpos[b]     = pk->seq_len[sid];
-        h_hlen[b]     = pk->seq_len[sid] + 1;
-        h_rope[1 + b] = pk->seq_len[sid];
         prep_slot[b]  = pk->seq_len[sid] >> 4;
         prep_prev_blk[b] = pk->h_block_table[(size_t)sid * (size_t)pk->max_blocks_per_seq + (size_t)prep_slot[b]];
     }
@@ -1742,6 +1769,10 @@ static int paged_exec_decode_batch_internal(
             return 0;
         }
         int32_t cur_after = pk->h_block_table[(size_t)sid * (size_t)pk->max_blocks_per_seq + (size_t)prep_slot[b]];
+        if (pk->h_steps) {
+            pk->h_steps[b] = {sid, pk->seq_len[sid], h_step_tokens[b],
+                              cur_after == prep_prev_blk[b] ? -1 : cur_after};
+        }
         if (prep_prev_blk[b] >= 0 && cur_after != prep_prev_blk[b]) {
             /* Keep CoW old block pinned until all sequences in batch succeed so LRU cannot evict it */
             pk->h_block_ref_cnt[prep_prev_blk[b]]++;
@@ -1754,19 +1785,37 @@ static int paged_exec_decode_batch_internal(
         }
     }
 
-    size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table, pk->h_block_table, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_seq_ids,     h_sids, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_base_pos,    h_bpos, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_hist_lens,   h_hlen, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_rope_pos,    h_rope, (size_t)(1 + pk->max_sequences) * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
-    if (batch_count < pk->max_sequences) {
-        CUDA_CHECK(cudaMemsetAsync(pk->d_tok_in_i32, 0, (size_t)pk->max_sequences * sizeof(int32_t), rt->stream));
-    }
-    CUDA_CHECK(cudaMemcpyAsync(pk->d_tok_in_i32,  h_step_tokens, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+    if (pk->h_steps) {
+        /* Publish only after the entire batch commits. Each unique sequence
+           changes at most one slot. Both public callers synchronize rt->stream
+           before the next batch can reuse this pinned host buffer. */
+        k_paged_publish_step<<<1, TKM_MAX_PAGED_SEQS, 0, rt->stream>>>(
+            pk->h_steps, pk->d_seq_ids, pk->d_base_pos, pk->d_tok_in_i32, pk->d_rope_pos,
+            pk->d_history, pk->d_hist_lens, pk->d_block_table, pk->max_blocks_per_seq,
+            batch_count, pk->max_sequences, pk->max_seq_len);
+        tkm_check_launch("k_paged_publish_step", pk->logits_nid, 1, TKM_MAX_PAGED_SEQS);
+    } else {
+        int32_t h_bpos[TKM_MAX_PAGED_SEQS], h_hlen[TKM_MAX_PAGED_SEQS];
+        int32_t h_rope[1 + TKM_MAX_PAGED_SEQS] = {-1};
+        for (int b = 0; b < batch_count; ++b) {
+            h_bpos[b] = h_rope[b + 1] = pk->seq_len[h_seq_ids[b]];
+            h_hlen[b] = h_bpos[b] + 1;
+        }
+        size_t bt_elems = (size_t)pk->max_sequences * (size_t)pk->max_blocks_per_seq;
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_block_table, pk->h_block_table, bt_elems * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_seq_ids,     h_seq_ids, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_base_pos,    h_bpos, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_hist_lens,   h_hlen, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_rope_pos,    h_rope, (size_t)(1 + pk->max_sequences) * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
+        if (batch_count < pk->max_sequences) {
+            CUDA_CHECK(cudaMemsetAsync(pk->d_tok_in_i32, 0, (size_t)pk->max_sequences * sizeof(int32_t), rt->stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(pk->d_tok_in_i32,  h_step_tokens, (size_t)batch_count * sizeof(int32_t), cudaMemcpyHostToDevice, rt->stream));
 
-    k_paged_record_history<<<(batch_count + 255) / 256, 256, 0, rt->stream>>>(
-        pk->d_seq_ids, pk->d_base_pos, pk->d_tok_in_i32, pk->d_history, batch_count, 1, 1, pk->max_seq_len);
+        k_paged_record_history<<<(batch_count + 255) / 256, 256, 0, rt->stream>>>(
+            pk->d_seq_ids, pk->d_base_pos, pk->d_tok_in_i32, pk->d_history, batch_count, 1, 1, pk->max_seq_len);
+        tkm_check_launch("k_paged_record_history", pk->logits_nid, (batch_count + 255) / 256, 256);
+    }
 
     exec_paged_sub_graph(rt, &pk->batch_graph, pk->d_batch_arena, pk->batch_fwd_funcs,
                          batch_count, 1, 1, 0, 1);

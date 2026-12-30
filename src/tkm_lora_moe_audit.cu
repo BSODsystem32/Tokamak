@@ -31,6 +31,41 @@ int tkm_audit_check_mma64_caps(TkmRuntime *rt, int wanted, int training) {
     return 1;
 }
 
+/* Check the published state independently of attention output. Inactive rows
+   are invalid until allocation and are deliberately excluded. */
+int tkm_audit_paged_publication(TkmRuntime *rt, int packed, const int *ids,
+                                const int32_t *tokens, int batch) {
+    if (!rt || !rt->paged.enabled) return 0;
+    TKM_SET_DEV(rt);
+    const TkmPagedKv *pk = &rt->paged;
+    cudaDeviceProp prop = {};
+    if (cudaGetDeviceProperties(&prop, rt->device_id) != cudaSuccess ||
+        !!pk->h_steps != (packed && prop.unifiedAddressing) ||
+        cudaStreamSynchronize(rt->stream) != cudaSuccess) return 0;
+    size_t bytes = pk->max_blocks_per_seq * sizeof(int32_t);
+    int32_t *row = (int32_t *)malloc(bytes);
+    if (!row) return 0;
+    int ok = 1;
+    for (int s = 0; s < pk->max_sequences && ok; ++s) {
+        if (!pk->seq_active[s]) continue;
+        size_t off = (size_t)s * pk->max_blocks_per_seq;
+        ok = cudaMemcpy(row, pk->d_block_table + off, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+             !memcmp(row, pk->h_block_table + off, bytes);
+    }
+    free(row);
+    for (int b = 0; b < batch && ok; ++b) {
+        int sid = ids[b], len = pk->seq_len[sid];
+        int32_t actual, last;
+        ok = len > 0 &&
+             cudaMemcpy(&actual, pk->d_hist_lens + b, sizeof(actual), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             actual == len &&
+             cudaMemcpy(&last, pk->d_history + (size_t)sid * pk->max_seq_len + len - 1,
+                        sizeof(last), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             last == tokens[b];
+    }
+    return ok;
+}
+
 int tkm_audit_runtime_strict(const TkmRuntime *rt) {
     return rt ? rt->strict_ieee : -1;
 }

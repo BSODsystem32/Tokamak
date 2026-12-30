@@ -1015,6 +1015,100 @@ extern "C" int test_kv_grid(int strict_ieee, int verbose) {
 extern "C" int tkm_audit_paged_step(TkmRuntime *rt, int rows, int hd, TkmKvQuantType quant,
                                     const __half *values, __half *output);
 
+extern "C" int tkm_audit_paged_publication(TkmRuntime *, int, const int *, const int32_t *, int);
+
+static bool check_paged_publication(TkmRuntime *rt, TkmKvQuantType q, int cap,
+                                    std::vector<float>& results) {
+    TkmPagedKvCfg cfg = tkm_paged_kv_cfg_default();
+    cfg.max_sequences = 4;
+    cfg.num_blocks = 4;
+    cfg.max_seq_len = cap;
+    cfg.enable_prefix_caching = 1;
+    cfg.kv_quant = q;
+    if (!tkm_runtime_enable_paged_kv(rt, &cfg)) return false;
+
+    const int packed = cap > 1024;
+    int a = tkm_runtime_paged_alloc_seq(rt), b = tkm_runtime_paged_alloc_seq(rt);
+    int ids[3] = {b, a, -1};
+    int32_t tokens[] = {1, 2, 3};
+    float out[3 * 64];
+    auto step = [&](int n) {
+        if (!tkm_runtime_paged_decode_batch(rt, ids, tokens, n, out, 3 * 64) ||
+            !tkm_audit_paged_publication(rt, packed, ids, tokens, n)) return false;
+        for (int i = 0; i < n * 64; ++i)
+            if (!isfinite(out[i])) return false;
+        results.insert(results.end(), out, out + n * 64);
+        return true;
+    };
+    if (a < 0 || b < 0 || !step(2)) return false;
+    ids[2] = tkm_runtime_paged_fork_seq(rt, a);
+    if (ids[2] < 0) return false;
+    for (int i = 1; i < 16; ++i) {
+        tokens[1] = i + 4;
+        if (!step(3)) return false;
+    }
+    /* The first row can reserve the only free page. The next cannot.
+       Neither lengths nor device metadata may advance on failure. */
+    TkmPagedKvStats stats;
+    if (!tkm_runtime_paged_get_stats(rt, &stats) || !stats.cow_copies ||
+        stats.num_blocks_free != 1 ||
+        tkm_runtime_paged_decode_batch(rt, ids, tokens, 3, out, 3 * 64) ||
+        !tkm_audit_paged_publication(rt, packed, ids, tokens, 3)) return false;
+    for (int id : ids)
+        if (tkm_runtime_paged_seq_len(rt, id) != 16) return false;
+    tkm_runtime_paged_free_seq(rt, ids[2]);
+    if (!step(2)) return false;
+    tkm_runtime_paged_free_seq(rt, a);
+    ids[0] = tkm_runtime_paged_alloc_seq(rt);
+    if (ids[0] < 0 || !step(1)) return false;
+
+    tkm_runtime_paged_reset_all(rt);
+    int32_t prompt[17];
+    for (int i = 0; i < 17; ++i) prompt[i] = 23 + i;
+    for (int i = 0; i < 2; ++i) {
+        int cached = -1;
+        ids[i] = tkm_runtime_paged_alloc_seq(rt);
+        if (ids[i] < 0 || !tkm_runtime_paged_prefill_seq(rt, ids[i], prompt, 17, &cached, NULL, 0) ||
+            cached != i * 16) return false;
+    }
+    if (!step(2)) return false;
+    TkmSampleCfg greedy[] = {tkm_sample_cfg_default(), tkm_sample_cfg_default()};
+    greedy[0].temperature = greedy[1].temperature = 0.0f;
+    uint32_t mask[] = {0, 1u << 7};
+    const uint32_t *masks[] = {NULL, mask};
+    int32_t next[] = {-1, -1};
+    if (!tkm_runtime_paged_sample_batch(rt, ids, tokens, greedy, masks, 2, next) ||
+        !tkm_audit_paged_publication(rt, packed, ids, tokens, 2) ||
+        next[0] < 0 || next[0] >= 64 || next[1] != 39) return false;
+    results.push_back((float)next[0]);
+    return true;
+}
+
+extern "C" int test_paged_publish(int strict, int verbose) {
+    const char *dsl = "input: tokens 1x32\nflow:\n  e: Embedding(64,64)\n"
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)\n";
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict);
+    if (!rt) return 1;
+    /* Compare both paths with the same weights. Four rows of 64 block
+       IDs occupy 1 KiB. Also exercise the original 16 KiB boundary. */
+    for (TkmKvQuantType q : {TKM_KV_FP16, TKM_KV_INT8}) {
+        std::vector<float> reference;
+        for (int cap : {1008, 1024, 1025, 16368, 16384, 16385}) {
+            std::vector<float> got;
+            if (!check_paged_publication(rt, q, cap, got) ||
+                (!reference.empty() && got != reference)) {
+                tkm_audit_problem("Paged publication failed: quant=%d capacity=%d values=%zu", (int)q, cap, got.size());
+                tkm_runtime_free(rt);
+                return 1;
+            }
+            if (reference.empty()) reference.swap(got);
+        }
+    }
+    tkm_runtime_free(rt);
+    if (verbose) printf("  Direct and packed FP16/INT8 tables, decode, rollback and sampling agree.\n");
+    return 0;
+}
+
 extern "C" int test_paged_kv_grid(int strict, int verbose) {
     int fails = 0;
     // Cover the generic FP16 kernel and both specialized writer/reader pairs.
