@@ -121,6 +121,7 @@ int tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bi
             float *d_tmp = NULL;
             CUDA_CHECK(cudaMalloc(&d_tmp, wn * sizeof(float)));
             k_f16_to_f32<<<(int)((wn + 255) / 256), 256, 0, rt->stream>>>(st->d_W_h, d_tmp, (int)wn, is_bf16);
+            CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaMemcpyAsync(h_W, d_tmp, wn * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
             CUDA_CHECK(cudaStreamSynchronize(rt->stream));
             CUDA_CHECK(cudaFree(d_tmp));
@@ -189,6 +190,7 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
                 d_src = d_tmp;
             }
             k_f32_to_f16<<<(int)((wn + 255) / 256), 256, 0, rt->stream>>>(d_src, st->d_W_h, (int)wn, is_bf16);
+            CUDA_CHECK(cudaGetLastError());
             if (d_tmp) {
                 CUDA_CHECK(cudaStreamSynchronize(rt->stream));
                 CUDA_CHECK(cudaFree(d_tmp));
@@ -200,6 +202,7 @@ int tkm_audit_write_node_weights(TkmRuntime *rt, int nid, const float *h_W, cons
         if (st->d_bias_h) {
             int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
             k_f32_to_f16<<<(bn + 255) / 256, 256, 0, rt->stream>>>(st->d_bias, st->d_bias_h, bn, is_bf16);
+            CUDA_CHECK(cudaGetLastError());
         }
     }
     if (h_w_vec && st->d_w_vec && C > 0)  CUDA_CHECK(cudaMemcpyAsync(st->d_w_vec, h_w_vec, (size_t)C  * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
@@ -255,6 +258,7 @@ int tkm_audit_read_arena_f32(TkmRuntime *rt, int nid, int is_grad, float *dst, s
     float *d_tmp = NULL;
     CUDA_CHECK(cudaMalloc(&d_tmp, elems * sizeof(float)));
     k_f16_to_f32<<<((int)elems + 255) / 256, 256, 0, rt->stream>>>(src_h, d_tmp, (int)elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(dst, d_tmp, elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     CUDA_CHECK(cudaFree(d_tmp));
@@ -265,6 +269,7 @@ int tkm_audit_fill_grad_arena(TkmRuntime *rt, float fill_val) {
     if (!rt || !rt->d_grad_arena) return 0;
     int n_halves = (int)(rt->graph.grad_arena_bytes / sizeof(__half));
     k_fill_f16<<<(n_halves + 255) / 256, 256, 0, rt->stream>>>((__half*)rt->d_grad_arena, n_halves, fill_val, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     return 1;
 }
@@ -284,10 +289,12 @@ int tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const uint
         CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
             rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
         int emb_v = tkm_gpu_graph_first_embedding_vocab(g);
         if (emb_v > 0) {
             k_f32_to_i32_clamp<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
                 rt->d_input_f32, rt->d_tokens_i32, in_elems, emb_v);
+            CUDA_CHECK(cudaGetLastError());
         }
     }
     if (h_labels) {
@@ -315,6 +322,7 @@ int tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const uint
         CUDA_CHECK(cudaMemcpyAsync(d_dout_f32, h_ext_dout, (size_t)out_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(out_elems + 255) / 256, 256, 0, rt->stream>>>(
             d_dout_f32, (__half*)(rt->d_grad_arena + g->nodes[last_id].grad_offset), out_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(rt->stream));
         CUDA_CHECK(cudaFree(d_dout_f32));
     }
@@ -341,6 +349,7 @@ int tkm_audit_exec_fwd_bwd_i32(TkmRuntime *rt, const float *h_input, const int32
         CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
             rt->d_input_f32, (__half*)(rt->d_arena + g->nodes[0].out_offset), in_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
     }
     if (h_tokens) {
         size_t tok_elems = (size_t)B * g->nodes[0].H * g->nodes[0].W;
@@ -374,6 +383,7 @@ float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *
         CUDA_CHECK(cudaMemcpyAsync(rt->d_input_f32, h_input, (size_t)in_elems * sizeof(float), cudaMemcpyHostToDevice, rt->stream));
         k_f32_to_f16<<<(in_elems + 255) / 256, 256, 0, rt->stream>>>(
             rt->d_input_f32, (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), in_elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
     }
     if (h_labels) {
         CUDA_CHECK(cudaMemcpyAsync(rt->d_labels, h_labels, tkm_gpu_runtime_label_elements(&rt->graph) * sizeof(uint8_t), cudaMemcpyHostToDevice, rt->stream));
@@ -534,6 +544,12 @@ int tkm_audit_snapshot_weights(TkmRuntime *rt, float **out_master, uint16_t **ou
     if (out_master) *out_master = (float*)calloc(tot, sizeof(float));
     if (out_fp16)   *out_fp16   = (uint16_t*)calloc(tot, sizeof(uint16_t));
     if (out_vel)    *out_vel    = (float*)calloc(tot, sizeof(float));
+    if ((out_master && !*out_master) || (out_fp16 && !*out_fp16) || (out_vel && !*out_vel)) {
+        if (out_master) { free(*out_master); *out_master = NULL; }
+        if (out_fp16) { free(*out_fp16); *out_fp16 = NULL; }
+        if (out_vel) { free(*out_vel); *out_vel = NULL; }
+        return 0;
+    }
     for (int i = 0; i < rt->h_sgd.count; i++) {
         size_t off = (size_t)rt->h_sgd.offset[i], sz = (size_t)rt->h_sgd.size[i];
         if (out_master && *out_master && rt->h_sgd.master[i])
@@ -995,14 +1011,16 @@ int tkm_audit_read_lora_grads(TkmRuntime *rt, int nid, int slice_idx, float *h_d
     if (!rt || nid < 0 || nid >= rt->graph.num_nodes) return 0;
     const NodeGpuState *st = &rt->nstate[nid];
     if (st->lora_r <= 0 || slice_idx < 0 || slice_idx >= st->lora_slices) return 0;
+    if ((!h_dA && !h_dB) || (h_dA && !st->d_lora_dA[slice_idx]) ||
+        (h_dB && !st->d_lora_dB[slice_idx])) return 0;
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
     int k_in = (st->lora_slice_k[slice_idx] > 0) ? st->lora_slice_k[slice_idx] : st->in_dim;
     int nA = k_in * st->lora_r;
     int nB = st->lora_r * st->lora_slice_n[slice_idx];
-    if (h_dA && st->d_lora_dA[slice_idx]) {
+    if (h_dA) {
         CUDA_CHECK(cudaMemcpy(h_dA, st->d_lora_dA[slice_idx], (size_t)nA * sizeof(float), cudaMemcpyDeviceToHost));
     }
-    if (h_dB && st->d_lora_dB[slice_idx]) {
+    if (h_dB) {
         CUDA_CHECK(cudaMemcpy(h_dB, st->d_lora_dB[slice_idx], (size_t)nB * sizeof(float), cudaMemcpyDeviceToHost));
     }
     return 1;

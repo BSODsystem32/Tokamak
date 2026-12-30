@@ -434,7 +434,7 @@ static int conv1d_sweep_one(const TkmConv1dSweepCase *cs, int strict_ieee, int v
     int nid = g->num_nodes - 1;
     while (nid > 0 && g->nodes[nid].dead) nid--;
     int in_dim = 0, out_dim = 0;
-    tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim);
+    TKM_AUDIT_REQUIRE(tkm_audit_get_node_dims(rt, nid, &in_dim, &out_dim));
     size_t wn = (size_t)in_dim * (size_t)out_dim;
     size_t n_in  = (size_t)cs->B * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
     size_t n_out = (size_t)cs->B * g->nodes[nid].H * g->nodes[nid].W * g->nodes[nid].C;
@@ -451,7 +451,7 @@ static int conv1d_sweep_one(const TkmConv1dSweepCase *cs, int strict_ieee, int v
 
     TkmCpuRef ref;
     tkm_cpu_ref_init(&ref, g);
-    tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+    TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
     tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
     tkm_cpu_ref_backward(&ref, NULL, dout_d);
 
@@ -460,9 +460,9 @@ static int conv1d_sweep_one(const TkmConv1dSweepCase *cs, int strict_ieee, int v
     double worst_dw = 0.0, worst_dx = 0.0;
     for (size_t s = 0; s < sizeof(sms) / sizeof(sms[0]); s++) {
         tkm_audit_set_runtime_sm_count(rt, sms[s]);
-        tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 7u, NULL);
-        tkm_audit_pull_node_grads(rt, nid, dW_got, NULL, NULL, NULL);
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, n_in);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 7u, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_grads(rt, nid, dW_got, NULL, NULL, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, n_in));
         TkmDiffStats sw, sx;
         tkm_compute_diff_stats(dW_got, ref.params[nid].dW, wn, &sw);
         tkm_compute_diff_stats(dx_got, ref.grads[0], n_in, &sx);
@@ -621,7 +621,7 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
             for (int i = 0; i < 2 * 4 * 132; i++) x[i] = 0.2f * sinf((float)(i + 1) * 0.13f);
             for (int i = 0; i < 8; i++) lbl[i] = (uint8_t)(i * 13 % 131);
             float loss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &loss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &loss));
             if (!isfinite(loss)) {
                 printf("  [L1.24b %s FAIL] non-finite loss=%.4f on clean input\n", losses[li], loss);
                 fails++;
@@ -629,7 +629,7 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
             /* Inject a single NaN into input: must poison loss (must NOT be silently swallowed) */
             x[17] = NAN;
             float nan_loss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &nan_loss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 11u, &nan_loss));
             if (!isnan(nan_loss)) {
                 printf("  [L1.24b %s NaN-Poison FAIL] NaN input produced finite loss=%.6f!\n", losses[li], nan_loss);
                 fails++;
@@ -666,7 +666,7 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
             for (int i = 0; i < 2 * 8 * 64; i++) x[i] = 0.3f * cosf((float)(i + 1) * 0.19f);
             for (int i = 0; i < 16; i++) lbl[i] = (uint8_t)(i % 16);
             float loss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 3u, &loss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 3u, &loss));
             if (!isfinite(loss)) {
                 printf("  [L1.24b Checkpointing+GELU_BIAS FAIL] non-finite loss=%.4f\n", loss);
                 fails++;

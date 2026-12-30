@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HOST = set("L1.0 L1.40h L1.39h L1.38h L1.31h L1.32h L1.25 L1.26 L1.27 L1.28".split())
@@ -74,7 +75,20 @@ def run_ci(exe):
         run_mode(exe, strict, expected, options)
 
 
+def check_fixture_failure(exe):
+    # Make a required fixture impossible to open even with administrator privileges.
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "tkm_sec_test_bad.gguf").mkdir()
+        result = subprocess.run([str(exe), "--headless", "-f", "L2.sec"], cwd=tmp,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding="utf-8", errors="replace", timeout=60)
+        if (result.returncode != 1 or "[FAIL][setup]" not in result.stdout
+                or "write_temp_bytes" not in result.stdout or "0 failures across" in result.stdout):
+            raise AssertionError(f"unwritable fixture was not diagnosed: {result.stdout[-750:]}")
+
+
 def check(exe, gpu):
+    check_fixture_failure(exe)
     check_list(exe, HOST | MATH, "--headless")
     check_list(exe, HOST, "--headless", "--layer1", "--strict-ieee")
     check_list(exe, MATH, "--headless", "--layer2")

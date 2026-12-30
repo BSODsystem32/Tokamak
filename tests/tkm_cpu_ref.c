@@ -710,8 +710,11 @@ void tkm_cpu_ref_zero_grads(TkmCpuRef *ref) {
 }
 
 int tkm_cpu_ref_sync_params_from_gpu(TkmCpuRef *ref, TkmRuntime *rt, int quantize_w_fp16) {
-    if (!ref || !rt) return 0;
-    for (int i = 0; i < ref->graph->num_nodes; i++) {
+    if (!ref || !ref->graph || !ref->params || !rt) return 0;
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    if (!g || g->num_nodes != ref->graph->num_nodes) return 0;
+    for (int i = 0; i < g->num_nodes; i++) {
+        if (!tkm_audit_node_resource_active(g, i)) continue;
         if (!tkm_audit_pull_node_params(rt, i, &ref->params[i], quantize_w_fp16))
             return 0;
     }
