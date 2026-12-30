@@ -949,76 +949,103 @@ extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee)
     return ok;
 }
 
-static long parse_bytes_before_token(const char *line, const char *tok) {
-    const char *p = strstr(line, tok);
-    if (!p) return -1;
-    while (p > line && (p[-1] == ' ' || p[-1] == '\t')) p--;
-    const char *end = p;
-    while (p > line && p[-1] >= '0' && p[-1] <= '9') p--;
+/* Verbose ptxas output is evidence, not a stable machine-readable API.
+   Unknown, incomplete or mismatched records must never certify a kernel.
+   Function properties may also be emitted for out-of-line device helpers. */
+static long parse_spill_bytes(const char *line, const char *token) {
+    const char *end = strstr(line, token);
+    if (!end || strstr(end + strlen(token), token)) return -1;
+    char delim = end[strlen(token)];
+    if (delim && delim != ',' && delim != ' ' && delim != '\t') return -1;
+    const char *p = end;
+    while (p > line && (p[-1] == ' ' || p[-1] == '\t')) --p;
     if (p == end) return -1;
-    return strtol(p, NULL, 10);
+    end = p;
+    while (p > line && p[-1] >= '0' && p[-1] <= '9') --p;
+    if (p == end || (p > line && p[-1] != ' ' && p[-1] != '\t')) return -1;
+    errno = 0;
+    long bytes = strtol(p, NULL, 10);
+    return errno == ERANGE ? -1 : bytes;
 }
 
-static int parse_ptxas_zero_spill_log(const char *log, int arch, int expect_entry,
-                                      char *err_buf, size_t err_cap) {
-    if (!log) return 0;
-    char cur_fn[256];
-    snprintf(cur_fn, sizeof(cur_fn), "<unknown>");
-    int saw_props = 0;
+static int incomplete_spill_report(int arch, char *err, size_t cap, const char *reason) {
+    if (err && cap) snprintf(err, cap, "INCONCLUSIVE sm_%d ptxas: %s", arch, reason);
+    return 0;
+}
 
-    const char *p = log;
-    while (*p) {
+extern "C" int tkm_audit_parse_ptxas_log(const char *log, size_t size, int arch, int expect_entry,
+                                          char *err, size_t cap) {
+    if (err && cap) err[0] = '\0';
+    if (!log || !size || !*log) return incomplete_spill_report(arch, err, cap, "empty log");
+    /* NVRTC may include more than one trailing NUL in its reported size.
+       Reject an unterminated buffer or any non-padding data after a NUL. */
+    if (log[size - 1] != '\0')
+        return incomplete_spill_report(arch, err, cap, "unterminated log");
+    for (size_t i = strlen(log); i < size; ++i) {
+        if (log[i] != '\0')
+            return incomplete_spill_report(arch, err, cap, "embedded NUL");
+    }
+    char target[32], function[2048] = "";
+    snprintf(target, sizeof(target), "' for 'sm_%d'", arch);
+    int entries = 0, need_name = 0, need_bytes = 0, need_registers = 0, module = 0;
+    for (const char *p = log; *p; ) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        char line[512];
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        char line[4096];
+        if (len >= sizeof(line)) return incomplete_spill_report(arch, err, cap, "overlong record");
         memcpy(line, p, len);
+        p = nl ? nl + 1 : p + len;
+        while (len && (line[len-1] == '\r' || line[len-1] == ' ' || line[len-1] == '\t')) --len;
         line[len] = '\0';
 
-        const char *ef = strstr(line, "Compiling entry function '");
-        if (ef) {
-            saw_props = 1;
-            ef += strlen("Compiling entry function '");
-            const char *q = strchr(ef, '\'');
-            size_t fl = q ? (size_t)(q - ef) : strlen(ef);
-            if (fl >= sizeof(cur_fn)) fl = sizeof(cur_fn) - 1;
-            memcpy(cur_fn, ef, fl);
-            cur_fn[fl] = '\0';
-        } else {
-            const char *fp = strstr(line, "Function properties for ");
-            if (fp) {
-                saw_props = 1;
-                fp += strlen("Function properties for ");
-                size_t fl = strlen(fp);
-                while (fl > 0 && (fp[fl - 1] == '\r' || fp[fl - 1] == ' ')) fl--;
-                if (fl >= sizeof(cur_fn)) fl = sizeof(cur_fn) - 1;
-                memcpy(cur_fn, fp, fl);
-                cur_fn[fl] = '\0';
-            }
-        }
-        if (strstr(line, "Used ") && strstr(line, "registers")) {
-            saw_props = 1;
-        }
-
-        if (strstr(line, "bytes spill stores") || strstr(line, "bytes spill loads")) {
-            saw_props = 1;
-            long st = parse_bytes_before_token(line, "bytes spill stores");
-            long ld = parse_bytes_before_token(line, "bytes spill loads");
-            if (st > 0 || ld > 0) {
-                if (err_buf && err_cap > 0) {
-                    snprintf(err_buf, err_cap,
-                             "sm_%d kernel '%s' register spill: %ld bytes spill stores, %ld bytes spill loads",
-                             arch, cur_fn, st < 0 ? 0L : st, ld < 0 ? 0L : ld);
-                }
+        const char *entry = strstr(line, "Compiling entry function '");
+        const char *props = strstr(line, "Function properties for ");
+        /* A truncated second record must not inherit the previous entry's result. */
+        if ((!entry && strstr(line, "Compiling entry function")) ||
+            (!props && strstr(line, "Function properties for")))
+            return incomplete_spill_report(arch, err, cap, "malformed entry or property header");
+        if (entry) {
+            entry += strlen("Compiling entry function '");
+            const char *end = strchr(entry, '\'');
+            if (need_name || need_bytes || need_registers || !end || end == entry ||
+                (size_t)(end - entry) >= sizeof(function) || strcmp(end, target))
+                return incomplete_spill_report(arch, err, cap, "bad entry or incomplete previous entry");
+            memcpy(function, entry, (size_t)(end - entry));
+            function[end - entry] = '\0';
+            ++entries;
+            need_name = need_registers = 1;
+        } else if (props) {
+            props += strlen("Function properties for ");
+            if (need_bytes || !*props || strlen(props) >= sizeof(function) ||
+                (need_name && strcmp(function, props)))
+                return incomplete_spill_report(arch, err, cap, "unmatched function properties");
+            memcpy(function, props, strlen(props) + 1);
+            need_name = 0;
+            need_bytes = 1;
+        } else if (strstr(line, "bytes spill") || strstr(line, "bytes stack frame")) {
+            long st = parse_spill_bytes(line, "bytes spill stores");
+            long ld = parse_spill_bytes(line, "bytes spill loads");
+            if (!need_bytes || st < 0 || ld < 0)
+                return incomplete_spill_report(arch, err, cap, "missing or invalid store/load counts");
+            if (st || ld) {
+                if (err && cap) snprintf(err, cap,
+                    "SPILL sm_%d kernel '%.160s' register spill: %ld bytes spill stores, %ld bytes spill loads",
+                    arch, function, st, ld);
                 return 0;
             }
+            need_bytes = 0;
+        } else if (strstr(line, "Used ") && strstr(line, "register")) {
+            if (need_name || need_bytes || !need_registers || parse_spill_bytes(line, "registers") <= 0)
+                return incomplete_spill_report(arch, err, cap, "unexpected register summary");
+            need_registers = 0;
+        } else if (strstr(line, "ptxas") && strstr(line, "bytes gmem")) {
+            if (parse_spill_bytes(line, "bytes gmem") < 0)
+                return incomplete_spill_report(arch, err, cap, "invalid module byte count");
+            module = 1;
         }
-        if (!nl) break;
-        p = nl + 1;
     }
-
-    (void)expect_entry;
-    (void)saw_props;
+    if (need_name || need_bytes || need_registers || (!entries && (expect_entry || !module)))
+        return incomplete_spill_report(arch, err, cap, "no complete report for expected kernel");
     return 1;
 }
 
@@ -1081,6 +1108,15 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
     if (!full_src) return 0;
     snprintf(full_src, full_len, "%s%s\n%s", dtype_hdr, NVRTC_STANDALONE_PRELUDE, cuda_src);
     int has_global = (strstr(cuda_src, "__global__") != NULL) ? 1 : 0;
+    int major = 0, minor = 0;
+    if (nvrtcVersion(&major, &minor) != NVRTC_SUCCESS) {
+        free(full_src);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "INCONCLUSIVE: cannot query NVRTC version");
+        return 0;
+    }
+    /* CUDA 12.9+ can return a cached CUBIN without verbose ptxas output.
+       Request fresh evidence here only, never change process-wide caching. */
+    const int can_disable_cache = major > 12 || (major == 12 && minor >= 9);
 
     for (int t = 0; t < num_targets; t++) {
         int arch = targets[t];
@@ -1091,22 +1127,24 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
         }
         char arch_opt[32];
         snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=sm_%d", arch);
-        const char *opts_fast[]   = { arch_opt, "--ptxas-options=-v", "--use_fast_math", "-std=c++14" };
-        const char *opts_strict[] = { arch_opt, "--ptxas-options=-v", "-std=c++14" };
-        const char **opts = strict_ieee ? opts_strict : opts_fast;
-        int num_opts = strict_ieee ? 3 : 4;
+        const char *opts[5] = { arch_opt, "--ptxas-options=-v", "-std=c++14" };
+        int num_opts = 3;
+        if (!strict_ieee) opts[num_opts++] = "--use_fast_math";
+        if (can_disable_cache) opts[num_opts++] = "--no-cache";
 
         nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
         size_t lsz = 0;
-        nvrtcGetProgramLogSize(prog, &lsz);
-        char *log = (char*)malloc(lsz + 1);
-        if (log) {
-            nvrtcGetProgramLog(prog, log);
-            log[lsz] = '\0';
+        nvrtcResult log_result = nvrtcGetProgramLogSize(prog, &lsz);
+        char *log = (log_result == NVRTC_SUCCESS && lsz) ? (char*)malloc(lsz) : NULL;
+        if (!log || nvrtcGetProgramLog(prog, log) != NVRTC_SUCCESS || log[lsz - 1] != '\0') {
+            free(log);
+            nvrtcDestroyProgram(&prog);
+            free(full_src);
+            return incomplete_spill_report(arch, err_buf, err_cap, "cannot read complete NVRTC log");
         }
         if (res != NVRTC_SUCCESS) {
             if (err_buf && err_cap > 0) {
-                snprintf(err_buf, err_cap, "sm_%d NVRTC compile failed: %.240s", arch, log ? log : "");
+                snprintf(err_buf, err_cap, "sm_%d NVRTC compile failed: %.240s", arch, log);
             }
             free(log);
             nvrtcDestroyProgram(&prog);
@@ -1123,7 +1161,7 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
             free(full_src);
             return 0;
         }
-        int ok = parse_ptxas_zero_spill_log(log ? log : "", arch, has_global, err_buf, err_cap);
+        int ok = tkm_audit_parse_ptxas_log(log, lsz, arch, has_global, err_buf, err_cap);
         free(log);
         nvrtcDestroyProgram(&prog);
         if (!ok) {

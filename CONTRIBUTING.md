@@ -95,6 +95,14 @@ For a trusted revision, maintainers can manually dispatch **Tokamak CI** with `r
 
 Because automatic PR checks cannot execute CUDA kernels on real hardware, **PRs that modify `.cu`/`.cuh` kernels, `src/tkm_codegen.c`, or CUDA Graph/runtime paths MUST include local GPU verification output** (your GPU model, CUDA version, `tkm_audit` summary, and 4-tool `compute-sanitizer` pass) in the PR description. PRs missing hardware verification evidence for kernel changes will be asked to provide it before code review begins.
 
+The JIT spill check requires a complete verbose ptxas report for each
+reported entry on the requested target. A missing log, malformed byte
+count or incomplete entry fails as `INCONCLUSIVE`. Only an explicit nonzero
+store or load count satisfies the register-starved negative control.
+Stack frame size alone does not measure spills. NVRTC 12.9 and newer
+can reuse a CUBIN without emitting a fresh report. The spill audit uses
+`--no-cache` on those versions only. Normal runtime caching is unaffected.
+
 ## Pull Request Guidelines
 
 - **Keep PRs small and focused**: One feature, kernel optimization, or bug fix per PR. Do not mix unrelated formatting or refactoring churn into functional changes.
