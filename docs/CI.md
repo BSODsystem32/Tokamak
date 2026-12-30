@@ -146,6 +146,20 @@ The last command checks a subset. Ad hoc files outside the inventory get
 structural and spill checks only. The hosted invocation rejects subsets
 and requires the static shared-memory lint.
 
+### Windows static spill evidence
+
+The local PowerShell sweep uses the same inventory and target counts.
+[Windows x64 overrides](../scripts/spill_entries_windows.txt) list only
+the nine different signatures. Check the exact entry names in the MSVC
+build objects with `cuobjdump -symbols` when updating the inventory.
+Missing entries, duplicates, incomplete reports and nonzero spill counts
+fail the sweep. Device helper counts are checked separately.
+
+Run `python -B tests/spill_windows.py` to check the shared parser fixtures
+and the Windows names. Hosted Windows CI runs these tests and the static
+lint. To run the compiler sweep locally, set `$env:MULTI_SM='1'` before
+`.\build.bat gate`. Each sweep uses a private directory under `build`.
+
 ### Choosing a spill schedule
 
 By default the script runs one compiler at a time with `nvcc --threads 0`.

@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+if ($LintOnly -and $SkipLint) { throw "Cannot combine -LintOnly and -SkipLint" }
 $failures = 0
 
 # --- 1. Static 2D/3D Shared Memory Bank-Conflict Lint ---
@@ -58,22 +59,27 @@ if ($LintOnly) {
 
 # --- 2. Multi-SM Cross-Arch PTXAS Zero-Spill Sweep ---
 $nvccVerOut = (& nvcc --version 2>&1) -join "`n"
-$cudaMajor = 12
-if ($nvccVerOut -match 'release\s+(\d+)\.(\d+)') {
-    $cudaMajor = [int]$Matches[1]
+if ($LASTEXITCODE -ne 0 -or $nvccVerOut -notmatch 'release\s+(\d+)\.(\d+)') {
+    throw "[INCONCLUSIVE] cannot determine nvcc version"
 }
+$cudaMajor = [int]$Matches[1]
 
-if ([string]::IsNullOrWhiteSpace($Archs)) {
+if (!$PSBoundParameters.ContainsKey("Archs")) {
     if ($cudaMajor -ge 13) {
         $ArchList = @("75", "80", "86", "89", "90", "100", "120")
     } else {
         $ArchList = @("75", "80", "86", "89", "90")
     }
 } else {
-    $ArchList = $Archs.Split(",") | ForEach-Object { $_.Trim() -replace '^sm_', '' } | Where-Object { $_ -ne "" }
+    $ArchList = @($Archs.Split(",") | ForEach-Object { $_.Trim() -creplace '^sm_', '' })
+    if (@($ArchList | Where-Object { $_ -cnotmatch '^[1-9][0-9]+[af]?$' }).Count -or
+        @($ArchList | Sort-Object -Unique).Count -ne $ArchList.Count) {
+        throw "[INCONCLUSIVE] invalid or duplicate architecture list '$Archs'"
+    }
 }
 
-if ($Files.Count -eq 0) {
+$fullSweep = $Files.Count -eq 0
+if ($fullSweep) {
     $Files = @(
         "src\tkm_flash_attn_fwd.cu",
         "src\tkm_flash_attn_bwd_dq.cu",
@@ -91,7 +97,7 @@ if ($Files.Count -eq 0) {
 }
 
 $gencodeArgs = ($ArchList | ForEach-Object { "-gencode arch=compute_$_,code=sm_$_" }) -join " "
-$tmpDir = "build\spill_check"
+$tmpDir = Join-Path "build" ("spill_check_" + [guid]::NewGuid().ToString("N"))
 if (-not (Test-Path $tmpDir)) { New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null }
 
 Write-Host "[Tokamak Zero-Spill] Sweeping $($Files.Count) .cu files across sm_{$($ArchList -join ',')} (CUDA $cudaMajor.x, nvcc --threads 0)..."
@@ -99,12 +105,7 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $spillFails = 0
 $legacySpills = 0
 
-# All legacy kernels have been refactored to 0-spill across sm_75..sm_120.
-# Zero-exception strict enforcement is now the default (-Strict kept for CLI compatibility).
-function Test-LegacySpillAllowed([string]$arch, [string]$fn) {
-    return $false
-}
-
+# Strict is retained for CLI compatibility. There are no legacy exceptions.
 foreach ($src in $Files) {
     $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
     $outObj = Join-Path $tmpDir "$base.obj"
@@ -118,40 +119,22 @@ foreach ($src in $Files) {
         continue
     }
 
-    $curArch = "<unknown>"
-    $curFn   = "<unknown>"
-    $fileSpills = 0
-    $fileLegacy = 0
-    foreach ($ln in $out) {
-        if ($ln -match "Compiling entry function '([^']+)' for '([^']+)'") {
-            $curFn   = $Matches[1]
-            $curArch = $Matches[2]
-        } elseif ($ln -match '(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads') {
-            $st = [int]$Matches[1]
-            $ld = [int]$Matches[2]
-            if ($st -gt 0 -or $ld -gt 0) {
-                if (Test-LegacySpillAllowed $curArch $curFn) {
-                    Write-Host "  [LEGACY-ALLOW] $src ($curArch) kernel '$curFn': $st bytes spill stores, $ld bytes spill loads"
-                    $fileLegacy++
-                } else {
-                    Write-Host "  [SPILL FAIL] $src ($curArch) kernel '$curFn': $st bytes spill stores, $ld bytes spill loads"
-                    $fileSpills++
-                }
-            }
-        }
-    }
-    $legacySpills += $fileLegacy
-    if ($fileSpills -gt 0) {
-        $spillFails += $fileSpills
-    } elseif ($fileLegacy -gt 0) {
-        Write-Host "  [0-NEW-SPILL] $src ($fileLegacy locked legacy hit(s))"
-    } else {
-        Write-Host "  [0-SPILL] $src"
+    try {
+        & (Join-Path $PSScriptRoot "spill_report.ps1") -Lines $out -ArchList $ArchList `
+            -Source $src -FullSweep:$fullSweep -PrintCounts
+    } catch {
+        Write-Host "  [FAIL] $src $($_.Exception.Message)"
+        $spillFails++
     }
 }
 
 $sw.Stop()
-Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+# Only remove objects from this invocation.
+foreach ($src in $Files) {
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
+    Remove-Item -LiteralPath (Join-Path $tmpDir "$base.obj") -Force -ErrorAction SilentlyContinue
+}
+[System.IO.Directory]::Delete((Resolve-Path -LiteralPath $tmpDir).Path)
 
 if ($spillFails -gt 0 -or $failures -gt 0) {
     Write-Host "[FAIL] Zero-spill / lint gate failed (lint=$failures, spills=$spillFails, legacy=$legacySpills) in $([Math]::Round($sw.Elapsed.TotalSeconds, 1))s."
