@@ -94,6 +94,13 @@ void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
 /* =========================================================================
    Shared Diff Statistics & Bridge Implementations
    ========================================================================= */
+extern "C" int tkm_audit_primary_sm(void) {
+    int major, minor;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess) return 0;
+    return major * 10 + minor;
+}
+
 extern "C" void tkm_compute_diff_stats(const double *got, const double *ref, size_t n, TkmDiffStats *out) {
     memset(out, 0, sizeof(*out));
     out->cosine_sim = 1.0;
@@ -767,7 +774,8 @@ static int check_gqa_grads(TkmRuntime *rt, TkmCpuRef &ref, int last, const doubl
 }
 
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
-static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false) {
+static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false,
+                                 TkmAuditPart replay = PART_ROOT) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
     if (!rt) return 1;
     const TkmGraph *g = tkm_runtime_get_graph(rt);
@@ -843,6 +851,10 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
         TkmDiffStats st = {};
         if (ok && expected) tkm_compute_diff_stats(got, expected, count, &st);
         if (!ok || !expected || !tkm_stats_pass(&st, bf ? 0.02 : 0.01, 0.02, 0.999)) {
+            const char *tensor = k == 2 ? "dw_vec" : k ? "dX" : "output";
+            tkm_audit_replay_part(replay);
+            if (ok && expected) tkm_audit_mismatch(checks == 3 ? "QKNorm" : "attention", tensor, &st);
+            else tkm_audit_problem("Missing %s reference or readback", tensor);
             printf("  [attention FAIL] check=%d abs=%.4g %s\n", k, st.max_abs_err, dsl);
             ++fails;
         } else if (verbose) printf("  [attention FP64] check=%d abs=%.4g\n", k, st.max_abs_err);
@@ -874,10 +886,10 @@ extern "C" int test_qknorm_dimensions(int strict_ieee, int verbose) {
     char dsl[512];
     const int dims[] = {2, 4, 6, 8, 10, 30, 48, 64, 66, 80, 96, 128, 130, 256, 514};
     for (int hd : dims) {
-        if (!tkm_audit_part(hd == 30 ? PART_L1_31_QKNORM_PARTIALWARP : PART_L1_31_QKNORM_DIMENSIONS))
-            continue;
+        TkmAuditPart part = hd == 30 ? PART_L1_31_QKNORM_PARTIALWARP : PART_L1_31_QKNORM_DIMENSIONS;
+        if (!tkm_audit_part(part)) continue;
         snprintf(dsl, sizeof(dsl), "input: 1x5x%d\nflow:\n  x: QKNorm(d=%d)", 3*hd, hd);
-        fails += attention_compare_ref(dsl, strict_ieee, verbose);
+        fails += attention_compare_ref(dsl, strict_ieee, verbose, 0, false, part);
     }
     if (tkm_audit_part(PART_L1_31_QKNORM_SILU)) {
         const char *after_act = "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)";
@@ -8873,6 +8885,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         return TKM_AUDIT_ERROR;
     }
     if (maj < 8) {
+        tkm_audit_problem("FA2 MMA64 requires sm_80 or later");
         printf("  [L1.23c] FA2 MMA64 requires sm_80 or later\n");
         return TKM_AUDIT_SKIP;
     }

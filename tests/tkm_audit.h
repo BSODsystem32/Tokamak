@@ -16,6 +16,7 @@
 #define TKM_AUDIT_REQUIRE(expr) do {                                        \
     if (!(expr)) {                                                          \
         fprintf(stderr, "[FAIL][setup] %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        tkm_audit_problem("setup %s:%d: %s", __FILE__, __LINE__, #expr);    \
         exit(EXIT_FAILURE);                                                 \
     }                                                                       \
 } while (0)
@@ -34,6 +35,14 @@ typedef struct {
     double worst_got;
     double worst_ref;
 } TkmDiffStats;
+
+/* The serial runner owns diagnostics. Worker threads return their results first. */
+typedef enum { STAGE_COMPILE, STAGE_GPU, STAGE_CPU_REF, STAGE_IO, STAGE_COUNT } AuditStage;
+void tkm_audit_elapsed(AuditStage stage, double start);
+void tkm_audit_problem(const char *fmt, ...);
+int tkm_audit_primary_sm(void);
+double tkm_audit_start_stage(void);
+void tkm_audit_mismatch(const char *op, const char *tensor, const TkmDiffStats *stats);
 
 /* Only for checks whose contract calls for a finite value. Poison tests
    and the infinite focal endpoint have their own explicit expectations. */
@@ -113,6 +122,16 @@ double tkm_audit_now_ms(void);
 int    tkm_audit_jobs(void);
 int    tkm_audit_all_archs(void);
 int    tkm_audit_is_list_mode(void);
+
+/* Time the shared audit calls at the test boundary. The implementation in
+   src/ stays usable by other targets without a dependency on this runner. */
+TkmRuntime *tkm_audit_timed_compile(const char *dsl, int batch, int peephole,
+                                    int fusion, int training, int strict);
+int tkm_audit_timed_exec(TkmRuntime *rt, const float *x, const uint8_t *labels,
+                         const float *dy, int frozen, uint32_t seed, float *loss);
+#define tkm_audit_compile_dsl(...) tkm_audit_timed_compile(__VA_ARGS__)
+#define tkm_audit_exec_fwd_bwd_only(...) tkm_audit_timed_exec(__VA_ARGS__)
+
 #define AUDIT_CASE(id, name, tags, flags, requirements, phase, cost, resources, modes, coverage, fn) \
     int fn(int strict_ieee, int verbose);
 #include "audit_cases.def"
@@ -123,6 +142,8 @@ typedef enum {
 #include "audit_parts.def"
 #undef AUDIT_PART
 } TkmAuditPart;
+void tkm_audit_replay_part(TkmAuditPart key);
+void tkm_audit_spill(TkmAuditPart key, int channels, const char *dtype, const char *error);
 int tkm_audit_part(TkmAuditPart key);
 int tkm_audit_exact_part(TkmAuditPart key);
 

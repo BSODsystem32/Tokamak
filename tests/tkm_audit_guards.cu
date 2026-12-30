@@ -47,6 +47,8 @@ extern "C" int  tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, 
 typedef struct {
     const char *label;
     char       *cuda_src;      /* owned by caller */
+    TkmAuditPart part;
+    int         channels;
     int         is_bf16;
     int         strict_ieee;
     int         all_archs;
@@ -208,6 +210,8 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
                 char *src = guard_codegen_from_dsl(dsl, 2);
                 snprintf(labels[nj], sizeof(labels[nj]), "%s C=%d %s", tname, C, dt ? "BF16" : "FP16");
                 if (!src) {
+                    tkm_audit_replay_part(templates[tpl]);
+                    tkm_audit_problem("Codegen failure: %s", labels[nj]);
                     printf("  [L1.25 Codegen FAIL] %s\n", labels[nj]);
                     fails++;
                     continue;
@@ -216,6 +220,8 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
                 memset(j, 0, sizeof(*j));
                 j->label = labels[nj];
                 j->cuda_src = src;
+                j->part = templates[tpl];
+                j->channels = C;
                 j->is_bf16 = dt;
                 j->strict_ieee = strict_ieee;
                 j->all_archs = all_archs;
@@ -229,11 +235,15 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
         fprintf(stderr, "[L1.25 FAIL] no generated modules\n");
         return fails + 1;
     }
+    double compile_start = tkm_audit_start_stage();
     spill_run_parallel(jobs, nj);
+    tkm_audit_elapsed(STAGE_COMPILE, compile_start);
     double t1 = tkm_audit_now_ms();
 
     for (int i = 0; i < nj; i++) {
         if (!jobs[i].ok) {
+            tkm_audit_spill(jobs[i].part, jobs[i].channels, jobs[i].is_bf16 ? "bf16" : "fp16", jobs[i].err);
+            tkm_audit_problem("%s | %s", jobs[i].label, jobs[i].err);
             printf("  [L1.25 Zero-Spill FAIL] %-28s | %s\n", jobs[i].label, jobs[i].err);
             fails++;
         }
@@ -329,8 +339,11 @@ extern "C" int test_1_27_zero_spill_negative_control(int strict_ieee, int verbos
         "    if (i < n) out[i] = in[i] * 2.0f + 1.0f;\n"
         "}\n";
     char err_neg[320] = {0}, err_pos[320] = {0};
+    double start = tkm_audit_start_stage();
     int neg_ok = tkm_audit_nvrtc_verify_zero_spill_ex(probe, 0, strict_ieee, 0, err_neg, sizeof(err_neg));
     int pos_ok = tkm_audit_nvrtc_verify_zero_spill_ex(clean, 0, strict_ieee, 0, err_pos, sizeof(err_pos));
+    tkm_audit_elapsed(STAGE_COMPILE, start);
+    if (!neg_ok && !strncmp(err_neg, "SPILL ", 6)) tkm_audit_spill(PART_ROOT, 0, NULL, err_neg);
     int fails = test_spill_log_evidence();
     if (neg_ok || strncmp(err_neg, "SPILL ", 6) != 0) {
         printf("  [L1.27 Spill Gate Negative Control FAIL] register-starved probe was NOT rejected (err='%s')\n", err_neg);

@@ -68,6 +68,39 @@ setup and counts as one selected case. A selected child that is never reached
 is an error. Normal suites, tags, substring searches and `--list` retain
 top-level counts. A spill subcase does not certify the complete matrix.
 
+Write a new results file with one of the following options. Existing files
+are protected. Report creation or write errors fail the command. Use a
+distinct path for each invocation and check the process exit code.
+
+```powershell
+tkm_audit.exe --headless --quick --jsonl quick.jsonl
+tkm_audit.exe --require-gpu --case L1.31.QKNorm.PartialWarp --json qknorm.json
+tkm_audit.exe --require-gpu --fail-on-skip --junit audit.xml
+```
+
+JSON has a `cases` array and a versioned `summary`. JSONL stores those case
+objects followed by the summary object. Require the final summary and
+`passed=true`. Results are emitted at process exit, including handled setup
+failures. An abrupt crash can leave no usable file. The first diagnostic
+and coverage notes are bounded ASCII previews. Keep the console log for
+additional failures. JUnit maps incomplete coverage to skipped tests, or
+failures when coverage is required or no cases executed.
+
+Use `reproduce` with the same binary, driver and visible devices. It selects
+the recorded mode and case, narrowed to a child when known. A non-null
+`spill` object records JIT diagnostics. L1.27 deliberately spills in its
+negative control. Its byte counts are expected, separate from L1.25.
+`primary_sm` describes visible device 0. Input metadata covers the shared
+fixed-seed forward/backward helper (batch x height x width x channels).
+Unknown values and mixed successful inputs use null.
+
+`stage_wall_ms` measures host wall time in instrumented paths. Compile
+includes DSL initialization and parallel spill compilation. GPU includes
+the synchronized forward/backward helper and transfers. CPU reference
+covers forward/backward evaluations. I/O covers security fixture writes.
+Untimed paths remain unattributed and unobserved stages are null. Use GPU
+events for kernel timing. These intervals do not measure device occupancy.
+
 `--plan` shows capabilities, tags and approximate cost classes for the selected
 cases without running them. Cost classes use one RTX 3060 Laptop GPU baseline
 (low below 100 ms, medium below 1 s, high otherwise). Headless execution and

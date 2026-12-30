@@ -2152,7 +2152,16 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
     return total_loss;
 }
 
+static double tkm_cpu_ref_forward_impl(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval);
+
 double tkm_cpu_ref_forward(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
+    double start = tkm_audit_start_stage();
+    double loss = tkm_cpu_ref_forward_impl(ref, input, labels, is_eval);
+    tkm_audit_elapsed(STAGE_CPU_REF, start);
+    return loss;
+}
+
+static double tkm_cpu_ref_forward_impl(TkmCpuRef *ref, const double *input, const uint8_t *labels, int is_eval) {
     int32_t *lbl32 = NULL;
     if (labels) {
         const TkmGraph *g = ref->graph;
@@ -3693,7 +3702,15 @@ void tkm_cpu_ref_backward_i32(TkmCpuRef *ref, const int32_t *labels, const doubl
     }
 }
 
+static void tkm_cpu_ref_backward_impl(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout);
+
 void tkm_cpu_ref_backward(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
+    double start = tkm_audit_start_stage();
+    tkm_cpu_ref_backward_impl(ref, labels, ext_dout);
+    tkm_audit_elapsed(STAGE_CPU_REF, start);
+}
+
+static void tkm_cpu_ref_backward_impl(TkmCpuRef *ref, const uint8_t *labels, const double *ext_dout) {
     int32_t *lbl32 = NULL;
     if (labels) {
         const TkmGraph *g = ref->graph;

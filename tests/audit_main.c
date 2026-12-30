@@ -41,8 +41,11 @@ static int         g_cases_run     = 0;
 static int         g_cases_matched = 0;
 static int         g_skipped = 0, g_parts_skipped = 0, g_partial = 0;
 
+static void record_skip(const char *part, const char *reason);
+
 void tkm_audit_skip_part(const char *part, const char *reason) {
     ++g_parts_skipped;
+    record_skip(part, reason);
     printf("  [Coverage] %s SKIP (%s)\n", part, reason);
 }
 
@@ -225,6 +228,8 @@ static int selected(const AuditCase *test) {
            ci_contains(case_name(test), g_filter_substr);
 }
 
+#include "audit_report.h"
+
 static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
     if (!selected(test)) return 0;
     if (g_subcases) {
@@ -262,13 +267,13 @@ static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
         return 0;
     }
     int before = g_parts_skipped;
-    double t0 = tkm_audit_now_ms();
+    begin_case(test);
     int fails = test->fn(strict_ieee, verbose);
     if (g_part && !g_entered && !fails) {
         fprintf(stderr, "[Audit Registry] Selected subcase %s was not reached\n", id);
         fails = TKM_AUDIT_ERROR;
     }
-    double dt = tkm_audit_now_ms() - t0;
+    double dt = tkm_audit_now_ms() - started;
     const char *status = "PASS";
     if (fails == TKM_AUDIT_SKIP) {
         status = "SKIP";
@@ -283,6 +288,7 @@ static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
         printf("  [%s] (%7.1f ms) %-10s %s%s\n", status, dt, id, desc,
                fails > 0 ? "  <-- DEFECT" : "");
     }
+    end_case(status, fails == TKM_AUDIT_SKIP ? 0 : (fails < 0 ? 1 : fails), dt);
     if (fails == TKM_AUDIT_SKIP) return 0;
     return fails < 0 ? 1 : fails;
 }
@@ -328,6 +334,7 @@ static void print_help(void) {
     printf("  -f, --filter <substr> Run only cases whose ID or description matches <substr> (case-insensitive)\n");
     printf("  -j, --jobs <N>        NVRTC spill workers (1..64)\n");
     printf("  --case <id>           Match one exact, case-sensitive ID\n");
+    printf("  --json|--jsonl|--junit <path>  Write results to one new file\n");
     printf("  --subcases            List child IDs under matching aggregates\n");
     printf("  --tag <tag>           Select an exact tag (see --plan)\n");
     printf("  --quick               Run a small smoke suite\n");
@@ -373,7 +380,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--plan")) g_plan = g_list_only = 1;
         else if (!strcmp(arg, "--self-test")) self_test = 1;
         else if (!strcmp(arg, "--verbose") || !strcmp(arg, "-v")) verbose = 1;
-        else if (!strcmp(arg, "--filter") || !strcmp(arg, "-f") ||
+        else if (!strcmp(arg, "--json") || !strcmp(arg, "--jsonl") || !strcmp(arg, "--junit")) {
+            if (format || i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
+                fprintf(stderr, "[Audit CLI] Supply one report type with a new file path\n");
+                return 2;
+            }
+            format = arg;
+            destination = argv[++i];
+        } else if (!strcmp(arg, "--filter") || !strcmp(arg, "-f") ||
                  !strcmp(arg, "--case") || !strcmp(arg, "--tag")) {
             if (g_filter_substr || g_tag || g_exact || i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
                 fprintf(stderr, "[Audit CLI] Supply one nonempty --filter, --case or --tag\n");
@@ -412,6 +426,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[Audit CLI] %s requires a CUDA GPU, incompatible with --headless\n", suite);
         return 2;
     }
+    if (format && (g_list_only || help || self_test)) {
+        fprintf(stderr, "[Audit CLI] Reports require an execution\n");
+        return 2;
+    }
     if (help) {
         print_help();
         return 0;
@@ -428,6 +446,11 @@ int main(int argc, char **argv) {
     }
     g_strict = strict_ieee;
     tkm_core_set_quiet_diag(!verbose);
+    run_suite = suite;
+    strict_mode = strict_ieee;
+    run_verbose = verbose;
+    require_complete = fail_on_skip;
+    if (atexit(interrupted_report) != 0) return 1;
     int count = force_headless ? 0 : tkm_audit_probe_devices();
     if (count < 0) return 1;
     int has_gpu = count > 0;
@@ -437,6 +460,13 @@ int main(int argc, char **argv) {
     }
     if (!force_headless && !has_gpu) {
         fprintf(stderr, "[Audit GPU] No CUDA devices. Auto mode selected headless coverage.\n");
+    }
+    if (has_gpu && destination) {
+        primary_sm = tkm_audit_primary_sm();
+        if (!primary_sm) {
+            fprintf(stderr, "[Audit report] Cannot query primary GPU architecture\n");
+            return 1;
+        }
     }
     double t_total_0 = tkm_audit_now_ms();
 
@@ -540,6 +570,7 @@ int main(int argc, char **argv) {
                g_strict, g_checked_training, g_checked_inference);
     }
     double total_ms = tkm_audit_now_ms() - t_total_0;
+    if (!finish_report(total_fails == 0)) return 1;
     if (total_fails == 0) {
         printf(">>> [AUDIT RESULT: PASS] 0 failures across %d case(s) in %.2fs! <<<\n",
                g_cases_run, total_ms / 1000.0);

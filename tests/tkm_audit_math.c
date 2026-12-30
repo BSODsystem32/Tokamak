@@ -135,6 +135,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     if (is_loss) {
         double lerr = fabs((double)gpu_loss - ref_loss);
         if (!tkm_audit_close(gpu_loss, ref_loss, atol)) {
+            tkm_audit_problem("%s loss expected=%.17g actual=%.17g", label, ref_loss, (double)gpu_loss);
             printf("  [L2.1 Loss FAIL] %-32s | GPU loss=%.6f vs FP64 ref=%.6f (err=%.2e)\n",
                    label, gpu_loss, ref_loss, lerr);
             fail = 1;
@@ -145,6 +146,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
         TkmDiffStats sf;
         tkm_compute_diff_stats(y_got, ref.acts[last_id], n_out, &sf);
         if (!tkm_stats_pass(&sf, atol, rtol, min_cos)) {
+            tkm_audit_mismatch(label, "output", &sf);
             printf("  [L2.1 Fwd FAIL]  %-32s | MaxAbs=%.4f Rel=%.4f Cos=%.5f (got=%.4f ref=%.4f at %zu)\n",
                    label, sf.max_abs_err, sf.max_rel_err, sf.cosine_sim, sf.worst_got, sf.worst_ref, sf.worst_idx);
             fail = 1;
@@ -158,6 +160,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     TkmDiffStats sdx;
     tkm_compute_diff_stats(dx_got, ref.grads[0], n_in, &sdx);
     if (!tkm_stats_pass(&sdx, atol * 1.5, rtol * 1.5, min_cos)) {
+        tkm_audit_mismatch(label, "dX", &sdx);
         printf("  [L2.1 dX FAIL]   %-32s | MaxAbs=%.4f Rel=%.4f Cos=%.5f (got=%.4f ref=%.4f at %zu)\n",
                label, sdx.max_abs_err, sdx.max_rel_err, sdx.cosine_sim, sdx.worst_got, sdx.worst_ref, sdx.worst_idx);
         fail = 1;
@@ -199,6 +202,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
             TkmDiffStats sp;
             tkm_compute_diff_stats(pchecks[k].got, pchecks[k].exp, len, &sp);
             if (!tkm_stats_pass(&sp, atol * 2.0, rtol * 2.0, min_cos)) {
+                tkm_audit_mismatch(label, pchecks[k].pname, &sp);
                 printf("  [L2.1 %s FAIL] %-32s (node #%d %s) | MaxAbs=%.4f Rel=%.4f Cos=%.5f (got=%.4f ref=%.4f at %zu)\n",
                        pchecks[k].pname, label, nid, g->nodes[nid].tag,
                        sp.max_abs_err, sp.max_rel_err, sp.cosine_sim, sp.worst_got, sp.worst_ref, sp.worst_idx);
@@ -412,6 +416,8 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
             double dot_x_dx = 0.0;
             for (int c = 0; c < 128; c++) dot_x_dx += (double)x[c] * dx[c];
             if (!tkm_audit_close(dot_x_dx, 0.0, 5e-2)) {
+                tkm_audit_replay_part(PART_L2_2_RMSNORM);
+                tkm_audit_problem("RMSNorm C=128 <x,dx> expected=0 actual=%.17g", dot_x_dx);
                 printf("  [L2.2 RMSNorm Euler Orthogonality FAIL] C=128 <x,dx>=%+.4f (expected ~0.0)!\n", dot_x_dx);
                 fails++;
             } else if (verbose) {

@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int write_temp_bytes(const char *path, const uint8_t *data, size_t len) {
+static int write_temp_bytes_impl(const char *path, const uint8_t *data, size_t len) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return 0;
     if (len > 0 && fwrite(data, 1, len, fp) != len) {
@@ -36,6 +36,13 @@ static int write_temp_bytes(const char *path, const uint8_t *data, size_t len) {
         return 0;
     }
     return 1;
+}
+
+static int write_temp_bytes(const char *path, const uint8_t *data, size_t len) {
+    double start = tkm_audit_start_stage();
+    int ok = write_temp_bytes_impl(path, data, len);
+    tkm_audit_elapsed(STAGE_IO, start);
+    return ok;
 }
 
 static void put_u32_le(uint8_t *p, uint32_t v) {
