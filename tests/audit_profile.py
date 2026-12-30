@@ -16,16 +16,20 @@ ROW = re.compile(r"^\s*\[(PASS|PARTIAL|SKIP)\]\s+\(\s*(\d+\.\d+) ms\)\s+(L\d\S*)
 END = re.compile(r"\[AUDIT RESULT: PASS\] 0 failures across (\d+) case\(s\) in (\d+\.\d+)s!")
 
 
-def inventory(lines, *, gpu=False, layer1=False):
+def inventory(lines, *, gpu=False, layer1=False, expected=None, filter_name=None):
     """Check measured top-level cases, not individual operator or branch coverage."""
-    expected = (GPU if gpu else HOST) | (set() if layer1 else MATH)
+    if expected is None:
+        expected = (GPU if gpu else HOST) | (set() if layer1 else MATH)
+    filters = []
     header = result = None
     records = {}
     sha = hashlib.sha256()
     for number, raw in enumerate(lines, 1):
         sha.update(raw)
         line = raw.decode("utf-8", errors="replace")
-        if any(t in line for t in ("Active Filter:", "[FAIL]", "[AUDIT RESULT: FAIL]")):
+        if "Active Filter:" in line:
+            filters.append(line.strip())
+        if any(t in line for t in ("[FAIL]", "[ERROR]", "[AUDIT RESULT: FAIL]")):
             raise ValueError(f"filtered or failed audit at line {number}")
         # The target probe can report a coverage gap inside a passing callback.
         if "[L1.40 PARTIAL]" in line:
@@ -42,6 +46,8 @@ def inventory(lines, *, gpu=False, layer1=False):
         if "[AUDIT RESULT:" in line:
             if result or not (result := END.search(line)):
                 raise ValueError(f"ambiguous result at line {number}")
+    if filters != ([f"Active Filter: '{filter_name}'"] if filter_name else []):
+        raise ValueError("filtered or unexpected audit selection")
     if not header or not result or (header[1] == "Full Hardware GPU") != gpu:
         raise ValueError("missing result or unexpected hardware mode")
     skipped = sum(v["status"] == "SKIP" for v in records.values())

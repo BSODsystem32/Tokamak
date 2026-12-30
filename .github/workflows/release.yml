@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  AUDIT_ROOT: tokamak-audit-${{ github.run_id }}-${{ github.run_attempt }}
+
 jobs:
   build-release-artifacts:
     name: Build & Verify Release Package (${{ matrix.os }})
@@ -69,8 +72,8 @@ jobs:
           test -f tkm_audit
           ./tkm verify-registry
           ./tkm numcheck
-          ./tkm_audit --headless
-          ./tkm_audit --headless --strict-ieee
+          python3 tests/run_audit.py release --cuda 12.6 --out "$RUNNER_TEMP/$AUDIT_ROOT/release"
+          python3 tests/run_audit.py release-strict --cuda 12.6 --out "$RUNNER_TEMP/$AUDIT_ROOT/release-strict"
           mkdir -p dist/include dist/models
           mkdir -p dist-sdk/include dist-sdk/lib dist-sdk/src dist-sdk/cmake dist-sdk/pkgconfig dist-sdk/examples
           cp tkm libtkm.so hf_llm_chat hf_vlm_chat hf_whisper_asr hf_diffusion tiny_diffusion_train tkm_serve tiny_llm_train qlora_finetune align_finetune dist/
@@ -127,9 +130,9 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --headless
+          python tests\run_audit.py release --cuda 12.6 --out "%RUNNER_TEMP%\%AUDIT_ROOT%\release"
           if %ERRORLEVEL% neq 0 exit /b 1
-          tkm_audit.exe --headless --strict-ieee
+          python tests\run_audit.py release-strict --cuda 12.6 --out "%RUNNER_TEMP%\%AUDIT_ROOT%\release-strict"
           if %ERRORLEVEL% neq 0 exit /b 1
           mkdir dist
           copy tkm.exe dist\
@@ -208,6 +211,14 @@ jobs:
           if not exist dist-sdk\LICENSE exit /b 1
           if not exist dist-sdk\THIRD_PARTY_NOTICES.txt exit /b 1
           tar -a -c -f tkm-sdk-windows-x64.zip -C dist-sdk *
+
+      - name: Preserve audit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: audit-release-${{ matrix.os }}-cuda-12.6-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.AUDIT_ROOT }}/
+          if-no-files-found: error
 
       - name: Upload Artifact to Workflow
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

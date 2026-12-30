@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 
 from audit_contract import command
+from audit_verify import architectures
 
 
 def check(exe, directory, gpu):
@@ -62,6 +63,16 @@ def check(exe, directory, gpu):
                     ("--all-archs" in row["reproduce"]) != (phase == "headless")):
                 raise AssertionError(row)
             stats = row["nvrtc"]
+            matrix = row["zero_spill"]
+            all_archs = phase == "headless"
+            targets = architectures(matrix["nvrtc"], all_archs)
+            expected = {(channels, dtype): targets[int(dtype == "bf16"):]
+                        for channels in (24, 128, 512) for dtype in ("fp16", "bf16")}
+            observed = {(m["channels"], m["dtype"]): m["sms"] for m in matrix["modules"]}
+            if (matrix["all_archs"] is not all_archs or len(matrix["modules"]) != 6 or
+                    any(m["id"] != row["id"] for m in matrix["modules"]) or observed != expected or
+                    sum(map(len, observed.values())) != stats["requested"]):
+                raise AssertionError(f"inconsistent {name}/{phase} target evidence: {matrix}")
             counts.append(stats["requested"])
             hits = counts[0] if phase == "headless" and not extra else 0
             if (stats["reused"] != hits or stats["verified"] + hits != stats["requested"] or

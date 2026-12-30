@@ -6,7 +6,7 @@ typedef struct {
     const char *id, *parent, *status;
     char command[320], detail[768], skips[512], shape[96], dtype[16];
     const char *spill_id, *spill_dtype;
-    int channels, spill_sm;
+    int channels, spill_sm, module_count;
     long stores, loads;
     unsigned seed, requested, verified, reused;
     int has_seed, mixed_inputs, failures;
@@ -170,11 +170,49 @@ void tkm_audit_record_compilations(unsigned requested, unsigned verified, unsign
     active->reused += reused;
 }
 
+/* One L1.25 batch per pass. Keep the result after the worker and source
+   buffers go out of scope. The next pass writes its own report. */
+static struct {
+    TkmAuditPart part;
+    int channels, bf16;
+    int sms[TKM_AUDIT_TARGET_LIMIT];
+} matrix[80]; /* 8 channel counts x 5 templates x 2 dtypes */
+static int nvrtc_major, nvrtc_minor;
+
+void tkm_audit_record_targets(const TkmCompileJob *jobs, int count, int major, int minor) {
+    if (!destination) return;
+    TKM_AUDIT_REQUIRE(active && count > 0 && (size_t)count <= ARRAY_LEN(matrix));
+    nvrtc_major = major;
+    nvrtc_minor = minor;
+    for (int i = 0; i < count; ++i) {
+        TKM_AUDIT_REQUIRE(jobs[i].ok && jobs[i].covered_sms[0]);
+        matrix[i].part = jobs[i].part;
+        matrix[i].channels = jobs[i].channels;
+        matrix[i].bf16 = jobs[i].is_bf16;
+        memcpy(matrix[i].sms, jobs[i].covered_sms, sizeof(matrix[i].sms));
+    }
+    active->module_count = count;
+}
+
+static void json_matrix(FILE *out, int count) {
+    fprintf(out, ",\"zero_spill\":{\"nvrtc\":\"%d.%d\",\"all_archs\":%s,\"modules\":[",
+            nvrtc_major, nvrtc_minor, g_all_archs ? "true" : "false");
+    for (int i = 0; i < count; ++i) {
+        fprintf(out, "%s{\"id\":\"%s\",\"channels\":%d,\"dtype\":\"%s\",\"sms\":[",
+                i ? "," : "", parts[matrix[i].part].id, matrix[i].channels, matrix[i].bf16 ? "bf16" : "fp16");
+        for (size_t j = 0; j < ARRAY_LEN(matrix[i].sms) && matrix[i].sms[j]; ++j)
+            fprintf(out, "%s%d", j ? "," : "", matrix[i].sms[j]);
+        fputs("]}", out);
+    }
+    fputs("]}", out);
+}
+
 static void json_case(FILE *out, const Outcome *r) {
     fputs("{\"type\":\"case\",\"id\":", out);
     escaped(out, r->id, 0);
     fputs(",\"parent_id\":", out);
     escaped(out, r->parent, 0);
+    if (r->module_count) json_matrix(out, r->module_count);
     if (r->requested)
         fprintf(out, ",\"nvrtc\":{\"requested\":%u,\"verified\":%u,\"reused\":%u}",
                 r->requested, r->verified, r->reused);

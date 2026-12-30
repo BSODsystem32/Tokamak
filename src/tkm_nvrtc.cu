@@ -1191,7 +1191,7 @@ extern "C" int tkm_audit_parse_ptxas_log(const char *log, size_t size, int arch,
 
 extern "C" int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_src,
                                          int is_bf16, int strict_ieee, int check_all_archs,
-                                         char *err_buf, size_t err_cap) {
+                                         char *err_buf, size_t err_cap, int *covered, size_t capacity) {
     if (!cuda_src) return 0;
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
@@ -1237,6 +1237,10 @@ extern "C" int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_
         }
     }
     free(sup);
+    if (covered && (size_t)num_targets > capacity) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "insufficient target storage");
+        return 0;
+    }
     if (num_targets == 0) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "no supported sm_%d+ arch in NVRTC", min_arch);
         return 0;
@@ -1269,7 +1273,10 @@ extern "C" int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_
         const char *file = "tkm_zero_spill_audit.cu";
         AuditProof proof(round);
         if (round && proof.hit(audit_key(CUDA_VERSION, major, minor, is_bf16, strict_ieee,
-                                         "cubin", file, full_src, num_opts, opts))) continue;
+                                         "cubin", file, full_src, num_opts, opts))) {
+            if (covered) covered[t] = arch; /* verified earlier in this round */
+            continue;
+        }
         nvrtcProgram prog;
         if (nvrtcCreateProgram(&prog, full_src, file, 0, NULL, NULL) != NVRTC_SUCCESS) {
             free(full_src);
@@ -1313,6 +1320,7 @@ extern "C" int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_
             return 0;
         }
         proof.publish();
+        if (covered) covered[t] = arch;
     }
 
     free(full_src);
@@ -1324,7 +1332,7 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
                                                     char *err_buf, size_t err_cap) {
     /* Controls (including repeat evidence) and standalone calls always compile. */
     return tkm_audit_nvrtc_spill_job(nullptr, cuda_src, is_bf16, strict_ieee, check_all_archs,
-                                      err_buf, err_cap);
+                                      err_buf, err_cap, nullptr, 0);
 }
 
 extern "C" int tkm_audit_nvrtc_verify_zero_spill(const char *cuda_src, int strict_ieee,

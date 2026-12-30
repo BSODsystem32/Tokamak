@@ -276,12 +276,18 @@ uninstall:
 gate: tkm tkm_audit
 	sh scripts/check_spills.sh $(if $(filter 1,$(MULTI_SM)),,--lint-only)
 	./tkm verify-registry
-	./tkm_audit --require-gpu
+	@if [ -n "$$TKM_GATE_REPORT" ]; then \
+		./tkm_audit --require-gpu --verbose --json "$$TKM_GATE_REPORT"; \
+	else ./tkm_audit --require-gpu; fi
 	@if command -v compute-sanitizer >/dev/null 2>&1; then \
+		extra=""; if [ -n "$$TKM_GATE_REPORT" ]; then extra="--require-gpu --fail-on-skip --verbose"; fi; \
 		for tool in memcheck initcheck synccheck racecheck; do \
-			echo "[Gate] compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast"; \
-			compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast || exit 1; \
+			echo "[Gate] compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast $$extra"; \
+			compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast $$extra || exit 1; \
 		done; \
+		echo "[Gate PASS] All 4 compute-sanitizer tools passed with 0 errors."; \
+	elif [ -n "$$TKM_GATE_REPORT" ]; then \
+		echo "[Gate FAIL] compute-sanitizer is required for a hardware report"; exit 1; \
 	fi
 
 clean:

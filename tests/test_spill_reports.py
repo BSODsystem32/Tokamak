@@ -152,7 +152,9 @@ class SpillReports(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         releases = re.findall(r"- os: ubuntu-22\.04\s+cuda: '([0-9.]+)'", workflow)
         self.assertCountEqual(releases, TARGETS)
-        self.assertRegex(workflow, r"TKM_EXPECTED_CUDA='\$\{\{ matrix.cuda \}\}'[^\n]* sh scripts/check_spills\.sh")
+        self.assertRegex(workflow, r"TKM_SPILL_JOBS=4 TKM_SPILL_THREADS=1 \\\s+"
+                                   r"TKM_EXPECTED_CUDA='\$\{\{ matrix\.cuda \}\}' TKM_SPILL_VERBOSE=1 \\\s+"
+                                   r"python3 tests/run_audit\.py static --cuda \$\{\{ matrix\.cuda \}\}")
         for version, targets in TARGETS.items():
             with self.subTest(version=version):
                 out, calls = self.sweep(version=version, TKM_EXPECTED_CUDA=version)
