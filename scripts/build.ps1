@@ -423,7 +423,7 @@ if ($WantTkm -and (Test-Path "src\tkm.rc")) {
     $rcCmd = Get-Command rc.exe -ErrorAction SilentlyContinue
     if ($rcCmd) {
         $ResFile = "src\tkm.res"
-        if (Test-NeedsRebuild -Output $ResFile -Inputs @("src\tkm.rc", "src\tkm.ico")) {
+        if (Test-NeedsRebuild -Output $ResFile -Inputs @("src\tkm.rc", "tkm.ico")) {
             $CJobs += [PSCustomObject]@{ Name = "src\tkm.rc"; Output = $ResFile; Command = "rc.exe /nologo src\tkm.rc" }
         } else {
             $script:SkippedCount++
