@@ -123,6 +123,9 @@ void  tkm_core_set_quiet_diag(int quiet);
 typedef int (*TkmAuditCaseFn)(int strict_ieee, int verbose);
 double tkm_audit_now_ms(void);
 int    tkm_audit_jobs(void);
+int    tkm_audit_compile_limit(void);
+int    tkm_audit_compile_mb(void);
+int    tkm_audit_scheduler_checks(void);
 int    tkm_audit_all_archs(void);
 int    tkm_audit_is_list_mode(void);
 
@@ -145,6 +148,20 @@ typedef enum {
 #include "audit_parts.def"
 #undef AUDIT_PART
 } TkmAuditPart;
+/* A serial producer owns source and labels until all workers have joined.
+   Each worker writes only its job's result. */
+typedef struct {
+    const char *label;
+    char *cuda_src;
+    TkmAuditPart part;
+    int channels, is_bf16, strict_ieee, all_archs;
+    int ok, completed;
+    char err[320];
+    char *compile_log;
+} TkmCompileJob;
+
+int tkm_audit_compile_jobs(TkmCompileJob *jobs, int n, int spill, int verbose);
+int tkm_audit_nvrtc_ptx_log(const char *src, int strict_ieee, char **compile_log);
 void tkm_audit_replay_part(TkmAuditPart key);
 void tkm_audit_spill(TkmAuditPart key, int channels, const char *dtype, const char *error);
 int tkm_audit_part(TkmAuditPart key);

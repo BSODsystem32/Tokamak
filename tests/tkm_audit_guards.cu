@@ -40,92 +40,113 @@ extern "C" int  tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, 
                                                         int batch_sz, int seq_len,
                                                         char *err_buf, size_t err_cap);
 
-/* =========================================================================
-   Portable parallel NVRTC zero-spill worker pool
-   (NVRTC is thread-safe as long as no nvrtcProgram is shared between threads)
-   ========================================================================= */
-typedef struct {
-    const char *label;
-    char       *cuda_src;      /* owned by caller */
-    TkmAuditPart part;
-    int         channels;
-    int         is_bf16;
-    int         strict_ieee;
-    int         all_archs;
-    int         expect_fail;   /* negative control */
-    int         ok;            /* result: 1 = zero spill & compiled */
-    char        err[320];
-} TkmSpillJob;
+/* Only immutable, fully generated source crosses this boundary. Each job
+   owns its program and output. The caller joins before reporting or freeing. */
+#include <atomic>
+#include <initializer_list>
 
-typedef struct {
-    TkmSpillJob *jobs;
-    int          num_jobs;
-    volatile long next;
-} TkmSpillPool;
+struct CompilePool {
+    TkmCompileJob *jobs;
+    int count;
+    void (*work)(TkmCompileJob *);
+    std::atomic<int> next{0};
+};
 
-static void spill_run_one(TkmSpillJob *j) {
-    j->err[0] = '\0';
-    j->ok = tkm_audit_nvrtc_verify_zero_spill_ex(j->cuda_src, j->is_bf16, j->strict_ieee,
-                                                 j->all_archs, j->err, sizeof(j->err));
+static void compile_ptx(TkmCompileJob *job) {
+    job->ok = tkm_audit_nvrtc_ptx_log(job->cuda_src, job->strict_ieee, &job->compile_log);
+}
+
+static void compile_spill(TkmCompileJob *job) {
+    job->ok = tkm_audit_nvrtc_verify_zero_spill_ex(job->cuda_src, job->is_bf16, job->strict_ieee,
+                                                   job->all_archs, job->err, sizeof(job->err));
+}
+
+static void drain(CompilePool *pool) {
+    for (;;) {
+        int i = pool->next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= pool->count) break;
+        TkmCompileJob *job = &pool->jobs[i];
+        pool->work(job);
+        ++job->completed;
+    }
 }
 
 #ifdef _WIN32
-static unsigned __stdcall spill_worker(void *arg) {
-    TkmSpillPool *p = (TkmSpillPool*)arg;
-    for (;;) {
-        long idx = InterlockedIncrement(&p->next) - 1;
-        if (idx >= p->num_jobs) break;
-        spill_run_one(&p->jobs[idx]);
-    }
+static unsigned __stdcall compile_worker(void *arg) {
+    drain((CompilePool*)arg);
     return 0;
 }
 #else
-static void *spill_worker(void *arg) {
-    TkmSpillPool *p = (TkmSpillPool*)arg;
-    for (;;) {
-        long idx = __sync_fetch_and_add(&p->next, 1);
-        if (idx >= p->num_jobs) break;
-        spill_run_one(&p->jobs[idx]);
-    }
+static void *compile_worker(void *arg) {
+    drain((CompilePool*)arg);
     return NULL;
 }
 #endif
 
-static void spill_run_parallel(TkmSpillJob *jobs, int n) {
-    if (n <= 0) return;
-    int threads = tkm_audit_jobs();
-    if (threads > n) threads = n;
-    if (threads < 1) threads = 1;
-    TkmSpillPool pool;
-    pool.jobs = jobs;
-    pool.num_jobs = n;
-    pool.next = 0;
-    if (threads == 1) {
-        spill_worker(&pool);
-        return;
-    }
+static int dispatch(CompilePool *pool, int limit) {
+    /* Reserve one slot for the caller. A failed spawn reduces concurrency
+       but cannot lose work, including when every spawn fails. */
+    int started = 0;
+    if (limit > pool->count) limit = pool->count;
+    if (limit > 64) limit = 64;
 #ifdef _WIN32
-    HANDLE hs[64];
-    if (threads > 64) threads = 64;
-    for (int t = 0; t < threads; t++)
-        hs[t] = (HANDLE)_beginthreadex(NULL, 0, spill_worker, &pool, 0, NULL);
-    for (int t = 0; t < threads; t++) {
-        if (hs[t]) { WaitForSingleObject(hs[t], INFINITE); CloseHandle(hs[t]); }
+    HANDLE workers[63];
+    for (int i = 1; i < limit; ++i) {
+        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, compile_worker, pool, 0, NULL);
+        if (h) workers[started++] = h;
+    }
+    drain(pool);
+    for (int i = 0; i < started; ++i) {
+        TKM_AUDIT_REQUIRE(WaitForSingleObject(workers[i], INFINITE) == WAIT_OBJECT_0);
+        TKM_AUDIT_REQUIRE(CloseHandle(workers[i]));
     }
 #else
-    pthread_t ts[64];
-    int started[64] = {0};
-    if (threads > 64) threads = 64;
-    for (int t = 0; t < threads; t++)
-        started[t] = (pthread_create(&ts[t], NULL, spill_worker, &pool) == 0);
-    for (int t = 0; t < threads; t++)
-        if (started[t]) pthread_join(ts[t], NULL);
-#endif
-    /* Safety net: any job a failed thread spawn never picked up runs inline */
-    while (pool.next < n) {
-        long idx = pool.next++;
-        spill_run_one(&jobs[idx]);
+    pthread_t workers[63];
+    for (int i = 1; i < limit; ++i) {
+        if (!pthread_create(&workers[started], NULL, compile_worker, pool)) ++started;
     }
+    drain(pool);
+    for (int i = 0; i < started; ++i)
+        TKM_AUDIT_REQUIRE(!pthread_join(workers[i], NULL));
+#endif
+    return 1 + started;
+}
+
+extern "C" int tkm_audit_compile_jobs(TkmCompileJob *jobs, int n, int spill, int verbose) {
+    TKM_AUDIT_REQUIRE(jobs && n > 0);
+    CompilePool pool;
+    pool.jobs = jobs;
+    pool.count = n;
+    pool.work = spill ? compile_spill : compile_ptx;
+    double start = tkm_audit_start_stage();
+    int workers = dispatch(&pool, tkm_audit_compile_limit());
+    tkm_audit_elapsed(STAGE_COMPILE, start);
+    for (int i = 0; i < n; ++i)
+        TKM_AUDIT_REQUIRE(jobs[i].completed == 1);
+    if (verbose)
+        printf("  [NVRTC batch] target=%s jobs=%d workers=%d limit=%d budget_mb=%d\n",
+               spill ? "CUBIN" : "PTX", n, workers, tkm_audit_compile_limit(), tkm_audit_compile_mb());
+    return workers;
+}
+
+static void mock_compile(TkmCompileJob *j) {
+    j->ok = j->channels != 7;
+}
+
+extern "C" int tkm_audit_scheduler_checks(void) {
+    for (int limit : {1, 4}) {
+        TkmCompileJob jobs[17] = {};
+        CompilePool pool;
+        pool.jobs = jobs;
+        pool.count = 17;
+        pool.work = mock_compile;
+        for (int i = 0; i < 17; ++i) jobs[i].channels = i;
+        int used = dispatch(&pool, limit);
+        if (used < 1 || used > limit) return 0;
+        for (int i = 0; i < 17; ++i)
+            if (jobs[i].completed != 1 || jobs[i].ok != (i != 7)) return 0;
+    }
+    return 1;
 }
 
 /* =========================================================================
@@ -152,7 +173,7 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
 extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
     static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
     enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 5 };
-    TkmSpillJob jobs[NUM_C * NUM_TPL * 2];
+    TkmCompileJob jobs[NUM_C * NUM_TPL * 2];
     char labels[NUM_C * NUM_TPL * 2][96];
     int nj = 0, fails = 0;
     int all_archs = tkm_audit_all_archs();
@@ -216,7 +237,7 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
                     fails++;
                     continue;
                 }
-                TkmSpillJob *j = &jobs[nj];
+                TkmCompileJob *j = &jobs[nj];
                 memset(j, 0, sizeof(*j));
                 j->label = labels[nj];
                 j->cuda_src = src;
@@ -235,9 +256,7 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
         fprintf(stderr, "[L1.25 FAIL] no generated modules\n");
         return fails + 1;
     }
-    double compile_start = tkm_audit_start_stage();
-    spill_run_parallel(jobs, nj);
-    tkm_audit_elapsed(STAGE_COMPILE, compile_start);
+    int workers = tkm_audit_compile_jobs(jobs, nj, 1, verbose);
     double t1 = tkm_audit_now_ms();
 
     for (int i = 0; i < nj; i++) {
@@ -251,7 +270,7 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
     }
     if (verbose && fails == 0) {
         printf("  [L1.25 Multi-Arch NVRTC Zero-Spill PASS] %d kernel modules x %s archs (%.0f ms, %d threads)\n",
-               nj, all_archs ? "all" : "fast", t1 - t0, tkm_audit_jobs());
+               nj, all_archs ? "all" : "fast", t1 - t0, workers);
     }
     return fails;
 }

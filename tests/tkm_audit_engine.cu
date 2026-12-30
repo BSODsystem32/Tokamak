@@ -4449,9 +4449,13 @@ static bool emitted_signature(const char *src, const TkmKernelSig &sig) {
     return token(")") && token("{");
 }
 
-static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
-                                        int enable_peephole, int enable_vertical,
-                                        int strict_ieee, int verbose) {
+struct StaticGraphResult {
+    int groups, failed;
+    size_t arena;
+};
+
+static int prepare_static_graph(const char *label, const char *dsl, int batch, int enable_peephole,
+                                int enable_vertical, TkmCompileJob *job, StaticGraphResult *result) {
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
     if (!g) return 1;
     tkm_parse_dsl(g, dsl, batch);
@@ -4577,15 +4581,9 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
             }
         }
     }
-    if (!cuda_src || !tkm_audit_nvrtc_verify_ptx(cuda_src, strict_ieee)) {
-        printf("  [L1.0 NVRTC FAIL] %-32s | NVRTC failed to JIT-compile generated CUDA C++ to PTX!\n", label);
-        errs++;
-    } else if (verbose && errs == 0) {
-        printf("  [L1.0 Static+PTX PASS] %-30s | %2d groups | Arena=%.2f KB\n",
-               label, g->num_groups, g->total_arena_bytes / 1024.0);
-    }
-
-    free(cuda_src);
+    job->cuda_src = cuda_src;
+    result->groups = g->num_groups;
+    result->arena = g->total_arena_bytes;
     tkm_graph_free(g);
     free(g);
     return errs > 0 ? 1 : 0;
@@ -4728,9 +4726,39 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
           "  u0: { cur: Identity, skip: @d0 } -> Concat -> GroupNorm(8) -> SiLU -> Conv(c=3, k=3, s=1, p=1) -> MSELoss", 2, 1, 1 }
     };
     int fails = 0;
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        fails += audit_static_graph_and_nvrtc(cases[i].name, cases[i].dsl, cases[i].batch,
-                                              cases[i].peep, cases[i].vert, strict_ieee, verbose);
+    constexpr int count = sizeof(cases) / sizeof(cases[0]);
+    TkmCompileJob jobs[count] = {};
+    StaticGraphResult results[count] = {};
+    /* Parsing, registry updates, arena planning and codegen remain serial.
+       Keep no graph pointers in the queue. Report in descriptor order. */
+    for (int i = 0; i < count; ++i) {
+        jobs[i].label = cases[i].name;
+        jobs[i].strict_ieee = strict_ieee;
+        results[i].failed = prepare_static_graph(cases[i].name, cases[i].dsl, cases[i].batch,
+                                                 cases[i].peep, cases[i].vert, &jobs[i], &results[i]);
+    }
+    // Inject one real NVRTC failure after graph preparation. Preserve both
+    // neighbors and keep ownership of the original generated source.
+    const char *fault = getenv("TKM_AUDIT_FAIL_FIXTURE");
+    char invalid[] = "#error TKM_AUDIT_COMPILE_PROBE\n";
+    char *saved = jobs[1].cuda_src;
+    if (fault && !strcmp(fault, "ptx")) jobs[1].cuda_src = invalid;
+    tkm_audit_compile_jobs(jobs, count, 0, verbose);
+    jobs[1].cuda_src = saved;
+    for (int i = 0; i < count; ++i) {
+        const TkmCompileJob &job = jobs[i];
+        if (!job.ok) {
+            TKM_AUDIT_REQUIRE(!fflush(stdout));
+            fprintf(stderr, "  [L1.0 NVRTC FAIL] %s | %s\n", job.label,
+                    job.compile_log ? job.compile_log : "Missing generated source or PTX");
+            tkm_audit_problem("PTX compilation failed for %s", job.label);
+        } else if (verbose && !results[i].failed) {
+            printf("  [L1.0 Static+PTX PASS] %-30s | %2d groups | Arena=%.2f KB\n",
+                   job.label, results[i].groups, results[i].arena / 1024.0);
+        }
+        if (!job.ok || results[i].failed) ++fails;
+        free(job.compile_log);
+        free(job.cuda_src);
     }
 
     /* v12.1.0 Headless Dynamic IR (>4096 nodes / >1024 groups), Clone & Optimizer Schedule Parse */
