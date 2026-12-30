@@ -546,14 +546,19 @@ int tkm_audit_snapshot_weights(TkmRuntime *rt, float **out_master, uint16_t **ou
     return 1;
 }
 
+/* A failed runtime probe must not masquerade as an empty device list. */
+int tkm_audit_probe_devices(void) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err == cudaSuccess) return count;
+    if (err == cudaErrorNoDevice) return 0;
+    fprintf(stderr, "[Audit GPU] cudaGetDeviceCount failed: %s (%d): %s\n",
+            cudaGetErrorName(err), (int)err, cudaGetErrorString(err));
+    return -1;
+}
+
 int tkm_audit_has_gpu(void) {
-    int cnt = 0;
-    cudaError_t err = cudaGetDeviceCount(&cnt);
-    if (err != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
-    return cnt > 0 ? 1 : 0;
+    return tkm_audit_probe_devices() > 0;
 }
 
 int tkm_runtime_eval_tokens(TkmRuntime *rt, const int32_t *h_tokens, const int32_t *h_labels, int count) {

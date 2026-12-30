@@ -35,6 +35,18 @@ tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 
 Choose at most one of `--layer1`, `--layer2`, `--latest` and `--sanitizer-fast`. Unknown options, invalid values and conflicting modes exit with code 2 before CUDA initialization. Supply at most one filter and one worker count. An empty `--list` result is valid, but executing a filter with no matches exits with code 1.
 
+The default `--auto` mode selects hardware when a device is available and
+headless coverage when the device list is empty. A failed CUDA probe reports
+the runtime error and stops. Use `--headless` on hosts without a usable
+driver. Both hardware gates pass `--require-gpu` so a missing device cannot
+silently reduce coverage.
+
+`SKIP` means an entire case was unsupported. `PARTIAL` means the case
+ran but missed a subcheck, such as a real cross-device collective on a
+single GPU or a missing native or lower NVRTC target in `L1.40`.
+Skipped cases do not count as executed. `--fail-on-skip` rejects both
+statuses. An execution with no completed cases always fails.
+
 On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
 
 `--latest` and `--sanitizer-fast` require a visible CUDA GPU, including with `--list`. Both return a nonzero status with `--headless` or when no GPU is available. An execution that runs zero cases fails.
