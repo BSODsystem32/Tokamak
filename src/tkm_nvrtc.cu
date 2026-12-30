@@ -20,6 +20,11 @@
 #endif
 
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <new>
+#include <string>
+#include <utility>
 #include <errno.h>
 #include "tkm_gpu_internal.cuh"
 
@@ -910,7 +915,119 @@ extern "C" int tkm_nvrtc_cache_clear(const char *cache_dir) {
     return removed;
 }
 
-extern "C" int tkm_audit_nvrtc_ptx_log(const char *cuda_src, int strict_ieee, char **compile_log) {
+/* Private to one process and one verification round. No persistent files or
+   program handles are shared. Only the L1.0/L1.25 workers receive a round.
+   A slot's lock spans compilation so concurrent duplicates cannot race.
+   Distinct slots compile independently. Failed attempts publish nothing. */
+struct AuditSlot {
+    std::mutex lock;
+    bool passed = false;
+};
+
+struct TkmAuditRound {
+    std::mutex index_lock;
+    std::map<std::string, AuditSlot> slots;
+    std::atomic<unsigned> requested{0}, verified{0}, reused{0};
+    bool independent;
+    explicit TkmAuditRound(bool fresh) : independent(fresh) {}
+};
+
+extern "C" TkmAuditRound *tkm_audit_round_new(int independent) {
+    return new (std::nothrow) TkmAuditRound(independent != 0);
+}
+extern "C" void tkm_audit_round_free(TkmAuditRound *round) { delete round; }
+extern "C" void tkm_audit_round_counts(TkmAuditRound *round, unsigned counts[3]) {
+    counts[0] = round->requested.load();
+    counts[1] = round->verified.load();
+    counts[2] = round->reused.load();
+}
+
+/* Compare complete strings, including the expanded standalone prelude.
+   NUL boundaries keep option sequences distinct. The actual architecture
+   is an option, so one successful fast target cannot certify a new SM. */
+static std::string audit_key(int toolkit, int major, int minor, int bf16, int strict,
+                             const char *product, const char *file, const char *source,
+                             int count, const char *const *opts) {
+    std::string key;
+    for (int v : {toolkit, major, minor, bf16, strict, count})
+        key.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    auto add = [&](const char *s) { key.append(s); key.push_back('\0'); };
+    add(product);
+    add(file);
+    for (int i = 0; i < count; ++i) add(opts[i]);
+    add(source);
+    return key;
+}
+
+class AuditProof {
+    TkmAuditRound *round;
+    AuditSlot *slot = nullptr;
+    std::unique_lock<std::mutex> guard;
+public:
+    explicit AuditProof(TkmAuditRound *r) : round(r) {}
+    bool hit(std::string key) {
+        ++round->requested;
+        if (round->independent) return false;
+        {
+            std::lock_guard<std::mutex> lock(round->index_lock);
+            slot = &round->slots[std::move(key)];
+        }
+        guard = std::unique_lock<std::mutex>(slot->lock);
+        if (!slot->passed) return false;
+        ++round->reused;
+        return true;
+    }
+    void publish() {
+        if (slot) slot->passed = true;
+        if (round) ++round->verified;
+    }
+};
+
+extern "C" int tkm_audit_round_checks(void) {
+    const char *opts[] = {"--gpu-architecture=sm_80", "-std=c++14"};
+    const char *other[] = {"--gpu-architecture=sm_86", "-std=c++14"};
+    const char *split[] = {"--gpu-architecture=sm_8", "0-std=c++14"};
+    const char *reversed[] = {opts[1], opts[0]};
+    auto make = [](int kit, int major, int minor, int dtype, int strict, const char *product,
+                   const char *source, const char **options) {
+        return audit_key(kit, major, minor, dtype, strict, product, "file", source, 2, options);
+    };
+    auto key = make(13030, 13, 3, 0, 0, "cubin", "prelude\nkernel", opts);
+    TkmAuditRound round(false), fresh(true), next(false);
+    if (AuditProof(&round).hit(key)) return 0; /* simulate failed verification */
+    {
+        AuditProof retry(&round);
+        if (retry.hit(key)) return 0;
+        retry.publish();
+    }
+    {
+        AuditProof independent(&fresh);
+        if (independent.hit(key)) return 0;
+        independent.publish();
+    }
+    if (!AuditProof(&round).hit(key)) return 0;
+    if (!AuditProof(&round).hit(key)) return 0;
+    unsigned counts[3];
+    tkm_audit_round_counts(&round, counts);
+    return counts[0] == 4 && counts[1] == 1 && counts[2] == 2 &&
+        !AuditProof(&next).hit(key) &&
+        !AuditProof(&fresh).hit(key) &&
+        key != make(12060, 13, 3, 0, 0, "cubin", "prelude\nkernel", opts) &&
+        key != make(13030, 12, 6, 0, 0, "cubin", "prelude\nkernel", opts) &&
+        key != make(13030, 13, 2, 0, 0, "cubin", "prelude\nkernel", opts) &&
+        key != audit_key(13030, 13, 3, 0, 0, "cubin", "other.cu", "prelude\nkernel", 2, opts) &&
+        key != make(13030, 13, 3, 0, 0, "cubin", "prelude\nkernel", reversed) &&
+        key != make(13030, 13, 3, 1, 0, "cubin", "prelude\nkernel", opts) &&
+        key != make(13030, 13, 3, 0, 1, "cubin", "prelude\nkernel", opts) &&
+        key != make(13030, 13, 3, 0, 0, "ptx", "prelude\nkernel", opts) &&
+        key != make(13030, 13, 3, 0, 0, "cubin", "other\nkernel", opts) &&
+        key != make(13030, 13, 3, 0, 0, "cubin", "prelude\nother", opts) &&
+        key != make(13030, 13, 3, 0, 0, "cubin", "prelude\nkernel", other) &&
+        key != make(13030, 13, 3, 0, 0, "cubin", "prelude\nkernel", split);
+}
+
+extern "C" int tkm_audit_nvrtc_ptx_log(TkmAuditRound *round, const char *cuda_src,
+                                       int strict_ieee, char **compile_log) {
     if (compile_log) *compile_log = NULL;
     if (!cuda_src) return 0;
     size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
@@ -918,15 +1035,29 @@ extern "C" int tkm_audit_nvrtc_ptx_log(const char *cuda_src, int strict_ieee, ch
     if (!full_src) return 0;
     snprintf(full_src, full_len, "%s\n%s", NVRTC_STANDALONE_PRELUDE, cuda_src);
 
-    nvrtcProgram prog;
-    if (nvrtcCreateProgram(&prog, full_src, "tkm_headless_audit.cu", 0, NULL, NULL) != NVRTC_SUCCESS) {
-        free(full_src);
-        return 0;
-    }
     const char *opts_fast[]   = { "--gpu-architecture=compute_80", "--use_fast_math", "-std=c++14" };
     const char *opts_strict[] = { "--gpu-architecture=compute_80", "-std=c++14" };
     const char **opts = strict_ieee ? opts_strict : opts_fast;
     int num_opts = strict_ieee ? 2 : 3;
+    const char *file = "tkm_headless_audit.cu";
+    AuditProof proof(round);
+    if (round) {
+        int major = 0, minor = 0;
+        if (nvrtcVersion(&major, &minor) != NVRTC_SUCCESS) {
+            free(full_src);
+            return 0;
+        }
+        if (proof.hit(audit_key(CUDA_VERSION, major, minor, 0, strict_ieee, "ptx",
+                                file, full_src, num_opts, opts))) {
+            free(full_src);
+            return 1;
+        }
+    }
+    nvrtcProgram prog;
+    if (nvrtcCreateProgram(&prog, full_src, file, 0, NULL, NULL) != NVRTC_SUCCESS) {
+        free(full_src);
+        return 0;
+    }
 
     nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
     if (res != NVRTC_SUCCESS) {
@@ -944,14 +1075,15 @@ extern "C" int tkm_audit_nvrtc_ptx_log(const char *cuda_src, int strict_ieee, ch
     }
     size_t ptx_sz = 0;
     int ok = (nvrtcGetPTXSize(prog, &ptx_sz) == NVRTC_SUCCESS && ptx_sz > 64);
-    nvrtcDestroyProgram(&prog);
+    if (nvrtcDestroyProgram(&prog) != NVRTC_SUCCESS) ok = 0;
+    if (ok) proof.publish();
     free(full_src);
     return ok;
 }
 
 extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee) {
     char *log = NULL;
-    int ok = tkm_audit_nvrtc_ptx_log(cuda_src, strict_ieee, &log);
+    int ok = tkm_audit_nvrtc_ptx_log(nullptr, cuda_src, strict_ieee, &log);
     if (log) fprintf(stderr, "=== NVRTC Headless Audit Compile Log ===\n%s\n", log);
     free(log);
     return ok;
@@ -1057,9 +1189,9 @@ extern "C" int tkm_audit_parse_ptxas_log(const char *log, size_t size, int arch,
     return 1;
 }
 
-extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
-                                                    int strict_ieee, int check_all_archs,
-                                                    char *err_buf, size_t err_cap) {
+extern "C" int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_src,
+                                         int is_bf16, int strict_ieee, int check_all_archs,
+                                         char *err_buf, size_t err_cap) {
     if (!cuda_src) return 0;
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
@@ -1128,17 +1260,21 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
 
     for (int t = 0; t < num_targets; t++) {
         int arch = targets[t];
-        nvrtcProgram prog;
-        if (nvrtcCreateProgram(&prog, full_src, "tkm_zero_spill_audit.cu", 0, NULL, NULL) != NVRTC_SUCCESS) {
-            free(full_src);
-            return 0;
-        }
         char arch_opt[32];
         snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=sm_%d", arch);
         const char *opts[5] = { arch_opt, "--ptxas-options=-v", "-std=c++14" };
         int num_opts = 3;
         if (!strict_ieee) opts[num_opts++] = "--use_fast_math";
         if (can_disable_cache) opts[num_opts++] = "--no-cache";
+        const char *file = "tkm_zero_spill_audit.cu";
+        AuditProof proof(round);
+        if (round && proof.hit(audit_key(CUDA_VERSION, major, minor, is_bf16, strict_ieee,
+                                         "cubin", file, full_src, num_opts, opts))) continue;
+        nvrtcProgram prog;
+        if (nvrtcCreateProgram(&prog, full_src, file, 0, NULL, NULL) != NVRTC_SUCCESS) {
+            free(full_src);
+            return 0;
+        }
 
         nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
         size_t lsz = 0;
@@ -1171,15 +1307,24 @@ extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is
         }
         int ok = tkm_audit_parse_ptxas_log(log, lsz, arch, has_global, err_buf, err_cap);
         free(log);
-        nvrtcDestroyProgram(&prog);
+        if (nvrtcDestroyProgram(&prog) != NVRTC_SUCCESS) ok = 0;
         if (!ok) {
             free(full_src);
             return 0;
         }
+        proof.publish();
     }
 
     free(full_src);
     return 1;
+}
+
+extern "C" int tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
+                                                    int strict_ieee, int check_all_archs,
+                                                    char *err_buf, size_t err_cap) {
+    /* Controls (including repeat evidence) and standalone calls always compile. */
+    return tkm_audit_nvrtc_spill_job(nullptr, cuda_src, is_bf16, strict_ieee, check_all_archs,
+                                      err_buf, err_cap);
 }
 
 extern "C" int tkm_audit_nvrtc_verify_zero_spill(const char *cuda_src, int strict_ieee,

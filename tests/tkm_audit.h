@@ -161,7 +161,16 @@ typedef struct {
 } TkmCompileJob;
 
 int tkm_audit_compile_jobs(TkmCompileJob *jobs, int n, int spill, int verbose);
-int tkm_audit_nvrtc_ptx_log(const char *src, int strict_ieee, char **compile_log);
+typedef struct TkmAuditRound TkmAuditRound;
+TkmAuditRound *tkm_audit_round_new(int independent);
+TkmAuditRound *tkm_audit_current_round(void);
+void tkm_audit_round_free(TkmAuditRound *round);
+void tkm_audit_round_counts(TkmAuditRound *round, unsigned counts[3]);
+void tkm_audit_record_compilations(unsigned requested, unsigned verified, unsigned reused);
+int tkm_audit_round_checks(void);
+int tkm_audit_nvrtc_ptx_log(TkmAuditRound *round, const char *src, int strict_ieee, char **compile_log);
+int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_src, int is_bf16,
+                              int strict_ieee, int check_all_archs, char *err_buf, size_t err_cap);
 void tkm_audit_replay_part(TkmAuditPart key);
 void tkm_audit_spill(TkmAuditPart key, int channels, const char *dtype, const char *error);
 int tkm_audit_part(TkmAuditPart key);

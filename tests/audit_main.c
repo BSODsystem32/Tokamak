@@ -390,6 +390,9 @@ static void print_help(void) {
     printf("  --latest              Run latest v13-v14 + Guard tests only (GPU)\n");
     printf("  --sanitizer-profile P  Complete GPU suite for attention, kv, fusion, quant or moe\n");
     printf("  --sanitizer-fast      Run compact high-density GPU kernel boundary suite (for compute-sanitizer)\n");
+    printf("  --verify-round        GPU, strict Layer 1, then headless all-arch (requires GPU)\n");
+    printf("  --independent         Recompile every request in --verify-round\n");
+    printf("  --json PREFIX         With --verify-round, create PREFIX.{gpu,strict,headless}.json\n");
     printf("  --auto                Select hardware when available (default)\n");
     printf("  --require-gpu         Fail if no CUDA device is available\n");
     printf("  --fail-on-skip        Require all selected cases and hardware subchecks\n");
@@ -411,13 +414,68 @@ static void print_help(void) {
     printf("  -v, --verbose         Enable verbose diagnostics and compiler [Rule Hit] logs\n");
 }
 
+static int run_pass(const char *suite, const SanProfile *profile, int verbose, int fail_on_skip,
+                    int strict_ieee, int force_headless, int require_gpu);
+
+static TkmAuditRound *g_round;
+TkmAuditRound *tkm_audit_current_round(void) { return g_round; }
+
+static int round_case(const char *id) {
+    if (!id || !strcmp(id, "L1.0") || !strcmp(id, "L1.25") || !strcmp(id, "L1.27")) return 1;
+    for (size_t i = 1; i < ARRAY_LEN(parts); ++i)
+        if (!strcmp(id, parts[i].id) && !strcmp(parts[i].owner, "L1.25") &&
+            parts[i].mode == EITHER) return 1;
+    return 0;
+}
+
+/* The process owns one proof table. Each pass has separate fixtures, reports
+   and coverage. Stop at the first failed pass, including report I/O errors. */
+static int run_round(int independent, int verbose, int fail_on_skip) {
+    static const char *const names[] = {"gpu", "strict", "headless"};
+    static char path[4096]; /* interrupted_report can run after main returns */
+    const char *prefix = destination;
+    destination = NULL;
+    finished = 1;
+    g_round = tkm_audit_round_new(independent);
+    if (!g_round) return 1;
+    int status = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (prefix) {
+            int n = snprintf(path, sizeof(path), "%s.%s.json", prefix, names[pass]);
+            if (n < 0 || (size_t)n >= sizeof(path)) {
+                fprintf(stderr, "[Audit report] Round path too long\n");
+                status = 1;
+                break;
+            }
+            destination = path;
+        }
+        memset(outcomes, 0, sizeof(outcomes));
+        recorded = 0;
+        active = NULL;
+        finished = primary_sm = g_gpu = 0;
+        g_cases_run = g_cases_matched = g_skipped = g_parts_skipped = g_partial = 0;
+        g_checked_training = g_checked_inference = g_entered = 0;
+        g_part = PART_ROOT;
+        g_all_archs = pass == 2;
+        srand(1);
+        tkm_nvrtc_cache_reset_stats();
+        printf("[Audit round] %s (%s)\n", names[pass], independent ? "independent" : "reuse enabled");
+        status = run_pass(pass == 1 ? "--layer1" : NULL, NULL, verbose, fail_on_skip,
+                          pass == 1, pass == 2, pass != 2);
+        if (status) break;
+    }
+    tkm_audit_round_free(g_round);
+    g_round = NULL;
+    return status;
+}
+
 int main(int argc, char **argv) {
-    int run_l1 = 1, run_l2 = 1, run_latest = 0, run_san_fast = 0;
+    int verify_round = 0, independent = 0;
     int strict_ieee = 0;
     int verbose = 0;
     int force_headless = 0, require_gpu = 0, automatic = 0, fail_on_skip = 0;
 
-    int help = 0, quick = 0, self_test = 0;
+    int help = 0, self_test = 0;
     const char *suite = NULL;
     const SanProfile *profile = NULL;
     if (argc == 4 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--inject"))
@@ -445,12 +503,11 @@ int main(int argc, char **argv) {
                 return 2;
             }
             suite = arg;
-            quick = !strcmp(arg, "--quick");
             g_benchmark = !strcmp(arg, "--benchmark");
-            run_l1 = quick || g_benchmark || !strcmp(arg, "--layer1");
-            run_l2 = quick || !strcmp(arg, "--layer2");
-            run_latest = !strcmp(arg, "--latest");
-            run_san_fast = !strcmp(arg, "--sanitizer-fast");
+        } else if (!strcmp(arg, "--verify-round")) {
+            verify_round = 1;
+        } else if (!strcmp(arg, "--independent")) {
+            independent = 1;
         } else if (!strcmp(arg, "--strict-ieee")) strict_ieee = 1;
         else if (!strcmp(arg, "--all-archs")) g_all_archs = 1;
         else if (!strcmp(arg, "--headless")) force_headless = 1;
@@ -513,7 +570,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[Audit CLI] Conflicting device modes\n");
         return 2;
     }
-    if (force_headless && (g_benchmark || run_latest || run_san_fast)) {
+    if (force_headless && suite &&
+        (g_benchmark || !strcmp(suite, "--latest") || !strcmp(suite, "--sanitizer-fast"))) {
         fprintf(stderr, "[Audit CLI] %s requires a CUDA GPU, incompatible with --headless\n", suite);
         return 2;
     }
@@ -531,17 +589,37 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[Audit CLI] --self-test must run alone\n");
             return 2;
         }
-        if (!check_registry() || !tkm_audit_control_checks() || !tkm_audit_scheduler_checks()) return 1;
+        if (!check_registry() || !tkm_audit_control_checks() || !tkm_audit_scheduler_checks() ||
+            !tkm_audit_round_checks()) return 1;
         printf("Audit registry OK: %zu cases\n", ARRAY_LEN(registry));
         return 0;
     }
+    if ((independent && !verify_round) ||
+        (verify_round && (suite || profile || g_list_only || g_filter_substr || g_tag ||
+                          automatic || force_headless || require_gpu || strict_ieee || g_all_archs ||
+                          (format && strcmp(format, "--json")) || !round_case(g_exact)))) {
+        fprintf(stderr, "[Audit CLI] --verify-round accepts --independent, --verbose, --fail-on-skip, "
+                "worker limits, --json PREFIX and --case L1.0/L1.25[.child]/L1.27 only\n");
+        return 2;
+    }
+    if (atexit(interrupted_report) != 0) return 1;
+    if (verify_round) return run_round(independent, verbose, fail_on_skip);
+    return run_pass(suite, profile, verbose, fail_on_skip, strict_ieee, force_headless, require_gpu);
+}
+
+static int run_pass(const char *suite, const SanProfile *profile, int verbose, int fail_on_skip,
+                    int strict_ieee, int force_headless, int require_gpu) {
+    int quick = suite && !strcmp(suite, "--quick");
+    int run_l1 = !suite || quick || g_benchmark || !strcmp(suite, "--layer1");
+    int run_l2 = !suite || quick || !strcmp(suite, "--layer2");
+    int run_latest = suite && !strcmp(suite, "--latest");
+    int run_san_fast = suite && !strcmp(suite, "--sanitizer-fast");
     g_strict = strict_ieee;
     tkm_core_set_quiet_diag(!verbose);
     run_suite = suite;
     strict_mode = strict_ieee;
     run_verbose = verbose;
     require_complete = fail_on_skip;
-    if (atexit(interrupted_report) != 0) return 1;
     int count = force_headless ? 0 : tkm_audit_probe_devices();
     if (count < 0) return 1;
     int has_gpu = count > 0;

@@ -8,7 +8,7 @@ typedef struct {
     const char *spill_id, *spill_dtype;
     int channels, spill_sm;
     long stores, loads;
-    unsigned seed;
+    unsigned seed, requested, verified, reused;
     int has_seed, mixed_inputs, failures;
     double ms, stage[STAGE_COUNT];
     unsigned samples[STAGE_COUNT];
@@ -163,11 +163,21 @@ static void escaped(FILE *out, const char *s, int xml) {
     if (!xml) fputc('"', out);
 }
 
+void tkm_audit_record_compilations(unsigned requested, unsigned verified, unsigned reused) {
+    TKM_AUDIT_REQUIRE(active);
+    active->requested += requested;
+    active->verified += verified;
+    active->reused += reused;
+}
+
 static void json_case(FILE *out, const Outcome *r) {
     fputs("{\"type\":\"case\",\"id\":", out);
     escaped(out, r->id, 0);
     fputs(",\"parent_id\":", out);
     escaped(out, r->parent, 0);
+    if (r->requested)
+        fprintf(out, ",\"nvrtc\":{\"requested\":%u,\"verified\":%u,\"reused\":%u}",
+                r->requested, r->verified, r->reused);
     fprintf(out, ",\"status\":\"%s\",\"failures\":%d,\"mode\":\"%s\",\"strict_ieee\":%s,"
                  "\"elapsed_ms\":%.6f,\"stage_wall_ms\":{",
             r->status, r->failures, g_gpu ? "gpu" : "headless",
