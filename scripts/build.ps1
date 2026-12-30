@@ -377,7 +377,7 @@ if ($WantAudit) {
         $base = [System.IO.Path]::GetFileNameWithoutExtension($engSrc)
         $engObj = "build\obj\tests\$base.obj"
         $AuditObjs += $engObj
-        if (Test-NeedsRebuild -Output $engObj -Inputs (@($engSrc, "src\tkm_cuda_dispatch.cuh") + $HdrTests)) {
+        if (Test-NeedsRebuild -Output $engObj -Inputs (@($engSrc, "src\tkm_cuda_dispatch.cuh", "src\tkm_sampling_helpers.cuh") + $HdrTests)) {
             $CuJobs += [PSCustomObject]@{ Name = $engSrc; Output = $engObj; Command = "nvcc $NvccCommon -Itests -c `"$engSrc`" -o `"$engObj`"" }
         } else {
             $script:SkippedCount++

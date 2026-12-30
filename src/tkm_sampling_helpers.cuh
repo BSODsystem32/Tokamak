@@ -4,7 +4,8 @@
 #ifndef TKM_SAMPLING_HELPERS_CUH
 #define TKM_SAMPLING_HELPERS_CUH
 
-#include "tkm_gpu_internal.cuh"
+#include "tkm.h"
+#include <cuda_runtime.h>
 
 __device__ __forceinline__ uint32_t sample_flt_to_ord(float x) {
     if (x == 0.0f) x = 0.0f;
@@ -34,19 +35,19 @@ __device__ __forceinline__ float sample_cta_fsum_256(float v, float *s_red) {
 }
 
 __device__ __forceinline__ int sample_cta_isum_256(int v, int32_t *s_red) {
-    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffff, v, m);
-    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) s_red[wid] = v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    v = __reduce_add_sync(0xffffffffu, v);
+#else
+    for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+#endif
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = v;
     __syncthreads();
-    int tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0;
-    if (wid == 0) {
-        for (int m = 4; m >= 1; m >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, m);
-        if (lane == 0) s_red[0] = tot;
-    }
+    // Give all eight warps a copy of the integer totals. Finish reading
+    // before a later reduction can overwrite the shared buffer.
+    int total = s_red[threadIdx.x & 7];
     __syncthreads();
-    int res = s_red[0];
-    __syncthreads();
-    return res;
+    for (int m = 4; m >= 1; m >>= 1) total += __shfl_xor_sync(0xffffffffu, total, m);
+    return total;
 }
 
 __device__ __forceinline__ int sample_find_nth_eq_256(const float *ws_b, int V, uint32_t target_ord,
@@ -85,6 +86,23 @@ __device__ __forceinline__ int sample_find_nth_eq_256(const float *ws_b, int V, 
         running += csum;
     }
     return result;
+}
+
+/* The 256-thread samplers reduce the range, argmax and count together.
+   A smaller token id wins tied maxima. No float sums are reassociated. */
+template<int STEP>
+__device__ __forceinline__ void sample_range_warp(float &lo, float &hi, int &id, int &count) {
+    #pragma unroll
+    for (int step = STEP; step; step >>= 1) {
+        const float other_hi = __shfl_xor_sync(0xffffffffu, hi, step);
+        const int other_id = __shfl_xor_sync(0xffffffffu, id, step);
+        if (other_hi > hi || (other_hi == hi && other_id < id)) {
+            hi = other_hi;
+            id = other_id;
+        }
+        lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, step));
+        count += __shfl_xor_sync(0xffffffffu, count, step);
+    }
 }
 
 __device__ __forceinline__ void sample_prepare_logits_256(float *ws_b, const TkmSampleCfg &cfg,
@@ -141,37 +159,126 @@ __device__ __forceinline__ void sample_prepare_logits_256(float *ws_b, const Tkm
             lcnt++;
         }
     }
-    int unmasked_cnt = sample_cta_isum_256(lcnt, s_i8);
-    s_val[tid] = lmax;
-    s_idx[tid] = lidx;
-    __syncthreads();
-    for (int stride = 128; stride >= 1; stride >>= 1) {
-        if (tid < stride) {
-            float rv = s_val[tid + stride];
-            int32_t ri = s_idx[tid + stride];
-            if (rv > s_val[tid] || (rv == s_val[tid] && ri < s_idx[tid])) {
-                s_val[tid] = rv;
-                s_idx[tid] = ri;
-            }
-        }
-        __syncthreads();
+    sample_range_warp<16>(lmin, lmax, lidx, lcnt);
+    if ((tid & 31) == 0) {
+        int w = tid >> 5;
+        s_val[w] = lmax;
+        s_val[8 + w] = lmin;
+        s_idx[w] = lidx;
+        s_i8[w] = lcnt;
     }
-    *out_gmax = s_val[0];
-    *out_gargmax = s_idx[0];
     __syncthreads();
+    // Eight warp leaders published their results. Reduce copies in each
+    // group of eight lanes so the full mask remains valid for every warp.
+    int w = tid & 7;
+    lmax = s_val[w];
+    lmin = s_val[8 + w];
+    lidx = s_idx[w];
+    lcnt = s_i8[w];
+    __syncthreads();
+    sample_range_warp<4>(lmin, lmax, lidx, lcnt);
+    *out_gmax = lmax;
+    *out_gargmax = lidx;
+    *out_gmin = lmin;
+    *out_unmasked = lcnt;
+}
 
-    s_val[tid] = lmin;
-    __syncthreads();
-    for (int stride = 128; stride >= 1; stride >>= 1) {
-        if (tid < stride && s_val[tid + stride] < s_val[tid]) {
-            s_val[tid] = s_val[tid + stride];
+/* Higher ordered logit wins. On ties prefer the smaller token index.
+   A zero key represents a masked/padded lane, below every valid logit. */
+__device__ __forceinline__ unsigned long long sample_rank_key(float x, int token) {
+    return x > -3.0e38f ? ((unsigned long long)sample_flt_to_ord(x) << 32) | ~(unsigned)token : 0;
+}
+
+__device__ __forceinline__ unsigned long long sample_bitonic_pass(
+    unsigned long long x, int step, int ascending) {
+    unsigned long long y = __shfl_xor_sync(0xffffffffu, x, step);
+    bool take_min = ((threadIdx.x & step) != 0) != (ascending != 0);
+    return take_min ? (x < y ? x : y) : (x > y ? x : y);
+}
+
+/* Each warp retains a descending list in registers. Merge the eight
+   sorted lists in warp zero, using the sampler's existing 256 indices. */
+__device__ __forceinline__ void sample_warp_top32(const float *ws, int V, int K,
+    int32_t *indices, uint32_t &threshold, int &tie) {
+    int tid = threadIdx.x, lane = tid & 31;
+    unsigned long long best = 0;
+    for (int base = tid - lane; base < V; base += 256) {
+        int v = base + lane;
+        unsigned long long x = v < V ? sample_rank_key(ws[v], v) : 0;
+        unsigned long long kth = __shfl_sync(0xffffffffu, best, K - 1);
+        if (!__any_sync(0xffffffffu, x > kth)) continue;
+        /* All lanes, including tail padding, execute the same shuffles.
+           Sort the new batch ascending, then merge opposite halves. */
+        #pragma unroll
+        for (int width = 2; width <= 32; width <<= 1) {
+            #pragma unroll
+            for (int step = width >> 1; step; step >>= 1)
+                x = sample_bitonic_pass(x, step, (lane & width) == 0);
         }
-        __syncthreads();
+        best = best > x ? best : x;
+        #pragma unroll
+        for (int step = 16; step; step >>= 1) best = sample_bitonic_pass(best, step, 0);
     }
-    *out_gmin = s_val[0];
-    *out_unmasked = unmasked_cnt;
+    indices[tid] = (int)~(unsigned)best;
+    __syncthreads();
+    if (tid < 32) {
+        for (int w = 1; w < 8; ++w) {
+            int v = indices[w * 32 + 31 - lane];
+            unsigned long long x = v >= 0 ? sample_rank_key(ws[v],v) : 0;
+            best = best > x ? best : x;
+            #pragma unroll
+            for (int step = 16; step; step >>= 1) best = sample_bitonic_pass(best, step, 0);
+        }
+        indices[lane] = (int)~(unsigned)best;
+    }
+    __syncthreads();
+    tie = indices[K-1];
+    threshold = sample_flt_to_ord(ws[tie]);
     __syncthreads();
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+/* Resolve five bits of the ordered threshold per pass. Each warp owns
+   one shared histogram. Exactly one matching lane updates each bucket,
+   and every lane synchronizes before the next batch reuses the row. */
+__device__ __forceinline__ uint32_t sample_radix_threshold(
+        const float *ws, int V, int &rank, uint32_t lo, uint32_t hi, int32_t *bins) {
+    int lane = threadIdx.x & 31, base = threadIdx.x - lane;
+    const unsigned all = 0xffffffffu;
+    int shift = (31 - __clz(lo ^ hi)) / 5 * 5;
+    uint32_t prefix = lo & (~31u << shift);
+    for (; shift >= 0; shift -= 5) {
+        bins[threadIdx.x] = 0;
+        __syncwarp();
+        for (int row = base; row < V; row += 256) {
+            int i = row + lane;
+            float x = i < V ? ws[i] : -3.402823466e+38f;
+            uint32_t key = sample_flt_to_ord(x);
+            unsigned digit = x > -3.0e38f && (key & (~31u << shift)) == prefix
+                             ? (key >> shift) & 31u : 32u;
+            unsigned peers = __match_any_sync(all, digit);
+            if (digit < 32 && __ffs(peers) == lane + 1) bins[base + digit] += __popc(peers);
+            __syncwarp();
+        }
+        __syncthreads();
+        int count = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) count += bins[32 * w + lane];
+        __syncthreads();
+        int at_least = count;
+        #pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            int other = __shfl_down_sync(all, at_least, step);
+            if (lane + step < 32) at_least += other;
+        }
+        // The highest bucket still containing rank owns the next digit.
+        int chosen = 31 - __clz(__ballot_sync(all, at_least >= rank));
+        rank -= __shfl_sync(all, at_least - count, chosen);
+        prefix |= (uint32_t)chosen << shift;
+    }
+    return prefix;
+}
+#endif
 
 __device__ __forceinline__ float sample_compute_topk_topp_256(
     const float *ws_b, const TkmSampleCfg &cfg, int V, int unmasked_cnt,
@@ -185,7 +292,27 @@ __device__ __forceinline__ float sample_compute_topk_topp_256(
     uint32_t tau_k_ord = ord_min;
     int max_tie_k_v = V - 1;
     int K = (cfg.top_k > 0 && cfg.top_k < unmasked_cnt) ? cfg.top_k : unmasked_cnt;
-    if (K < unmasked_cnt) {
+    /* Equal unmasked logits have unit mass in token order. Keep the
+       existing scan when masks introduce holes in that order. */
+    if (ord_min == ord_max && unmasked_cnt == V && K > 0 && K <= 32 && isfinite(gmax)) {
+        int count = K;
+        if (cfg.top_p > 0.0f && cfg.top_p < 1.0f)
+            count = max(1, (int)ceilf(cfg.top_p * K - 1e-6f));
+        *out_tau_k = *out_tau_p = ord_min;
+        *out_tie_k = K - 1;
+        *out_tie_p = count - 1;
+        return (float)count;
+    }
+    const bool compact = K > 1 && K < unmasked_cnt && K <= 32 && V >= 1024 && ord_min != ord_max;
+    if (compact) {
+        sample_warp_top32(ws_b, V, K, s_idx, tau_k_ord, max_tie_k_v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    } else if (K < unmasked_cnt && ord_min != ord_max && V >= 2048) {
+        int need_eq = K;
+        tau_k_ord = sample_radix_threshold(ws_b, V, need_eq, ord_min, ord_max, s_idx);
+        max_tie_k_v = sample_find_nth_eq_256(ws_b, V, tau_k_ord, ord_min, V - 1, need_eq, s_idx, s_i8);
+#endif
+    } else if (K < unmasked_cnt) {
         uint32_t lo = ord_min, hi = ord_max;
         while (lo < hi) {
             uint32_t mid = lo + ((hi - lo + 1u) >> 1);
@@ -225,16 +352,42 @@ __device__ __forceinline__ float sample_compute_topk_topp_256(
         float topk_sum = sample_cta_fsum_256(l_ksum, s_f8);
         float target_p = cfg.top_p * topk_sum;
 
+        /* Keep the original per-thread summation order, including when
+           several winners belong to the same lane. Only the mass search
+           reuses the shortlist. The tie search may overwrite s_idx. */
+        unsigned owned = 0;
+        if (compact) {
+            if (tid < 32) {
+                unsigned long long id = tid < K ? (unsigned)s_idx[tid] : 0xffffffffu;
+                #pragma unroll
+                for (int width = 2; width <= 32; width <<= 1) {
+                    #pragma unroll
+                    for (int step = width >> 1; step; step >>= 1)
+                        id = sample_bitonic_pass(id, step, (tid & width) == 0);
+                }
+                s_idx[tid] = (int)id;
+            }
+            __syncthreads();
+            for (int j = 0; j < K; ++j)
+                if ((s_idx[j] & 255) == tid) owned |= 1u << j;
+        }
         uint32_t lo = tau_k_ord, hi = ord_max;
         while (lo < hi) {
             uint32_t mid = lo + ((hi - lo + 1u) >> 1);
             float lm = 0.0f;
-            for (int v = tid; v < V; v += 256) {
-                float x = ws_b[v];
-                if (x > -3.0e38f) {
-                    uint32_t o = sample_flt_to_ord(x);
-                    int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
-                    if (in_k && o >= mid) lm += expf((x - gmax) * inv_temp);
+            if (compact) {
+                for (unsigned mask = owned; mask; mask &= mask - 1) {
+                    float x = ws_b[s_idx[__ffs(mask) - 1]];
+                    if (sample_flt_to_ord(x) >= mid) lm += expf((x - gmax) * inv_temp);
+                }
+            } else {
+                for (int v = tid; v < V; v += 256) {
+                    float x = ws_b[v];
+                    if (x > -3.0e38f) {
+                        uint32_t o = sample_flt_to_ord(x);
+                        int in_k = (o > tau_k_ord) || (o == tau_k_ord && v <= max_tie_k_v);
+                        if (in_k && o >= mid) lm += expf((x - gmax) * inv_temp);
+                    }
                 }
             }
             float mass = sample_cta_fsum_256(lm, s_f8);
