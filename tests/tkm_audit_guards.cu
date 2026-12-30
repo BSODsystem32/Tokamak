@@ -31,6 +31,7 @@
 #include <unistd.h>
 #endif
 #include <cuda_runtime.h>
+#include <nvrtc.h>
 #include "../src/tkm_cuda_dispatch.cuh"
 
 extern "C" int  tkm_audit_nvrtc_verify_zero_spill_ex(const char *cuda_src, int is_bf16,
@@ -59,7 +60,8 @@ static void compile_ptx(TkmCompileJob *job) {
 
 static void compile_spill(TkmCompileJob *job) {
     job->ok = tkm_audit_nvrtc_spill_job(tkm_audit_current_round(), job->cuda_src, job->is_bf16,
-                                        job->strict_ieee, job->all_archs, job->err, sizeof(job->err));
+                                        job->strict_ieee, job->all_archs, job->err, sizeof(job->err),
+                                        job->covered_sms, TKM_AUDIT_TARGET_LIMIT);
 }
 
 static void drain(CompilePool *pool) {
@@ -284,6 +286,11 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
             fails++;
         }
         free(jobs[i].cuda_src);
+    }
+    if (!fails) {
+        int major, minor;
+        TKM_AUDIT_REQUIRE(nvrtcVersion(&major, &minor) == NVRTC_SUCCESS);
+        tkm_audit_record_targets(jobs, nj, major, minor);
     }
     if (verbose && fails == 0) {
         printf("  [L1.25 Multi-Arch NVRTC Zero-Spill PASS] %d kernel modules x %s archs (%.0f ms, %d threads)\n",

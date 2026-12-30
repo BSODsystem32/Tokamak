@@ -602,7 +602,13 @@ if ($IsGate) {
     & .\tkm.exe verify-registry
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & .\tkm_audit.exe --require-gpu
+    $auditArgs = @()
+    $sanArgs = @()
+    if ($env:TKM_GATE_REPORT) {
+        $auditArgs = @("--verbose", "--json", $env:TKM_GATE_REPORT)
+        $sanArgs = @("--require-gpu", "--fail-on-skip", "--verbose")
+    }
+    & .\tkm_audit.exe --require-gpu @auditArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $sanPath = $null
@@ -614,10 +620,14 @@ if ($IsGate) {
     } elseif (Test-Path (Join-Path $CudaPath "bin\compute-sanitizer.exe")) {
         $sanPath = Join-Path $CudaPath "bin\compute-sanitizer.exe"
     }
+    if (!$sanPath -and $env:TKM_GATE_REPORT) {
+        Write-Host "[Gate FAIL] compute-sanitizer is required for a hardware report"
+        exit 1
+    }
     if ($sanPath) {
         foreach ($tool in @("memcheck", "initcheck", "synccheck", "racecheck")) {
-            Write-Host "[Gate] compute-sanitizer --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast"
-            & $sanPath --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast
+            Write-Host "[Gate] compute-sanitizer --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast $sanArgs"
+            & $sanPath --tool $tool --error-exitcode 1 .\tkm_audit.exe --sanitizer-fast @sanArgs
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "[Gate FAIL] compute-sanitizer ($tool) detected an error!"
                 exit $LASTEXITCODE

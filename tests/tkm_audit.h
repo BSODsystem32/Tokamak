@@ -148,6 +148,7 @@ typedef enum {
 #include "audit_parts.def"
 #undef AUDIT_PART
 } TkmAuditPart;
+enum { TKM_AUDIT_TARGET_LIMIT = 12 };
 /* A serial producer owns source and labels until all workers have joined.
    Each worker writes only its job's result. */
 typedef struct {
@@ -156,6 +157,7 @@ typedef struct {
     TkmAuditPart part;
     int channels, is_bf16, strict_ieee, all_archs;
     int ok, completed;
+    int covered_sms[TKM_AUDIT_TARGET_LIMIT]; /* Zero-initialized per job. Only populated on spill success. */
     char err[320];
     char *compile_log;
 } TkmCompileJob;
@@ -170,7 +172,9 @@ void tkm_audit_record_compilations(unsigned requested, unsigned verified, unsign
 int tkm_audit_round_checks(void);
 int tkm_audit_nvrtc_ptx_log(TkmAuditRound *round, const char *src, int strict_ieee, char **compile_log);
 int tkm_audit_nvrtc_spill_job(TkmAuditRound *round, const char *cuda_src, int is_bf16,
-                              int strict_ieee, int check_all_archs, char *err_buf, size_t err_cap);
+                              int strict_ieee, int check_all_archs, char *err_buf, size_t err_cap,
+                              int *covered, size_t capacity);
+void tkm_audit_record_targets(const TkmCompileJob *jobs, int count, int major, int minor);
 void tkm_audit_replay_part(TkmAuditPart key);
 void tkm_audit_spill(TkmAuditPart key, int channels, const char *dtype, const char *error);
 int tkm_audit_part(TkmAuditPart key);
