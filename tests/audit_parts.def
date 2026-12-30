@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // Key, exact ID, aggregate owner, optional intermediate parent, name and mode.
 AUDIT_PART(PART_L2_CONTROLS, "L2.Controls", "L2.math", PART_ROOT, "Empty and non-finite comparison controls", EITHER)
+AUDIT_PART(PART_L2_COORD, "L2.Coord", "L2.math", PART_ROOT, "Seeded augmentation, gradients and eval bypass", GPU_PART)
 AUDIT_PART(PART_L2_1, "L2.1", "L2.math", PART_ROOT, "Forward and backward FP64 parity", GPU_PART)
 AUDIT_PART(PART_L2_2, "L2.2", "L2.math", PART_ROOT, "Analytical identities and adjoints", GPU_PART)
 AUDIT_PART(PART_L2_3, "L2.3", "L2.math", PART_ROOT, "Master weight directional differences", GPU_PART)

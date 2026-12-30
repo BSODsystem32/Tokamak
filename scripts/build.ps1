@@ -280,7 +280,7 @@ $HdrStudio  = @("include\tkm.h", "src\tkm_formula.h", "src\tkm_studio.h", "src\t
 $HdrMain    = @("include\tkm.h", "src\tkm_studio.h")
 $HdrAllInc  = @("include\tkm.h", "include\tkm_tokenizer.h", "include\tkm_grammar.h", "include\tkm_image.h", "include\tkm_audio.h")
 $HdrExInc   = $HdrAllInc + @("examples\hf_common.h", "examples\hf_diffusion_common.h", "examples\hf_vlm_common.h", "examples\hf_whisper_common.h")
-$HdrTests   = $HdrExInc + @("src\tkm_studio.h", "tests\tkm_audit.h", "tests\tkm_cpu_ref.h", "tests\audit_cases.def", "tests\audit_parts.def", "tests\audit_report.h")
+$HdrTests   = $HdrExInc + @("src\tkm_studio.h", "tests\tkm_audit.h", "tests\tkm_cpu_ref.h", "tests\tkm_coord_ref.h", "tests\audit_cases.def", "tests\audit_parts.def", "tests\audit_report.h")
 
 # --- Target selection flags ---
 $WantLib      = $true

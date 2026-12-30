@@ -43,6 +43,7 @@ def check(listing, log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--table", action="store_true")
+    parser.add_argument("--gpu", action="store_true")
     args = parser.parse_args()
     ext = ".exe" if os.name == "nt" else ""
     listing = command(Path("tkm" + ext).resolve(strict=True), "list-ops")
@@ -64,6 +65,19 @@ if __name__ == "__main__":
         pass
     else:
         raise AssertionError("duplicate registry accepted")
+    if args.gpu:
+        gpu = command(Path("tkm_audit" + ext).resolve(strict=True),
+                      "--require-gpu", "--case", "L2.Coord", "--verbose", timeout=300)
+        expected = {name for name, kind, *_ in rows if kind == "coord"} | {"RGB", "Mono", "Split"}
+        records = re.findall(r"(?m)^  \[L2\.Coord PASS\] (\w+) rng=(\w+) groups=(\d+) max_abs=(\S+)$", gpu)
+        if {name for name, *_ in records} != expected or len(records) != len(expected):
+            raise AssertionError("coordinate coverage does not match registry")
+        rngs = {"RGB": "philox", "Mono": "pcg32", "Split": "xorshift32"}
+        for name, rng, groups, error in records:
+            if rng != rngs.get(name, "wang") or int(groups) != (2 if name == "Split" else 1):
+                raise AssertionError(f"unexpected coordinate fixture for {name}")
+            if not 0 <= float(error) <= 3e-4 * int(groups):
+                raise AssertionError(f"invalid coordinate error for {name}")
     if args.table:
         print("| Operator | FD64 evidence | Standalone graphs | Composite graphs |")
         print("|---|---|---:|---:|")

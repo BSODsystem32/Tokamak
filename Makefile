@@ -72,7 +72,7 @@ AUDIT_C_OBJS := build/tests/tkm_cpu_ref.c.o \
                 build/tests/audit_main.c.o
 
 AUDIT_HDRS := include/tkm.h include/tkm_tokenizer.h include/tkm_grammar.h include/tkm_image.h include/tkm_audio.h \
-              examples/hf_common.h examples/hf_diffusion_common.h src/tkm_studio.h tests/tkm_audit.h tests/tkm_cpu_ref.h tests/audit_cases.def tests/audit_parts.def tests/audit_report.h
+              examples/hf_common.h examples/hf_diffusion_common.h src/tkm_studio.h tests/tkm_audit.h tests/tkm_cpu_ref.h tests/tkm_coord_ref.h tests/audit_cases.def tests/audit_parts.def tests/audit_report.h
 
 all: tkm libtkm.so libtkm.a tkm_audit
 
