@@ -10,14 +10,16 @@ a fork or using the artwork in another product.
 
 | Use | Artwork | Recommended display width |
 | --- | --- | --- |
-| README or project page | [Banner](../assets/brand/banner.svg) | 800 px or wider |
+| README | [Technical banner](../assets/brand/technical.svg) | 800 px or wider |
+| Project page | [Brand banner](../assets/brand/banner.svg) | 800 px or wider |
 | Dark background | [Color](../assets/brand/logo-on-dark.svg) or [single ink](../assets/brand/mono-on-dark.svg) | 600 px or wider |
 | Light background | [Color](../assets/brand/logo-on-light.svg) or [single ink](../assets/brand/mono-on-light.svg) | 600 px or wider |
 | Compact layout or avatar | [Symbol](../assets/brand/symbol.svg) or [transparent PNG](../assets/logo.png) | 48 px or wider |
 | Windows executable | [Multi-resolution icon](../tkm.ico) | 16–256 px |
 
 The horizontal logo pairs the Tokamak wordmark with **Deep Learning Compiler**.
-**From research to production** is the banner tagline. In narrow layouts,
+The README highlights **Pure C, CUDA, NVRTC**. The brand banner uses
+**From research to production**. In narrow layouts,
 use the symbol beside the name in live text if the subtitle becomes hard to read.
 Write the name as **Tokamak** in prose and use `tkm` for the CLI command.
 
