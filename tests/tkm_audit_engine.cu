@@ -26,6 +26,8 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <vector>
+#include <algorithm>
+#include "../src/tkm_sampling_helpers.cuh"
 #include "../src/tkm_cuda_dispatch.cuh"
 #include <cuda.h>
 #include <nvrtc.h>
@@ -1530,6 +1532,100 @@ extern "C" int test_static_window(int strict, int verbose) {
         "  a: { q: FC(80), k: FC(80), v: FC(80) }"
         " -> GQA(q=1, kv=1, d=80, causal=false, window=17, window_2d=3)\n",
         strict, verbose);
+    return fails;
+}
+
+/* Compare the retained token set, not just one possible random draw. */
+static __global__ void audit_sampling_filter(float *x, int n, float p, int *kept) {
+    __shared__ int32_t ids[256], sums[8];
+    __shared__ float masses[8];
+    TkmSampleCfg cfg = {};
+    const int ks[] = {0, 1, 2, 8, 31, 32, 33, 40, 64, 257};
+    cfg.top_k = ks[blockIdx.x];
+    cfg.top_p = p;
+    // These inputs already contain any masked sentinels. With no history
+    // or grammar pointers the preparation step only reads x.
+    __shared__ float vals[256];
+    __shared__ int32_t recent[256];
+    int count, argmax;
+    float lo, hi;
+    sample_prepare_logits_256(x, cfg, nullptr, 0, n, 0, nullptr, 0, vals, ids,
+                              recent, sums, &lo, &hi, &argmax, &count);
+    if (cfg.top_k == 1 || count <= 1) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x)
+            kept[blockIdx.x * n + i] = i == argmax;
+        return;
+    }
+    uint32_t tk, tp;
+    int ik, ip;
+    float mass = sample_compute_topk_topp_256(x, cfg, n, count, lo, hi, 1.0f,
+                                               ids, masses, sums, &tk, &ik, &tp, &ip);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        uint32_t key = sample_flt_to_ord(x[i]);
+        kept[blockIdx.x * n + i] = mass > 0 && isfinite(mass) && x[i] > -3.0e38f &&
+            (key > tk || (key == tk && i <= ik)) && (key > tp || (key == tp && i <= ip));
+    }
+}
+
+extern "C" int test_sampling_candidates(int strict, int verbose) {
+    (void)strict;
+    constexpr int limit = 4099;
+    const int ks[] = {0, 1, 2, 8, 31, 32, 33, 40, 64, 257};
+    constexpr int blocks = sizeof(ks) / sizeof(ks[0]);
+    float *dx;
+    int *dy;
+    AUDIT_CUDA(cudaMalloc(&dx, limit * sizeof(float)));
+    AUDIT_CUDA(cudaMalloc(&dy, blocks * limit * sizeof(int)));
+    std::vector<int> got(blocks * limit);
+    int fails = 0;
+    for (int n : {1023, 1024, 1025, 2047, 2048, limit}) {
+        for (int mode = 0; mode < 7; ++mode) {
+            std::vector<float> x(n);
+            std::vector<int> order;
+            for (int i = 0; i < n; ++i) {
+                switch (mode) {
+                    case 0: x[i] = sinf(i * 0.73f); break;
+                    case 1: x[i] = (float)(i % 11 - 5); break;
+                    case 2: x[i] = i % 17 ? -3.402823466e+38f : 0.0f; break;
+                    case 3: x[i] = (i < 16 || (i >= 256 && i < 272)) ? 0.0f : -10.0f; break;
+                    case 4: x[i] = i % 2 ? -0.0f : 0.0f; break;
+                    case 5: x[i] = i % 113 ? -3.402823466e+38f : (float)(i % 7); break;
+                    default: x[i] = i == n - 1 ? -0.5f : -3.402823466e+38f;
+                }
+                if (mode == 0 && i == n - 1) x[i] = 2.0f;
+                if (x[i] > -3.0e38f) order.push_back(i);
+            }
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return x[a] == x[b] ? a < b : x[a] > x[b];
+            });
+            AUDIT_CUDA(cudaMemcpy(dx, x.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+            for (float p : {1.f, 0.5f, 0.73f}) {
+                float hi = x[order.front()];
+                audit_sampling_filter<<<blocks, 256>>>(dx, n, p, dy);
+                AUDIT_CUDA(cudaPeekAtLastError());
+                AUDIT_CUDA(cudaMemcpy(got.data(), dy, blocks * n * sizeof(int), cudaMemcpyDeviceToHost));
+                for (int b = 0; b < blocks; ++b) {
+                    const int k = ks[b] ? std::min(ks[b], (int)order.size()) : (int)order.size();
+                    double total = 0, mass = 0;
+                    for (int i = 0; i < k; ++i) total += exp((double)x[order[i]] - hi);
+                    std::vector<int> expected(n, 0);
+                    for (int i = 0; i < k; ++i) {
+                        expected[order[i]] = 1;
+                        mass += exp((double)x[order[i]] - hi);
+                        if (mass >= p * total) break;
+                    }
+                    if (!std::equal(expected.begin(), expected.end(), got.begin() + b * n)) {
+                        if (!fails)
+                            tkm_audit_problem("Sampling set mismatch: V=%d K=%d p=%g mode=%d", n, ks[b], p, mode);
+                        ++fails;
+                    }
+                }
+            }
+        }
+    }
+    AUDIT_CUDA(cudaFree(dy));
+    AUDIT_CUDA(cudaFree(dx));
+    if (verbose) printf("  Sampling filter vs CPU rank and FP64 mass: %d mismatches\n", fails);
     return fails;
 }
 

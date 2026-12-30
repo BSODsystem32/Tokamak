@@ -112,7 +112,7 @@ build/tests/%.c.o: tests/%.c $(AUDIT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -Itests -fPIC -c $< -o $@
 
-build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS) src/tkm_cuda_dispatch.cuh
+build/tests/%.cu.o: tests/%.cu $(AUDIT_HDRS) src/tkm_cuda_dispatch.cuh src/tkm_sampling_helpers.cuh
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(NVCC) $(NVCC_CFLAGS) $(NVCC_FLAGS) -Itests $(NVCC_HOST_FLAGS) $(ARCH) -c $< -o $@
 
