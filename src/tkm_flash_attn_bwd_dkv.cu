@@ -639,6 +639,15 @@ extern "C" int tkm_audit_fa2_direct_fwd_bwd(
     __half *dQ_p, __half *dK_p, __half *dV_p,
     int B, int Seq, int Q_H, int KV_H, int HD,
     int causal, float softcap, int window, int win_2d, int grid_w) {
+    if (mode_mask <= 0 || (mode_mask & ~7) ||
+        !tkm_audit_fa2_shape(B, Seq, Q_H, KV_H, HD) ||
+        !Q_p || !K_p || !V_p || !O_p || !lse_p ||
+        ((mode_mask & 6) && !dO_p) || ((mode_mask & 2) && !dQ_p) ||
+        ((mode_mask & 4) && (!dK_p || !dV_p)) ||
+        (win_2d && grid_w <= 0)) return 0;
+    /* A capability probe can clear the runtime last-error slot. Surface
+       inherited errors before dispatch, and each launch before the next. */
+    CUDA_CHECK(cudaGetLastError());
     TkmNode node; memset(&node, 0, sizeof(node));
     node.head_dim = HD; node.q_heads = Q_H; node.kv_heads = KV_H;
     node.causal = causal; node.attn_softcap = softcap;
@@ -655,12 +664,20 @@ extern "C" int tkm_audit_fa2_direct_fwd_bwd(
     const int q_stride  = Q_H  * HD;
     const int kv_stride = KV_H * HD;
     const float sc = 1.0f / sqrtf((float)HD);
-    dim3 gq((unsigned int)(B * Q_H),  (unsigned int)((Seq + 31) / 32), 1);
-    dim3 gkv((unsigned int)(B * KV_H), (unsigned int)((Seq + 31) / 32), 1);
+    dim3 gq((unsigned int)(B * Q_H),  1u + (Seq - 1u) / 32u, 1);
+    dim3 gkv((unsigned int)(B * KV_H), 1u + (Seq - 1u) / 32u, 1);
 
-    int ok = 1;
-    if (mode_mask & 1) ok &= tkm_gpu_launch_flash_attn_tc_fwd(&rt, &node, 0, Q_p, K_p, V_p, O_p, gq, B, Seq, q_stride, kv_stride, sc);
-    if (mode_mask & 2) ok &= tkm_gpu_launch_flash_attn_tc_bwd_dq(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dQ_p, gq, B, Seq, q_stride, kv_stride, sc);
-    if (mode_mask & 4) ok &= tkm_gpu_launch_flash_attn_tc_bwd_dkv(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dK_p, dV_p, gkv, B, Seq, q_stride, kv_stride, sc);
-    return ok;
+    if (mode_mask & 1) {
+        if (!tkm_gpu_launch_flash_attn_tc_fwd(&rt, &node, 0, Q_p, K_p, V_p, O_p, gq, B, Seq, q_stride, kv_stride, sc)) return 0;
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (mode_mask & 2) {
+        if (!tkm_gpu_launch_flash_attn_tc_bwd_dq(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dQ_p, gq, B, Seq, q_stride, kv_stride, sc)) return 0;
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (mode_mask & 4) {
+        if (!tkm_gpu_launch_flash_attn_tc_bwd_dkv(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dK_p, dV_p, gkv, B, Seq, q_stride, kv_stride, sc)) return 0;
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return 1;
 }

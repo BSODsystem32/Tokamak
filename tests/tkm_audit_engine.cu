@@ -32,6 +32,18 @@
 #include <cuda.h>
 #include <nvrtc.h>
 
+/* Record the original CUDA status, including asynchronous failures seen at
+   a synchronization boundary. Never evaluate a failing API a second time. */
+static void audit_cuda(cudaError_t status, const char *call, int line) {
+    if (status == cudaSuccess) return;
+    tkm_audit_problem("CUDA setup line %d: %s: %s (%d)", line, call,
+                      cudaGetErrorString(status), (int)status);
+    fprintf(stderr, "[FAIL][setup] %s:%d: %s: %s (%d)\n", __FILE__, line, call,
+            cudaGetErrorString(status), (int)status);
+    exit(EXIT_FAILURE);
+}
+#define AUDIT_CUDA(call) audit_cuda((call), #call, __LINE__)
+
 size_t tkm_gdn_wy_workspace_bytes(int B, int T_cap, int H, int D, int training_enabled);
 void tkm_gdn_chunk_wy_fwd(const __half *QKV_h, const __half *BA_h, const float *b_ba,
                           __half *Out_h, float *wy_ws, int use_ext_gates, int training_enabled,
@@ -960,21 +972,22 @@ extern "C" int test_kv_grid(int strict_ieee, int verbose) {
     int fails = 0;
     const size_t bytes = 65537 * sizeof(int);
     int *buf = NULL;
-    if (cudaMalloc(&buf, bytes) != cudaSuccess) return 1;
+    AUDIT_CUDA(cudaMalloc(&buf, bytes));
     int *host = (int*)malloc(bytes);
-    if (!host) { cudaFree(buf); return 1; }
+    if (!host) { AUDIT_CUDA(cudaFree(buf)); return TKM_AUDIT_ERROR; }
     for (int len = 65535; len <= 65537; ++len) {
         dim3 grid = tkm_kv_grid(1, 1, len);
-        if (grid.y > 65535 || grid.z != (len == 65535 ? 1u : 2u) ||
-            cudaMemset(buf, 0, bytes) != cudaSuccess) { ++fails; continue; }
+        TKM_AUDIT_REQUIRE(tkm_audit_launch_fits(grid.x, grid.y, grid.z, dim3(1)));
+        TKM_AUDIT_REQUIRE(grid.z == (len == 65535 ? 1u : 2u));
+        AUDIT_CUDA(cudaMemset(buf, 0, bytes));
         audit_kv_rows<<<grid,1>>>(buf, len);
-        if (cudaGetLastError() != cudaSuccess) { ++fails; continue; }
-        if (cudaMemcpy(host, buf, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { ++fails; continue; }
+        AUDIT_CUDA(cudaGetLastError());
+        AUDIT_CUDA(cudaMemcpy(host, buf, bytes, cudaMemcpyDeviceToHost));
         for (int j = 0; j < 65537; ++j)
             if (host[j] != (j < len ? j+1 : 0)) { ++fails; break; }
     }
     free(host);
-    if (cudaFree(buf) != cudaSuccess) ++fails;
+    AUDIT_CUDA(cudaFree(buf));
     return fails;
 }
 
@@ -1211,8 +1224,9 @@ extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
         tkm_nvrtc_target(70, TKM_DTYPE_FP16, archs, 4) != 0) ++fails;
     int dev, count;
     cudaDeviceProp prop;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
-        nvrtcGetNumSupportedArchs(&count) != NVRTC_SUCCESS || count < 1) return 1;
+    AUDIT_CUDA(cudaGetDevice(&dev));
+    AUDIT_CUDA(cudaGetDeviceProperties(&prop, dev));
+    if (nvrtcGetNumSupportedArchs(&count) != NVRTC_SUCCESS || count < 1) return 1;
     int *supported = (int*)malloc(count * sizeof(int));
     if (!supported || nvrtcGetSupportedArchs(supported) != NVRTC_SUCCESS) { free(supported); return 1; }
     int sm = 10 * prop.major + prop.minor;
@@ -1221,11 +1235,13 @@ extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
     free(supported);
     const size_t bytes = sizeof(int);
     int *buf = NULL;
-    if (!top || cudaMalloc(&buf, bytes) != cudaSuccess) return 1;
+    if (!top) return 1;
+    AUDIT_CUDA(cudaMalloc(&buf, bytes));
     char dir[960];
     if (!audit_nvrtc_temp_dir(dir, sizeof(dir))) {
         fprintf(stderr, "[L1.40] Cannot create isolated NVRTC cache directory\n");
-        cudaFree(buf);
+        tkm_audit_problem("Cannot create isolated NVRTC cache directory");
+        AUDIT_CUDA(cudaFree(buf));
         return 1;
     }
     const char *off = getenv("TKM_NO_CACHE");
@@ -1251,7 +1267,7 @@ extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
         fprintf(stderr, "[L1.40] Unexpected cache contents or cleanup failure (%d files)\n", files);
         ++fails;
     }
-    if (cudaFree(buf) != cudaSuccess) ++fails;
+    AUDIT_CUDA(cudaFree(buf));
     return fails;
 }
 
@@ -6093,7 +6109,7 @@ static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int 
     tkm_plan_memory_ex(&g, training);
     char *src = tkm_codegen_cuda_string(&g);
     /* Keep the device selection semantics of the public on-device loader. */
-    TKM_AUDIT_REQUIRE(cudaSetDevice(dev) == cudaSuccess);
+    AUDIT_CUDA(cudaSetDevice(dev));
     TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, training, strict_ieee) : NULL;
     TKM_AUDIT_REQUIRE(!rt || tkm_runtime_get_device(rt) == dev);
     free(src);
@@ -7260,7 +7276,9 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
 
         /* POST /api/graph/bench (live GPU execution + verify no global custom-op refcount leak) */
         int dev_cnt = 0;
-        if (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
+        AUDIT_CUDA(cudaGetDeviceCount(&dev_cnt));
+        TKM_AUDIT_REQUIRE(dev_cnt > 0);
+        {
             tkm_register_formula_op("StudioBenchLeakTestOp", "x * sigmoid(x)", NULL, NULL, 0, 1.0f, "Custom");
             const char *b_req = "{\"dsl\":\"input: 1x1x16\\nflow:\\n  h: FC(16) -> StudioBenchLeakTestOp\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"steps\":3,\"warmup\":1,\"mode\":\"train\"}";
             st = tkm_studio_dispatch_api("POST", "/api/graph/bench", b_req, strlen(b_req), &ct, &body, &len);
@@ -8503,6 +8521,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                 __nv_bfloat16 *h_dout = (__nv_bfloat16*)malloc(out_n * sizeof(__nv_bfloat16));
                 __nv_bfloat16 *h_out  = (__nv_bfloat16*)malloc(out_n * sizeof(__nv_bfloat16));
                 __nv_bfloat16 *h_dqkv = (__nv_bfloat16*)malloc(qkv_n * sizeof(__nv_bfloat16));
+                TKM_AUDIT_REQUIRE(h_qkv && h_ba && h_dout && h_out && h_dqkv);
                 for (size_t i = 0; i < qkv_n; i++) {
                     int lane_c = (int)(i % (size_t)(3 * inner));
                     float v = (lane_c >= 2 * inner) ? (90000.0f * (0.5f + 0.5f * sinf((float)i * 0.13f)))
@@ -8515,27 +8534,27 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                 __half *d_qkv = NULL, *d_ba = NULL, *d_out = NULL, *d_dout = NULL, *d_dqkv = NULL, *d_dba = NULL;
                 float *d_wy = NULL, *d_db = NULL;
                 size_t wy_b = tkm_gdn_wy_workspace_bytes(B, T, H, D, 1);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_qkv,  qkv_n * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_ba,   ba_n  * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_out,  out_n * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_dout, out_n * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_dqkv, qkv_n * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_dba,  ba_n  * sizeof(__half)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_db,   (size_t)(2 * H) * sizeof(float)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMalloc(&d_wy,   wy_b) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemset(d_db, 0, (size_t)(2 * H) * sizeof(float)) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemset(d_wy, 0, wy_b) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemcpy(d_qkv,  h_qkv,  qkv_n * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemcpy(d_ba,   h_ba,   ba_n  * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemcpy(d_dout, h_dout, out_n * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
+                AUDIT_CUDA(cudaMalloc(&d_qkv,  qkv_n * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_ba,   ba_n  * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_out,  out_n * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_dout, out_n * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_dqkv, qkv_n * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_dba,  ba_n  * sizeof(__half)));
+                AUDIT_CUDA(cudaMalloc(&d_db,   (size_t)(2 * H) * sizeof(float)));
+                AUDIT_CUDA(cudaMalloc(&d_wy,   wy_b));
+                AUDIT_CUDA(cudaMemset(d_db, 0, (size_t)(2 * H) * sizeof(float)));
+                AUDIT_CUDA(cudaMemset(d_wy, 0, wy_b));
+                AUDIT_CUDA(cudaMemcpy(d_qkv,  h_qkv,  qkv_n * sizeof(__half), cudaMemcpyHostToDevice));
+                AUDIT_CUDA(cudaMemcpy(d_ba,   h_ba,   ba_n  * sizeof(__half), cudaMemcpyHostToDevice));
+                AUDIT_CUDA(cudaMemcpy(d_dout, h_dout, out_n * sizeof(__half), cudaMemcpyHostToDevice));
 
                 tkm_gdn_chunk_wy_fwd(d_qkv, d_ba, NULL, d_out, d_wy, 0, 1, B, T, H, D, 1, 0);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
+                AUDIT_CUDA(cudaGetLastError());
                 tkm_gdn_chunk_wy_bwd(d_qkv, d_dout, d_dqkv, d_dba, d_db, d_wy, 0, B, T, H, D, 1, 0);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemcpy(h_out,  d_out,  out_n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaMemcpy(h_dqkv, d_dqkv, qkv_n * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+                AUDIT_CUDA(cudaGetLastError());
+                AUDIT_CUDA(cudaDeviceSynchronize());
+                AUDIT_CUDA(cudaMemcpy(h_out,  d_out,  out_n * sizeof(__half), cudaMemcpyDeviceToHost));
+                AUDIT_CUDA(cudaMemcpy(h_dqkv, d_dqkv, qkv_n * sizeof(__half), cudaMemcpyDeviceToHost));
                 for (size_t i = 0; i < out_n && ok; i++) {
                     float v = __bfloat162float(h_out[i]);
                     if (!isfinite(v)) { fprintf(stderr, "  [FAIL] L1.22e BF16 GDN WY fwd non-finite at %zu: %f\n", i, v); ok = 0; }
@@ -8544,14 +8563,14 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                     float v = __bfloat162float(h_dqkv[i]);
                     if (!isfinite(v)) { fprintf(stderr, "  [FAIL] L1.22e BF16 GDN WY bwd non-finite at %zu: %f\n", i, v); ok = 0; }
                 }
-                TKM_AUDIT_REQUIRE(cudaFree(d_qkv) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_ba) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_out) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_dout) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_dqkv) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_dba) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_db) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaFree(d_wy) == cudaSuccess);
+                AUDIT_CUDA(cudaFree(d_qkv));
+                AUDIT_CUDA(cudaFree(d_ba));
+                AUDIT_CUDA(cudaFree(d_out));
+                AUDIT_CUDA(cudaFree(d_dout));
+                AUDIT_CUDA(cudaFree(d_dqkv));
+                AUDIT_CUDA(cudaFree(d_dba));
+                AUDIT_CUDA(cudaFree(d_db));
+                AUDIT_CUDA(cudaFree(d_wy));
                 free(h_qkv); free(h_ba); free(h_dout); free(h_out); free(h_dqkv);
             }
         }
@@ -8642,15 +8661,15 @@ extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
                         float gpu_ms = 0.0f;
                         if (tkm_audit_benchmark()) {
                             cudaEvent_t ev0, ev1;
-                            TKM_AUDIT_REQUIRE(cudaEventCreate(&ev0) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventCreate(&ev1) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventRecord(ev0) == cudaSuccess);
+                            AUDIT_CUDA(cudaEventCreate(&ev0));
+                            AUDIT_CUDA(cudaEventCreate(&ev1));
+                            AUDIT_CUDA(cudaEventRecord(ev0));
                             gok = tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel);
-                            TKM_AUDIT_REQUIRE(cudaEventRecord(ev1) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventSynchronize(ev1) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&gpu_ms, ev0, ev1) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventDestroy(ev0) == cudaSuccess);
-                            TKM_AUDIT_REQUIRE(cudaEventDestroy(ev1) == cudaSuccess);
+                            AUDIT_CUDA(cudaEventRecord(ev1));
+                            AUDIT_CUDA(cudaEventSynchronize(ev1));
+                            AUDIT_CUDA(cudaEventElapsedTime(&gpu_ms, ev0, ev1));
+                            AUDIT_CUDA(cudaEventDestroy(ev0));
+                            AUDIT_CUDA(cudaEventDestroy(ev1));
                         }
                         if (!gok) {
                             fprintf(stderr, "  [FAIL] L1.23a GPU mel(128) timed run failed\n");
@@ -8708,33 +8727,34 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
             size_t n_grp   = (size_t)N * (size_t)(K / gs);
             __half *d_x = NULL, *d_y_ref = NULL, *d_y_new = NULL, *d_sc = NULL;
             uint32_t *d_q4 = NULL; uint8_t *d_zp = NULL; int32_t *d_act = NULL;
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_x, (size_t)K * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_q4, n_words * sizeof(uint32_t)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_sc, n_grp * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_zp, n_grp * sizeof(uint8_t)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_y_new, (size_t)N * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_act, sizeof(int32_t)) == cudaSuccess);
+            AUDIT_CUDA(cudaMalloc(&d_x, (size_t)K * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_q4, n_words * sizeof(uint32_t)));
+            AUDIT_CUDA(cudaMalloc(&d_sc, n_grp * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_zp, n_grp * sizeof(uint8_t)));
+            AUDIT_CUDA(cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_y_new, (size_t)N * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_act, sizeof(int32_t)));
 
             __half *h_x = (__half*)malloc((size_t)K * sizeof(__half));
             __half *h_ref = (__half*)malloc((size_t)N * sizeof(__half));
             __half *h_new = (__half*)malloc((size_t)N * sizeof(__half));
+            TKM_AUDIT_REQUIRE(h_x && h_ref && h_new);
             for (int i = 0; i < K; i++) h_x[i] = __float2half(0.25f * sinf((float)i * 0.037f));
             int32_t one = 1;
-            TKM_AUDIT_REQUIRE(cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            AUDIT_CUDA(cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice));
+            AUDIT_CUDA(cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice));
             k_w4a16_init_default<<<256, 256>>>(d_q4, d_sc, d_zp, K, N, gs, 0.02f);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
 
             dim3 g_ref((N + 7) / 8, 1);
             k_w4a16_gemv_fwd_h<<<g_ref, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, 1, K, N, gs);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
             k_w4a16_gemv_w128_fwd_h<<<(N + 3) / 4, 128>>>(d_x, d_q4, d_sc, d_zp, d_y_new, d_act, K, N, gs);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
+            AUDIT_CUDA(cudaDeviceSynchronize());
 
-            TKM_AUDIT_REQUIRE(cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(h_new, d_y_new, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+            AUDIT_CUDA(cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost));
+            AUDIT_CUDA(cudaMemcpy(h_new, d_y_new, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost));
             float max_err = 0.0f;
             for (int i = 0; i < N; i++) {
                 float a = __half2float(h_ref[i]), b = __half2float(h_new[i]);
@@ -8747,37 +8767,39 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
             }
             if (ok && tkm_audit_benchmark() && c < 2) {
                 cudaEvent_t e0, e1, e2;
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e0) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventCreate(&e0));
+                AUDIT_CUDA(cudaEventCreate(&e1));
+                AUDIT_CUDA(cudaEventCreate(&e2));
                 const int iters = 60;
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e0) == cudaSuccess);
-                for (int it = 0; it < iters; it++)
+                AUDIT_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < iters; it++) {
                     k_w4a16_gemv_fwd_h<<<g_ref, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, 1, K, N, gs);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e1) == cudaSuccess);
-                for (int it = 0; it < iters; it++)
+                    AUDIT_CUDA(cudaGetLastError());
+                }
+                AUDIT_CUDA(cudaEventRecord(e1));
+                for (int it = 0; it < iters; it++) {
                     k_w4a16_gemv_w128_fwd_h<<<(N + 3) / 4, 128>>>(d_x, d_q4, d_sc, d_zp, d_y_new, d_act, K, N, gs);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e2) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventSynchronize(e2) == cudaSuccess);
+                    AUDIT_CUDA(cudaGetLastError());
+                }
+                AUDIT_CUDA(cudaEventRecord(e2));
+                AUDIT_CUDA(cudaEventSynchronize(e2));
                 float t_ref = 0.0f, t_new = 0.0f;
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&t_ref, e0, e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&t_new, e1, e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventElapsedTime(&t_ref, e0, e1));
+                AUDIT_CUDA(cudaEventElapsedTime(&t_new, e1, e2));
                 printf("    L1.23b W128 down_proj (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
                        K, N, t_ref * 1000.0f / iters, t_new * 1000.0f / iters,
                        (t_new > 0.0f) ? (t_ref / t_new) : 0.0f, max_err);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e0) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventDestroy(e0));
+                AUDIT_CUDA(cudaEventDestroy(e1));
+                AUDIT_CUDA(cudaEventDestroy(e2));
             }
-            TKM_AUDIT_REQUIRE(cudaFree(d_x) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_q4) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_sc) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_zp) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_y_ref) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_y_new) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_act) == cudaSuccess);
+            AUDIT_CUDA(cudaFree(d_x));
+            AUDIT_CUDA(cudaFree(d_q4));
+            AUDIT_CUDA(cudaFree(d_sc));
+            AUDIT_CUDA(cudaFree(d_zp));
+            AUDIT_CUDA(cudaFree(d_y_ref));
+            AUDIT_CUDA(cudaFree(d_y_new));
+            AUDIT_CUDA(cudaFree(d_act));
             free(h_x); free(h_ref); free(h_new);
         }
 
@@ -8794,32 +8816,33 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
             size_t n_grp   = (size_t)N * (size_t)(K / gs);
             __half *d_x = NULL, *d_y_ref = NULL, *d_y_qw = NULL, *d_sc = NULL;
             uint32_t *d_q4 = NULL; uint8_t *d_zp = NULL; int32_t *d_act = NULL;
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_x, (size_t)K * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_q4, n_words * sizeof(uint32_t)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_sc, n_grp * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_zp, n_grp * sizeof(uint8_t)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_y_qw, (size_t)N * sizeof(__half)) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&d_act, sizeof(int32_t)) == cudaSuccess);
+            AUDIT_CUDA(cudaMalloc(&d_x, (size_t)K * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_q4, n_words * sizeof(uint32_t)));
+            AUDIT_CUDA(cudaMalloc(&d_sc, n_grp * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_zp, n_grp * sizeof(uint8_t)));
+            AUDIT_CUDA(cudaMalloc(&d_y_ref, (size_t)N * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_y_qw, (size_t)N * sizeof(__half)));
+            AUDIT_CUDA(cudaMalloc(&d_act, sizeof(int32_t)));
 
             __half *h_x = (__half*)malloc((size_t)K * sizeof(__half));
             __half *h_ref = (__half*)malloc((size_t)N * sizeof(__half));
             __half *h_qw = (__half*)malloc((size_t)N * sizeof(__half));
+            TKM_AUDIT_REQUIRE(h_x && h_ref && h_qw);
             for (int i = 0; i < K; i++) h_x[i] = __float2half(0.3f * cosf((float)i * 0.051f));
             int32_t one = 1;
-            TKM_AUDIT_REQUIRE(cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            AUDIT_CUDA(cudaMemcpy(d_x, h_x, (size_t)K * sizeof(__half), cudaMemcpyHostToDevice));
+            AUDIT_CUDA(cudaMemcpy(d_act, &one, sizeof(int32_t), cudaMemcpyHostToDevice));
             k_w4a16_init_default<<<512, 256>>>(d_q4, d_sc, d_zp, K, N, gs, 0.02f);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
 
             k_w4a16_gemv_hw_fwd_h<<<(N + 15) / 16, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, d_act, K, N, gs);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
             k_w4a16_gemv_qw_fwd_h<<<(N + 31) / 32, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_qw, d_act, K, N, gs);
-            TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+            AUDIT_CUDA(cudaGetLastError());
+            AUDIT_CUDA(cudaDeviceSynchronize());
 
-            TKM_AUDIT_REQUIRE(cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(h_qw,  d_y_qw,  (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost) == cudaSuccess);
+            AUDIT_CUDA(cudaMemcpy(h_ref, d_y_ref, (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost));
+            AUDIT_CUDA(cudaMemcpy(h_qw,  d_y_qw,  (size_t)N * sizeof(__half), cudaMemcpyDeviceToHost));
             float max_err = 0.0f;
             for (int i = 0; i < N; i++) {
                 float a = __half2float(h_ref[i]), b = __half2float(h_qw[i]);
@@ -8832,37 +8855,39 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
             }
             if (ok && tkm_audit_benchmark() && c < 3) {
                 cudaEvent_t e0, e1, e2;
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e0) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventCreate(&e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventCreate(&e0));
+                AUDIT_CUDA(cudaEventCreate(&e1));
+                AUDIT_CUDA(cudaEventCreate(&e2));
                 const int iters = 40;
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e0) == cudaSuccess);
-                for (int it = 0; it < iters; it++)
+                AUDIT_CUDA(cudaEventRecord(e0));
+                for (int it = 0; it < iters; it++) {
                     k_w4a16_gemv_hw_fwd_h<<<(N + 15) / 16, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_ref, d_act, K, N, gs);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e1) == cudaSuccess);
-                for (int it = 0; it < iters; it++)
+                    AUDIT_CUDA(cudaGetLastError());
+                }
+                AUDIT_CUDA(cudaEventRecord(e1));
+                for (int it = 0; it < iters; it++) {
                     k_w4a16_gemv_qw_fwd_h<<<(N + 31) / 32, 256>>>(d_x, d_q4, d_sc, d_zp, d_y_qw, d_act, K, N, gs);
-                TKM_AUDIT_REQUIRE(cudaGetLastError() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e2) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventSynchronize(e2) == cudaSuccess);
+                    AUDIT_CUDA(cudaGetLastError());
+                }
+                AUDIT_CUDA(cudaEventRecord(e2));
+                AUDIT_CUDA(cudaEventSynchronize(e2));
                 float t_ref = 0.0f, t_qw = 0.0f;
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&t_ref, e0, e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&t_qw, e1, e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventElapsedTime(&t_ref, e0, e1));
+                AUDIT_CUDA(cudaEventElapsedTime(&t_qw, e1, e2));
                 printf("    L1.23b QW (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
                        K, N, t_ref * 1000.0f / iters, t_qw * 1000.0f / iters,
                        (t_qw > 0.0f) ? (t_ref / t_qw) : 0.0f, max_err);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e0) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventDestroy(e2) == cudaSuccess);
+                AUDIT_CUDA(cudaEventDestroy(e0));
+                AUDIT_CUDA(cudaEventDestroy(e1));
+                AUDIT_CUDA(cudaEventDestroy(e2));
             }
-            TKM_AUDIT_REQUIRE(cudaFree(d_x) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_q4) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_sc) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_zp) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_y_ref) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_y_qw) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(d_act) == cudaSuccess);
+            AUDIT_CUDA(cudaFree(d_x));
+            AUDIT_CUDA(cudaFree(d_q4));
+            AUDIT_CUDA(cudaFree(d_sc));
+            AUDIT_CUDA(cudaFree(d_zp));
+            AUDIT_CUDA(cudaFree(d_y_ref));
+            AUDIT_CUDA(cudaFree(d_y_qw));
+            AUDIT_CUDA(cudaFree(d_act));
             free(h_x); free(h_ref); free(h_qw);
         }
 
@@ -8890,6 +8915,14 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         return TKM_AUDIT_SKIP;
     }
 
+    int opt_in = 0;
+    AUDIT_CUDA(cudaDeviceGetAttribute(&opt_in, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+    /* HD128 dKV places a float row after the 16-byte-aligned half tiles. */
+    constexpr size_t tiles = 192u * 128 * sizeof(__half);
+    static_assert(tiles % 16 == 0, "unaligned dKV shared memory partition");
+    TKM_AUDIT_REQUIRE(opt_in > 0 && tkm_audit_launch_fits(1, 1, 1, dim3(128),
+                       0, tiles + 64 * sizeof(float), (size_t)opt_in));
+
     struct Fa2Case {
         const char *name;
         int B, Seq, Q_H, KV_H, HD, is_bf16, causal, window, win_2d, grid_w;
@@ -8907,6 +8940,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
     int ok = 1;
     for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ci++) {
         const Fa2Case &tc = cases[ci];
+        TKM_AUDIT_REQUIRE(tkm_audit_fa2_shape(tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD));
         const float softcap = softcaps[ci];
         const int q_stride  = tc.Q_H  * tc.HD;
         const int kv_stride = tc.KV_H * tc.HD;
@@ -8921,6 +8955,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         uint16_t *h_do  = (uint16_t*)malloc(q_elems  * 2);
         uint16_t *h_init_q  = (uint16_t*)malloc(q_elems  * 2);
         uint16_t *h_init_kv = (uint16_t*)malloc(kv_elems * 2);
+        TKM_AUDIT_REQUIRE(h_q && h_k && h_v && h_do && h_init_q && h_init_kv);
 
         auto pack_f = [&](float v) -> uint16_t {
             if (tc.is_bf16) { __nv_bfloat16 b = __float2bfloat16(v); return *(const uint16_t*)&b; }
@@ -8948,31 +8983,37 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         __half *d_dk_ref = NULL, *d_dk_mma = NULL;
         __half *d_dv_ref = NULL, *d_dv_mma = NULL;
         float  *d_lse_ref = NULL, *d_lse_mma = NULL;
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_q,       q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_k,       kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_v,       kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_do,      q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_o_ref,   q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_o_mma,   q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dq_ref,  q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dq_mma,  q_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dk_ref,  kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dk_mma,  kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dv_ref,  kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_dv_mma,  kv_elems * 2) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_lse_ref, lse_elems * 4) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMalloc(&d_lse_mma, lse_elems * 4) == cudaSuccess);
+        AUDIT_CUDA(cudaMalloc(&d_q,       q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_k,       kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_v,       kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_do,      q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_o_ref,   q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_o_mma,   q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dq_ref,  q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dq_mma,  q_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dk_ref,  kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dk_mma,  kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dv_ref,  kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_dv_mma,  kv_elems * 2));
+        AUDIT_CUDA(cudaMalloc(&d_lse_ref, lse_elems * 4));
+        AUDIT_CUDA(cudaMalloc(&d_lse_mma, lse_elems * 4));
 
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_q,      h_q,       q_elems * 2,  cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_k,      h_k,       kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_v,      h_v,       kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_do,     h_do,      q_elems * 2,  cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dq_ref, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dq_mma, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dk_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dk_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dv_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(d_dv_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice) == cudaSuccess);
+        AUDIT_CUDA(cudaMemcpy(d_q,      h_q,       q_elems * 2,  cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_k,      h_k,       kv_elems * 2, cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_v,      h_v,       kv_elems * 2, cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_do,     h_do,      q_elems * 2,  cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dq_ref, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dq_mma, h_init_q,  q_elems * 2,  cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dk_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dk_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dv_ref, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice));
+        AUDIT_CUDA(cudaMemcpy(d_dv_mma, h_init_kv, kv_elems * 2, cudaMemcpyHostToDevice));
+
+        /* Empty dispatch used to succeed without launching any kernel. */
+        TKM_AUDIT_REQUIRE(!tkm_audit_fa2_direct_fwd_bwd(0, 0, tc.is_bf16, d_q, d_k, d_v, d_o_ref, d_do, d_lse_ref,
+                                     d_dq_ref, d_dk_ref, d_dv_ref,
+                                     tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD,
+                                     tc.causal, softcap, tc.window, tc.win_2d, tc.grid_w));
 
         /* Reference: WMMA 32x16 (use_mma64=0) */
         TKM_AUDIT_REQUIRE(tkm_audit_fa2_direct_fwd_bwd(7, 0, tc.is_bf16, d_q, d_k, d_v, d_o_ref, d_do, d_lse_ref,
@@ -8980,22 +9021,21 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
                                      tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD,
                                      tc.causal, softcap, tc.window, tc.win_2d, tc.grid_w));
 
+        AUDIT_CUDA(cudaDeviceSynchronize());
+
         /* Candidate: mma.sync 64x64 (use_mma64=1) */
         TKM_AUDIT_REQUIRE(tkm_audit_fa2_direct_fwd_bwd(7, 1, tc.is_bf16, d_q, d_k, d_v, d_o_mma, d_do, d_lse_mma,
                                      d_dq_mma, d_dk_mma, d_dv_mma,
                                      tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD,
                                      tc.causal, softcap, tc.window, tc.win_2d, tc.grid_w));
 
-        cudaError_t cerr = cudaDeviceSynchronize();
-        if (cerr != cudaSuccess) {
-            fprintf(stderr, "  [FAIL] L1.23c case %s CUDA error: %s\n", tc.name, cudaGetErrorString(cerr));
-            ok = 0;
-        }
+        AUDIT_CUDA(cudaDeviceSynchronize());
 
         auto max_diff_u16 = [&](const __half *da, const __half *db, size_t n) -> float {
             uint16_t *ha = (uint16_t*)malloc(n * 2), *hb = (uint16_t*)malloc(n * 2);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(ha, da, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemcpy(hb, db, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+            TKM_AUDIT_REQUIRE(ha && hb);
+            AUDIT_CUDA(cudaMemcpy(ha, da, n * 2, cudaMemcpyDeviceToHost));
+            AUDIT_CUDA(cudaMemcpy(hb, db, n * 2, cudaMemcpyDeviceToHost));
             float md = 0.0f;
             for (size_t i = 0; i < n; i++) {
                 float d = fabsf(unpack_f(ha[i]) - unpack_f(hb[i]));
@@ -9006,8 +9046,9 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             return md;
         };
         float *h_lse_a = (float*)malloc(lse_elems * 4), *h_lse_b = (float*)malloc(lse_elems * 4);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(h_lse_a, d_lse_ref, lse_elems * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaMemcpy(h_lse_b, d_lse_mma, lse_elems * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+        TKM_AUDIT_REQUIRE(h_lse_a && h_lse_b);
+        AUDIT_CUDA(cudaMemcpy(h_lse_a, d_lse_ref, lse_elems * 4, cudaMemcpyDeviceToHost));
+        AUDIT_CUDA(cudaMemcpy(h_lse_b, d_lse_mma, lse_elems * 4, cudaMemcpyDeviceToHost));
         float err_lse = 0.0f;
         for (size_t i = 0; i < lse_elems; i++) {
             float d = fabsf(h_lse_a[i] - h_lse_b[i]);
@@ -9030,20 +9071,20 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
                    tc.name, err_o, err_lse, err_dq, err_dk, err_dv);
         }
 
-        TKM_AUDIT_REQUIRE(cudaFree(d_q) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_k) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_v) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_do) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_o_ref) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_o_mma) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dq_ref) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dq_mma) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dk_ref) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dk_mma) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dv_ref) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_dv_mma) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_lse_ref) == cudaSuccess);
-        TKM_AUDIT_REQUIRE(cudaFree(d_lse_mma) == cudaSuccess);
+        AUDIT_CUDA(cudaFree(d_q));
+        AUDIT_CUDA(cudaFree(d_k));
+        AUDIT_CUDA(cudaFree(d_v));
+        AUDIT_CUDA(cudaFree(d_do));
+        AUDIT_CUDA(cudaFree(d_o_ref));
+        AUDIT_CUDA(cudaFree(d_o_mma));
+        AUDIT_CUDA(cudaFree(d_dq_ref));
+        AUDIT_CUDA(cudaFree(d_dq_mma));
+        AUDIT_CUDA(cudaFree(d_dk_ref));
+        AUDIT_CUDA(cudaFree(d_dk_mma));
+        AUDIT_CUDA(cudaFree(d_dv_ref));
+        AUDIT_CUDA(cudaFree(d_dv_mma));
+        AUDIT_CUDA(cudaFree(d_lse_ref));
+        AUDIT_CUDA(cudaFree(d_lse_mma));
         free(h_q); free(h_k); free(h_v); free(h_do); free(h_init_q); free(h_init_kv);
     }
 
@@ -9057,6 +9098,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         };
         for (int bi = 0; bi < (int)(sizeof(cfgs) / sizeof(cfgs[0])); bi++) {
             const BenchCfg &bc = cfgs[bi];
+            TKM_AUDIT_REQUIRE(tkm_audit_fa2_shape(bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD));
             const int qs = bc.Q_H * bc.HD, kvs = bc.KV_H * bc.HD;
             const size_t qe = (size_t)bc.B * bc.Seq * qs, kve = (size_t)bc.B * bc.Seq * kvs;
             const size_t le = (size_t)bc.B * bc.Q_H * bc.Seq;
@@ -9065,27 +9107,27 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             __half *dq = NULL, *dk = NULL, *dv = NULL, *do_ = NULL, *o_ = NULL;
             __half *ddq = NULL, *ddk = NULL, *ddv = NULL;
             float *dlse = NULL;
-            TKM_AUDIT_REQUIRE(cudaMalloc(&dq, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&dk, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&dv, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&do_, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&o_, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&ddq, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&ddk, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&ddv, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMalloc(&dlse, le * 4) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(dq, 0, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(dk, 0, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(dv, 0, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(do_, 0, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(o_, 0, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(ddq, 0, qe * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(ddk, 0, kve * 2) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaMemset(ddv, 0, kve * 2) == cudaSuccess);
+            AUDIT_CUDA(cudaMalloc(&dq, qe * 2));
+            AUDIT_CUDA(cudaMalloc(&dk, kve * 2));
+            AUDIT_CUDA(cudaMalloc(&dv, kve * 2));
+            AUDIT_CUDA(cudaMalloc(&do_, qe * 2));
+            AUDIT_CUDA(cudaMalloc(&o_, qe * 2));
+            AUDIT_CUDA(cudaMalloc(&ddq, qe * 2));
+            AUDIT_CUDA(cudaMalloc(&ddk, kve * 2));
+            AUDIT_CUDA(cudaMalloc(&ddv, kve * 2));
+            AUDIT_CUDA(cudaMalloc(&dlse, le * 4));
+            AUDIT_CUDA(cudaMemset(dq, 0, qe * 2));
+            AUDIT_CUDA(cudaMemset(dk, 0, kve * 2));
+            AUDIT_CUDA(cudaMemset(dv, 0, kve * 2));
+            AUDIT_CUDA(cudaMemset(do_, 0, qe * 2));
+            AUDIT_CUDA(cudaMemset(o_, 0, qe * 2));
+            AUDIT_CUDA(cudaMemset(ddq, 0, qe * 2));
+            AUDIT_CUDA(cudaMemset(ddk, 0, kve * 2));
+            AUDIT_CUDA(cudaMemset(ddv, 0, kve * 2));
 
             cudaEvent_t e0, e1;
-            TKM_AUDIT_REQUIRE(cudaEventCreate(&e0) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaEventCreate(&e1) == cudaSuccess);
+            AUDIT_CUDA(cudaEventCreate(&e0));
+            AUDIT_CUDA(cudaEventCreate(&e1));
             const int iters = 20;
 
             auto time_path = [&](int use_mma, float &ms_fwd, float &ms_bwd) {
@@ -9093,22 +9135,22 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
                     TKM_AUDIT_REQUIRE(tkm_audit_fa2_direct_fwd_bwd(7, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
                                                  bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0));
                 }
-                TKM_AUDIT_REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e0) == cudaSuccess);
+                AUDIT_CUDA(cudaDeviceSynchronize());
+                AUDIT_CUDA(cudaEventRecord(e0));
                 for (int it = 0; it < iters; it++)
                     TKM_AUDIT_REQUIRE(tkm_audit_fa2_direct_fwd_bwd(1, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
                                                  bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0));
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventSynchronize(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&ms_fwd, e0, e1) == cudaSuccess); ms_fwd /= (float)iters;
+                AUDIT_CUDA(cudaEventRecord(e1));
+                AUDIT_CUDA(cudaEventSynchronize(e1));
+                AUDIT_CUDA(cudaEventElapsedTime(&ms_fwd, e0, e1)); ms_fwd /= (float)iters;
 
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e0) == cudaSuccess);
+                AUDIT_CUDA(cudaEventRecord(e0));
                 for (int it = 0; it < iters; it++)
                     TKM_AUDIT_REQUIRE(tkm_audit_fa2_direct_fwd_bwd(6, use_mma, bc.is_bf16, dq, dk, dv, o_, do_, dlse, ddq, ddk, ddv,
                                                  bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD, 1, 0.0f, 0, 0, 0));
-                TKM_AUDIT_REQUIRE(cudaEventRecord(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventSynchronize(e1) == cudaSuccess);
-                TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&ms_bwd, e0, e1) == cudaSuccess); ms_bwd /= (float)iters;
+                AUDIT_CUDA(cudaEventRecord(e1));
+                AUDIT_CUDA(cudaEventSynchronize(e1));
+                AUDIT_CUDA(cudaEventElapsedTime(&ms_bwd, e0, e1)); ms_bwd /= (float)iters;
             };
 
             float wf = 0, wb = 0, mf = 0, mb = 0;
@@ -9118,17 +9160,17 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             printf("    [L1.23c Bench] %s | Fwd: %.3f -> %.3f ms (%.2fx) | Bwd: %.3f -> %.3f ms (%.2fx) | Total: %.2fx\n",
                    bc.name, wf, mf, wf / mf, wb, mb, wb / mb, (wf + wb) / (mf + mb));
 
-            TKM_AUDIT_REQUIRE(cudaEventDestroy(e0) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaEventDestroy(e1) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(dq) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(dk) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(dv) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(do_) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(o_) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(ddq) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(ddk) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(ddv) == cudaSuccess);
-            TKM_AUDIT_REQUIRE(cudaFree(dlse) == cudaSuccess);
+            AUDIT_CUDA(cudaEventDestroy(e0));
+            AUDIT_CUDA(cudaEventDestroy(e1));
+            AUDIT_CUDA(cudaFree(dq));
+            AUDIT_CUDA(cudaFree(dk));
+            AUDIT_CUDA(cudaFree(dv));
+            AUDIT_CUDA(cudaFree(do_));
+            AUDIT_CUDA(cudaFree(o_));
+            AUDIT_CUDA(cudaFree(ddq));
+            AUDIT_CUDA(cudaFree(ddk));
+            AUDIT_CUDA(cudaFree(ddv));
+            AUDIT_CUDA(cudaFree(dlse));
         }
     }
 

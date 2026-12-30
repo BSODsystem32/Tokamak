@@ -858,7 +858,59 @@ extern "C" int test_fusion_contracts(int strict_ieee, int verbose) {
     return fails;
 }
 
-extern "C" int test_kv_grid_limits(int, int) {
+extern "C" int tkm_checked_plasma_rows(int, int, int);
+extern "C" void tkm_compute_plasma_group_launch_dims(const TkmGraph *, const PlasmaGroup *,
+                                                       int, int *, int *, int *);
+
+static int audit_launch_limits(void) {
+    if (tkm_checked_plasma_rows(1, INT_MAX, 1) != INT_MAX ||
+        tkm_checked_plasma_rows(3, 11, 13) != 429 ||
+        tkm_checked_plasma_rows(2, 32768, 32768) ||
+        tkm_checked_plasma_rows(INT_MAX, INT_MAX, INT_MAX) ||
+        tkm_checked_plasma_rows(1, 0, 1) ||
+        tkm_checked_plasma_rows(1, 1, -1) ||
+        tkm_checked_plasma_rows(0, 1, 1)) return 1;
+
+    if (!tkm_audit_launch_fits(INT_MAX, 65535, 65535, dim3(16, 1, 64), 32, 96, 128) ||
+        tkm_audit_launch_fits(0, 1, 1, dim3(1)) ||
+        tkm_audit_launch_fits((size_t)INT_MAX + 1, 1, 1, dim3(1)) ||
+        tkm_audit_launch_fits(1, 65536, 1, dim3(1)) ||
+        tkm_audit_launch_fits(1, 1, 65536, dim3(1)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(0)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1, 0, 1)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1, 1, 0)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1), 129, 0, 128) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1, 1, 65)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(33, 32)) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1), 32, 97, 128) ||
+        tkm_audit_launch_fits(1, 1, 1, dim3(1), 32, SIZE_MAX, 128) ||
+        !tkm_audit_fa2_shape(1, 32 * 65535, 1, 1, 64) ||
+        tkm_audit_fa2_shape(1, 32 * 65535 + 1, 1, 1, 64) ||
+        tkm_audit_fa2_shape(INT_MAX, 2, 1, 1, 64) ||
+        tkm_audit_fa2_shape(1, 1, INT_MAX, 1, 128) ||
+        tkm_audit_fa2_shape(1, 1, 3, 2, 64) ||
+        tkm_audit_fa2_shape(1, 1, 1, 0, 64)) return 1;
+
+    /* Exercise the real warp-per-row ceil division without large allocations. */
+    TkmGraph graph = {};
+    TkmNode node = {};
+    PlasmaGroup group = {};
+    graph.nodes = &node;
+    node.cat = CAT_NORM;
+    group.C = 128;
+    group.count = group.has_norm = 1;
+    group.node_ids[0] = 0;
+    int fwd, bwd, block;
+    tkm_compute_plasma_group_launch_dims(&graph, &group, INT_MAX, &fwd, &bwd, &block);
+    return fwd != 268435456 || bwd != 512 || block != 256;
+}
+
+extern "C" int test_kv_grid_limits(int, int verbose) {
+    if (audit_launch_limits()) {
+        tkm_audit_problem("Invalid grid, block, shared memory or row arithmetic accepted");
+        return 1;
+    }
+    if (verbose) printf("  [Launch contract] shape and resource limits OK\n");
     const int lengths[] = {1, 65535, 65536, 65537, 131071, INT_MAX};
     for (int len : lengths) {
         dim3 grid = tkm_kv_grid(2, 3, len);

@@ -8,6 +8,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/* Check the audit launch before narrowing the shape to dim3. The supported
+   SMs share these dimension limits. Use the actual opt-in memory limit. */
+static inline bool tkm_audit_launch_fits(size_t x, size_t y, size_t z, dim3 block,
+                                          size_t fixed = 0, size_t dynamic = 0, size_t limit = 0) {
+    return x && x <= INT_MAX && y && y <= 65535 && z && z <= 65535 &&
+           block.x && block.x <= 1024 && block.y && block.y <= 1024 &&
+           block.z && block.z <= 64 && block.x * block.y * block.z <= 1024 &&
+           fixed <= limit && dynamic <= limit - fixed;
+}
+
+/* The reference path uses 32-row blocks and signed strides. Bound the
+   reference even when testing MMA64, which may fall back at dispatch. */
+static inline bool tkm_audit_fa2_shape(int batch, int seq, int q, int kv, int hd) {
+    if (batch <= 0 || seq <= 0 || q <= 0 || kv <= 0 || q % kv ||
+        (hd != 64 && hd != 128) || q > INT_MAX / hd ||
+        batch > INT_MAX / seq / q / hd) return false;
+    return tkm_audit_launch_fits((size_t)batch * q, 1u + (seq - 1u) / 32u, 1, dim3(64));
+}
+
 /* Split-KV owns grid.z for splits. Only unsplit prefill uses this mapping.
    Balance Y across Z so 65536 rows need exactly 2 x 32768 CTAs per head. */
 static inline dim3 tkm_kv_grid(int batch, int heads, int length) {
@@ -25,7 +44,7 @@ static __device__ __forceinline__ int tkm_kv_row() {
 }
 
 static inline unsigned tkm_kv_write_blocks(size_t items, unsigned per_block) {
-    size_t blocks = items ? 1 + (items - 1) / per_block : 0;
+    size_t blocks = items && per_block ? 1 + (items - 1) / per_block : 0;
     if (!blocks || blocks > INT_MAX) {
         fprintf(stderr, "[CUDA Error] Invalid KV write grid (%zu blocks)\n", blocks);
         exit(1);

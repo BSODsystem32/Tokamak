@@ -1737,6 +1737,14 @@ static void bind_node_bwd_resources(const TkmGraph *g, TkmKernelSig *bs, const T
     }
 }
 
+/* Internal launch arithmetic. Zero denotes an invalid or unrepresentable
+   row count. Check before computing the signed product. */
+int tkm_checked_plasma_rows(int batch, int height, int width) {
+    if (batch <= 0 || height <= 0 || width <= 0 || batch > INT_MAX / height / width)
+        return 0;
+    return batch * height * width;
+}
+
 void tkm_compute_plasma_group_launch_dims(const TkmGraph *g, const PlasmaGroup *pg,
                                           int rows, int *out_fwd_grid_x,
                                           int *out_bwd_grid_x, int *out_block_x) {
@@ -1754,7 +1762,7 @@ void tkm_compute_plasma_group_launch_dims(const TkmGraph *g, const PlasmaGroup *
                                            g->nodes[pg->node_ids[0]].cat == CAT_NORM);
             if (is_standalone_norm_vec4 && pg->C <= 512) {
                 /* Warp-per-row vec4 path: 8 warps = 8 rows per 256-thread CTA, zero inner __syncthreads(). */
-                int g_rows = (rows + 7) / 8;
+                int g_rows = rows / 8 + (rows % 8 != 0);
                 fg = g_rows;
                 bg = (g_rows > 512) ? 512 : g_rows;
                 bx = 256;
@@ -1809,7 +1817,12 @@ static void build_group_abi(const TkmGraph *g, PlasmaGroup *pg) {
         exit(1);
     }
 
-    int rows = g->batch_size * pg->H * pg->W;
+    int rows = tkm_checked_plasma_rows(g->batch_size, pg->H, pg->W);
+    if (!rows) {
+        fprintf(stderr, "[TKM Error] Invalid PlasmaGroup row count (%d x %d x %d)\n",
+                g->batch_size, pg->H, pg->W);
+        exit(1);
+    }
     int C2 = pg->C / 2;
     int subwarp_mode = (!pg->is_qkv_prep && C2 > 0 && C2 <= 32 && (256 % C2 == 0));
 
