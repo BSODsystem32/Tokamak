@@ -81,21 +81,22 @@ void k_gqa_flash_attn_tc_fwd(const ActT * __restrict__ Q_ptr,
     }
     float m_row = -1e30f, l_row = 0.0f;
 
-    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;
-    const int num_tiles = (kv_end + 15) >> 4;
+    const auto tiles = tkm_fa2_tiles<32, 16, false>(q_blk, Seq, causal, window);
+    const int kv_start = tiles.first;
+    const int num_tiles = tiles.count;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const bool use_cp_async = ((((uintptr_t)b_k | (uintptr_t)b_v) & 15u) == 0u) && ((kv_row_stride & 7) == 0);
     if (num_tiles > 0) {
         if (use_cp_async) {
-            tkm_fa2_load_pair_16_async<HEAD_DIM, HEAD_PAD>(s_k[0], s_v[0], b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, tid);
+            tkm_fa2_load_pair_16_async<HEAD_DIM, HEAD_PAD>(s_k[0], s_v[0], b_k, kv_row_stride, b_v, kv_row_stride, kv_start, Seq, tid);
         } else {
-            tkm_fa2_load_pair_16_sync<HEAD_DIM, HEAD_PAD>(s_k[0], s_v[0], b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, tid);
+            tkm_fa2_load_pair_16_sync<HEAD_DIM, HEAD_PAD>(s_k[0], s_v[0], b_k, kv_row_stride, b_v, kv_row_stride, kv_start, Seq, tid);
         }
     }
 #endif
 
     for (int t = 0; t < num_tiles; t++) {
-        int kv_base = t * 16;
+        int kv_base = kv_start + t * 16;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         int cur = t & 1;
         if (use_cp_async) {
@@ -252,18 +253,21 @@ void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
     float m_row0 = -1e30f, m_row1 = -1e30f;
     float l_row0 = 0.0f,   l_row1 = 0.0f;
 
-    const int kv_end = causal ? (((q_blk + 1) * 64 < Seq) ? ((q_blk + 1) * 64) : Seq) : Seq;
-    const int num_tiles = (kv_end + 63) >> 6;
+    // A single physical tile cannot be pruned, even with a narrow window.
+    const auto tiles = Seq <= 64 ? TkmFa2Tiles{0, 1} :
+        tkm_fa2_tiles<64, 64, false>(q_blk, Seq, causal, window);
+    const int kv_start = tiles.first;
+    const int num_tiles = tiles.count;
 
     if (use_cp_q) tkm_cp_async_wait<0>();
     __syncthreads();
 
     if (num_tiles > 0) {
         if (use_cp_kv) {
-            tkm_fa2_load_tile64_async<HEAD_DIM>(s_k, b_k, kv_row_stride, 0, Seq, tid);
+            tkm_fa2_load_tile64_async<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_start, Seq, tid);
             tkm_cp_async_commit();
         } else {
-            tkm_fa2_load_tile64_sync<HEAD_DIM>(s_k, b_k, kv_row_stride, 0, Seq, tid);
+            tkm_fa2_load_tile64_sync<HEAD_DIM>(s_k, b_k, kv_row_stride, kv_start, Seq, tid);
         }
     }
 
@@ -271,7 +275,7 @@ void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
     const int q_pos1 = q_warp_base + gid + 8;
 
     for (int t = 0; t < num_tiles; t++) {
-        const int kv_base = t * 64;
+        const int kv_base = kv_start + t * 64;
         if (use_cp_kv) {
             tkm_fa2_load_tile64_async<HEAD_DIM>(s_v, b_v, kv_row_stride, kv_base, Seq, tid);
             tkm_cp_async_commit();

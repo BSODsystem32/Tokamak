@@ -94,9 +94,11 @@ void k_gqa_flash_attn_tc_bwd_dkv(const ActT * __restrict__ Q_ptr,
         const ActT *b_out  = out   + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
         const ActT *b_dout = dout  + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
 
-        const int q_start = causal ? (kv_blk * 32) : 0;
-        if (q_start >= Seq) continue;
-        const int num_tiles = (Seq - q_start + 15) >> 4;
+        const auto tiles = tkm_fa2_tiles<32, 16, true>(kv_blk, Seq, causal, window);
+        const int q_start = tiles.first;
+        const int num_tiles = tiles.count;
+        // A surplus CTA must not prefetch a tile it will never wait on.
+        if (!num_tiles) return;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         const bool use_cp_async = ((((uintptr_t)b_q | (uintptr_t)b_dout) & 15u) == 0u) && ((q_row_stride & 7) == 0) && ((out_stride & 7) == 0);
         if (use_cp_async) {
@@ -301,9 +303,9 @@ void k_gqa_flash_attn_mma64_bwd_dkv(const ActT * __restrict__ Q_ptr,
         const ActT *b_out  = out   + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
         const ActT *b_dout = dout  + (size_t)b * Seq * out_stride   + q_h * HEAD_DIM;
 
-        const int q_start = causal ? kv_blk_base : 0;
-        if (q_start >= Seq) continue;
-        const int num_tiles = (Seq - q_start + 31) >> 5;
+        const auto tiles = tkm_fa2_tiles<64, 32, true>(kv_blk, Seq, causal, window);
+        const int q_start = tiles.first;
+        const int num_tiles = tiles.count;
         const bool use_cp_q  = (((uintptr_t)b_q & 15u) == 0u) && ((q_row_stride & 7) == 0);
         const bool use_cp_do = (((uintptr_t)b_dout & 15u) == 0u) && ((out_stride & 7) == 0);
         const bool use_vec_o = use_cp_do && (((uintptr_t)b_out & 15u) == 0u);

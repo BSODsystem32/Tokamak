@@ -798,7 +798,7 @@ static int check_gqa_grads(TkmRuntime *rt, TkmCpuRef &ref, int last, const doubl
 
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
 static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false,
-                                 TkmAuditPart replay = PART_ROOT) {
+                                 TkmAuditPart replay = PART_ROOT, bool window_inputs = false) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
     if (!rt) return 1;
     const TkmGraph *g = tkm_runtime_get_graph(rt);
@@ -858,9 +858,19 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     auto round_input = [bf](float v) {
         return bf ? __bfloat162float(__float2bfloat16(v)) : __half2float(__float2half(v));
     };
+    // Periodic dY can nearly cancel in X^T dQ and X^T dK for sliding
+    // windows. Use reproducible, decorrelated signs without touching rand().
+    uint32_t state = 0x91e10da5u;
     for (size_t i = 0; i < n; ++i) {
         xd[i] = x[i] = round_input(sinf(0.071f*i) + 0.3f);
-        dyd[i] = dy[i] = round_input(0.5f*cosf(0.123f*i));
+        float grad = 0.5f*cosf(0.123f*i);
+        if (window_inputs) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            grad = (int(state >> 22) - 512) / 1024.0f;
+        }
+        dyd[i] = dy[i] = round_input(grad);
     }
     int fails = !tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1u, NULL);
     tkm_cpu_ref_forward(&ref, xd, NULL, 0);
@@ -1389,6 +1399,43 @@ extern "C" int test_mma64_cache(int strict, int verbose) {
         }
     }
     if (verbose) printf("  MMA64 cache on sm_%d: %d mismatches\n", sm, fails);
+    return fails;
+}
+
+static int window_compare_ref(const char *dsl, int strict, int verbose) {
+    return attention_compare_ref(dsl, strict, verbose, 0, false, PART_ROOT, true);
+}
+
+extern "C" int test_static_window(int strict, int verbose) {
+    // Independent FP64 scores include every key. A 131-token tail forces a
+    // nonzero first tile for both the WMMA and MMA64 implementations.
+    const struct { int hd, window; bool causal; } cases[] = {
+        {64, 0, false}, {64, 1, true}, {80, 17, false}, {96, 64, true},
+        {128, 17, false}, {128, 64, true}, {80, 256, false},
+        // This radius fits in int, but adding it to the last tile would not.
+        {64, 2147483520, false}
+    };
+    int fails = 0;
+    for (const auto &c : cases) {
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl),
+            "input: 1x131x%d\nflow:\n"
+            "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
+            " -> GQA(q=1, kv=1, d=%d, causal=%s, window=%d)\n",
+            c.hd, c.hd, c.hd, c.hd, c.hd, c.causal ? "true" : "false", c.window);
+        fails += window_compare_ref(dsl, strict, verbose);
+    }
+    // The single physical MMA64 tile still needs its per-element mask.
+    fails += window_compare_ref(
+        "input: 1x63x64\nflow:\n"
+        "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false, window=17)\n",
+        strict, verbose);
+    // Tile pruning must not replace the additional 2D mask.
+    fails += window_compare_ref(
+        "input: 9x9x80\nflow:\n"
+        "  a: { q: FC(80), k: FC(80), v: FC(80) }"
+        " -> GQA(q=1, kv=1, d=80, causal=false, window=17, window_2d=3)\n",
+        strict, verbose);
     return fails;
 }
 
@@ -9197,8 +9244,9 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         { "HD128 BF16 causal softcap Seq=130", 1, 130, 4, 2, 128, 1, 1,  0, 0,  0 },
         { "HD64  FP16 sliding_win=32 Seq=96",  1,  96, 4, 2,  64, 0, 1, 32, 0,  0 },
         { "HD128 FP16 win2d=4 grid=16 Seq=64", 1,  64, 4, 4, 128, 0, 0,  0, 4, 16 },
+        { "HD128 BF16 sliding_win=17 Seq=131", 1, 131, 4, 2, 128, 1, 0, 17, 0,  0 },
     };
-    const float softcaps[] = { 0.0f, 0.0f, 0.0f, 30.0f, 0.0f, 0.0f };
+    const float softcaps[sizeof(cases) / sizeof(cases[0])] = { 0.0f, 0.0f, 0.0f, 30.0f };
 
     int ok = 1;
     for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ci++) {
