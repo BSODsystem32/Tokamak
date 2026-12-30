@@ -1,1 +1,2 @@
-IDI_ICON1 ICON "tkm.ico"
+// Fusion Core, 16-256 px. rc.exe runs from the repository root.
+IDI_ICON1 ICON ".\\tkm.ico"

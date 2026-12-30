@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/logo.png" width="200" alt="Tokamak Logo" />
-  <h1>⚡ Tokamak (tkm)</h1>
+  <img src="assets/brand/banner.svg" width="100%" alt="Tokamak — Deep Learning Compiler. From research to production." />
+  <h1>Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
   <p>
@@ -201,4 +201,4 @@ int main(void) {
 
 ## 📄 License
 
-Tokamak is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) (NVIDIA CUDA redistributables in prebuilt releases), and [docs/TRADEMARK.md](docs/TRADEMARK.md).
+Tokamak is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE), [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) (NVIDIA CUDA redistributables in prebuilt releases), [Trademark Policy](docs/TRADEMARK.md), and [Brand Guidelines](docs/BRAND.md).
