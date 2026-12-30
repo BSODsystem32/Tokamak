@@ -166,6 +166,8 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           python scripts\ci\metrics.py phase "Static lint and numeric checks"
           if %ERRORLEVEL% neq 0 exit /b 1
+          python -B tests\spill_windows.py
+          if %ERRORLEVEL% neq 0 exit /b 1
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_spills.ps1 -LintOnly
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe verify-registry

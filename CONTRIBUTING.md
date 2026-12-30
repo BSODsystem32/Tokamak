@@ -73,6 +73,13 @@ If your PR adds or modifies any `.cu` / `.cuh` kernel, NVRTC codegen (`src/tkm_c
 - **Architecture & Toolchain Compatibility**: Guard `sm_80+` PTX (`mma.sync`, `ldmatrix`, `cp.async`, BF16) with `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800`, and keep compatibility with CUDA 12.6+ (used in CI).
 - **Zero External Dependencies**: Do not add third-party libraries or external package manager dependencies (including Python) to core `src/`, `include/`, or build/lint scripts.
 
+The default static sweep checks every expected entry on each requested SM.
+Both spill counters must be zero, including those for device helpers. A
+missing or incomplete report fails the gate. Run the shared fixtures with
+`python3 -B tests/test_spill_reports.py` on Linux or `python -B tests/spill_windows.py`
+on Windows. See [the kernel inventory](docs/CI.md#linux-static-spill-evidence)
+when changing kernel signatures.
+
 ## Automated CI vs. Local GPU Verification
 
 See [CI diagnostics and toolkit checks](docs/CI.md) for phase timings, cache validation and local helper tests.
