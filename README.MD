@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/brand/banner.svg" width="100%" alt="Tokamak — Deep Learning Compiler. From research to production." />
+  <img src="assets/brand/technical.svg" width="100%" alt="Tokamak — Deep Learning Compiler. Pure C, CUDA, NVRTC." />
   <h1>Tokamak (tkm)</h1>
   <p><b>Bare-Metal Markup-to-CUDA Graph JIT Compiler &amp; Deep Learning Engine</b></p>
   <p><i>Zero Python. Zero PyTorch. Zero LLVM. Pure C &amp; NVRTC.</i></p>
