@@ -1267,6 +1267,73 @@ extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
     return fails;
 }
 
+extern "C" int test_pending_errors(int strict_ieee, int verbose) {
+    (void)strict_ieee;
+    int fails = 0;
+    int *buf = NULL;
+    if (cudaMalloc(&buf, sizeof(int)) != cudaSuccess) return 1;
+    bool available = false;
+    cudaFuncAttributes attr = {};
+    if (cudaFuncGetAttributes(&attr, audit_kv_rows) != cudaSuccess ||
+        tkm_mma64_available((const void*)audit_kv_rows, &available) != cudaSuccess ||
+        available != (attr.binaryVersion >= 80)) ++fails;
+    // Neither a successful probe nor a launch check may synchronize capture.
+    cudaStream_t stream = NULL;
+    cudaGraph_t graph = NULL;
+    cudaGraphExec_t exec = NULL;
+    int replay = 0;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) {
+        ++fails;
+    } else {
+        bool probed = false;
+        cudaError_t status = tkm_mma64_available((const void*)audit_kv_rows, &probed);
+        audit_kv_rows<<<1,1,0,stream>>>(buf, 1);
+        tkm_check_launch("audit_kv_rows", 0, dim3(1), 1);
+        if (cudaStreamEndCapture(stream, &graph) != cudaSuccess || !graph ||
+            status != cudaSuccess || probed != available ||
+            cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess ||
+            cudaMemsetAsync(buf, 0, sizeof(int), stream) != cudaSuccess ||
+            cudaGraphLaunch(exec, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess ||
+            cudaMemcpy(&replay, buf, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            replay != 1) ++fails;
+    }
+    if (exec && cudaGraphExecDestroy(exec) != cudaSuccess) ++fails;
+    if (graph && cudaGraphDestroy(graph) != cudaSuccess) ++fails;
+    if (stream && cudaStreamDestroy(stream) != cudaSuccess) ++fails;
+    if (verbose) printf("  [dispatch] graph replay=%d\n", replay);
+
+    /* Run with TKM_AUDIT_PENDING_ERROR=1 outside Compute Sanitizer, which
+       correctly treats the deliberate zero-width launch as an API error. */
+    const char *inject = getenv("TKM_AUDIT_PENDING_ERROR");
+    if (inject && strcmp(inject, "1") == 0) {
+        if (cudaPeekAtLastError() != cudaSuccess) { cudaFree(buf); return 1; }
+        dim3 invalid(0);
+        audit_kv_rows<<<invalid,1>>>(buf, 1);
+        cudaError_t before = cudaPeekAtLastError();
+        available = true;
+        cudaError_t pending = tkm_mma64_available((const void*)audit_kv_rows, &available);
+        if (available) ++fails;
+        // An invalid function would make the attribute query itself fail.
+        // The pending launch status has priority and must survive both probes.
+        available = true;
+        cudaError_t invalid_fn = tkm_mma64_available(nullptr, &available);
+        cudaError_t saved = cudaGetLastError();
+        // A zero-width grid can report invalid value (CUDA 13.3) or invalid
+        // configuration. The probe must preserve the exact error observed.
+        if ((before != cudaErrorInvalidConfiguration && before != cudaErrorInvalidValue) ||
+            pending != before || invalid_fn != before || saved != before || available)
+            ++fails;
+        // A cleared error must not poison the next probe.
+        if (tkm_mma64_available((const void*)audit_kv_rows, &available) != cudaSuccess ||
+            available != (attr.binaryVersion >= 80)) ++fails;
+        if (verbose) printf("  [dispatch] pending=%d preserved=%d\n", (int)pending, (int)saved);
+    }
+    if (cudaFree(buf) != cudaSuccess) ++fails;
+    return fails;
+}
+
 extern "C" int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */

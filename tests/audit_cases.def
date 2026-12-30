@@ -97,6 +97,8 @@ AUDIT_CASE("L1.39", "Reject unsupported KV layouts (kv_layout)", "kv_layout,kv",
            "gpu", "runtime", "high", "cpu,gpu", "default,strict", "Reject_unsupported_KV_layouts", test_kv_layout)
 AUDIT_CASE("L1.40", "NVRTC architecture selection (nvrtc_targets)", "nvrtc_targets,nvrtc", LATEST,
            "gpu,nvrtc", "runtime", "medium", "cpu,gpu,nvrtc", "default,strict", "NVRTC_architecture_selection", test_nvrtc_targets)
+AUDIT_CASE("L1.41", "CUDA launch diagnostics and capture (pending_errors)", "pending_errors,graph,dispatch", LATEST,
+           "gpu", "runtime", "low", "cpu,gpu", "default,strict", "CUDA_launch_diagnostics_and_capture", test_pending_errors)
 AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST | BENCH,
            "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
 AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,

@@ -45,6 +45,13 @@ It records each tool separately for L1.24 and L1.24b. Run relevant named
 sanitizer profiles separately for other kernels. Keep reports out of
 commits and release packages. Repeat the checks after any source or binary change.
 
+For CUDA dispatch changes, run `tkm_audit --require-gpu --case L1.41 --verbose`
+to check graph capture and replay. Run `python tests/test_audit_selection.py --gpu`
+outside Compute Sanitizer to also check error preservation. It sets
+`TKM_AUDIT_PENDING_ERROR=1` in one child process to trigger a zero-width
+launch, check that the capability probe preserves the exact error and
+verify recovery. Keep this variable unset during sanitizer runs.
+
 ### Fast Targeted Iteration with `tkm_audit`
 
 You do not need to run the entire audit suite while iterating on a single kernel or subsystem:

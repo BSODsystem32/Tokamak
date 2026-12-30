@@ -108,3 +108,32 @@ struct TkmNvrtcProbe {
 int tkm_compile_nvrtc_for_archs(int strict_ieee, TkmDType dtype, int infer_only,
                                 const char *cuda_src, const char *unit_name, CUmodule *out_mod,
                                 const int *supported, int count, const TkmNvrtcProbe *probe);
+
+/* Preserve pending errors. A lower binaryVersion is a valid fallback, but
+   failures querying a compiled kernel must reach the caller's CUDA_CHECK. */
+static inline cudaError_t tkm_mma64_available(const void *fn, bool *available,
+                                             size_t dynamic = 0) {
+    *available = false;
+    cudaError_t err = cudaPeekAtLastError();
+    if (err != cudaSuccess) return err;
+    cudaFuncAttributes attr;
+    err = cudaFuncGetAttributes(&attr, fn);
+    if (err != cudaSuccess || attr.binaryVersion < 80) return err;
+    // The opt-in belongs to this exact kernel on the current device.
+    if (dynamic > 49152 && attr.maxDynamicSharedSizeBytes < (int)dynamic) {
+        err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dynamic);
+        if (err != cudaSuccess) return err;
+    }
+    *available = true;
+    return cudaSuccess;
+}
+
+/* No synchronization, including during stream capture. */
+static inline void tkm_check_launch(const char *kernel, int node, dim3 grid, unsigned threads) {
+    cudaError_t err = cudaPeekAtLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[CUDA Error] %s node=%d grid=(%u,%u,%u) block=%u: %s\n",
+                kernel, node, grid.x, grid.y, grid.z, threads, cudaGetErrorString(err));
+        exit(1);
+    }
+}
