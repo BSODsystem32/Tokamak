@@ -518,6 +518,10 @@ struct TkmPagedKv {
     int32_t        *d_mask_active;
 };
 
+struct TkmMma64Caps {
+    bool fwd, dq, dkv;
+};
+
 struct TkmRuntime {
     TkmGraph        graph;
     TkmDType        compute_dtype;
@@ -527,6 +531,7 @@ struct TkmRuntime {
     int             sm_count;
     int             training_enabled;
     int             strict_ieee;
+    TkmMma64Caps    mma64[2];  // D64 and D128 on this runtime's device and dtype.
     int            *audit_fc_counts;  /* optional host-only [ordinary, fused QKV] counters */
     cudaStream_t    stream;
     cublasHandle_t  cublas;
@@ -738,6 +743,16 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                                     const int32_t *d_dyn_clen,
                                     const __half *Q_p, const __half *K_p, const __half *V_p,
                                     __half *out_ptr);
+bool tkm_probe_mma64_fwd(int hd, bool bf16);
+bool tkm_probe_mma64_bwd_dq(int hd, bool bf16);
+bool tkm_probe_mma64_bwd_dkv(int hd, bool bf16);
+
+static inline TkmMma64Caps tkm_mma64_caps(int hd, bool bf16, bool training) {
+    return {tkm_probe_mma64_fwd(hd, bf16),
+            training && tkm_probe_mma64_bwd_dq(hd, bf16),
+            training && tkm_probe_mma64_bwd_dkv(hd, bf16)};
+}
+
 int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
                                      const __half *Q_p, const __half *K_p, const __half *V_p,
                                      __half *out_ptr, dim3 grid, int B, int Seq,

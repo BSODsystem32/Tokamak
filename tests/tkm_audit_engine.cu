@@ -1334,6 +1334,64 @@ extern "C" int test_pending_errors(int strict_ieee, int verbose) {
     return fails;
 }
 
+extern "C" int tkm_audit_check_mma64_caps(TkmRuntime *, int, int);
+
+extern "C" int test_mma64_cache(int strict, int verbose) {
+    int fails = 0;
+    int sm = tkm_audit_primary_sm();
+    if (sm <= 0) return 1;
+    for (int bf = 0; bf <= (sm >= 80); ++bf) {
+        for (int train = 0; train <= 1; ++train) {
+            const struct { int hd; bool hook; int wanted; } cases[] = {
+                {64, false, 1}, {128, false, 2}, {80, false, 0}, {64, true, 0}
+            };
+            for (const auto &c : cases) {
+                char dsl[512];
+                snprintf(dsl, sizeof(dsl),
+                    "%s%sinput: 1x17x%d\nflow:\n"
+                    "  a: { q: FC(%d), k: FC(%d), v: FC(%d) } -> GQA(q=1, kv=1, d=%d, causal=true%s)\n",
+                    bf ? "dtype: bf16\n" : "", c.hook ? "defop KeepScore(s) = s * 1.0\n" : "",
+                    c.hd, c.hd, c.hd, c.hd, c.hd, c.hook ? ", score=KeepScore" : "");
+                TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, train, strict);
+                if (!rt) return 1;
+                int n = c.hd * 17;
+                std::vector<float> x(n), y(n);
+                for (int i = 0; i < n; ++i) x[i] = sinf(0.01f * i);
+                bool ok = (tkm_runtime_get_dtype(rt) == (bf ? TKM_DTYPE_BF16 : TKM_DTYPE_FP16)) &&
+                          tkm_audit_check_mma64_caps(rt, c.wanted, train);
+                for (int i = 0; i < 2 && ok; ++i) {
+                    ok = tkm_runtime_forward(rt, x.data(), y.data(), n) == n;
+                    for (float v : y) if (!isfinite(v)) ok = false;
+                }
+                if (!ok || !tkm_audit_check_mma64_caps(rt, c.wanted, train)) {
+                    tkm_audit_problem("MMA64 cache: D=%d BF16=%d train=%d JIT=%d", c.hd, bf, train, c.hook);
+                    ++fails;
+                }
+                tkm_runtime_free(rt);
+            }
+            // Exercise both slots, then reuse D64 after a D128 node.
+            char chain[640];
+            snprintf(chain, sizeof(chain), "dtype: %s\ninput: 1x17x64\nflow:\n"
+                     "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)\n"
+                     "  b: { q: FC(128), k: FC(128), v: FC(128) } -> GQA(q=1, kv=1, d=128, causal=false)\n"
+                     "  c: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=true)\n",
+                     bf ? "bf16" : "fp16");
+            TkmRuntime *rt = tkm_audit_compile_dsl(chain, 1, 1, 1, train, strict);
+            if (!rt) return 1;
+            std::vector<float> x(17 * 64, 0.25f), y(17 * 64);
+            bool ok = tkm_audit_check_mma64_caps(rt, 3, train) &&
+                      tkm_runtime_forward(rt, x.data(), y.data(), y.size()) == y.size();
+            if (ok && train)
+                ok = tkm_audit_exec_fwd_bwd_only(rt, x.data(), NULL, x.data(), 1, 7u, NULL) != 0;
+            for (float v : y) if (!isfinite(v)) ok = false;
+            if (!ok || !tkm_audit_check_mma64_caps(rt, 3, train)) ++fails;
+            tkm_runtime_free(rt);
+        }
+    }
+    if (verbose) printf("  MMA64 cache on sm_%d: %d mismatches\n", sm, fails);
+    return fails;
+}
+
 extern "C" int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */
