@@ -667,10 +667,9 @@ extern "C" int tkm_audit_fa2_direct_fwd_bwd(
     dim3 gq((unsigned int)(B * Q_H),  1u + (Seq - 1u) / 32u, 1);
     dim3 gkv((unsigned int)(B * KV_H), 1u + (Seq - 1u) / 32u, 1);
 
-    const int expected = use_mma64 ? TKM_FA2_MMA64 : TKM_FA2_WMMA32;
     auto launched = [&](int actual, const char *stage) {
         CUDA_CHECK(cudaGetLastError());
-        if (actual == expected) return true;
+        if (tkm_audit_fa2_matches(use_mma64, actual)) return true;
         fprintf(stderr, "[FA2 dispatch] %s expected=%s actual=%s\n", stage,
                 use_mma64 ? "MMA64" : "WMMA32",
                 actual == TKM_FA2_MMA64 ? "MMA64" : actual == TKM_FA2_WMMA32 ? "WMMA32" : "none");

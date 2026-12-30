@@ -316,6 +316,53 @@ static int test_spill_log_evidence(void) {
     return fails;
 }
 
+/* Exercise the same host predicates as real cases. Never launch invalid
+   kernels. A successful injected run means a guard silently accepted it. */
+extern "C" int tkm_audit_control_checks(void) {
+    double value = 1;
+    TkmDiffStats stats;
+    tkm_compute_diff_stats(&value, &value, 1, &stats);
+    return !test_spill_log_evidence() && tkm_stats_pass(&stats, 0, 0, 1) &&
+           tkm_audit_fa2_supported(8) && tkm_audit_fa2_matches(1, TKM_FA2_MMA64) &&
+           tkm_audit_fa2_matches(0, TKM_FA2_WMMA32) && !tkm_audit_fa2_matches(0, 0);
+}
+
+extern "C" int tkm_audit_inject(const char *fault) {
+    if (!strcmp(fault, "nan") || !strcmp(fault, "inf") || !strcmp(fault, "empty")) {
+        double got = !strcmp(fault, "nan") ? NAN : 1;
+        double ref = !strcmp(fault, "inf") ? INFINITY : 1;
+        TkmDiffStats st;
+        tkm_compute_diff_stats(&got, &ref, strcmp(fault, "empty") ? 1 : 0, &st);
+        if (tkm_stats_pass(&st, 1, 1, 0)) return 0;
+        if (!st.samples) fprintf(stderr, "[ERROR] empty comparison\n");
+        else if (st.has_nan_or_inf) fprintf(stderr, "[FAIL] nonfinite %s\n", fault);
+        else return 0;
+    } else if (!strcmp(fault, "readback")) {
+        double dst = 0;
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(NULL, 0, 0, &dst, 1));
+        return 0;
+    } else if (!strcmp(fault, "ptxas") || !strcmp(fault, "spill")) {
+        const char *log = !strcmp(fault, "ptxas") ? "" :
+            "ptxas info : Compiling entry function 'k' for 'sm_86'\n"
+            "ptxas info : Function properties for k\n"
+            " 8 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info : Used 16 registers\n";
+        char err[256] = {};
+        if (tkm_audit_parse_ptxas_log(log, strlen(log) + 1, 86, 1, err, sizeof(err))) return 0;
+        fprintf(stderr, "%s\n", err);
+    } else if (!strcmp(fault, "sm75")) {
+        if (tkm_audit_fa2_supported(7)) return 0;
+        fprintf(stderr, "[SKIP] FA2 MMA64 requires sm_80 or later\n");
+    } else if (!strcmp(fault, "fallback")) {
+        if (tkm_audit_fa2_matches(1, TKM_FA2_WMMA32)) return 0;
+        fprintf(stderr, "[FAIL] expected=MMA64 actual=WMMA32\n");
+    } else {
+        fprintf(stderr, "[Audit CLI] Unknown self-test injection '%s'\n", fault);
+        return 2;
+    }
+    return 1;
+}
+
 extern "C" int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
     /* 1024 threads x 2 CTAs/SM => <= 32 registers/thread; 64 volatile loads must stay live. */
     const char *probe =
@@ -534,50 +581,111 @@ extern "C" int test_1_24_sm_count_dispatch_sweep(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.28  v13-v14 Headless Guards: Bad-DSL Fail-Fast, defop, Arena JSON
    ========================================================================= */
+enum GuardStage { GUARD_ACCEPTED, GUARD_PARSE, GUARD_BIND };
+
+static bool rejected_for(GuardStage actual, GuardStage expected,
+                         const char *diagnostic, const char *reason) {
+    const char *prefix = expected == GUARD_PARSE ? "[TKM Parse Error] " : "[TKM Shape Error] ";
+    return actual == expected && expected != GUARD_ACCEPTED && reason && *reason &&
+           diagnostic && !strncmp(diagnostic, prefix, strlen(prefix)) && strstr(diagnostic, reason);
+}
+
 extern "C" int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
     int fails = 0;
-    /* 1. 13+ Invalid DSL shape/config fail-fast guards (no process spawn needed) */
-    static const struct { const char *name; const char *dsl; } bad_cases[] = {
-        { "odd_channel",    "input: 1x1x15\nflow:\n  x: SiLU\n" },
-        { "conv_k0",        "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" },
-        { "aug_after_fc",   "input: 8x8x4\nflow:\n  a: FC(8) -> RandShift(2)\n" },
-        { "tie_missing",    "input: tokens 1x8\nflow:\n  emb: Embedding(64, 32)\n  h: FC(64, tie=missing, bias=false)\n" },
-        { "pixelshuffle",   "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" },
-        { "mrope_sum",      "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" },
-        { "moe_topk",       "input: tokens 1x8\nflow:\n  e: Embedding(32, 64)\n  m: MoE(experts=4, top_k=5, interm=64)\n" },
-        { "qkn_grow",       "input: 1x5x60\nflow:\n  x: QKNorm(c=120, d=30)\n" },
-        { "qkn_shrink",     "input: 1x5x120\nflow:\n  x: QKNorm(out=60, d=30)\n" },
-        { "qkn_dim",        "input: 1x5x60\nflow:\n  x: QKNorm(dim=30, d=30)\n" },
-        { "qkn_d_zero",     "input: 1x5x64\nflow:\n  x: QKNorm(d=0)\n" },
-        { "qkn_d_frac",     "input: 1x5x60\nflow:\n  x: QKNorm(d=6.5)\n" },
-        { "qkn_d_round",    "input: 1x5x60\nflow:\n  x: QKNorm(d=6.0000001)\n" },
-        { "qkn_d_suffix",   "input: 1x5x60\nflow:\n  x: QKNorm(d=6x)\n" },
-        { "qkn_d_neg",      "input: 1x5x60\nflow:\n  x: QKNorm(d=-6)\n" },
-        { "qkn_d_nan",      "input: 1x5x64\nflow:\n  x: QKNorm(d=nan)\n" },
-        { "qkn_d_inf",      "input: 1x5x64\nflow:\n  x: QKNorm(d=inf)\n" },
-        { "qkn_d_range",    "input: 1x5x64\nflow:\n  x: QKNorm(d=2147483648)\n" },
-        { "qkn_partial",    "input: 1x4x96\nflow:\n  x: QKNorm\n" },
-        { "qkn_zero_eps",   "input: 1x4x64\nflow:\n  x: QKNorm(eps=0)\n" },
-        { "qkn_nan_eps",    "input: 1x4x64\nflow:\n  x: QKNorm(eps=nan)\n" },
-        { "qkn_inf_eps",    "input: 1x4x64\nflow:\n  x: QKNorm(eps=1e50)\n" },
-        { "qkn_eps",        "input: 1x4x64\nflow:\n  x: QKNorm(d=64, eps=-1)\n" },
-        { "qkn_odd",        "input: 1x4x96\nflow:\n  x: QKNorm(d=3)\n" },
-        { "qkn_too_wide",   "input: 1x4x64\nflow:\n  x: QKNorm(d=128)\n" },
-        { "rope2d_odd",     "input: 1x5x80\nflow:\n  r: RoPE(mode=2d, d=80)\n" },
-        { "conv1d_groups",  "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" },
-        { "gdn_hd",         "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" },
-        { "crossgqa_qkv",   "input: 1x8x64\nflow:\n  x: CrossGQA(q=3, kv=2, d=32)\n" },
-        { "groupnorm_div",  "input: 8x8x30\nflow:\n  g: GroupNorm(groups=8)\n" },
-        { "pixelunshuffle", "input: 4x4x6\nflow:\n  u: PixelUnshuffle(2)\n" },
+    /* Match the failing stage and the violated rule. OOM and unrelated
+       syntax errors must never satisfy a shape rejection. */
+    static const struct {
+        const char *name;
+        GuardStage stage;
+        const char *reason, *dsl;
+    } bad_cases[] = {
+        { "odd_channel", GUARD_BIND, "odd channel count",
+          "input: 1x1x15\nflow:\n  x: SiLU\n" },
+        { "conv_k0", GUARD_BIND, "kernel (0)",
+          "input: 8x8x4\nflow:\n  c: Conv(c=8, k=0)\n" },
+        { "aug_after_fc", GUARD_BIND, "must directly follow image Input",
+          "input: 8x8x4\nflow:\n  a: FC(8) -> RandShift(2)\n" },
+        { "tie_missing", GUARD_BIND, "target 'missing' invalid",
+          "input: tokens 1x8\nflow:\n  emb: Embedding(64, 32)\n  h: FC(64, tie=missing, bias=false)\n" },
+        { "pixelshuffle", GUARD_BIND, "requires divisible H/W",
+          "input: 4x4x4\nflow:\n  p: PixelShuffle(3)\n" },
+        { "mrope_sum", GUARD_BIND, "summing to head_dim/2",
+          "input: 1x4x64\nflow:\n  r: RoPE(mrope_t=8, mrope_h=8, mrope_w=8)\n" },
+        { "moe_topk", GUARD_BIND, "1<=top_k<=min(experts,16)",
+          "input: tokens 1x8\nflow:\n  e: Embedding(32, 64)\n  m: MoE(experts=4, top_k=5, interm=64)\n" },
+        { "qkn_grow", GUARD_BIND, "must preserve input C=",
+          "input: 1x5x60\nflow:\n  x: QKNorm(c=120, d=30)\n" },
+        { "qkn_shrink", GUARD_BIND, "must preserve input C=",
+          "input: 1x5x120\nflow:\n  x: QKNorm(out=60, d=30)\n" },
+        { "qkn_dim", GUARD_BIND, "must preserve input C=",
+          "input: 1x5x60\nflow:\n  x: QKNorm(dim=30, d=30)\n" },
+        { "qkn_d_zero", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x64\nflow:\n  x: QKNorm(d=0)\n" },
+        { "qkn_d_frac", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x60\nflow:\n  x: QKNorm(d=6.5)\n" },
+        { "qkn_d_round", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x60\nflow:\n  x: QKNorm(d=6.0000001)\n" },
+        { "qkn_d_suffix", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x60\nflow:\n  x: QKNorm(d=6x)\n" },
+        { "qkn_d_neg", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x60\nflow:\n  x: QKNorm(d=-6)\n" },
+        { "qkn_d_nan", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x64\nflow:\n  x: QKNorm(d=nan)\n" },
+        { "qkn_d_inf", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x64\nflow:\n  x: QKNorm(d=inf)\n" },
+        { "qkn_d_range", GUARD_PARSE, "QKNorm d must be a positive integer within int range",
+          "input: 1x5x64\nflow:\n  x: QKNorm(d=2147483648)\n" },
+        { "qkn_partial", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x96\nflow:\n  x: QKNorm\n" },
+        { "qkn_zero_eps", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x64\nflow:\n  x: QKNorm(eps=0)\n" },
+        { "qkn_nan_eps", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x64\nflow:\n  x: QKNorm(eps=nan)\n" },
+        { "qkn_inf_eps", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x64\nflow:\n  x: QKNorm(eps=1e50)\n" },
+        { "qkn_eps", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x64\nflow:\n  x: QKNorm(d=64, eps=-1)\n" },
+        { "qkn_odd", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x96\nflow:\n  x: QKNorm(d=3)\n" },
+        { "qkn_too_wide", GUARD_BIND, "even head_dim dividing C and finite positive eps",
+          "input: 1x4x64\nflow:\n  x: QKNorm(d=128)\n" },
+        { "rope2d_odd", GUARD_BIND, "H>1, W>1",
+          "input: 1x5x80\nflow:\n  r: RoPE(mode=2d, d=80)\n" },
+        { "conv1d_groups", GUARD_BIND, "divisible groups",
+          "input: 1x8x16\nflow:\n  c: Conv1D(c=16, k=3, groups=5)\n" },
+        { "gdn_hd", GUARD_BIND, "0 < head_dim <= 128",
+          "input: 1x8x64\nflow:\n  g: GatedDeltaNet(heads=2, d=256)\n" },
+        { "crossgqa_qkv", GUARD_BIND, "divisible q/kv heads",
+          "input: 1x8x64\nflow:\n  x: CrossGQA(q=3, kv=2, d=32)\n" },
+        { "groupnorm_div", GUARD_BIND, "divisible by groups>0",
+          "input: 8x8x30\nflow:\n  g: GroupNorm(groups=8)\n" },
+        { "pixelunshuffle", GUARD_BIND, "divisible by scale^2",
+          "input: 4x4x6\nflow:\n  u: PixelUnshuffle(2)\n" },
     };
-    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+    const char *sample = "[TKM Shape Error] requires even channels";
+    if (!rejected_for(GUARD_BIND, GUARD_BIND, sample, "even channels") ||
+        rejected_for(GUARD_ACCEPTED, GUARD_BIND, sample, "even channels") ||
+        rejected_for(GUARD_PARSE, GUARD_BIND, sample, "even channels") ||
+        rejected_for(GUARD_BIND, GUARD_BIND, sample, "wrong reason") ||
+        rejected_for(GUARD_BIND, GUARD_BIND, "", "even channels")) {
+        fprintf(stderr, "  [L1.28 FAIL] rejection matcher accepted invalid evidence\n");
+        ++fails;
+    }
+    for (const auto &bad : bad_cases) {
         TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
-        char err[256] = {0};
-        int ok = tkm_parse_dsl_safe(g, bad_cases[i].dsl, 1, err, sizeof(err));
-        if (ok) ok = tkm_optimize_and_bind_safe(g, err, sizeof(err));
-        if (ok) {
-            printf("  [L1.28 Bad-DSL Guard FAIL] '%s' was NOT rejected!\n", bad_cases[i].name);
-            fails++;
+        TKM_AUDIT_REQUIRE(g);
+        char err[512] = {0};
+        GuardStage stage = GUARD_ACCEPTED;
+        if (!tkm_parse_dsl_safe(g, bad.dsl, 1, err, sizeof(err))) stage = GUARD_PARSE;
+        else if (!tkm_optimize_and_bind_safe(g, err, sizeof(err))) stage = GUARD_BIND;
+        if (!rejected_for(stage, bad.stage, err, bad.reason)) {
+            fprintf(stderr, "  [L1.28 FAIL] %s expected %s '%s', got %s: %s\n", bad.name,
+                    bad.stage == GUARD_PARSE ? "parse" : "bind", bad.reason,
+                    stage == GUARD_PARSE ? "parse" : stage == GUARD_BIND ? "bind" : "success", err);
+            tkm_audit_problem("%s expected '%s', got %s", bad.name, bad.reason, err);
+            ++fails;
+        } else if (verbose) {
+            printf("  [L1.28 Guard] %s %s: %s\n", bad.name, stage == GUARD_PARSE ? "parse" : "bind", bad.reason);
         }
         tkm_graph_free(g);
         free(g);

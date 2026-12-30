@@ -25,7 +25,7 @@ tkm_audit.exe --list                 # List available IDs and descriptions
 tkm_audit.exe --plan --tag kv        # Inspect metadata without executing cases
 tkm_audit.exe --case L1.2            # Run one exact ID
 tkm_audit.exe --quick                # Run the short smoke suite
-tkm_audit.exe --self-test            # Validate the registry without querying a GPU
+tkm_audit.exe --self-test            # Validate the registry and host controls without querying a GPU
 tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
 tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
 tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
@@ -39,7 +39,34 @@ tkm_audit.exe --latest --verbose     # Run latest release feature audits only (r
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
-Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick`, `--benchmark` and `--sanitizer-fast`.
+Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick`, `--benchmark`, `--sanitizer-fast` and `--sanitizer-profile NAME`.
+
+A named profile selects exact GPU cases and requires complete coverage.
+Use `--plan` to inspect it. Other suites, selectors, `--subcases`, `--auto`,
+`--headless` and `--all-archs` are incompatible. Reports give an individual
+replay command for each selected case. The default four-tool gate keeps
+its fast L1.24 and L1.24b selection.
+
+| Profile | Coverage |
+| --- | --- |
+| `attention` | L1.23c FA2 parity on SM80+ |
+| `kv` | L1.38, L1.38b, L1.38c and L1.39 long, paged and unsupported layouts |
+| `fusion` | L1.1b, L1.31 and L1.33 QKNorm and fused projection boundaries |
+| `quant` | L1.23b W4A16 split-K |
+| `moe` | L1.12.QuantMoE, L1.12.MoEKV and L1.12.GroupedMoE |
+
+Run under Compute Sanitizer explicitly. For example, on Windows use
+`compute-sanitizer --tool memcheck --error-exitcode 1 .\tkm_audit.exe --sanitizer-profile kv`.
+On Linux replace the executable path with `./tkm_audit`. Repeat with
+`initcheck`, `synccheck` and `racecheck` as appropriate. Invoking a profile
+alone checks its cases without instrumentation.
+
+Run `python tests/test_audit_controls.py` to verify deliberate failures
+in isolated subprocesses, including `--self-test --inject NAME` probes.
+Each probe must exit nonzero for the expected reason. L1.28 also checks
+the stage and rule for each invalid DSL. Add `--gpu` to exercise the five
+profiles and validate their reports. On older GPUs the test requires
+`attention` to fail with an explicit unsupported SM skip.
 
 `--verbose` prints diagnostics without adding timed iterations. Only
 `--benchmark` requests CUDA event timings. This suite needs a GPU (sm_80+

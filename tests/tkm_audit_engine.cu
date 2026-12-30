@@ -8986,7 +8986,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         fprintf(stderr, "[L1.23c] GPU capability query failed: %s\n", cudaGetErrorString(probe));
         return TKM_AUDIT_ERROR;
     }
-    if (maj < 8) {
+    if (!tkm_audit_fa2_supported(maj)) {
         tkm_audit_problem("FA2 MMA64 requires sm_80 or later");
         printf("  [L1.23c] FA2 MMA64 requires sm_80 or later\n");
         return TKM_AUDIT_SKIP;
