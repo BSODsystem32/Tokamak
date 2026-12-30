@@ -17,10 +17,18 @@ int tkm_audit_runtime_strict(const TkmRuntime *rt) {
     return rt ? rt->strict_ieee : -1;
 }
 
+void tkm_audit_trace_fc(TkmRuntime *rt, int *counts) {
+    rt->audit_fc_counts = counts;
+}
+
 int tkm_audit_check_runtime_pointers(const TkmRuntime *rt) {
     if (!rt) return 1;
     int errs = 0;
     const TkmGraph *g = &rt->graph;
+    /* Inference keeps h_sgd entries for loading/saving weights. Only the
+       activation gradient arena and training graph must be absent. */
+    if (!rt->d_arena || (!rt->training_enabled &&
+        (rt->d_grad_arena || g->grad_arena_bytes || rt->step_exec))) ++errs;
     for (int i = 1; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
         if (n->dead) continue;
@@ -257,15 +265,21 @@ int tkm_audit_pull_save_istd(TkmRuntime *rt, int nid, float *dst, size_t max_ele
 }
 
 int tkm_audit_read_arena_f32(TkmRuntime *rt, int nid, int is_grad, float *dst, size_t elems) {
-    if (!rt || !dst || nid < 0 || nid >= rt->graph.num_nodes) return 0;
+    if (!rt || !dst || nid < 0 || nid >= rt->graph.num_nodes || !elems ||
+        elems > INT_MAX || elems > SIZE_MAX / sizeof(float)) return 0;
     const TkmNode *n = &rt->graph.nodes[nid];
-    if (n->out_buf_id < 0) return 0;
+    const size_t capacity = is_grad ? rt->graph.grad_arena_bytes : rt->graph.total_arena_bytes;
+    const size_t offset = is_grad ? n->grad_offset : n->out_offset;
+    if (n->dead || n->out_buf_id < 0 || rt->graph.batch_size <= 0 || offset % alignof(__half) ||
+        offset > capacity || n->out_bytes > capacity - offset ||
+        elems > n->out_bytes / sizeof(__half) || n->H <= 0 || n->W <= 0 || n->C <= 0 ||
+        (elems - 1) / n->C / n->W / n->H >= (size_t)rt->graph.batch_size) return 0;
     uint8_t *base = is_grad ? rt->d_grad_arena : rt->d_arena;
     if (!base) return 0;
     const __half *src_h = (const __half*)(base + (is_grad ? n->grad_offset : n->out_offset));
     float *d_tmp = NULL;
     CUDA_CHECK(cudaMalloc(&d_tmp, elems * sizeof(float)));
-    k_f16_to_f32<<<((int)elems + 255) / 256, 256, 0, rt->stream>>>(src_h, d_tmp, (int)elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
+    k_f16_to_f32<<<1 + (elems - 1) / 256, 256, 0, rt->stream>>>(src_h, d_tmp, (int)elems, (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(dst, d_tmp, elems * sizeof(float), cudaMemcpyDeviceToHost, rt->stream));
     CUDA_CHECK(cudaStreamSynchronize(rt->stream));
@@ -344,6 +358,76 @@ int tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const uint
     return 1;
 }
 
+/* Only for a fresh, uncaptured, parameter-free audit graph. Guard both
+   real arena bases, poison the payload, execute, and restore ownership. */
+int tkm_audit_guard_arenas(TkmRuntime *rt, const float *x, const float *dy,
+                           float *y, float *dx, size_t n) {
+    if (!rt || !rt->training_enabled || rt->graph_captured || rt->step_exec ||
+        !rt->d_arena || !rt->d_grad_arena || !n || !x || !dy || !y || !dx) return 0;
+    const TkmGraph *g = &rt->graph;
+    const size_t lengths[] = {g->total_arena_bytes, g->grad_arena_bytes};
+    const size_t pad = 256;
+    uint8_t *base[2] = {}, *saved[] = {rt->d_arena, rt->d_grad_arena};
+    for (size_t bytes : lengths) if (!bytes || bytes > SIZE_MAX - 2 * pad) return 0;
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    for (int a = 0; a < 2; ++a) {
+        CUDA_CHECK(cudaMalloc(&base[a], lengths[a] + 2 * pad));
+        CUDA_CHECK(cudaMemsetAsync(base[a], 0xA5, lengths[a] + 2 * pad, rt->stream));
+        CUDA_CHECK(cudaMemsetAsync(base[a] + pad, 0xFF, lengths[a], rt->stream));
+    }
+    rt->d_arena = base[0] + pad;
+    rt->d_grad_arena = base[1] + pad;
+    int ok = g->num_groups > 0;
+    for (int i = 0; i < g->num_groups && ok; ++i) {
+        const PlasmaGroup &pg = g->groups[i];
+        const TkmKernelSig *sigs[] = {&pg.fwd_sig, &pg.bwd_sig};
+        for (auto sig : sigs) {
+            if (sig->num_args <= 0 || sig->num_args > TKM_MAX_KARGS) { ok = 0; break; }
+            for (int k = 0; k < sig->num_args; ++k) {
+                const TkmKernelArg *arg = &sig->args[k];
+                if (arg->node_id < 0 || arg->node_id >= g->num_nodes) { ok = 0; break; }
+                // This fixture has only activation and gradient args. Verify
+                // each binding before letting the kernel use the new bases.
+                const bool grad = arg->kind == KARG_DOUT_MAIN || arg->kind == KARG_DIN_MAIN ||
+                                  arg->kind == KARG_DBRANCH_OUT;
+                if (!grad && arg->kind != KARG_IN_MAIN && arg->kind != KARG_OUT_MAIN &&
+                    arg->kind != KARG_BRANCH_IN) { ok = 0; break; }
+                const TkmNode &node = g->nodes[arg->node_id];
+                const size_t off = grad ? node.grad_offset : node.out_offset;
+                if (off % pad || off > lengths[grad] || !node.out_bytes ||
+                    node.out_bytes > lengths[grad] - off ||
+                    tkm_gpu_resolve_arg_ptr(rt, arg) != base[grad] + pad + off) {
+                    fprintf(stderr, "[Arena] group=%d %s arg=%d binding outside its slice\n",
+                            i, grad ? "gradient" : "output", k);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (ok) ok = tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 77, NULL) &&
+                 tkm_audit_read_arena_f32(rt, g->num_nodes - 1, 0, y, n) &&
+                 tkm_audit_read_arena_f32(rt, 0, 1, dx, n);
+    CUDA_CHECK(cudaStreamSynchronize(rt->stream));
+    rt->d_arena = saved[0];
+    rt->d_grad_arena = saved[1];
+    for (int a = 0; a < 2; ++a) {
+        uint8_t guard[2 * pad];
+        CUDA_CHECK(cudaMemcpy(guard, base[a], pad, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(guard + pad, base[a] + pad + lengths[a], pad, cudaMemcpyDeviceToHost));
+        for (size_t j = 0; j < sizeof(guard); ++j) {
+            if (guard[j] != 0xA5) {
+                fprintf(stderr, "[Arena] %s %s guard byte %zu changed\n",
+                        a ? "gradient" : "output", j >= pad ? "suffix" : "prefix", j % pad);
+                ok = 0;
+                break;
+            }
+        }
+        CUDA_CHECK(cudaFree(base[a]));
+    }
+    return ok;
+}
+
 int tkm_audit_exec_fwd_bwd_i32(TkmRuntime *rt, const float *h_input, const int32_t *h_tokens,
                                const int32_t *h_labels_i32, float *out_loss) {
     if (!rt || !rt->training_enabled) return 0;
@@ -412,7 +496,10 @@ float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *
    tensors. Verify the optimizer update as well as the reported loss. */
 int tkm_audit_compare_adamw_step(TkmRuntime *graph, TkmRuntime *eager, int step,
                                  const void **first_exec) {
-    if (!graph || !eager || !graph->graph_captured || !graph->step_exec ||
+    if (!graph || !eager || graph == eager || eager->graph_captured || eager->step_exec ||
+        !graph->graph_captured || !graph->step_exec || !graph->step_graph ||
+        graph->d_arena == eager->d_arena || graph->d_grad_arena == eager->d_grad_arena ||
+        graph->d_seed == eager->d_seed ||
         !graph->d_seed || !eager->d_seed || !first_exec ||
         graph->h_sgd.count <= 0 || graph->h_sgd.count != eager->h_sgd.count) return 0;
     if (step == 1) *first_exec = graph->step_exec;
@@ -436,7 +523,7 @@ int tkm_audit_compare_adamw_step(TkmRuntime *graph, TkmRuntime *eager, int step,
         if (!values) return 0;
         float *other = values + a->size[i];
         for (int k = 0; k < 4; ++k) {
-            if (!left[k] || !right[k]) { free(values); return 0; }
+            if (!left[k] || !right[k] || left[k] == right[k]) { free(values); return 0; }
             CUDA_CHECK(cudaMemcpy(values, left[k], bytes, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(other, right[k], bytes, cudaMemcpyDeviceToHost));
             for (int j = 0; j < a->size[i]; ++j) {

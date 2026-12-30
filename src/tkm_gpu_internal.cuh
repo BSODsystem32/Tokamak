@@ -527,6 +527,7 @@ struct TkmRuntime {
     int             sm_count;
     int             training_enabled;
     int             strict_ieee;
+    int            *audit_fc_counts;  /* optional host-only [ordinary, fused QKV] counters */
     cudaStream_t    stream;
     cublasHandle_t  cublas;
     cublasLtHandle_t cublas_lt;
@@ -737,6 +738,9 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                                     const int32_t *d_dyn_clen,
                                     const __half *Q_p, const __half *K_p, const __half *V_p,
                                     __half *out_ptr);
+/* Zero still requests the generic fallback. Nonzero identifies the actual
+   successful host launch branch without device instrumentation. */
+enum { TKM_FA2_WMMA32 = 1, TKM_FA2_MMA64 = 2 };
 int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
                                      const __half *Q_p, const __half *K_p, const __half *V_p,
                                      __half *out_ptr, dim3 grid, int B, int Seq,
