@@ -392,7 +392,7 @@ int tkm_run_grammar_audit(int verbose) {
             int step = 0;
             while (off < slen) {
                 tkm_grammar_compute_bitmask(gt, got_bm, V4);
-                tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4);
+                TKM_AUDIT_REQUIRE(tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4));
                 for (int w = 0; w < W4; w++) {
                     if (got_bm[w] != ora_bm[w]) {
                         printf("  [Grammar Trie FAIL] %s step=%d word=%d got=0x%08x exp=0x%08x\n",
@@ -422,7 +422,7 @@ int tkm_run_grammar_audit(int verbose) {
             }
             if (trie_ok) {
                 tkm_grammar_compute_bitmask(gt, got_bm, V4);
-                tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4);
+                TKM_AUDIT_REQUIRE(tkm_audit_grammar_bruteforce_bitmask(gt, ora_bm, V4));
                 if (memcmp(got_bm, ora_bm, (size_t)W4 * sizeof(uint32_t)) != 0 || !bit_is_set(got_bm, 4094) ||
                     bit_is_set(got_bm, 4095) || !tkm_grammar_is_complete(gt)) {
                     printf("  [Grammar Trie FAIL] %s final EOS check failed!\n", cases[ci].label);

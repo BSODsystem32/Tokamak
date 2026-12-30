@@ -31,7 +31,10 @@ static int write_temp_bytes(const char *path, const uint8_t *data, size_t len) {
         remove(path);
         return 0;
     }
-    fclose(fp);
+    if (fclose(fp) != 0) {
+        remove(path);
+        return 0;
+    }
     return 1;
 }
 
@@ -62,7 +65,8 @@ static int test_gguf_negative(int verbose) {
     const char *tmp = "tkm_sec_test_bad.gguf";
 
     /* 1a. Empty file */
-    if (write_temp_bytes(tmp, NULL, 0)) {
+    TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, NULL, 0));
+    {
         TkmGgufFile *gf = tkm_gguf_open(tmp);
         if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted empty GGUF\n"); }
         remove(tmp);
@@ -73,7 +77,8 @@ static int test_gguf_negative(int verbose) {
         uint8_t buf[32];
         memset(buf, 0, sizeof(buf));
         memcpy(buf, "XXXX", 4);
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted bad magic GGUF\n"); }
             remove(tmp);
@@ -83,7 +88,8 @@ static int test_gguf_negative(int verbose) {
     /* 1c. Truncated header (magic + version only) */
     {
         uint8_t buf[8] = { 'G', 'G', 'U', 'F', 3, 0, 0, 0 };
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted truncated GGUF header\n"); }
             remove(tmp);
@@ -97,7 +103,8 @@ static int test_gguf_negative(int verbose) {
         put_u32_le(buf + 4, 3u);
         put_u64_le(buf + 8, 0xFFFFFFFFFFFFFFFFULL);
         put_u64_le(buf + 16, 0x7FFFFFFFULL);
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted overflow tensor/kv count\n"); }
             remove(tmp);
@@ -113,7 +120,8 @@ static int test_gguf_negative(int verbose) {
         put_u64_le(buf + 8, 0ULL);   /* n_tensors = 0 */
         put_u64_le(buf + 16, 1ULL);  /* n_kv = 1 */
         put_u64_le(buf + 24, 0x0000000010000000ULL); /* key len = 256MB in 40B file */
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted OOB KV key length\n"); }
             remove(tmp);
@@ -131,7 +139,8 @@ static int test_gguf_negative(int verbose) {
         put_u64_le(buf + 24, 1ULL);  /* key len = 1 */
         buf[32] = 'k';
         put_u32_le(buf + 33, 999u);  /* invalid vtype */
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted invalid KV vtype\n"); }
             remove(tmp);
@@ -151,7 +160,8 @@ static int test_gguf_negative(int verbose) {
         put_u32_le(buf + 33, 9u);    /* GGUF_TYPE_ARRAY */
         put_u32_le(buf + 37, 8u);    /* elem type = STRING */
         put_u64_le(buf + 41, 1000000ULL);
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted truncated GGUF array\n"); }
             TkmTokenizer *tok = tkm_tokenizer_load_gguf(tmp);
@@ -171,7 +181,8 @@ static int test_gguf_negative(int verbose) {
         put_u64_le(buf + 24, 1ULL);  /* name len = 1 */
         buf[32] = 'w';
         put_u32_le(buf + 33, 99u);   /* n_dims = 99 (> max rank) */
-        if (write_temp_bytes(tmp, buf, sizeof(buf))) {
+        TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, buf, sizeof(buf)));
+        {
             TkmGgufFile *gf = tkm_gguf_open(tmp);
             if (gf) { tkm_gguf_close(gf); fails++; fprintf(stderr, "  [FAIL][S1] Accepted absurd tensor rank\n"); }
             remove(tmp);

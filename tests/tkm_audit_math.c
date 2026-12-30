@@ -81,14 +81,14 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
         int C = g->nodes[nid].C;
         int bn = p->bias_elems > 0 ? p->bias_elems : C;
         /* First sync initialized weights from GPU (catches LayerScale/xATLU init bugs separately below) */
-        tkm_audit_pull_node_params(rt, nid, p, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_params(rt, nid, p, 0));
         if (p->bias)  for (int c = 0; c < bn; c++) p->bias[c] = 0.1f * sin((double)(c + 1) * 0.43);
         if (p->w_vec) for (int c = 0; c < C; c++) p->w_vec[c] = 0.7f + 0.3f * cos((double)(c + 2) * 0.31);
         if (p->beta)  for (int c = 0; c < C; c++) p->beta[c]  = -0.05f * cos((double)(c + 3) * 0.29);
-        tkm_audit_push_node_params(rt, nid, p);
+        TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, nid, p));
     }
     /* Sync exact quantized FP16 weights back for fair mixed-precision comparison */
-    tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+    TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
 
     size_t n_in = (size_t)batch * g->nodes[0].H * g->nodes[0].W * g->nodes[0].C;
     int last_id = g->num_nodes - 1; while (last_id > 0 && g->nodes[last_id].dead) last_id--;
@@ -104,6 +104,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     size_t lbl_cnt = (size_t)batch * g->nodes[0].H * g->nodes[0].W;
     if (lbl_cnt < (size_t)batch) lbl_cnt = (size_t)batch;
     uint8_t *labels = (uint8_t*)malloc(lbl_cnt);
+    TKM_AUDIT_REQUIRE(x_f && x_d && labels && (is_loss || (dout_f && dout_d)));
     int n_cls = is_loss ? g->nodes[g->nodes[last_id].in0].C : 4;
     for (size_t r = 0; r < lbl_cnt; r++) labels[r] = (uint8_t)((r * 3 + 1) % (n_cls > 0 ? n_cls : 2));
 
@@ -122,10 +123,10 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     }
 
     float gpu_loss = 0.0f;
-    tkm_audit_exec_fwd_bwd_only(rt, x_f, labels, dout_f, 1, 0x13579BDFu, &gpu_loss);
+    TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_f, labels, dout_f, 1, 0x13579BDFu, &gpu_loss));
 
     /* Pull any Dropout masks generated during GPU forward so CPU ref matches exact Bernoulli realization */
-    tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+    TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
 
     double ref_loss = tkm_cpu_ref_forward(&ref, x_d, labels, 0);
     tkm_cpu_ref_backward(&ref, labels, dout_d);
@@ -140,7 +141,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
         }
     } else {
         double *y_got = (double*)malloc(n_out * sizeof(double));
-        tkm_audit_pull_arena_tensor(rt, last_id, 0, y_got, n_out);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last_id, 0, y_got, n_out));
         TkmDiffStats sf;
         tkm_compute_diff_stats(y_got, ref.acts[last_id], n_out, &sf);
         if (!tkm_stats_pass(&sf, atol, rtol, min_cos)) {
@@ -153,7 +154,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
 
     /* Check input gradient dx */
     double *dx_got = (double*)malloc(n_in * sizeof(double));
-    tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, n_in);
+    TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, n_in));
     TkmDiffStats sdx;
     tkm_compute_diff_stats(dx_got, ref.grads[0], n_in, &sdx);
     if (!tkm_stats_pass(&sdx, atol * 1.5, rtol * 1.5, min_cos)) {
@@ -173,7 +174,9 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
         double *gdb  = (rp->dbias && bn > 0) ? (double*)calloc((size_t)bn, sizeof(double)) : NULL;
         double *gdw  = (rp->dw_vec && C > 0) ? (double*)calloc((size_t)C, sizeof(double)) : NULL;
         double *gdbt = (rp->dbeta && C > 0) ? (double*)calloc((size_t)C, sizeof(double)) : NULL;
-        tkm_audit_pull_node_grads(rt, nid, gdW, gdb, gdw, gdbt);
+        TKM_AUDIT_REQUIRE((!rp->dW || !wn || gdW) && (!rp->dbias || bn <= 0 || gdb) &&
+                          (!rp->dw_vec || C <= 0 || gdw) && (!rp->dbeta || C <= 0 || gdbt));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_grads(rt, nid, gdW, gdb, gdw, gdbt));
 
         struct { const char *pname; const double *got; const double *exp; size_t len; } pchecks[4] = {
             { "dW",     gdW,  rp->dW,     wn },
@@ -232,7 +235,7 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
     {
         TkmRuntime *rt_ls = tkm_audit_compile_dsl("input: 1x1x16\nflow:\n  x: LayerScale(1e-3)", 1, 1, 1, 1, strict_ieee);
         float w_ls[16] = {0};
-        tkm_audit_read_node_weights(rt_ls, 1, NULL, NULL, w_ls, NULL, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt_ls, 1, NULL, NULL, w_ls, NULL, 0));
         if (!tkm_audit_close(w_ls[0], 1e-3f, 1e-6f)) {
             printf("  [L2.1 Init Spec FAIL] LayerScale(1e-3) initialized w_vec[0]=%.4f instead of 0.0010!\n", w_ls[0]);
             fails++;
@@ -241,7 +244,7 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
 
         TkmRuntime *rt_xa = tkm_audit_compile_dsl("input: 1x1x16\nflow:\n  x: xATLU(0.35)", 1, 1, 1, 1, strict_ieee);
         float w_xa[16] = {0};
-        tkm_audit_read_node_weights(rt_xa, 1, NULL, NULL, w_xa, NULL, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt_xa, 1, NULL, NULL, w_xa, NULL, 0));
         if (!tkm_audit_close(w_xa[0], 0.35f, 1e-6f)) {
             printf("  [L2.1 Init Spec FAIL] xATLU(0.35) initialized w_vec[0]=%.4f instead of 0.3500!\n", w_xa[0]);
             fails++;
@@ -330,7 +333,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
             int C = g->nodes[nid].C;
             if (C > 0) {
                 float *zb = (float*)calloc((size_t)C, sizeof(float));
-                tkm_audit_write_node_weights(rt, nid, NULL, zb, NULL, NULL);
+                TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, nid, NULL, zb, NULL, NULL));
                 free(zb);
             }
         }
@@ -343,11 +346,11 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         for (size_t k = 0; k < n_v; k++) v[k] = round_to_fp16_as_f32(0.5f * sinf((float)(k + 1) * 0.37f));
         for (size_t k = 0; k < n_u; k++) u[k] = round_to_fp16_as_f32(0.5f * cosf((float)(k + 2) * 0.41f));
 
-        tkm_audit_exec_fwd_bwd_only(rt, v, NULL, u, 1, 1u, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, v, NULL, u, 1, 1u, NULL));
         double *Av = (double*)malloc(n_u * sizeof(double));
         double *Atu = (double*)malloc(n_v * sizeof(double));
-        tkm_audit_pull_arena_tensor(rt, last, 0, Av,  n_u);
-        tkm_audit_pull_arena_tensor(rt, 0,    1, Atu, n_v);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last, 0, Av,  n_u));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0,    1, Atu, n_v));
 
         double lhs = 0.0, rhs = 0.0;
         for (size_t k = 0; k < n_u; k++) lhs += Av[k] * (double)u[k];
@@ -374,10 +377,10 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
             x[i]  = round_to_fp16_as_f32(1.2f * sinf((float)(i + 1) * 0.29f) + 0.5f);
             dy[i] = round_to_fp16_as_f32(0.8f * cosf((float)(i + 3) * 0.43f) - 0.3f);
         }
-        tkm_audit_exec_fwd_bwd_only(rt_ln, x, NULL, dy, 1, 1u, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_ln, x, NULL, dy, 1, 1u, NULL));
         double y[256], dx[256];
-        tkm_audit_pull_arena_tensor(rt_ln, 1, 0, y,  256);
-        tkm_audit_pull_arena_tensor(rt_ln, 0, 1, dx, 256);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 1, 0, y,  256));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 0, 1, dx, 256));
         double sum_dx = 0.0, dot_dx_xh = 0.0;
         for (int c = 0; c < 128; c++) {
             sum_dx    += dx[c];
@@ -393,8 +396,8 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         tkm_runtime_free(rt_ln);
 
         TkmRuntime *rt_rms = tkm_audit_compile_dsl("input: 1x1x128\nflow:\n  n: RMSNorm", 2, 1, 1, 1, strict_ieee);
-        tkm_audit_exec_fwd_bwd_only(rt_rms, x, NULL, dy, 1, 1u, NULL);
-        tkm_audit_pull_arena_tensor(rt_rms, 0, 1, dx, 256);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_rms, x, NULL, dy, 1, 1u, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_rms, 0, 1, dx, 256));
         double dot_x_dx = 0.0;
         for (int c = 0; c < 128; c++) dot_x_dx += (double)x[c] * dx[c];
         if (!tkm_audit_close(dot_x_dx, 0.0, 5e-2)) {
@@ -415,9 +418,9 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         /* SoftmaxCE: exact loss = ln(10) = 2.30258509, exact dz_c = (0.1 - delta_{c,y}) / 2 */
         TkmRuntime *rt_ce = tkm_audit_compile_dsl("input: 1x1x10\nflow:\n  l: SoftmaxCE", B, 1, 1, 1, strict_ieee);
         float l_ce = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt_ce, z0, lbl, NULL, 1, 1u, &l_ce);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_ce, z0, lbl, NULL, 1, 1u, &l_ce));
         double dz_ce[20];
-        tkm_audit_pull_arena_tensor(rt_ce, 0, 1, dz_ce, 20);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ce, 0, 1, dz_ce, 20));
         double row_sum_ce = 0.0;
         for (int c = 0; c < C; c++) row_sum_ce += dz_ce[c];
         if (!tkm_audit_close((double)l_ce, log(10.0), 2e-3) || !tkm_audit_close(row_sum_ce, 0.0, 2e-3) ||
@@ -433,7 +436,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         /* SoftmaxFocal(2.0): exact loss = (1 - 0.1)^2 * ln(10) = 0.81 * ln(10) */
         TkmRuntime *rt_fl = tkm_audit_compile_dsl("input: 1x1x10\nflow:\n  l: SoftmaxFocal(2.0)", B, 1, 1, 1, strict_ieee);
         float l_fl = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt_fl, z0, lbl, NULL, 1, 1u, &l_fl);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_fl, z0, lbl, NULL, 1, 1u, &l_fl));
         if (!tkm_audit_close((double)l_fl, 0.81 * log(10.0), 2e-3)) {
             printf("  [L2.2 SoftmaxFocal Closed-Form FAIL] loss=%.5f vs exact 0.81*ln(10)=%.5f\n", l_fl, 0.81 * log(10.0));
             fails++;
@@ -443,7 +446,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         /* SoftmaxMSE: exact loss = (C - 1) / C^2 = 9 / 100 = 0.09 */
         TkmRuntime *rt_mse = tkm_audit_compile_dsl("input: 1x1x10\nflow:\n  l: SoftmaxMSE", B, 1, 1, 1, strict_ieee);
         float l_mse = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt_mse, z0, lbl, NULL, 1, 1u, &l_mse);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_mse, z0, lbl, NULL, 1, 1u, &l_mse));
         if (!tkm_audit_close((double)l_mse, 0.09, 1e-3)) {
             printf("  [L2.2 SoftmaxMSE Closed-Form FAIL] loss=%.5f vs exact 0.09000\n", l_mse);
             fails++;
@@ -476,7 +479,7 @@ static int test_2_3_directional_master_weight_fd(int strict_ieee, int verbose) {
     const TkmGraph *g = tkm_runtime_get_graph(rt);
     TkmCpuRef ref;
     tkm_cpu_ref_init(&ref, g);
-    tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+    TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0));
 
     size_t n_in = 2 * 8 * 64;
     float *x = (float*)malloc(n_in * sizeof(float));
@@ -486,7 +489,7 @@ static int test_2_3_directional_master_weight_fd(int strict_ieee, int verbose) {
 
     /* Compute analytical parameter gradients with frozen seed */
     float base_loss = 0.0f;
-    tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &base_loss);
+    TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &base_loss));
 
     /* Perturb QKV FC weight matrix along a smooth deterministic direction d, large enough for exact FP16 steps! */
     int qkv_nid = -1;
@@ -498,12 +501,12 @@ static int test_2_3_directional_master_weight_fd(int strict_ieee, int verbose) {
         int in_d = ref.params[qkv_nid].in_dim, out_d = ref.params[qkv_nid].out_dim;
         size_t wn = (size_t)in_d * out_d;
         double *dW = (double*)calloc(wn, sizeof(double));
-        tkm_audit_pull_node_grads(rt, qkv_nid, dW, NULL, NULL, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_grads(rt, qkv_nid, dW, NULL, NULL, NULL));
 
         float *w_orig = (float*)malloc(wn * sizeof(float));
         float *w_plus = (float*)malloc(wn * sizeof(float));
         float *w_minus = (float*)malloc(wn * sizeof(float));
-        tkm_audit_read_node_weights(rt, qkv_nid, w_orig, NULL, NULL, NULL, 1);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, qkv_nid, w_orig, NULL, NULL, NULL, 1));
 
         /* Focus direction EXCLUSIVELY on K and V columns (o >= 128) so fake dK/dV is caught by directional FD too! */
         double ana_dir = 0.0;
@@ -522,12 +525,12 @@ static int test_2_3_directional_master_weight_fd(int strict_ieee, int verbose) {
         }
 
         float loss_p = 0.0f, loss_m = 0.0f;
-        tkm_audit_write_node_weights(rt, qkv_nid, w_plus, NULL, NULL, NULL);
-        tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &loss_p);
+        TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, qkv_nid, w_plus, NULL, NULL, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &loss_p));
 
-        tkm_audit_write_node_weights(rt, qkv_nid, w_minus, NULL, NULL, NULL);
-        tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &loss_m);
-        tkm_audit_write_node_weights(rt, qkv_nid, w_orig, NULL, NULL, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, qkv_nid, w_minus, NULL, NULL, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &loss_m));
+        TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, qkv_nid, w_orig, NULL, NULL, NULL));
 
         /* NOTE: the GPU-side FD (FP16 activations, loss delta ~1e-4 vs FP16 noise ~1e-3) is
            noise-dominated and is reported for information only. The authoritative numerical
@@ -536,8 +539,8 @@ static int test_2_3_directional_master_weight_fd(int strict_ieee, int verbose) {
         double gpu_fd_dir = ((double)loss_p - (double)loss_m) / (2.0 * (double)eps);
 
         /* Re-run the frozen-seed base step so the pulled dropout masks match the base weights */
-        tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &base_loss);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 0xCAFEBABEu, &base_loss));
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
         double *xd = (double*)malloc(n_in * sizeof(double));
         for (size_t i = 0; i < n_in; i++) xd[i] = (double)x[i];
         double *Wref = ref.params[qkv_nid].W;
@@ -610,7 +613,7 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
                 x[r * 128 + c] = (c & 1) ? 2050.0f : 2046.0f;
             }
         }
-        tkm_runtime_forward(rt, x, y, 256);
+        TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt, x, y, 256) == (size_t)(256));
         double max_err = 0.0;
         for (int c = 0; c < 128; c++) {
             double expected = (c & 1) ? 1.0 : -1.0;
@@ -636,10 +639,10 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
             x[i] = (i < 8) ? 12.0f : -12.0f; /* After Scale(10): +120.0f (expf overflows FP32!) and -120.0f */
             dout[i] = 1.0f;
         }
-        tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dout, 1, 1u, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dout, 1, 1u, NULL));
         double y[16], dx[16];
-        tkm_audit_pull_arena_tensor(rt, 2, 0, y,  16);
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dx, 16);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 2, 0, y,  16));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx, 16));
         int bad = 0;
         for (int i = 0; i < 16; i++) {
             if (!isfinite(y[i]) || !isfinite(dx[i])) bad = 1;
@@ -662,9 +665,9 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
         for (int i = 0; i < 16; i++) z[i] = -30.0f;
         z[0] = 30.0f; z[8 + 4] = 30.0f; /* target_prob == 1.0f in FP32! */
         float loss = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt, z, lbl, NULL, 1, 1u, &loss);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, z, lbl, NULL, 1, 1u, &loss));
         double dz[16];
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dz, 16);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dz, 16));
         int has_nan = !isfinite(loss);
         for (int i = 0; i < 16; i++) if (!isfinite(dz[i])) has_nan = 1;
         if (has_nan) {
@@ -707,9 +710,9 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
             for (size_t i = 0; i < n_in; i++)
                 x[i] = (i & 1) ? regimes[rg] : -regimes[rg];
             float loss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 1u, &loss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, lbl, NULL, 1, 1u, &loss));
             double *dx = (double*)malloc(n_in * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, 0, 1, dx, n_in);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx, n_in));
             int bad_dx = 0;
             for (size_t i = 0; i < n_in; i++) if (!isfinite(dx[i])) bad_dx++;
             if (!isfinite(loss) || bad_dx > 0) {
@@ -719,7 +722,7 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
                 const TkmGraph *gr = tkm_runtime_get_graph(rt);
                 TkmCpuRef cref;
                 tkm_cpu_ref_init(&cref, gr);
-                tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+                TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
                 double *xd = (double*)malloc(n_in * sizeof(double));
                 for (size_t i = 0; i < n_in; i++) xd[i] = (double)x[i];
                 double rl = tkm_cpu_ref_forward(&cref, xd, lbl, 0);
@@ -798,7 +801,7 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
 
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
 
         /* Include duplicate token IDs (0, 3, 7 repeated) AND masked ignore_index = -1 positions */
         int32_t toks[B * S] = { 0, 3, 7, 3, 12, 0, 19, 7,   5, 3, 0, 21, 7, 12, 3, 8 };
@@ -807,12 +810,12 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         float gpu_loss = 0.0f;
         double toks_d[B * S];
         for (int i = 0; i < B * S; i++) toks_d[i] = (double)toks[i];
-        tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &gpu_loss);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &gpu_loss));
         double ref_loss = tkm_cpu_ref_forward_i32(&ref, toks_d, lbls, 0);
         tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
 
         double *gdW_emb = (double*)calloc((size_t)V * C, sizeof(double));
-        tkm_audit_pull_node_grads(rt, 1, gdW_emb, NULL, NULL, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_grads(rt, 1, gdW_emb, NULL, NULL, NULL));
         TkmDiffStats st_emb;
         tkm_compute_diff_stats(gdW_emb, ref.params[1].dW, (size_t)V * C, &st_emb);
         double loss_err = fabs((double)gpu_loss - ref_loss);
@@ -848,12 +851,12 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         int32_t lbls[R] = { 311, -1, 519, 0, 402,  -1, 277, 518, -1, 389 };
 
         float gpu_loss = 0.0f;
-        tkm_audit_exec_fwd_bwd_i32(rt, x_f, NULL, lbls, &gpu_loss);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt, x_f, NULL, lbls, &gpu_loss));
         double ref_loss = tkm_cpu_ref_forward_i32(&ref, x_d, lbls, 0);
         tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
 
         double *dx_got = (double*)malloc((size_t)R * V * sizeof(double));
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)R * V);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)R * V));
         double masked_max = 0.0;
         for (int r = 0; r < R; r++) {
             if (lbls[r] < 0) {
@@ -896,8 +899,8 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         /* Read exact FP32 master weights & bias from GPU */
         int b_nid = (g->nodes[1].cublaslt_epilogue != TKM_EPILOGUE_NONE) ? 1 : 2;
         float w0_f[Wn], b0_f[Cout];
-        tkm_audit_read_node_weights(rt, 1, w0_f, NULL, NULL, NULL, 0);
-        tkm_audit_read_node_weights(rt, b_nid, NULL, b0_f, NULL, NULL, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, 1, w0_f, NULL, NULL, NULL, 0));
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, b_nid, NULL, b0_f, NULL, NULL, 0));
         double w_m[Wn], w_v[Wn], b_m[Cout], b_v[Cout], w_ref[Wn], b_ref[Cout];
         memset(w_m, 0, sizeof(w_m)); memset(w_v, 0, sizeof(w_v));
         memset(b_m, 0, sizeof(b_m)); memset(b_v, 0, sizeof(b_v));
@@ -947,8 +950,8 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         }
 
         float w5_f[Wn], b5_f[Cout];
-        tkm_audit_read_node_weights(rt, 1, w5_f, NULL, NULL, NULL, 0);
-        tkm_audit_read_node_weights(rt, b_nid, NULL, b5_f, NULL, NULL, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, 1, w5_f, NULL, NULL, NULL, 0));
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, b_nid, NULL, b5_f, NULL, NULL, 0));
         double w5_d[Wn + Cout], ref5_d[Wn + Cout];
         for (int i = 0; i < Wn; i++)   { w5_d[i] = w5_f[i];        ref5_d[i] = w_ref[i]; }
         for (int i = 0; i < Cout; i++) { w5_d[Wn + i] = b5_f[i];   ref5_d[Wn + i] = b_ref[i]; }
@@ -1034,22 +1037,23 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
             if (n->dead || n->lora_r <= 0) continue;
             int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
             float alpha = 0.0f;
-            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            TKM_AUDIT_REQUIRE(tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d));
             for (int s = 0; s < ns; s++) {
                 size_t nA = (size_t)in_d * (size_t)r;
                 size_t nB = (size_t)r * (size_t)sn[s];
                 float *fA = (float*)malloc(nA * sizeof(float));
                 float *fB = (float*)malloc(nB * sizeof(float));
+                TKM_AUDIT_REQUIRE(fA && fB);
                 for (size_t k = 0; k < nA; k++) fA[k] = 0.25f * sinf((float)(k + nid * 3 + s) * 0.37f);
                 for (size_t k = 0; k < nB; k++) fB[k] = 0.20f * cosf((float)(k + nid * 5 + s) * 0.43f);
-                tkm_st_write_lora_slice(rt, nid, s, fA, fB);
+                TKM_AUDIT_REQUIRE(tkm_st_write_lora_slice(rt, nid, s, fA, fB));
                 free(fA); free(fB);
             }
         }
 
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0));
 
         float x_in[B * S * D];
         double x_in_d[B * S * D];
@@ -1061,12 +1065,12 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
         for (int i = 0; i < B * S; i++) labels[i] = (uint8_t)((i * 3 + 1) % H_OUT);
 
         float loss_gpu = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt, x_in, labels, NULL, 1, 0x12345u, &loss_gpu);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_in, labels, NULL, 1, 0x12345u, &loss_gpu));
         double loss_cpu = tkm_cpu_ref_forward(&ref, x_in_d, labels, 0);
         tkm_cpu_ref_backward(&ref, labels, NULL);
 
         double din_gpu[B * S * D];
-        tkm_audit_pull_arena_tensor(rt, 0, 1, din_gpu, (size_t)B * S * D);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, din_gpu, (size_t)B * S * D));
         TkmDiffStats st_dx;
         tkm_compute_diff_stats(din_gpu, ref.grads[0], (size_t)B * S * D, &st_dx);
         if (!tkm_stats_pass(&st_dx, 3e-2, 3e-2, 0.998)) {
@@ -1086,7 +1090,7 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
             if (n->dead || n->lora_r <= 0) continue;
             int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
             float alpha = 0.0f;
-            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            TKM_AUDIT_REQUIRE(tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d));
             const TkmCpuNodeParams *cp = &ref.params[nid];
             for (int s = 0; s < ns; s++) {
                 size_t nA = (size_t)in_d * (size_t)r;
@@ -1095,7 +1099,8 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
                 float *gdB = (float*)malloc(nB * sizeof(float));
                 double *gdAd = (double*)malloc(nA * sizeof(double));
                 double *gdBd = (double*)malloc(nB * sizeof(double));
-                tkm_audit_read_lora_grads(rt, nid, s, gdA, gdB);
+                TKM_AUDIT_REQUIRE(gdA && gdB && gdAd && gdBd);
+                TKM_AUDIT_REQUIRE(tkm_audit_read_lora_grads(rt, nid, s, gdA, gdB));
                 for (size_t k = 0; k < nA; k++) gdAd[k] = (double)gdA[k];
                 for (size_t k = 0; k < nB; k++) gdBd[k] = (double)gdB[k];
 
@@ -1159,8 +1164,8 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
                 emb_before[v * 64 + c] = 0.5f * cosf((float)((v + 1) * (c + 1)) * 0.37f);
             }
         }
-        tkm_audit_write_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL);
-        tkm_audit_read_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL, 1);
+        TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, emb_nid, emb_before, NULL, NULL, NULL, 1));
 
         int qin = 0, qout = 0, qt = 0, gs = 0;
         tkm_st_node_quant_info(rt, w4_nid, &qt, &gs, &qin, &qout);
@@ -1187,7 +1192,7 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
             loss_last = tkm_runtime_step_tokens(rt, toks, lbls, 1.5e-2f);
         }
 
-        tkm_audit_read_node_weights(rt, emb_nid, emb_after, NULL, NULL, NULL, 1);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_weights(rt, emb_nid, emb_after, NULL, NULL, NULL, 1));
         tkm_st_read_w4a16_node(rt, w4_nid, q4_a, sc_a, zp_a);
         int frozen_diff = (memcmp(emb_before, emb_after, 32 * 64 * sizeof(float)) != 0) ||
                           (memcmp(q4_b, q4_a, nw * sizeof(uint32_t)) != 0) ||
@@ -1233,7 +1238,7 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
             const TkmGraph *g = tkm_runtime_get_graph(rt);
             TkmCpuRef ref;
             tkm_cpu_ref_init(&ref, g);
-            tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0));
 
             int in_n  = B * S * gqa_cases[c].d_in;
             int out_n = B * S * gqa_cases[c].d_out;
@@ -1245,7 +1250,7 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
             for (int i = 0; i < out_n; i++) { dy_f[i] = 0.4f * cosf((float)(i + 1) * 0.19f); dy_d[i] = dy_f[i]; }
 
             float loss_dummy = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dy_f, 1, 0x5555u, &loss_dummy);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dy_f, 1, 0x5555u, &loss_dummy));
             tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
             tkm_cpu_ref_backward(&ref, NULL, dy_d);
 
@@ -1253,8 +1258,8 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
             while (out_nid > 0 && g->nodes[out_nid].dead) out_nid--;
             double *y_g = (double*)malloc((size_t)out_n * sizeof(double));
             double *dx_g = (double*)malloc((size_t)in_n * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, out_nid, 0, y_g, (size_t)out_n);
-            tkm_audit_pull_arena_tensor(rt, 0, 1, dx_g, (size_t)in_n);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, out_nid, 0, y_g, (size_t)out_n));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx_g, (size_t)in_n));
 
             TkmDiffStats sy, sdx;
             tkm_compute_diff_stats(y_g, ref.acts[out_nid], (size_t)out_n, &sy);
@@ -1296,15 +1301,15 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
         }
 
         float lu = 0.0f, lc = 0.0f;
-        tkm_audit_exec_fwd_bwd_i32(rt_u, NULL, toks, lbls, &lu);
-        tkm_audit_exec_fwd_bwd_i32(rt_c, NULL, toks, lbls, &lc);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt_u, NULL, toks, lbls, &lu));
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt_c, NULL, toks, lbls, &lc));
 
         float *dEu = (float*)calloc(64 * 32, sizeof(float));
         float *dEc = (float*)calloc(64 * 32, sizeof(float));
         double *dEud = (double*)calloc(64 * 32, sizeof(double));
         double *dEcd = (double*)calloc(64 * 32, sizeof(double));
-        tkm_audit_read_node_grads(rt_u, 1, dEu, NULL, NULL, NULL);
-        tkm_audit_read_node_grads(rt_c, 1, dEc, NULL, NULL, NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_grads(rt_u, 1, dEu, NULL, NULL, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_read_node_grads(rt_c, 1, dEc, NULL, NULL, NULL));
         for (int i = 0; i < 64 * 32; i++) { dEud[i] = dEu[i]; dEcd[i] = dEc[i]; }
 
         TkmDiffStats st_de;
@@ -1342,12 +1347,12 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
         float *fB = (float*)malloc(4 * 64 * sizeof(float));
         for (int i = 0; i < 32 * 4; i++) fA[i] = 0.25f * sinf((float)i * 0.31f);
         for (int i = 0; i < 4 * 64; i++) fB[i] = 0.20f * cosf((float)i * 0.41f);
-        tkm_st_write_lora_slice(rt, head_nid, 0, fA, fB);
+        TKM_AUDIT_REQUIRE(tkm_st_write_lora_slice(rt, head_nid, 0, fA, fB));
         free(fA); free(fB);
 
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0));
 
         int32_t toks[ROWS], lbls[ROWS];
         double tok_d[ROWS];
@@ -1357,13 +1362,13 @@ static int test_2_7_v7_1_softcap_window_and_chunked_ce(int strict_ieee, int verb
             lbls[i] = (i == 5 || i == 13) ? -100 : ((i * 7 + 1) % 64);
         }
         float loss_gpu = 0.0f;
-        tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &loss_gpu);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, lbls, &loss_gpu));
         double loss_cpu = tkm_cpu_ref_forward_i32(&ref, tok_d, lbls, 0);
         tkm_cpu_ref_backward_i32(&ref, lbls, NULL);
 
         float gdA[32 * 4], gdB[4 * 64];
         double gdAd[32 * 4], gdBd[4 * 64];
-        tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB));
         for (int i = 0; i < 32 * 4; i++) gdAd[i] = gdA[i];
         for (int i = 0; i < 4 * 64; i++) gdBd[i] = gdB[i];
 
@@ -1450,7 +1455,7 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
         const TkmGraph *g = tkm_runtime_get_graph(rt);
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1);
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 1));
 
         int32_t coords[B * S * 3] = {
             0,0,0,  1,0,2,  1,1,0,  2,3,1,
@@ -1468,15 +1473,15 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
             dout_f[i] = dv; dout_d[i] = (double)dv;
         }
         float gl = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 0x2026u, &gl);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 0x2026u, &gl));
         tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
         tkm_cpu_ref_backward(&ref, NULL, dout_d);
 
         int last_id = g->num_nodes - 1;
         while (last_id > 0 && g->nodes[last_id].dead) last_id--;
         double y_got[B * S * C], dx_got[B * S * C];
-        tkm_audit_pull_arena_tensor(rt, last_id, 0, y_got, (size_t)B * S * C);
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)B * S * C);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last_id, 0, y_got, (size_t)B * S * C));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dx_got, (size_t)B * S * C));
         TkmDiffStats sy, sdx;
         tkm_compute_diff_stats(y_got, ref.acts[last_id], (size_t)B * S * C, &sy);
         tkm_compute_diff_stats(dx_got, ref.grads[0], (size_t)B * S * C, &sdx);
@@ -1517,15 +1522,16 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
             if (n->dead || n->lora_r <= 0) continue;
             int r = 0, ns = 0, sn[3] = {0, 0, 0}, in_d = 0;
             float alpha = 0.0f;
-            tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d);
+            TKM_AUDIT_REQUIRE(tkm_st_node_lora_info(rt, nid, &r, &alpha, &ns, sn, &in_d));
             for (int s = 0; s < ns; s++) {
                 size_t nA = (size_t)in_d * (size_t)r;
                 size_t nB = (size_t)r * (size_t)sn[s];
                 float *fA = (float*)malloc(nA * sizeof(float));
                 float *fB = (float*)malloc(nB * sizeof(float));
+                TKM_AUDIT_REQUIRE(fA && fB);
                 for (size_t k = 0; k < nA; k++) fA[k] = 0.22f * sinf((float)(k + nid * 5 + s) * 0.37f);
                 for (size_t k = 0; k < nB; k++) fB[k] = 0.18f * cosf((float)(k + nid * 3 + s) * 0.41f);
-                tkm_st_write_lora_slice(rt, nid, s, fA, fB);
+                TKM_AUDIT_REQUIRE(tkm_st_write_lora_slice(rt, nid, s, fA, fB));
                 free(fA); free(fB);
             }
         }
@@ -1550,7 +1556,7 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
 
         TkmCpuRef ref;
         tkm_cpu_ref_init(&ref, g);
-        tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0);
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&ref, rt, 0));
         tkm_cpu_ref_forward_i32(&ref, toks_d, NULL, 1);
 
         double cpu_tok_lp[B * S], got_tok_lp[B * S];
@@ -1602,7 +1608,8 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
         float *gdB = (float*)malloc(nB * sizeof(float));
         double *gdAd = (double*)malloc(nA * sizeof(double));
         double *gdBd = (double*)malloc(nB * sizeof(double));
-        tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB);
+        TKM_AUDIT_REQUIRE(gdA && gdB && gdAd && gdBd);
+        TKM_AUDIT_REQUIRE(tkm_audit_read_lora_grads(rt, head_nid, 0, gdA, gdB));
         for (size_t i = 0; i < nA; i++) gdAd[i] = gdA[i];
         for (size_t i = 0; i < nB; i++) gdBd[i] = gdB[i];
         TkmDiffStats stA, stB;
@@ -2231,35 +2238,35 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
         double max_q4_err = 1.0, max_q8_err = 1.0, max_qk_err = 1.0, max_moe_err = 1.0;
         if (l_q4) {
             TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_q4));
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q4, 0);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q4, 0));
             TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q4_ref_kn, 32 * 32, &ds);
             max_q4_err = ds.max_abs_err;
             tkm_cpu_ref_free(&cref);
         }
         if (l_q8) {
             TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_q8));
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q8, 0);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt_q8, 0));
             TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q8_ref_kn, 32 * 32, &ds);
             max_q8_err = ds.max_abs_err;
             tkm_cpu_ref_free(&cref);
         }
         if (l_qk) {
             TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_qk));
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_qk, 0);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt_qk, 0));
             TkmDiffStats ds; tkm_compute_diff_stats(cref.params[1].W, q4k_ref_kn, 256 * 16, &ds);
             max_qk_err = ds.max_abs_err;
             tkm_cpu_ref_free(&cref);
         }
         if (l_moe) {
             TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_moe));
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt_moe, 1);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt_moe, 1));
             float xin[32], got_out[32];
             double dxin[32], got_dout[32];
             for (int i = 0; i < 32; i++) {
                 float v = 0.25f * (float)((i % 9) - 4);
                 xin[i] = v; dxin[i] = (double)v;
             }
-            tkm_runtime_forward(rt_moe, xin, got_out, 32);
+            TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt_moe, xin, got_out, 32) == (size_t)(32));
             tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
             for (int i = 0; i < 32; i++) got_dout[i] = (double)got_out[i];
             TkmDiffStats ds; tkm_compute_diff_stats(got_dout, cref.acts[1], 32, &ds);
@@ -2300,7 +2307,7 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
             };
             if (rt_p && tkm_load_gguf(rt_p, p_gguf, pmap, 2)) {
                 TkmCpuRef cref; tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt_p));
-                tkm_cpu_ref_sync_params_from_gpu(&cref, rt_p, 0);
+                TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt_p, 0));
                 double err_w = 0.0, err_n = 0.0;
                 const double exp_n[8] = { 1, 10, 2, 20, 3, 30, 4, 40 };
                 for (int h = 0; h < 4; h++) {
@@ -2355,7 +2362,7 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
 
         int sok = rt && tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
         float loss0 = 0.0f;
-        if (sok) tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &loss0);
+        if (sok) sok = tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &loss0);
 
         float ana_vgrad[32] = {0};
         int gcnt = sok ? tkm_runtime_get_multimodal_grads(rt, ana_vgrad, 32) : 0;
@@ -2369,9 +2376,9 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
                 1, 1, 1, 1, strict_ieee);
             if (rt_emb && tkm_runtime_set_multimodal_features(rt_emb, toks, 15, vis, 2)) {
                 float le = 0.0f;
-                tkm_audit_exec_fwd_bwd_i32(rt_emb, NULL, toks, labels, &le);
+                TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt_emb, NULL, toks, labels, &le));
                 float emb_dw[16 * 16] = {0};
-                tkm_audit_read_node_grads(rt_emb, 1, emb_dw, NULL, NULL, NULL);
+                TKM_AUDIT_REQUIRE(tkm_audit_read_node_grads(rt_emb, 1, emb_dw, NULL, NULL, NULL));
                 max_img_dw = 0.0f;
                 for (int c = 0; c < 16; c++) {
                     float gi = fabsf(emb_dw[15 * 16 + c]);
@@ -2389,10 +2396,10 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
             float orig = vis[i], lp = 0.0f, lm = 0.0f;
             vis[i] = orig + eps_fd;
             tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
-            tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lp);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lp));
             vis[i] = orig - eps_fd;
             tkm_runtime_set_multimodal_features(rt, toks, 15, vis, 2);
-            tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lm);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_i32(rt, NULL, toks, labels, &lm));
             vis[i] = orig;
             double num = ((double)lp - (double)lm) / (2.0 * (double)eps_fd);
             double ana = (double)ana_vgrad[i];
@@ -2409,7 +2416,7 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
 
         float sft_l0 = 0.0f, sft_lN = 0.0f;
         for (int st = 0; st < 12; st++) {
-            tkm_runtime_forward(vis_rt, raw_patch, vproj, 32);
+            TKM_AUDIT_REQUIRE(tkm_runtime_forward(vis_rt, raw_patch, vproj, 32) == (size_t)(32));
             float l = tkm_runtime_step_multimodal_tokens(rt, toks, labels, 15, vproj, 2, 1.5e-2f);
             if (st == 0) sft_l0 = l;
             sft_lN = l;
@@ -2422,7 +2429,7 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
         int32_t rej_labels[6] = { -1, -1, 7, 8, 9, 10 };
         TkmDpoCfg dcfg = { 0.2f, 0.0f, 0, 0.0f };
         float m0 = 0.0f, mN = 0.0f;
-        tkm_runtime_forward(vis_rt, raw_patch, vproj, 32);
+        TKM_AUDIT_REQUIRE(tkm_runtime_forward(vis_rt, raw_patch, vproj, 32) == (size_t)(32));
         for (int st = 0; st < 8; st++) {
             float m = 0.0f;
             tkm_runtime_step_dpo_multimodal_tokens(rt, toks, labels, rej_toks, rej_labels,
@@ -2466,10 +2473,10 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             TkmCpuRef cref;
             tkm_cpu_ref_init(&cref, g);
             TkmCpuNodeParams *p = &cref.params[1];
-            tkm_audit_pull_node_params(rt, 1, p, 0);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_node_params(rt, 1, p, 0));
             for (int c = 0; c < p->bias_elems; c++) p->bias[c] = 0.08 * sin((double)(c + 1) * 0.37);
-            tkm_audit_push_node_params(rt, 1, p);
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+            TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, 1, p));
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
 
             size_t x_len = (size_t)B * S_q * C_q;
             size_t c_len = (size_t)B * S_kv * C_ctx;
@@ -2494,7 +2501,7 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             tkm_cpu_ref_set_cross_context(&cref, cd, S_kv, C_ctx);
 
             float gloss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 7u, &gloss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 7u, &gloss));
             tkm_cpu_ref_forward(&cref, xd, NULL, 0);
             tkm_cpu_ref_backward(&cref, NULL, dd);
 
@@ -2502,8 +2509,8 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             double *dxg = (double*)malloc(x_len * sizeof(double));
             float  *dcf = (float*)calloc(c_len, sizeof(float));
             double *dcd = (double*)malloc(c_len * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, 1, 0, yg, x_len);
-            tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, x_len);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 1, 0, yg, x_len));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, x_len));
             tkm_runtime_get_cross_context_grads(rt, dcf, c_len);
             for (size_t i = 0; i < c_len; i++) dcd[i] = (double)dcf[i];
 
@@ -2545,15 +2552,15 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
         TkmCpuRef cref;
         tkm_cpu_ref_init(&cref, g);
         TkmCpuNodeParams *p = &cref.params[1];
-        tkm_audit_pull_node_params(rt, 1, p, 0);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_node_params(rt, 1, p, 0));
         for (int s = 0; s < p->lora_slices; s++) {
             size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
             size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
             for (size_t k = 0; k < nA; k++) p->lora_A[s][k] = 0.18 * cos((double)(k + s * 5 + 1) * 0.37);
             for (size_t k = 0; k < nB; k++) p->lora_B[s][k] = 0.14 * sin((double)(k + s * 7 + 3) * 0.29);
         }
-        tkm_audit_push_node_params(rt, 1, p);
-        tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+        TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, 1, p));
+        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
 
         size_t tot = (size_t)B * T * C;
         float  *xf = (float*)malloc(tot * sizeof(float));
@@ -2567,14 +2574,14 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             df[i] = dv; dd[i] = (double)dv;
         }
         float gloss = 0.0f;
-        tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 11u, &gloss);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 11u, &gloss));
         tkm_cpu_ref_forward(&cref, xd, NULL, 0);
         tkm_cpu_ref_backward(&cref, NULL, dd);
 
         double *yg  = (double*)malloc(tot * sizeof(double));
         double *dxg = (double*)malloc(tot * sizeof(double));
-        tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot);
-        tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot);
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot));
         TkmDiffStats sy, sdx;
         tkm_compute_diff_stats(yg,  cref.acts[1],  tot, &sy);
         tkm_compute_diff_stats(dxg, cref.grads[0], tot, &sdx);
@@ -2588,7 +2595,7 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             float  *fdB = (float*)calloc(nB, sizeof(float));
             double *gdA = (double*)malloc(nA * sizeof(double));
             double *gdB = (double*)malloc(nB * sizeof(double));
-            tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB);
+            TKM_AUDIT_REQUIRE(tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB));
             for (size_t k = 0; k < nA; k++) gdA[k] = (double)fdA[k];
             for (size_t k = 0; k < nB; k++) gdB[k] = (double)fdB[k];
             TkmDiffStats sa, sb;
@@ -2625,15 +2632,15 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             TkmCpuRef cref;
             tkm_cpu_ref_init(&cref, g);
             TkmCpuNodeParams *p = &cref.params[1];
-            tkm_audit_pull_node_params(rt, 1, p, 0);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_node_params(rt, 1, p, 0));
             for (int s = 0; s < p->lora_slices; s++) {
                 size_t nA = (size_t)p->lora_slice_k[s] * p->lora_r;
                 size_t nB = (size_t)p->lora_r * p->lora_slice_n[s];
                 for (size_t k = 0; k < nA; k++) p->lora_A[s][k] = 0.16 * cos((double)(k + s * 3 + 1) * 0.41);
                 for (size_t k = 0; k < nB; k++) p->lora_B[s][k] = 0.13 * sin((double)(k + s * 9 + 2) * 0.33);
             }
-            tkm_audit_push_node_params(rt, 1, p);
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+            TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, 1, p));
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
 
             size_t tot = (size_t)B * S_len * C;
             float  *xf = (float*)malloc(tot * sizeof(float));
@@ -2647,14 +2654,14 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
                 df[i] = dv; dd[i] = (double)dv;
             }
             float gloss = 0.0f;
-            tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 13u, &gloss);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, xf, NULL, df, 1, 13u, &gloss));
             tkm_cpu_ref_forward(&cref, xd, NULL, 0);
             tkm_cpu_ref_backward(&cref, NULL, dd);
 
             double *yg  = (double*)malloc(tot * sizeof(double));
             double *dxg = (double*)malloc(tot * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot);
-            tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 1, 0, yg, tot));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, tot));
             TkmDiffStats sy, sdx;
             tkm_compute_diff_stats(yg,  cref.acts[1],  tot, &sy);
             tkm_compute_diff_stats(dxg, cref.grads[0], tot, &sdx);
@@ -2667,7 +2674,7 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
                 float  *fdB = (float*)calloc(nB, sizeof(float));
                 double *gdA = (double*)malloc(nA * sizeof(double));
                 double *gdB = (double*)malloc(nB * sizeof(double));
-                tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB);
+                TKM_AUDIT_REQUIRE(tkm_audit_read_lora_grads(rt, 1, s, fdA, fdB));
                 for (size_t k = 0; k < nA; k++) gdA[k] = (double)fdA[k];
                 for (size_t k = 0; k < nB; k++) gdB[k] = (double)fdB[k];
                 TkmDiffStats sa, sb;
@@ -2823,7 +2830,7 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
             const TkmGraph *g = tkm_runtime_get_graph(rt);
             TkmCpuRef cref;
             tkm_cpu_ref_init(&cref, g);
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
 
             const int in_el  = B * 2 * 2 * 40;
             const int out_el = B * 4 * 4 * 3;
@@ -2860,7 +2867,7 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
             tkm_cpu_ref_backward(&cref, NULL, NULL);
 
             double *gpu_dx = (double*)malloc((size_t)in_el * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el));
             TkmDiffStats st_dx;
             tkm_compute_diff_stats(gpu_dx, cref.grads[0], (size_t)in_el, &st_dx);
 
@@ -2925,7 +2932,7 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
             const TkmGraph *g = tkm_runtime_get_graph(rt);
             TkmCpuRef cref;
             tkm_cpu_ref_init(&cref, g);
-            tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1);
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 1));
 
             int in_el  = 2 * 2 * 2 * hd;
             int out_el = 2 * 4 * 4 * hd;
@@ -2942,14 +2949,14 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
             tkm_cpu_ref_backward(&cref, NULL, NULL);
 
             double *gpu_dx = (double*)malloc((size_t)in_el * sizeof(double));
-            tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, gpu_dx, (size_t)in_el));
             TkmDiffStats st_dx;
             tkm_compute_diff_stats(gpu_dx, cref.grads[0], (size_t)in_el, &st_dx);
 
             /* Also verify GroupNorm dgamma & dbeta on node #1 */
             double *g_dw = (double*)malloc((size_t)hd * sizeof(double));
             double *g_db = (double*)malloc((size_t)hd * sizeof(double));
-            tkm_audit_pull_node_grads(rt, 1, NULL, NULL, g_dw, g_db);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_node_grads(rt, 1, NULL, NULL, g_dw, g_db));
             TkmDiffStats st_gn_w, st_gn_b;
             tkm_compute_diff_stats(g_dw, cref.params[1].dw_vec, (size_t)hd, &st_gn_w);
             tkm_compute_diff_stats(g_db, cref.params[1].dbeta,  (size_t)hd, &st_gn_b);

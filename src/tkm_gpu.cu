@@ -1218,6 +1218,12 @@ static int is_node_resource_active(const TkmGraph *g, int nid) {
     return 0;
 }
 
+/* Audit parameter synchronization must follow the allocator, including
+   dead nodes that are still referenced by a fused left/right chain. */
+extern "C" int tkm_audit_node_resource_active(const TkmGraph *g, int nid) {
+    return g && nid >= 0 && nid < g->num_nodes && is_node_resource_active(g, nid);
+}
+
 static int is_node_ckpt_save_shared(const TkmGraph *g, int training_enabled, int nid) {
     if (!training_enabled || nid < 1 || nid >= g->num_nodes) return 0;
     const TkmNode *n = &g->nodes[nid];

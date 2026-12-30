@@ -7,6 +7,18 @@
 #include "tkm.h"
 #include "tkm_cpu_ref.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* A required setup or readback failure invalidates every subsequent check.
+   Like CUDA_CHECK, stop before consuming partial or uninitialized results.
+   Keep optional probes and expected negative calls outside this macro. */
+#define TKM_AUDIT_REQUIRE(expr) do {                                        \
+    if (!(expr)) {                                                          \
+        fprintf(stderr, "[FAIL][setup] %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        exit(EXIT_FAILURE);                                                 \
+    }                                                                       \
+} while (0)
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +57,7 @@ TkmRuntime *tkm_audit_compile_dsl(const char *dsl_text, int batch_size,
                                   int enable_peephole, int enable_vertical_fusion,
                                   int training_enabled, int strict_ieee);
 
+int   tkm_audit_node_resource_active(const TkmGraph *g, int nid);
 int   tkm_audit_get_node_dims(const TkmRuntime *rt, int nid, int *in_dim, int *out_dim);
 int   tkm_audit_get_node_bias_elems(const TkmRuntime *rt, int nid);
 int   tkm_audit_read_node_weights(TkmRuntime *rt, int nid, float *h_W, float *h_bias,
