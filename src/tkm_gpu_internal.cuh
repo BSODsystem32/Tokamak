@@ -450,6 +450,12 @@ struct TkmKvCache {
 
 #define TKM_MAX_PAGED_SEQS 64
 
+struct alignas(16) TkmPagedStep {
+    int32_t sid, position, token, dirty_block;
+};
+
+static_assert(sizeof(TkmPagedStep) == 16, "One packed descriptor per active sequence");
+
 struct TkmPagedKv {
     int             enabled;
     int             num_blocks;
@@ -503,6 +509,7 @@ struct TkmPagedKv {
 
     int             paged_pos_active;
     int32_t        *d_rope_pos;
+    TkmPagedStep   *h_steps;
     int32_t        *d_seq_ids;
     int32_t        *d_base_pos;
     int32_t        *d_hist_lens;

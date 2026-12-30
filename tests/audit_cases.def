@@ -103,6 +103,8 @@ AUDIT_CASE("L1.41b", "Runtime MMA64 capability cache (mma64_cache)", "mma64_cach
            "gpu,nvrtc", "runtime", "medium", "cpu,gpu,nvrtc", "default,strict", "Runtime_MMA64_capability_cache", test_mma64_cache)
 AUDIT_CASE("L1.42", "Static sliding window gradients (static_window)", "static_window,attention,window", LATEST,
            "gpu", "numerical", "medium", "cpu,gpu", "default,strict", "Static_sliding_window_gradients", test_static_window)
+AUDIT_CASE("L1.46", "Paged KV publication and rollback (paged_publish)", "paged_publish,kv", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Paged_KV_publication_and_rollback", test_paged_publish)
 AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST | BENCH,
            "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
 AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,

@@ -121,8 +121,8 @@ compiled kernel entries from a separate check.
 
 | Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
 | --- | ---: | ---: | --- |
-| Linux CUDA 12.6 | 306 | 238 | 1,330 entries |
-| Linux CUDA 13.3 | 442 | 306 | 1,862 entries |
+| Linux CUDA 12.6 | 306 | 238 | 1,335 entries |
+| Linux CUDA 13.3 | 442 | 306 | 1,869 entries |
 | Windows CUDA 12.6 | 306 | 238 | Shared-memory lint only |
 
 On these builds L1.25 covers 68 modules. L1.27 must separately detect
@@ -156,10 +156,10 @@ compiling. Each of the 12 files must contain the exact kernel set in
 
 | CUDA | Targets | File / SM pairs | Entry reports |
 | --- | --- | ---: | ---: |
-| 12.6 | 75, 80, 86, 89, 90 | 60 | 1,330 |
-| 13.3 | 75, 80, 86, 89, 90, 100, 120 | 84 | 1,862 |
+| 12.6 | 75, 80, 86, 89, 90 | 60 | 1,335 |
+| 13.3 | 75, 80, 86, 89, 90, 100, 120 | 84 | 1,869 |
 
-Each target has 266 entries across all files. An entry needs matching
+Each target has 267 entries across all files. An entry needs matching
 function properties, both spill counters and a register summary. A device
 helper can have spill counts of its own. Those counts must also be zero,
 and helpers cannot satisfy a missing entry. Stack frame bytes are separate
