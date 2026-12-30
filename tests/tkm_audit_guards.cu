@@ -627,8 +627,40 @@ extern "C" int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.24b  Compact High-Density GPU Boundary Suite (--sanitizer-fast)
    ========================================================================= */
+extern "C" int tkm_audit_guard_arenas(TkmRuntime *, const float *, const float *,
+                                       float *, float *, size_t);
+
+static int check_guarded_residual(int strict_ieee, int verbose) {
+    enum { N = 3 * 66 };
+    float x[N], dy[N], y[N], dx[N];
+    for (int pass = 1; pass <= 2; ++pass) {
+        TkmRuntime *rt = tkm_audit_compile_dsl(
+            "input: 1x3x66\nflow:\n  r: { main: Scale(2), skip: Identity } -> Add",
+            1, 0, 0, 1, strict_ieee);
+        TKM_AUDIT_REQUIRE(rt);
+        for (int i = 0; i < N; ++i) {
+            x[i] = (float)(1 + i % 31) * (pass == 1 ? 0.125f : -0.25f);
+            dy[i] = (float)(1 + i % 7) * pass;
+            y[i] = dx[i] = NAN;
+        }
+        int ok = tkm_audit_guard_arenas(rt, x, dy, y, dx, N);
+        tkm_runtime_free(rt);
+        if (!ok) return 1;
+        for (int i = 0; i < N; ++i) {
+            if (y[i] != 3 * x[i] || dx[i] != 3 * dy[i]) {
+                tkm_audit_problem("Residual pass=%d index=%d y=%g dx=%g", pass, i, y[i], dx[i]);
+                return 1;
+            }
+        }
+    }
+    if (verbose) printf("  [Arena] guarded residual and accumulated gradient OK\n");
+    return 0;
+}
+
 extern "C" int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
     int fails = 0;
+
+    fails += check_guarded_residual(strict_ieee, verbose);
 
     /* 1. Multi-warp SoftmaxMSE / SoftmaxFocal (C=131 odd > 32) + NaN poison propagation */
     {
@@ -748,6 +780,13 @@ extern "C" int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose)
             float lg2 = tkm_runtime_step(rt_graph, x2, l2, 2e-3f);
             float le2 = tkm_audit_step_eager(rt_eager,   x2, l2, 2e-3f);
             int state2 = tkm_audit_compare_adamw_step(rt_graph, rt_eager, 2, &first_exec);
+            float lg3 = tkm_runtime_step(rt_graph, x1, l1, 0.5e-3f);
+            float le3 = tkm_audit_step_eager(rt_eager, x1, l1, 0.5e-3f);
+            int state3 = tkm_audit_compare_adamw_step(rt_graph, rt_eager, 3, &first_exec);
+            if (!state3 || !tkm_audit_close(lg3, le3, 1e-4)) {
+                printf("  [L1.24b Graph-vs-Eager Replay FAIL] state3=%d loss=(%g vs %g)\n", state3, lg3, le3);
+                fails++;
+            }
             if (!state1 || !state2 || !tkm_audit_close(lg1, le1, 1e-4) ||
                 !tkm_audit_close(lg2, le2, 1e-4)) {
                 printf("  [L1.24b Graph-vs-Eager Replay FAIL] state=%d/%d step1=(%.6f vs %.6f) step2=(%.6f vs %.6f)\n",

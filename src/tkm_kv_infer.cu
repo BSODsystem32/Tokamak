@@ -2123,6 +2123,13 @@ static int compare_subgraph_against_core_abi(const TkmGraph *sub_g, const TkmGra
     for (int gid = 0; gid < sub_g->num_groups; gid++) {
         const PlasmaGroup *a = &sub_g->groups[gid];
         const PlasmaGroup *b = &ref_g->groups[gid];
+        if (a->out_node_id != b->out_node_id || a->anchor_id != b->anchor_id ||
+            a->out_node_id < 0 || a->out_node_id >= sub_g->num_nodes ||
+            a->out_node_id >= ref_g->num_nodes ||
+            sub_g->nodes[a->out_node_id].dead != ref_g->nodes[b->out_node_id].dead) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s gid=%d invalid binding", label, gid);
+            return 0;
+        }
         if (a->out_node_id > logits_nid || sub_g->nodes[a->out_node_id].dead) continue;
         if (a->fwd_sig.grid_x != b->fwd_sig.grid_x ||
             a->fwd_sig.block_x != b->fwd_sig.block_x ||
@@ -2131,6 +2138,7 @@ static int compare_subgraph_against_core_abi(const TkmGraph *sub_g, const TkmGra
             a->is_vec4_pointwise != b->is_vec4_pointwise ||
             a->dup_of_group != b->dup_of_group ||
             strcmp(a->fwd_sig.func_name, b->fwd_sig.func_name) != 0 ||
+            strcmp(a->bwd_sig.func_name, b->bwd_sig.func_name) != 0 ||
             a->fwd_sig.num_args != b->fwd_sig.num_args ||
             a->bwd_sig.num_args != b->bwd_sig.num_args) {
             if (err_buf && err_cap > 0) {
@@ -2144,12 +2152,16 @@ static int compare_subgraph_against_core_abi(const TkmGraph *sub_g, const TkmGra
             }
             return 0;
         }
-        for (int k = 0; k < a->fwd_sig.num_args; k++) {
-            if (a->fwd_sig.args[k].kind != b->fwd_sig.args[k].kind ||
-                a->fwd_sig.args[k].node_id != b->fwd_sig.args[k].node_id ||
-                strcmp(a->fwd_sig.args[k].c_name, b->fwd_sig.args[k].c_name) != 0) {
+        for (int back = 0; back <= 1; ++back) {
+            const TkmKernelSig *x = back ? &a->bwd_sig : &a->fwd_sig;
+            const TkmKernelSig *y = back ? &b->bwd_sig : &b->fwd_sig;
+            if (x->num_args <= 0 || x->num_args > TKM_MAX_KARGS) return 0;
+            for (int k = 0; k < x->num_args; k++) {
+                const TkmKernelArg *lhs = &x->args[k], *rhs = &y->args[k];
+                if (lhs->kind == rhs->kind && lhs->node_id == rhs->node_id &&
+                    !strcmp(lhs->c_type, rhs->c_type) && !strcmp(lhs->c_name, rhs->c_name)) continue;
                 if (err_buf && err_cap > 0)
-                    snprintf(err_buf, err_cap, "%s gid=%d fwd arg[%d] mismatch", label, gid, k);
+                    snprintf(err_buf, err_cap, "%s gid=%d %s arg[%d] mismatch", label, gid, back ? "bwd" : "fwd", k);
                 return 0;
             }
         }
@@ -2165,7 +2177,7 @@ extern "C" int tkm_audit_verify_kv_subgraph_abi_parity(const TkmGraph *base_g, i
 
     TkmGraph ref_g;
     memset(&ref_g, 0, sizeof(ref_g));
-    tkm_graph_clone(&ref_g, base_g);
+    if (!tkm_graph_clone(&ref_g, base_g)) return 0;
     ref_g.batch_size = batch_sz;
     for (int i = logits_nid + 1; i < ref_g.num_nodes; i++) ref_g.nodes[i].dead = 1;
     for (int i = 0; i < ref_g.num_nodes; i++) { ref_g.nodes[i].H = 1; ref_g.nodes[i].W = seq_len; }

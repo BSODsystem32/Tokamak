@@ -53,6 +53,7 @@ void tkm_gdn_chunk_wy_bwd(const __half *QKV_h, const __half *dOut_h,
                           float *wy_ws, int use_ext_gates,
                           int B, int T_len, int H, int D, int is_bf16, cudaStream_t stream);
 
+extern "C" void tkm_audit_trace_fc(TkmRuntime *rt, int *counts);
 extern "C" int tkm_audit_check_runtime_pointers(const TkmRuntime *rt);
 extern "C" int tkm_st_node_hook_w_info(const TkmRuntime *rt, int nid, int *w1_len, int *w2_len);
 extern "C" int tkm_st_read_hook_weights(TkmRuntime *rt, int nid, float *h_w1, float *h_w2);
@@ -371,6 +372,11 @@ extern "C" int test_1_1_staircase_reduction_boundaries(int strict_ieee, int verb
             float *out = (float*)malloc(elems * sizeof(float));
             TKM_AUDIT_REQUIRE(in && out);
             /* A failed readback must leave the comparison buffer untouched. */
+            std::vector<float> sentinel(elems + 1, 19.0f);
+            if (tkm_audit_read_arena_f32(rt, 0, 0, sentinel.data(), elems + 1) ||
+                tkm_audit_read_arena_f32(rt, 0, 1, sentinel.data(), 1) ||
+                tkm_audit_read_arena_f32(rt, 0, 0, sentinel.data(), SIZE_MAX) || sentinel[0] != 19.0f)
+                { tkm_runtime_free(rt); free(in); free(out); return TKM_AUDIT_ERROR; }
             double untouched = 123.0;
             if (tkm_audit_pull_arena_tensor(rt, -1, 0, &untouched, 1) ||
                 tkm_audit_pull_arena_tensor(rt, 0, 0, &untouched, 0) ||
@@ -518,7 +524,14 @@ extern "C" int test_1_1_crosstalk_and_qknorm_isolation(int strict_ieee, int verb
                 dout_f[i] = dv; dout_d[i] = (double)dv;
             }
 
+            int trace[2] = {};
+            tkm_audit_trace_fc(rt, trace);
             TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x_f, NULL, dout_f, 1, 42u, NULL));
+            tkm_audit_trace_fc(rt, NULL);
+            if (trace[0] != 0 || trace[1] != 1) {
+                tkm_audit_problem("Expected one fused QKV dispatch, got FC=%d QKV=%d", trace[0], trace[1]);
+                ++fails;
+            } else if (verbose) printf("  [Dispatch] one fused QKV, zero independent FCs\n");
             tkm_cpu_ref_forward(&ref, x_d, NULL, 0);
             tkm_cpu_ref_backward(&ref, NULL, dout_d);
 
@@ -546,7 +559,7 @@ extern "C" int test_1_1_crosstalk_and_qknorm_isolation(int strict_ieee, int verb
         TKM_AUDIT_REQUIRE(rt_inf != NULL);
         {
             if (tkm_audit_check_runtime_pointers(rt_inf) != 0) {
-                printf("  [L1.1 Conv1 Inference Ptr FAIL] 28x28x1->Conv(32) inference mode has NULL d_W_master (would crash GPU)!\n");
+                printf("  [L1.1 Conv1 Inference Ptr FAIL] 28x28x1->Conv(32) invalid inference arena, training graph or weight pointers\n");
                 fails++;
             } else if (verbose) {
                 printf("  [L1.1 Conv1 Inference Ptr PASS] Inference pointers valid\n");
@@ -4417,6 +4430,42 @@ extern "C" int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_iee
     return fails;
 }
 
+static bool arena_slice(size_t start, size_t bytes, size_t capacity) {
+    return bytes && !(start % 256) && start <= capacity && bytes <= capacity - start;
+}
+
+/* Validate the two-line header emitted by emit_sig_bounds and the exact
+   parameter sequence, including pointer qualifiers and argument names. */
+static bool emitted_signature(const char *src, const TkmKernelSig &sig) {
+    if (!src || sig.num_args <= 0 || sig.num_args > TKM_MAX_KARGS) return false;
+    char needle[96];
+    snprintf(needle, sizeof(needle), "\nvoid %s(", sig.func_name);
+    const char *p = strstr(src, needle);
+    if (!p || strstr(p + 1, needle)) return false;
+    const char *header = p;
+    while (header > src && header[-1] != '\n') --header;
+    char bounds[96];
+    snprintf(bounds, sizeof(bounds), "extern \"C\" __global__ __launch_bounds__(%d, ", sig.block_x);
+    if (strncmp(header, bounds, strlen(bounds))) return false;
+    const char *blocks = header + strlen(bounds);
+    if (*blocks < '1' || *blocks > '9' || blocks + strspn(blocks, "0123456789") != p - 1 ||
+        p[-1] != ')') return false;
+    p += strlen(needle);
+    auto space = [&]() { p += strspn(p, " \t\r\n"); };
+    auto token = [&](const char *word) {
+        space();
+        size_t n = strlen(word);
+        if (!n || strncmp(p, word, n)) return false;
+        p += n;
+        return true;
+    };
+    for (int i = 0; i < sig.num_args; ++i) {
+        if (i && !token(",")) return false;
+        if (!token(sig.args[i].c_type) || !strspn(p, " \t\r\n") || !token(sig.args[i].c_name)) return false;
+    }
+    return token(")") && token("{");
+}
+
 static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int batch,
                                         int enable_peephole, int enable_vertical,
                                         int strict_ieee, int verbose) {
@@ -4439,10 +4488,8 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
             }
             continue;
         }
-        if (ni->out_buf_id < 0 || (ni->out_offset % 256) != 0 ||
-            ni->out_offset + ni->out_bytes > g->total_arena_bytes ||
-            (ni->grad_offset % 256) != 0 ||
-            ni->grad_offset + ni->out_bytes > g->grad_arena_bytes) {
+        if (ni->out_buf_id < 0 || !arena_slice(ni->out_offset, ni->out_bytes, g->total_arena_bytes) ||
+            !arena_slice(ni->grad_offset, ni->out_bytes, g->grad_arena_bytes)) {
             printf("  [L1.0 Arena FAIL] %-32s | node #%d invalid arena slice [off=%zu, goff=%zu, bytes=%zu]\n",
                    label, i, ni->out_offset, ni->grad_offset, ni->out_bytes);
             errs++;
@@ -4481,6 +4528,10 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
     for (int i = 0; i < g->num_nodes; i++) {
         const TkmNode *ni = &g->nodes[i];
         if (ni->dead || ni->out_buf_id < 0) continue;
+        if (!arena_slice(ni->out_offset, ni->out_bytes, infer_arena)) {
+            printf("  [L1.0 InferArena FAIL] %s node #%d out of bounds\n", label, i);
+            ++errs;
+        }
         for (int j = i + 1; j < g->num_nodes; j++) {
             const TkmNode *nj = &g->nodes[j];
             if (nj->dead || nj->out_buf_id < 0) continue;
@@ -4501,6 +4552,11 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
         const PlasmaGroup *pg = &g->groups[gid];
         const TkmKernelSig *sigs[2] = { &pg->fwd_sig, &pg->bwd_sig };
         for (int s = 0; s < 2; s++) {
+            if (sigs[s]->num_args <= 0 || sigs[s]->num_args > TKM_MAX_KARGS) {
+                tkm_graph_free(g);
+                free(g);
+                return 1;
+            }
             for (int a = 0; a < sigs[s]->num_args; a++) {
                 const TkmKernelArg *ka = &sigs[s]->args[a];
                 if (ka->kind == KARG_IN_MAIN || ka->kind == KARG_OUT_MAIN || ka->kind == KARG_BRANCH_IN ||
@@ -4517,6 +4573,27 @@ static int audit_static_graph_and_nvrtc(const char *label, const char *dsl, int 
 
     /* 3. Verify generated CUDA C++ compiles cleanly through real in-memory NVRTC to PTX */
     char *cuda_src = tkm_codegen_cuda_string(g);
+    if (arena_slice(SIZE_MAX - 255, 512, SIZE_MAX)) ++errs;
+    for (int gid = 0; gid < g->num_groups; ++gid) {
+        const PlasmaGroup &pg = g->groups[gid];
+        if (pg.dup_of_group >= 0) continue;
+        for (const TkmKernelSig *sig : {&pg.fwd_sig, &pg.bwd_sig}) {
+            if (!emitted_signature(cuda_src, *sig)) {
+                printf("  [L1.0 ABI FAIL] %s declaration mismatch: %s\n", label, sig->func_name);
+                ++errs;
+            } else if (!gid) {
+                TkmKernelSig bad = *sig;
+                bad.args[0].c_type[0] = '!';
+                if (emitted_signature(cuda_src, bad)) ++errs;
+                bad = *sig;
+                --bad.num_args;
+                if (emitted_signature(cuda_src, bad)) ++errs;
+                bad = *sig;
+                bad.block_x = 0;
+                if (emitted_signature(cuda_src, bad)) ++errs;
+            }
+        }
+    }
     if (!cuda_src || !tkm_audit_nvrtc_verify_ptx(cuda_src, strict_ieee)) {
         printf("  [L1.0 NVRTC FAIL] %-32s | NVRTC failed to JIT-compile generated CUDA C++ to PTX!\n", label);
         errs++;

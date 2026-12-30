@@ -543,7 +543,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
                 rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p, grid64, rt->stream,
                 B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
                 n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-            return 1;
+            return TKM_FA2_MMA64;
         } else if (hd == 128 && is_bf16) {
             tkm_launch_mma64_bwd_dkv_inst<128, __nv_bfloat16>(
                 (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
@@ -551,21 +551,21 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
                 rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p, grid64, rt->stream,
                 B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
                 n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-            return 1;
+            return TKM_FA2_MMA64;
         } else if (hd == 64) {
             tkm_launch_mma64_bwd_dkv_inst<64, __half>(
                 Q_p, K_p, V_p, out_act, dout,
                 rt->nstate[nid].d_save_istd, dK_p, dV_p, grid64, rt->stream,
                 B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
                 n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-            return 1;
+            return TKM_FA2_MMA64;
         } else {
             tkm_launch_mma64_bwd_dkv_inst<128, __half>(
                 Q_p, K_p, V_p, out_act, dout,
                 rt->nstate[nid].d_save_istd, dK_p, dV_p, grid64, rt->stream,
                 B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
                 n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-            return 1;
+            return TKM_FA2_MMA64;
         }
     }
     if (hd == 64 && is_bf16) {
@@ -575,7 +575,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
             rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 80 && is_bf16) {
         k_gqa_flash_attn_tc_bwd_dkv<80, __nv_bfloat16><<<grid_kv, 64, 0, rt->stream>>>(
             (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
@@ -583,7 +583,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
             rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 96 && is_bf16) {
         k_gqa_flash_attn_tc_bwd_dkv<96, __nv_bfloat16><<<grid_kv, 64, 0, rt->stream>>>(
             (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
@@ -591,7 +591,7 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
             rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 128 && is_bf16) {
         k_gqa_flash_attn_tc_bwd_dkv<128, __nv_bfloat16><<<grid_kv, 64, 0, rt->stream>>>(
             (const __nv_bfloat16*)Q_p, (const __nv_bfloat16*)K_p, (const __nv_bfloat16*)V_p,
@@ -599,35 +599,35 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
             rt->nstate[nid].d_save_istd, (__nv_bfloat16*)dK_p, (__nv_bfloat16*)dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 64) {
         k_gqa_flash_attn_tc_bwd_dkv<64><<<grid_kv, 64, 0, rt->stream>>>(
             Q_p, K_p, V_p, out_act, dout,
             rt->nstate[nid].d_save_istd, dK_p, dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 80) {
         k_gqa_flash_attn_tc_bwd_dkv<80><<<grid_kv, 64, 0, rt->stream>>>(
             Q_p, K_p, V_p, out_act, dout,
             rt->nstate[nid].d_save_istd, dK_p, dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 96) {
         k_gqa_flash_attn_tc_bwd_dkv<96><<<grid_kv, 64, 0, rt->stream>>>(
             Q_p, K_p, V_p, out_act, dout,
             rt->nstate[nid].d_save_istd, dK_p, dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     } else if (hd == 128) {
         k_gqa_flash_attn_tc_bwd_dkv<128><<<grid_kv, 64, 0, rt->stream>>>(
             Q_p, K_p, V_p, out_act, dout,
             rt->nstate[nid].d_save_istd, dK_p, dV_p,
             B, Seq, n->q_heads, n->kv_heads, q_stride, kv_stride, sc, n->causal,
             n->attn_softcap, n->sliding_window, n->window_2d, n->W);
-        return 1;
+        return TKM_FA2_WMMA32;
     }
     return 0;
 }
@@ -667,17 +667,23 @@ extern "C" int tkm_audit_fa2_direct_fwd_bwd(
     dim3 gq((unsigned int)(B * Q_H),  1u + (Seq - 1u) / 32u, 1);
     dim3 gkv((unsigned int)(B * KV_H), 1u + (Seq - 1u) / 32u, 1);
 
-    if (mode_mask & 1) {
-        if (!tkm_gpu_launch_flash_attn_tc_fwd(&rt, &node, 0, Q_p, K_p, V_p, O_p, gq, B, Seq, q_stride, kv_stride, sc)) return 0;
+    const int expected = use_mma64 ? TKM_FA2_MMA64 : TKM_FA2_WMMA32;
+    auto launched = [&](int actual, const char *stage) {
         CUDA_CHECK(cudaGetLastError());
+        if (actual == expected) return true;
+        fprintf(stderr, "[FA2 dispatch] %s expected=%s actual=%s\n", stage,
+                use_mma64 ? "MMA64" : "WMMA32",
+                actual == TKM_FA2_MMA64 ? "MMA64" : actual == TKM_FA2_WMMA32 ? "WMMA32" : "none");
+        return false;
+    };
+    if (mode_mask & 1) {
+        if (!launched(tkm_gpu_launch_flash_attn_tc_fwd(&rt, &node, 0, Q_p, K_p, V_p, O_p, gq, B, Seq, q_stride, kv_stride, sc), "fwd")) return 0;
     }
     if (mode_mask & 2) {
-        if (!tkm_gpu_launch_flash_attn_tc_bwd_dq(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dQ_p, gq, B, Seq, q_stride, kv_stride, sc)) return 0;
-        CUDA_CHECK(cudaGetLastError());
+        if (!launched(tkm_gpu_launch_flash_attn_tc_bwd_dq(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dQ_p, gq, B, Seq, q_stride, kv_stride, sc), "bwd_dq")) return 0;
     }
     if (mode_mask & 4) {
-        if (!tkm_gpu_launch_flash_attn_tc_bwd_dkv(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dK_p, dV_p, gkv, B, Seq, q_stride, kv_stride, sc)) return 0;
-        CUDA_CHECK(cudaGetLastError());
+        if (!launched(tkm_gpu_launch_flash_attn_tc_bwd_dkv(&rt, &node, 0, Q_p, K_p, V_p, O_p, dO_p, dK_p, dV_p, gkv, B, Seq, q_stride, kv_stride, sc), "bwd_dkv")) return 0;
     }
     return 1;
 }

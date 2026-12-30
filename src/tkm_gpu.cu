@@ -4680,6 +4680,7 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                     }
                     break;
                 }
+                if (rt->audit_fc_counts) ++rt->audit_fc_counts[n->op == OP_FC_QKV_FUSED];
                 tkm_gpu_exec_fc_or_quant_lora_fwd(rt, i, n, rows, in_ptr, out_ptr);
                 break;
             }
