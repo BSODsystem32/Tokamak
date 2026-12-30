@@ -20,6 +20,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  AUDIT_ROOT: tokamak-audit-${{ github.run_id }}-${{ github.run_attempt }}
+
 jobs:
   build-and-verify:
     name: Build & Multi-Tier Verify (${{ matrix.os }}${{ matrix.suffix }})
@@ -91,7 +94,8 @@ jobs:
           python3 scripts/ci/metrics.py phase "Static multi-SM spill"
           python3 -B tests/test_spill_reports.py
           TKM_SPILL_JOBS=4 TKM_SPILL_THREADS=1 \
-          TKM_EXPECTED_CUDA='${{ matrix.cuda }}' TKM_SPILL_VERBOSE=1 sh scripts/check_spills.sh
+          TKM_EXPECTED_CUDA='${{ matrix.cuda }}' TKM_SPILL_VERBOSE=1 \
+          python3 tests/run_audit.py static --cuda ${{ matrix.cuda }} --out "$RUNNER_TEMP/$AUDIT_ROOT/static"
           python3 scripts/ci/metrics.py phase "SDK packaging and CLI"
           ./sdk_minimal --help > /dev/null
           ./sdk_minimal --batch 2 --infer
@@ -126,8 +130,14 @@ jobs:
           python3 tests/test_audit_workspace.py
           python3 tests/test_audit_operators.py
           python3 tests/test_audit_profile.py
+          python3 tests/test_audit_scheduler.py
+          python3 tests/test_audit_round.py
+          python3 tests/test_audit_verify.py
+          python3 tests/test_audit_workflows.py
           python3 scripts/ci/metrics.py phase "Headless and strict audits"
-          python3 tests/audit_contract.py --ci
+          python3 tests/audit_contract.py
+          python3 tests/run_audit.py ci --cuda ${{ matrix.cuda }} --out "$RUNNER_TEMP/$AUDIT_ROOT/ci"
+          python3 tests/run_audit.py ci-strict --cuda ${{ matrix.cuda }} --out "$RUNNER_TEMP/$AUDIT_ROOT/ci-strict"
 
           python3 scripts/ci/metrics.py phase "Code generation"
           ./tkm inspect models/tiny_llama_lm.tkm --batch 2 --emit generated_tiny_llama.cu
@@ -174,7 +184,7 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           python -B tests\spill_windows.py
           if %ERRORLEVEL% neq 0 exit /b 1
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_spills.ps1 -LintOnly
+          python tests\run_audit.py lint --cuda ${{ matrix.cuda }} --out "%RUNNER_TEMP%\%AUDIT_ROOT%\lint"
           if %ERRORLEVEL% neq 0 exit /b 1
           tkm.exe verify-registry
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -192,6 +202,14 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_profile.py
           if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_scheduler.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_round.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_verify.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_workflows.py
+          if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_reports.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_workspace.py
@@ -200,7 +218,11 @@ jobs:
           if %ERRORLEVEL% neq 0 exit /b 1
           python scripts\ci\metrics.py phase "Headless and strict audits"
           if %ERRORLEVEL% neq 0 exit /b 1
-          python tests\audit_contract.py --ci
+          python tests\audit_contract.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\run_audit.py ci --cuda ${{ matrix.cuda }} --out "%RUNNER_TEMP%\%AUDIT_ROOT%\ci"
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\run_audit.py ci-strict --cuda ${{ matrix.cuda }} --out "%RUNNER_TEMP%\%AUDIT_ROOT%\ci-strict"
           if %ERRORLEVEL% neq 0 exit /b 1
           python scripts\ci\metrics.py phase "Code generation and CLI"
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -234,6 +256,14 @@ jobs:
           CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit || steps.cuda-windows.outputs.cache-hit }}
           CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source || steps.cuda-windows.outputs.source }}
         run: python scripts/ci/metrics.py report
+
+      - name: Preserve audit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: audit-ci-${{ matrix.os }}-cuda-${{ matrix.cuda }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.AUDIT_ROOT }}/
+          if-no-files-found: error
 
       - name: Publish validated Windows toolkit
         if: >-
@@ -276,7 +306,7 @@ jobs:
           python3 scripts/ci/metrics.py phase "Sanitized build"
           make -j"$(nproc)" SANITIZE=1 tkm_audit
           python3 scripts/ci/metrics.py phase "Sanitized audit"
-          ./tkm_audit --headless --verbose
+          python3 tests/run_audit.py asan --cuda 12.6 --out "$RUNNER_TEMP/$AUDIT_ROOT/asan"
 
       - name: Summarize sanitizer phases
         if: ${{ !cancelled() && steps.timing.outcome == 'success' }}
@@ -285,6 +315,14 @@ jobs:
           CI_CUDA_CACHE_HIT: ${{ steps.cuda-linux.outputs.cache-hit }}
           CI_CUDA_SOURCE: ${{ steps.cuda-linux.outputs.source }}
         run: python3 scripts/ci/metrics.py report
+
+      - name: Preserve audit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: audit-asan-cuda-12.6-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ env.AUDIT_ROOT }}/
+          if-no-files-found: error
 
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
@@ -311,11 +349,12 @@ jobs:
             python3 tests/test_audit_reports.py --gpu
             python3 tests/test_audit_workspace.py --gpu
             python3 tests/test_audit_operators.py --gpu
-            ./tkm_audit --require-gpu --sanitizer-fast
-            make gate MULTI_SM=1
-            ./tkm_audit --require-gpu -f qknorm_dimensions --strict-ieee --verbose
+            python3 tests/test_audit_round.py --gpu
+            python3 tests/run_audit.py gpu-fast --out "$RUNNER_TEMP/$AUDIT_ROOT/gpu-fast"
+            python3 tests/run_audit.py gate --out "$RUNNER_TEMP/$AUDIT_ROOT/gate"
+            python3 tests/run_audit.py gpu-qknorm --out "$RUNNER_TEMP/$AUDIT_ROOT/gpu-qknorm"
             TKM_NO_CACHE=1 ./tkm_audit --require-gpu --fail-on-skip -f nvrtc_targets --verbose
-            ./tkm_audit --require-gpu -f spill --all-archs -v
+            python3 tests/run_audit.py gpu-spill --out "$RUNNER_TEMP/$AUDIT_ROOT/gpu-spill"
           } 2>&1 | tee "$RUNNER_TEMP/tokamak-gpu-gate.log"
 
       - name: Preserve hardware verification evidence
@@ -323,5 +362,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gpu-gate-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tokamak-gpu-gate.log
+          path: |
+            ${{ runner.temp }}/tokamak-gpu-gate.log
+            ${{ runner.temp }}/${{ env.AUDIT_ROOT }}/
+          if-no-files-found: error
           retention-days: 14

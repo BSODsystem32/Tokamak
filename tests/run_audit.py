@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from audit_contract import report_execution
 from audit_verify import PROFILES, require, verify
 
 WINDOWS = os.name == "nt"
@@ -74,6 +75,19 @@ def report(directory, record):
             print(message, file=dst)
 
 
+def show_evidence(profile, path):
+    """Keep CI diagnostics in the job log and the full command in its artifact."""
+    if profile not in ("static", "ci", "ci-strict"):
+        return
+    with path.open(encoding="utf-8", errors="replace") as src:
+        for line in src:
+            entry = line.strip()
+            if entry.startswith(("[ENTRY]", "[0-SPILL]", "[Tokamak Zero-Spill]", "[PASS]",
+                                 "[L1.27 Spill Gate Controls PASS]", "[L1.25 Multi-Arch",
+                                 ">>> [AUDIT RESULT:", "[AUDIT RESULT:")):
+                print(entry.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def run(profile, directory, expected_cuda=None):
     # Never consume a previous command's JSON, even after an abrupt termination.
     directory.mkdir(parents=True, exist_ok=False)
@@ -94,9 +108,21 @@ def run(profile, directory, expected_cuda=None):
         if profile not in STATIC:
             record["exe_sha256"] = digest(EXE)
         print(f"Running {profile} at {record['sha']} with nvcc {record['nvcc']}", flush=True)
-        with (directory / "command.log").open("xb") as log:
-            record["exit_code"] = subprocess.run(args, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
-        result = verify(profile, directory, record["cuda"], record["exit_code"])
+        path = directory / "command.log"
+        with path.open("xb") as log:
+            before = time.monotonic_ns()
+            proc = subprocess.run(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+            record["command_ms"] = (time.monotonic_ns() - before) / 1_000_000
+            record["exit_code"] = proc.returncode
+        result = None
+        try:
+            result = verify(profile, directory, record["cuda"], record["exit_code"])
+        finally:
+            if profile in ("ci", "ci-strict"):
+                output = path.read_text(encoding="utf-8", errors="replace")
+                record["ci"] = report_execution(proc, output, profile == "ci-strict", PROFILES[profile][0],
+                                                record["command_ms"], evidence_ok=result is not None)
+        show_evidence(profile, path)
         if profile in ("static", "gate"):
             require(result["static"]["parser"] == ("powershell" if WINDOWS else "awk"),
                     "wrong static evidence for this platform")
@@ -105,7 +131,7 @@ def run(profile, directory, expected_cuda=None):
             require(digest(EXE) == record["exe_sha256"], "audit binary changed during verification")
         record["result"] = result
         record["status"] = "PARTIAL" if result.get("summary", {}).get("partial") else "PASS"
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.CalledProcessError) as exc:
         record["error"] = str(exc)
         print(f"{profile}: {exc}. See {directory}", file=sys.stderr)
     finally:

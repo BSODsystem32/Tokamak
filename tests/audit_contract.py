@@ -52,20 +52,27 @@ def check_execution(log, expected, strict):
     return len(rows), int(banners[0][2])
 
 
-def run_mode(exe, strict, expected, options):
+def report_execution(result, log, strict, expected, elapsed_ms, *, evidence_ok=True):
+    """Verify a captured command without launching another audit."""
     mode = "strict" if strict else "default"
+    verified, jobs = 0, "unknown"
+    try:
+        result.check_returncode()
+        if evidence_ok:
+            verified, jobs = check_execution(log, expected, strict)
+        return dict(verified=verified, jobs=jobs)
+    finally:
+        print(f"[CI audit] mode={mode} elapsed_ms={elapsed_ms:.3f} exit={result.returncode} "
+              f"verified={verified}/{len(expected)} jobs={jobs}", flush=True)
+
+
+def run_mode(exe, strict, expected, options):
     start = time.monotonic_ns()
     result = subprocess.run([str(exe), "--headless", *options, "--verbose"], stdout=subprocess.PIPE)
     elapsed_ms = (time.monotonic_ns() - start) / 1_000_000
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.buffer.flush()
-    verified, jobs = 0, "unknown"
-    try:
-        result.check_returncode()
-        verified, jobs = check_execution(result.stdout.decode("utf-8", errors="replace"), expected, strict)
-    finally:
-        print(f"[CI audit] mode={mode} elapsed_ms={elapsed_ms:.3f} exit={result.returncode} "
-              f"verified={verified}/{len(expected)} jobs={jobs}", flush=True)
+    report_execution(result, result.stdout.decode("utf-8", errors="replace"), strict, expected, elapsed_ms)
 
 
 def run_ci(exe):
