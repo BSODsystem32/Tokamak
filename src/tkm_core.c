@@ -2783,6 +2783,8 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
     }
     int num_placed = 0;
     size_t peak_bytes = 0;
+    size_t nc = 1;
+    cands[0] = 0;
 
     for (int i = 0; i < N; i++) {
         TkmNode *n = &g->nodes[i];
@@ -2794,13 +2796,7 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
         size_t best_grow_off    = peak_bytes;
         size_t best_grow_peak   = peak_bytes + bytes;
 
-        int nc = 0;
-        cands[nc++] = 0;
-        for (int p = 0; p < num_placed; p++) {
-            cands[nc++] = g->nodes[placed_ids[p]].out_offset + g->nodes[placed_ids[p]].out_bytes;
-        }
-
-        for (int c = 0; c < nc; c++) {
+        for (size_t c = 0; c < nc; c++) {
             size_t cand = cands[c];
             size_t next_blk = (size_t)-1;
             if (range_conflicts(g, placed_ids, num_placed, n, cand, bytes, &next_blk))
@@ -2828,6 +2824,15 @@ void tkm_plan_memory_ex(TkmGraph *g, int training_enabled) {
             peak_bytes    = best_grow_peak;
         }
         placed_ids[num_placed++] = i;
+
+        /* Placed slices never move during this plan. Reusing a slice can
+           repeat its end offset thousands of times in deep graphs. Keep
+           each candidate once in first-seen order, but keep every live
+           interval in placed_ids for the conflict and gap checks. */
+        size_t end = n->out_offset + bytes;
+        size_t c = 0;
+        while (c < nc && cands[c] != end) ++c;
+        if (c == nc) cands[nc++] = end;
     }
 
     free(cands);

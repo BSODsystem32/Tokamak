@@ -4589,6 +4589,50 @@ static int prepare_static_graph(const char *label, const char *dsl, int batch, i
     return errs > 0 ? 1 : 0;
 }
 
+/* A later occupant of a reused address stays live through the skip
+   connection. Deduplicating candidate addresses must not hide it.
+   The wide FC also leaves a two-unit gap that gets split on reuse. */
+static bool check_arena_candidate_reuse(void) {
+    const char *dsl =
+        "input: 1x1x8\nflow:\n"
+        "  s0: FC(8)\n  s1: FC(8)\n  s2: FC(8)\n  s3: FC(8)\n"
+        "  wide: FC(256)\n"
+        "  h: { a: FC(8), b: @s2 -> FC(8) } -> Add\n"
+        "  out: FC(8) -> MSELoss\n";
+    // Offsets in 256-byte units from the exhaustive best-fit placement.
+    const size_t expected[][11] = {
+        {0, 1, 2, 1, 2, 3, 2, 3, 1, 4, 3},
+        {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11}
+    };
+    const size_t slots = sizeof(expected[0]) / sizeof(expected[0][0]);
+    TkmGraph g = {};
+    tkm_parse_dsl(&g, dsl, 1);
+    tkm_optimize_and_bind(&g);
+    bool ok = true;
+    for (int train : {0, 1, 0}) {
+        tkm_plan_memory_ex(&g, train);
+        size_t slot = 0;
+        for (int i = 0; i < g.num_nodes; ++i) {
+            const TkmNode &n = g.nodes[i];
+            if (n.dead || n.out_buf_id < 0) continue;
+            if (slot >= slots || n.out_offset != 256u * expected[train][slot] ||
+                n.grad_offset != (train ? 256u * expected[1][slot] : 0u) ||
+                n.out_bytes != (slot == 5 ? 512u : 256u)) {
+                printf("  [L1.0 Arena FAIL] train=%d slot=%zu offset=%zu bytes=%zu\n",
+                       train, slot, n.out_offset, n.out_bytes);
+                ok = false;
+                break;
+            }
+            ++slot;
+        }
+        if (slot != slots || g.total_arena_bytes != (train ? 3072u : 1280u) ||
+            g.grad_arena_bytes != (train ? 3072u : 0u)) ok = false;
+        if (!ok) break;
+    }
+    tkm_graph_free(&g);
+    return ok;
+}
+
 extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose) {
     static const struct { const char *name; const char *dsl; int batch; int peep; int vert; } cases[] = {
         { "Vision RGB 17-Op Aug + ResNet",
@@ -4759,6 +4803,11 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
         if (!job.ok || results[i].failed) ++fails;
         free(job.compile_log);
         free(job.cuda_src);
+    }
+
+    if (!check_arena_candidate_reuse()) {
+        printf("  [L1.0 Arena FAIL] repeated endpoint placement or replanning\n");
+        ++fails;
     }
 
     /* v12.1.0 Headless Dynamic IR (>4096 nodes / >1024 groups), Clone & Optimizer Schedule Parse */
