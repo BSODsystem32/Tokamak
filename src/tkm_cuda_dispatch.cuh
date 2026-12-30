@@ -18,6 +18,16 @@ static inline bool tkm_audit_launch_fits(size_t x, size_t y, size_t z, dim3 bloc
            fixed <= limit && dynamic <= limit - fixed;
 }
 
+/* Zero still requests the generic fallback. Nonzero identifies the actual
+   successful host launch branch without device instrumentation. */
+enum { TKM_FA2_WMMA32 = 1, TKM_FA2_MMA64 = 2 };
+
+static inline bool tkm_audit_fa2_matches(int use_mma64, int actual) {
+    return actual == (use_mma64 ? TKM_FA2_MMA64 : TKM_FA2_WMMA32);
+}
+
+static inline bool tkm_audit_fa2_supported(int major) { return major >= 8; }
+
 /* The reference path uses 32-row blocks and signed strides. Bound the
    reference even when testing MMA64, which may fall back at dispatch. */
 static inline bool tkm_audit_fa2_shape(int batch, int seq, int q, int kv, int hd) {

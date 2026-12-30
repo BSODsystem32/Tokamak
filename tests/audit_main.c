@@ -195,7 +195,56 @@ static int has_tag(const char *tags, const char *tag) {
     return 0;
 }
 
+typedef struct {
+    const char *name;
+    const char *ids[5]; /* NULL terminated */
+} SanProfile;
+
+static const SanProfile profiles[] = {
+    {"attention", {"L1.23c"}},
+    {"kv", {"L1.38", "L1.38b", "L1.38c", "L1.39"}},
+    {"fusion", {"L1.1b", "L1.31", "L1.33"}},
+    {"quant", {"L1.23b"}},
+    {"moe", {"L1.12.QuantMoE", "L1.12.MoEKV", "L1.12.GroupedMoE"}}
+};
+
+/* A profile is an ordered set of exact GPU cases, including children.
+   Use the same runner for a plan, listing, execution and report. */
+static const AuditCase *profile_case(const char *id, TkmAuditPart *key) {
+    *key = PART_ROOT;
+    for (size_t i = 1; i < ARRAY_LEN(parts); ++i) {
+        if (strcmp(id, parts[i].id)) continue;
+        if (parts[i].mode != GPU_PART) return NULL;
+        *key = (TkmAuditPart)i;
+        id = parts[i].owner;
+        break;
+    }
+    for (size_t i = 0; i < ARRAY_LEN(registry); ++i)
+        if (!strcmp(registry[i].id, id) && (*key || !(registry[i].flags & HOST))) return &registry[i];
+    return NULL;
+}
+
+static int check_profiles(void) {
+    for (size_t p = 0; p < ARRAY_LEN(profiles); ++p) {
+        const SanProfile *s = &profiles[p];
+        if (!s->ids[0] || s->ids[ARRAY_LEN(s->ids)-1]) return 0;
+        for (size_t q = 0; q < p; ++q)
+            if (!strcmp(s->name, profiles[q].name)) return 0;
+        for (int j = 0; s->ids[j]; ++j) {
+            TkmAuditPart key;
+            if (!profile_case(s->ids[j], &key)) return 0;
+            for (int k = 0; k < j; ++k)
+                if (!strcmp(s->ids[j], s->ids[k])) return 0;
+        }
+    }
+    return 1;
+}
+
 static int check_registry(void) {
+    if (!check_profiles()) {
+        fprintf(stderr, "[Audit Registry] Invalid sanitizer profile\n");
+        return 0;
+    }
     if (!check_parts()) {
         fprintf(stderr, "[Audit Registry] Duplicate or invalid subcase\n");
         return 0;
@@ -327,6 +376,7 @@ static void print_help(void) {
     printf("  --layer2              Run Layer 2 (Math/Tokenizer/Grammar/Image/Audio) only\n");
     printf("  --benchmark           Include event timing for benchmark cases only (GPU)\n");
     printf("  --latest              Run latest v13-v14 + Guard tests only (GPU)\n");
+    printf("  --sanitizer-profile P  Complete GPU suite for attention, kv, fusion, quant or moe\n");
     printf("  --sanitizer-fast      Run compact high-density GPU kernel boundary suite (for compute-sanitizer)\n");
     printf("  --auto                Select hardware when available (default)\n");
     printf("  --require-gpu         Fail if no CUDA device is available\n");
@@ -342,7 +392,8 @@ static void print_help(void) {
     printf("  --tag <tag>           Select an exact tag (see --plan)\n");
     printf("  --quick               Run a small smoke suite\n");
     printf("  --plan                Show selected descriptors without executing\n");
-    printf("  --self-test           Check the case registry without CUDA\n");
+    printf("  --self-test --inject NAME  Isolated rejection probe, see tests/test_audit_controls.py\n");
+    printf("  --self-test           Check registry and host controls without CUDA\n");
     printf("  --list                List matching audit cases without executing\n");
     printf("  -v, --verbose         Enable verbose diagnostics and compiler [Rule Hit] logs\n");
 }
@@ -355,10 +406,25 @@ int main(int argc, char **argv) {
 
     int help = 0, quick = 0, self_test = 0;
     const char *suite = NULL;
+    const SanProfile *profile = NULL;
+    if (argc == 4 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--inject"))
+        return tkm_audit_inject(argv[3]);
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
             help = 1;
+        } else if (!strcmp(arg, "--sanitizer-profile")) {
+            if (profile || i + 1 == argc) {
+                fprintf(stderr, "[Audit CLI] Supply one sanitizer profile\n");
+                return 2;
+            }
+            const char *name = argv[++i];
+            for (size_t p = 0; p < ARRAY_LEN(profiles); ++p)
+                if (!strcmp(name, profiles[p].name)) profile = &profiles[p];
+            if (!profile) {
+                fprintf(stderr, "[Audit CLI] Unknown sanitizer profile '%s'\n", name);
+                return 2;
+            }
         } else if (!strcmp(arg, "--layer1") || !strcmp(arg, "--layer2") ||
                    !strcmp(arg, "--benchmark") || !strcmp(arg, "--latest") || !strcmp(arg, "--quick") || !strcmp(arg, "--sanitizer-fast")) {
             if (suite && strcmp(suite, arg)) {
@@ -421,6 +487,13 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    if (profile) {
+        if (suite || g_exact || g_filter_substr || g_tag || g_subcases || force_headless || automatic || g_all_archs) {
+            fprintf(stderr, "[Audit CLI] A sanitizer profile selects its own complete GPU suite\n");
+            return 2;
+        }
+        require_gpu = fail_on_skip = 1;
+    }
     if (force_headless + require_gpu + automatic > 1) {
         fprintf(stderr, "[Audit CLI] Conflicting device modes\n");
         return 2;
@@ -443,7 +516,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[Audit CLI] --self-test must run alone\n");
             return 2;
         }
-        if (!check_registry()) return 1;
+        if (!check_registry() || !tkm_audit_control_checks()) return 1;
         printf("Audit registry OK: %zu cases\n", ARRAY_LEN(registry));
         return 0;
     }
@@ -512,7 +585,18 @@ int main(int argc, char **argv) {
     }
     if (!check_registry()) return 1;
     if (g_plan) printf("Execution plan (%d CPU workers, %d GPU workers)\n", tkm_audit_jobs(), has_gpu);
-    for (int layer = 1; layer <= 2; ++layer) {
+    if (profile) {
+        printf("Sanitizer profile: %s\n", profile->name);
+        for (int i = 0; profile->ids[i]; ++i) {
+            g_exact = profile->ids[i];
+            g_entered = 0;
+            const AuditCase *test = profile_case(g_exact, &g_part);
+            if (!test) return 1;
+            total_fails += run_case(test, strict_ieee, verbose);
+            if (g_cases_matched != i + 1 || (!g_list_only && fflush(stdout))) return 1;
+        }
+    }
+    for (int layer = 1; !profile && layer <= 2; ++layer) {
         if (!run_latest && !run_san_fast && !(layer == 1 ? run_l1 : run_l2)) continue;
         if (run_san_fast && layer == 2) continue;
         int layer_fails = 0;
