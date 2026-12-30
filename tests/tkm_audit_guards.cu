@@ -239,6 +239,63 @@ static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.27  Zero-spill gate negative control
    ========================================================================= */
+extern "C" int tkm_audit_parse_ptxas_log(const char *log, size_t size, int arch, int expect_entry,
+                                          char *err, size_t cap);
+
+static int test_spill_log_evidence(void) {
+#define ENTRY "ptxas info : Compiling entry function 'k' for 'sm_86'\r\n"
+#define PROPS "ptxas info : Function properties for k\r\n"
+#define COUNTS "  32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\r\n"
+#define USED "ptxas info : Used 16 registers\r\n"
+#define CLEAN ENTRY PROPS COUNTS USED
+    const struct { const char *log; int arch, expect, ok, spill; } cases[] = {
+        {CLEAN, 86, 1, 1, 0},
+        {CLEAN "ptxas info : Compiling entry function", 86, 1, 0, 0},
+        {CLEAN "ptxas info : Function properties for", 86, 1, 0, 0},
+        {"ptxas info : ? bytes gmem\n", 86, 0, 0, 0},
+        {ENTRY PROPS " 0 bytes spill stores, 0 bytes spill loads, 8 bytes spill loads\n" USED, 86, 1, 0, 0},
+        {CLEAN "Function properties for helper\n" COUNTS, 86, 1, 1, 0},
+        {"ptxas info : 0 bytes gmem\n", 86, 0, 1, 0},
+        {"ptxas info : 0 bytes gmem\n", 86, 1, 0, 0},
+        {NULL, 86, 1, 0, 0}, {"", 86, 0, 0, 0},
+        {"tkm_zero_spill_audit.cu: warning\n", 86, 1, 0, 0},
+        {CLEAN, 80, 1, 0, 0},
+        {ENTRY PROPS COUNTS, 86, 1, 0, 0},
+        {CLEAN ENTRY PROPS USED, 86, 1, 0, 0},
+        {ENTRY "Function properties for other\n" COUNTS USED, 86, 1, 0, 0},
+        {ENTRY PROPS " 0 bytes spill stores\n" USED, 86, 1, 0, 0},
+        {ENTRY PROPS " -0 bytes spill stores, 0 bytes spill loads\n" USED, 86, 1, 0, 0},
+        {ENTRY PROPS " ? bytes spill stores, 0 bytes spill loads\n" USED, 86, 1, 0, 0},
+        {ENTRY PROPS " 4 bytes spill stores, 0 bytes spill loads\n" USED, 86, 1, 0, 1},
+        {CLEAN ENTRY PROPS " 0 bytes spill stores, 8 bytes spill loads\n" USED, 86, 1, 0, 1}
+    };
+    static const char padded[] = CLEAN "\0";
+    static const char embedded[] = CLEAN "\0" ENTRY;
+#undef CLEAN
+#undef USED
+#undef COUNTS
+#undef PROPS
+#undef ENTRY
+    int fails = 0;
+    if (!tkm_audit_parse_ptxas_log(padded, sizeof(padded), 86, 1, NULL, 0) ||
+        tkm_audit_parse_ptxas_log(embedded, sizeof(embedded), 86, 1, NULL, 0) ||
+        tkm_audit_parse_ptxas_log(padded, strlen(padded), 86, 1, NULL, 0)) {
+        printf("  [L1.27 Spill parser FAIL] log termination\n");
+        ++fails;
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char err[320] = {0};
+        size_t size = cases[i].log ? strlen(cases[i].log) + 1 : 0;
+        int ok = tkm_audit_parse_ptxas_log(cases[i].log, size, cases[i].arch, cases[i].expect, err, sizeof(err));
+        if (ok != cases[i].ok || (!ok && (cases[i].spill ? strncmp(err, "SPILL ", 6)
+                                                         : strncmp(err, "INCONCLUSIVE ", 13)))) {
+            printf("  [L1.27 Spill parser FAIL] fixture %zu, ok=%d err='%s'\n", i, ok, err);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
 static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
     /* 1024 threads x 2 CTAs/SM => <= 32 registers/thread; 64 volatile loads must stay live. */
     const char *probe =
@@ -264,13 +321,18 @@ static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
     char err_neg[320] = {0}, err_pos[320] = {0};
     int neg_ok = tkm_audit_nvrtc_verify_zero_spill_ex(probe, 0, strict_ieee, 0, err_neg, sizeof(err_neg));
     int pos_ok = tkm_audit_nvrtc_verify_zero_spill_ex(clean, 0, strict_ieee, 0, err_pos, sizeof(err_pos));
-    int fails = 0;
-    if (neg_ok || strstr(err_neg, "spill") == NULL) {
+    int fails = test_spill_log_evidence();
+    if (neg_ok || strncmp(err_neg, "SPILL ", 6) != 0) {
         printf("  [L1.27 Spill Gate Negative Control FAIL] register-starved probe was NOT rejected (err='%s')\n", err_neg);
         fails++;
     }
     if (!pos_ok) {
         printf("  [L1.27 Spill Gate Positive Control FAIL] trivial kernel rejected: %s\n", err_pos);
+        fails++;
+    }
+    /* A second identical compile must still have usable ptxas evidence. */
+    if (pos_ok && !tkm_audit_nvrtc_verify_zero_spill_ex(clean, 0, strict_ieee, 0, err_pos, sizeof(err_pos))) {
+        printf("  [L1.27 Spill Gate Repeat Control FAIL] missing repeat evidence: %s\n", err_pos);
         fails++;
     }
     if (verbose && fails == 0) {
