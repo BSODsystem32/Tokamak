@@ -53,12 +53,13 @@ struct CompilePool {
 };
 
 static void compile_ptx(TkmCompileJob *job) {
-    job->ok = tkm_audit_nvrtc_ptx_log(job->cuda_src, job->strict_ieee, &job->compile_log);
+    job->ok = tkm_audit_nvrtc_ptx_log(tkm_audit_current_round(), job->cuda_src,
+                                      job->strict_ieee, &job->compile_log);
 }
 
 static void compile_spill(TkmCompileJob *job) {
-    job->ok = tkm_audit_nvrtc_verify_zero_spill_ex(job->cuda_src, job->is_bf16, job->strict_ieee,
-                                                   job->all_archs, job->err, sizeof(job->err));
+    job->ok = tkm_audit_nvrtc_spill_job(tkm_audit_current_round(), job->cuda_src, job->is_bf16,
+                                        job->strict_ieee, job->all_archs, job->err, sizeof(job->err));
 }
 
 static void drain(CompilePool *pool) {
@@ -118,11 +119,27 @@ extern "C" int tkm_audit_compile_jobs(TkmCompileJob *jobs, int n, int spill, int
     pool.jobs = jobs;
     pool.count = n;
     pool.work = spill ? compile_spill : compile_ptx;
+    TkmAuditRound *round = tkm_audit_current_round();
+    unsigned before[3], after[3];
+    if (round) tkm_audit_round_counts(round, before);
     double start = tkm_audit_start_stage();
     int workers = dispatch(&pool, tkm_audit_compile_limit());
     tkm_audit_elapsed(STAGE_COMPILE, start);
-    for (int i = 0; i < n; ++i)
+    bool passed = true;
+    for (int i = 0; i < n; ++i) {
         TKM_AUDIT_REQUIRE(jobs[i].completed == 1);
+        if (!jobs[i].ok) passed = false;
+    }
+    if (round) {
+        tkm_audit_round_counts(round, after);
+        unsigned requested = after[0] - before[0], verified = after[1] - before[1];
+        unsigned reused = after[2] - before[2];
+        tkm_audit_record_compilations(requested, verified, reused);
+        if (verbose)
+            printf("  [NVRTC reuse] target=%s requested=%u verified=%u reused=%u\n",
+                   spill ? "CUBIN" : "PTX", requested, verified, reused);
+        if (passed) TKM_AUDIT_REQUIRE(requested >= (unsigned)n && verified + reused == requested);
+    }
     if (verbose)
         printf("  [NVRTC batch] target=%s jobs=%d workers=%d limit=%d budget_mb=%d\n",
                spill ? "CUBIN" : "PTX", n, workers, tkm_audit_compile_limit(), tkm_audit_compile_mb());

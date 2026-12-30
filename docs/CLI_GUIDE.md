@@ -51,6 +51,31 @@ effective limit and `--verbose` for actual worker and job counts.
 Run `python tests/test_audit_scheduler.py` to compare serial and parallel
 coverage and check memory limits.
 
+For a single GPU verification round, use
+`tkm_audit --verify-round --verbose --json results`. The runner stops on the
+first failing pass. It requires a GPU, runs the default suite, repeats Layer 1
+with strict NVRTC math and ends with headless all-arch coverage. Each pass
+starts with fresh fixtures and writes a separate new file
+(`results.gpu.json`, `results.strict.json`, `results.headless.json`).
+Use a new prefix. A failed round can leave earlier reports in place.
+Check the process exit code and all three summaries. Existing single-suite
+commands, static spill checks and Compute Sanitizer remain independent.
+
+Only successful L1.0 PTX and L1.25 per-SM CUBIN checks can be reused.
+The in-memory key compares the complete source including standalone prelude,
+virtual file name, Toolkit and NVRTC versions, dtype, math, output kind and
+ordered options including the architecture. Each new CUBIN requires the
+normal verbose spill evidence. Controls, runtime compilation and GPU tests
+always run. No proof survives process exit. The `nvrtc` case object reports
+`requested`, freshly `verified` and `reused` counts. Standalone reproduction
+commands check the case independently.
+
+Use `--independent` with `--verify-round` to bypass reuse. The round accepts
+`--jobs`, `--compile-memory-mb`, `--verbose`, `--fail-on-skip`, `--json PREFIX`
+and optional `--case` for L1.0, L1.25 (including its children) or L1.27.
+A selected case only verifies that subset. Run
+`python tests/test_audit_round.py --gpu` for the paired regression.
+
 Each execution gets a fresh fixture directory under the system temporary
 directory. Set `TKM_AUDIT_TMPDIR` to an existing writable parent to override
 the location. Relative report paths resolve in the original caller directory,
