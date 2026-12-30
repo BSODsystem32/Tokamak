@@ -141,7 +141,7 @@ static void print_help(void) {
     printf("  --strict-ieee         Disable --use_fast_math in NVRTC\n");
     printf("  --all-archs           Verify all supported SM architectures in NVRTC zero-spill audit\n");
     printf("  -f, --filter <substr> Run only cases whose ID or description matches <substr> (case-insensitive)\n");
-    printf("  -j, --jobs <N>        Worker thread count for parallel NVRTC verification\n");
+    printf("  -j, --jobs <N>        NVRTC spill workers (1..64)\n");
     printf("  --list                List matching audit cases without executing\n");
     printf("  -v, --verbose         Enable verbose diagnostics and compiler [Rule Hit] logs\n");
 }
@@ -152,24 +152,62 @@ int main(int argc, char **argv) {
     int verbose = 0;
     int force_headless = 0;
 
+    int help = 0;
+    const char *suite = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            print_help();
-            return 0;
-        } else if (!strcmp(argv[i], "--layer1"))          { run_l1 = 1; run_l2 = 0; }
-        else if (!strcmp(argv[i], "--layer2"))            { run_l1 = 0; run_l2 = 1; }
-        else if (!strcmp(argv[i], "--latest"))            { run_latest = 1; run_l1 = 0; run_l2 = 0; }
-        else if (!strcmp(argv[i], "--sanitizer-fast"))    { run_san_fast = 1; run_l1 = 0; run_l2 = 0; }
-        else if (!strcmp(argv[i], "--strict-ieee"))       { strict_ieee = 1; }
-        else if (!strcmp(argv[i], "--all-archs"))         { g_all_archs = 1; }
-        else if (!strcmp(argv[i], "--headless"))          { force_headless = 1; }
-        else if (!strcmp(argv[i], "--list"))              { g_list_only = 1; }
-        else if (!strcmp(argv[i], "--verbose") || !strcmp(argv[i], "-v")) { verbose = 1; }
-        else if ((!strcmp(argv[i], "--filter") || !strcmp(argv[i], "-f")) && i + 1 < argc) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+            help = 1;
+        } else if (!strcmp(arg, "--layer1") || !strcmp(arg, "--layer2") ||
+                   !strcmp(arg, "--latest") || !strcmp(arg, "--sanitizer-fast")) {
+            if (suite && strcmp(suite, arg)) {
+                fprintf(stderr, "[Audit CLI] Conflicting suites: %s and %s\n", suite, arg);
+                return 2;
+            }
+            suite = arg;
+            run_l1 = !strcmp(arg, "--layer1");
+            run_l2 = !strcmp(arg, "--layer2");
+            run_latest = !strcmp(arg, "--latest");
+            run_san_fast = !strcmp(arg, "--sanitizer-fast");
+        } else if (!strcmp(arg, "--strict-ieee")) strict_ieee = 1;
+        else if (!strcmp(arg, "--all-archs")) g_all_archs = 1;
+        else if (!strcmp(arg, "--headless")) force_headless = 1;
+        else if (!strcmp(arg, "--list")) g_list_only = 1;
+        else if (!strcmp(arg, "--verbose") || !strcmp(arg, "-v")) verbose = 1;
+        else if (!strcmp(arg, "--filter") || !strcmp(arg, "-f")) {
+            if (g_filter_substr || i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
+                fprintf(stderr, "[Audit CLI] Supply exactly one nonempty filter value\n");
+                return 2;
+            }
             g_filter_substr = argv[++i];
-        } else if ((!strcmp(argv[i], "--jobs") || !strcmp(argv[i], "-j")) && i + 1 < argc) {
-            g_jobs = atoi(argv[++i]);
+        } else if (!strcmp(arg, "--jobs") || !strcmp(arg, "-j")) {
+            const char *value = i + 1 < argc ? argv[++i] : "";
+            /* Bound the accumulator before multiplying, even for arbitrarily long input. */
+            int jobs = 0;
+            if (!g_jobs) {
+                for (const char *p = value; *p; ++p) {
+                    if (*p < '0' || *p > '9') { jobs = 0; break; }
+                    jobs = jobs * 10 + (*p - '0');
+                    if (jobs > 64) break;
+                }
+            }
+            if (jobs < 1 || jobs > 64) {
+                fprintf(stderr, "[Audit CLI] Supply --jobs once with a decimal integer in [1, 64]\n");
+                return 2;
+            }
+            g_jobs = jobs;
+        } else {
+            fprintf(stderr, "[Audit CLI] Unknown argument '%s'. See --help.\n", arg);
+            return 2;
         }
+    }
+    if (force_headless && (run_latest || run_san_fast)) {
+        fprintf(stderr, "[Audit CLI] %s requires a CUDA GPU, incompatible with --headless\n", suite);
+        return 2;
+    }
+    if (help) {
+        print_help();
+        return 0;
     }
 
     tkm_core_set_quiet_diag(!verbose);

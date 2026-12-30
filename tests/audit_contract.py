@@ -17,11 +17,11 @@ GPU = HOST | SAN | RECENT | {"L1.1a", "L1.1b"} | {f"L1.{i}" for i in range(2, 18
 SPILL = {"L1.25", "L1.27"}
 
 
-def command(exe, *options, success=True, env=None):
+def command(exe, *options, expected_exit=0, env=None):
     result = subprocess.run([str(exe), *options], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             encoding="utf-8", errors="replace", env=env, timeout=60)
-    if (result.returncode == 0) != success:
-        raise AssertionError(f"{options}: exit {result.returncode}\n{result.stdout[-750:]}")
+    if result.returncode != expected_exit:
+        raise AssertionError(f"{options}: expected exit {expected_exit}, got {result.returncode}\n{result.stdout[-750:]}")
     return result.stdout
 
 
@@ -80,18 +80,30 @@ def check(exe, gpu):
     check_list(exe, MATH, "--headless", "--layer2")
     check_list(exe, SPILL, "--headless", "-f", "SpIlL")
     check_list(exe, {"L1.38h"}, "--headless", "--filter", "kv_grid_limits")
-    miss = command(exe, "--headless", "-f", "no-such-audit-case", success=False)
+    miss = command(exe, "--headless", "-f", "no-such-audit-case", expected_exit=1)
     if "matched 0 audit cases" not in miss:
         raise AssertionError("missing zero-match diagnostic")
     hidden = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
-    for options, env in ((("--headless", "--latest"), None), (("--latest",), hidden)):
+    for options, env, code in ((("--headless", "--latest"), None, 2), (("--latest",), hidden, 1)):
         for extra in ((), ("--list",)):
-            rejected = command(exe, *options, *extra, env=env, success=False)
+            rejected = command(exe, *options, *extra, env=env, expected_exit=code)
             if "--latest requires a CUDA GPU" not in rejected or "[AUDIT RESULT: PASS]" in rejected:
                 raise AssertionError(f"{options + extra}: expected GPU requirement, got {rejected[-500:]}")
     smoke = command(exe, "--headless", "--jobs", "1", "-f", "kv_layout_guard")
     if "Jobs=1" not in smoke or "L1.39h" not in smoke or "0 failures across 1 case(s)" not in smoke:
         raise AssertionError("headless single-case execution changed")
+    for options in (("--strict-ieeeX",), ("--all-arch",), ("-f",), ("--filter", ""),
+                    ("--filter", "--verbose"), ("--jobs",), ("--jobs", "abc"), ("-j", "+1"), ("-j", " 1"),
+                    ("--jobs", "1x"), ("-j", "65"), ("-j", "-1"), ("-j", "0"),
+                    ("-j", "99999999999999999"), ("-j", "1", "--jobs", "2"),
+                    ("-f", "kv", "--filter", "spill"), ("--latest", "--headless"),
+                    ("--headless", "--sanitizer-fast"), ("--layer1", "--layer2"),
+                    ("--latest", "--layer1"), ("--layer2", "--sanitizer-fast")):
+        invalid = command(exe, "--list", *options, expected_exit=2)
+        if "[Audit CLI]" not in invalid or "Mode=" in invalid:
+            raise AssertionError(f"invalid options reached execution: {options}")
+    check_list(exe, set(), "--headless", "-f", "no-such-audit-case")
+    check_list(exe, SPILL, "--headless", "-j", "64", "-f", "spill")
     if gpu:
         check_list(exe, GPU | MATH)
         check_list(exe, GPU, "--layer1")

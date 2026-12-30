@@ -25,13 +25,15 @@ tkm_audit.exe --list                 # List all audit case IDs and tags
 tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
 tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
 tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
-tkm_audit.exe --jobs 8               # Parallel Layer-2 CPU FP64 worker threads (auto-detected by default)
+tkm_audit.exe --jobs 8               # Parallel NVRTC spill workers (1-64, auto-detected by default)
 tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
 tkm_audit.exe --layer2               # Run Layer 2 (FP64/GPU math & codecs) only
 tkm_audit.exe --strict-ieee          # Strict IEEE-754 tolerances
 tkm_audit.exe --latest --verbose     # Run latest release feature audits only (GPU required)
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
+
+Choose at most one of `--layer1`, `--layer2`, `--latest` and `--sanitizer-fast`. Unknown options, invalid values and conflicting modes exit with code 2 before CUDA initialization. Supply at most one filter and one worker count. An empty `--list` result is valid, but executing a filter with no matches exits with code 1.
 
 On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
 
