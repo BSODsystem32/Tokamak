@@ -92,6 +92,7 @@ def check(exe, gpu):
     check_list(exe, HOST | MATH, "--headless")
     check_list(exe, HOST, "--headless", "--layer1", "--strict-ieee")
     check_list(exe, MATH, "--headless", "--layer2")
+    check_list(exe, {"L2.math"}, "--headless", "-f", "98-Op")
     check_list(exe, SPILL, "--headless", "-f", "SpIlL")
     check_list(exe, {"L1.38h"}, "--headless", "--filter", "kv_grid_limits")
     miss = command(exe, "--headless", "-f", "no-such-audit-case", expected_exit=1)

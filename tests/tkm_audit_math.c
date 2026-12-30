@@ -233,7 +233,7 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
         printf("  [Stage A CRITICAL] %d CPU reference formulas failed 4th-order FD check!\n", stage_a_fails);
         return stage_a_fails;
     }
-    printf("  [Stage A PASS] All CPU FP64 reference analytical formulas verified (< 1e-9 rel err).\n\n");
+    printf("  [Stage A PASS] Sampled CPU reference checks passed.\n\n");
 
     /* Step 2: Parameter Initialization Contract Check (LayerScale & xATLU fval init!) */
     {
@@ -1933,8 +1933,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
             printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
             fails += stage_a;
         } else {
-            printf("  [Stage A PASS] All %d operators & fused/GQA/Conv/Loss/Embedding/VLM/M-RoPE FP64 formulas verified (< 1e-9).\n",
-                   tkm_get_spec_count());
+            printf("  [Stage A PASS] Sampled CPU reference checks passed.\n");
         }
     }
 

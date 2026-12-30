@@ -122,6 +122,7 @@ jobs:
           python3 tests/test_audit_modes.py
           python3 tests/test_audit_selection.py
           python3 tests/test_audit_reports.py
+          python3 tests/test_audit_operators.py
           python3 tests/test_audit_profile.py
           python3 scripts/ci/metrics.py phase "Headless and strict audits"
           python3 tests/audit_contract.py --ci
@@ -188,6 +189,8 @@ jobs:
           python tests\test_audit_profile.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_reports.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_operators.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python scripts\ci\metrics.py phase "Headless and strict audits"
           if %ERRORLEVEL% neq 0 exit /b 1

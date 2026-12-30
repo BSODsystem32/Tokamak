@@ -68,6 +68,16 @@ setup and counts as one selected case. A selected child that is never reached
 is an error. Normal suites, tags, substring searches and `--list` retain
 top-level counts. A spill subcase does not certify the complete matrix.
 
+Use `--headless --case L2.Host.FD64 --verbose` for the operator inventory.
+The rows count passing sampled graphs per registry entry. A standalone
+case checks one live operator. Composite membership alone does not establish
+individual gradient correctness. Metadata, coordinate transforms and entries
+absent from the sampled graphs are counted separately. The inventory excludes
+specialized endpoint tests. Run `python tests/test_audit_operators.py --table`
+after building both executables to compare names with `tkm list-ops` and
+print a Markdown table. The legacy headless `-f 98-Op` filter still selects
+L2.math. The number in that filter does not measure coverage.
+
 Write a new results file with one of the following options. Existing files
 are protected. Report creation or write errors fail the command. Use a
 distinct path for each invocation and check the process exit code.

@@ -3908,14 +3908,51 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
     return fail;
 }
 
+/* A passing graph is evidence of membership, not an isolated derivative
+   check for each intermediate. Count each registry identity at most once
+   per graph, including user formulas that share the OP_USER_FLUID enum. */
+typedef struct {
+    int single, composite, last_graph;
+} FdCoverage;
+
+static int check_fd_graph(const char *name, const TkmGraph *g, int has_loss, int verbose,
+                          FdCoverage *coverage, int count, int expected, int graph_id) {
+    if (verify_graph_fd64(name, g, has_loss, verbose)) return 1;
+    int found = 0;
+    for (int i = 1; i < g->num_nodes; ++i) {
+        const TkmNode *node = &g->nodes[i];
+        if (node->dead) continue;
+        int sid = tkm_get_spec_index(tkm_find_spec_for_node(g, node));
+        if (sid < 0 || sid >= count || node->cat == CAT_COORD) {
+            fprintf(stderr, "[FD64] Unmapped or unsupported live node %d in %s\n", i, name);
+            return 1;
+        }
+        if (expected >= 0 && sid != expected) {
+            fprintf(stderr, "[FD64] Wrong operator in standalone case %s\n", name);
+            return 1;
+        }
+        ++found;
+        if (coverage[sid].last_graph == graph_id) continue;
+        coverage[sid].last_graph = graph_id;
+        if (expected >= 0) ++coverage[sid].single;
+        else ++coverage[sid].composite;
+    }
+    return expected >= 0 ? found != 1 : found == 0;
+}
+
 int tkm_cpu_ref_self_verify_fd64(int verbose) {
     int fails = 0;
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
 
-    /* 1. Every Fluid & Norm Op in Registry */
-    for (int sid = 0; sid < tkm_get_spec_count(); sid++) {
+    const int count = tkm_get_spec_count();
+    TKM_AUDIT_REQUIRE(g && count > 0);
+    FdCoverage *coverage = (FdCoverage*)calloc((size_t)count, sizeof(*coverage));
+    TKM_AUDIT_REQUIRE(coverage);
+    int graph_id = 0;
+    /* 1. Unary Fluid & Norm Ops in Registry */
+    for (int sid = 0; sid < count; sid++) {
         const TkmOpSpec *spec = tkm_find_spec_by_index(sid);
-        if (!spec) continue;
+        TKM_AUDIT_REQUIRE(spec && spec->dsl_name);
         if (spec->cat != CAT_FLUID && spec->cat != CAT_NORM) continue;
         if (spec->op == OP_ADD || spec->op == OP_MUL) continue;
 
@@ -3931,7 +3968,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         }
         tkm_parse_dsl(g, dsl, 2);
         tkm_infer_shapes(g);
-        fails += verify_graph_fd64(spec->dsl_name, g, 0, verbose);
+        fails += check_fd_graph(spec->dsl_name, g, 0, verbose, coverage, count, sid, ++graph_id);
     }
 
     /* 2. Composite / Structural / Anchor / Loss Ops */
@@ -4040,7 +4077,8 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         tkm_parse_dsl(g, cases[i].dsl, 2);
         if (cases[i].optimized) tkm_optimize_and_bind(g);
         else                    tkm_infer_shapes(g);
-        fails += verify_graph_fd64(cases[i].name, g, cases[i].has_loss, verbose);
+        fails += check_fd_graph(cases[i].name, g, cases[i].has_loss, verbose,
+                                coverage, count, -1, ++graph_id);
     }
 
     /* 3. External Cross-Context Encoder Gradient FD64 Check (ctx_dim != C, S_kv != S_q) */
@@ -4164,6 +4202,25 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
         tkm_cpu_ref_free(&cref);
     }
 
+    TKM_AUDIT_REQUIRE(tkm_get_spec_count() == count);
+    int single = 0, composite = 0, meta = 0, coord = 0, absent = 0;
+    for (int sid = 0; sid < count; ++sid) {
+        const TkmOpSpec *spec = tkm_find_spec_by_index(sid);
+        const FdCoverage *c = &coverage[sid];
+        const char *kind;
+        if (spec->cat == CAT_META) { ++meta; kind = "meta"; }
+        else if (spec->cat == CAT_COORD) { ++coord; kind = "coord"; }
+        else if (c->single) { ++single; kind = "single"; }
+        else if (c->composite) { ++composite; kind = "composite"; }
+        else { ++absent; kind = "absent"; }
+        if (verbose)
+            printf("  [FD64 row] %s %s single=%d composite=%d\n", spec->dsl_name, kind,
+                   c->single, c->composite);
+    }
+    printf("  [FD64 inventory] registered=%d single=%d composite_only=%d coord=%d meta=%d absent=%d\n",
+           count, single, composite, coord, meta, absent);
+    if (!single || !composite) ++fails;
+    free(coverage);
     tkm_graph_free(g);
     free(g);
     return fails;
