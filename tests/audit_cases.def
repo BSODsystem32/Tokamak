@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
+// Stable ID, legacy display name, tags, suites, requirements, phase, cost,
+// resources, math modes, coverage and entry point. Order is the default run order.
+AUDIT_CASE("L1.0", "Headless static arena, ABI & 20-arch NVRTC PTX (headless, nvrtc)", "headless,nvrtc", HOST,
+           "nvrtc", "compile", "high", "cpu,nvrtc", "default,strict", "Headless_static_arena,_ABI_and_20-arch_NVRTC_PTX", tkm_run_headless_compiler_and_nvrtc_audit)
+AUDIT_CASE("L1.40h", "NVRTC host target selection (nvrtc_policy)", "nvrtc_policy,nvrtc", HOST | LATEST,
+           "cpu", "compile", "low", "cpu", "cpu", "NVRTC_host_target_selection", test_nvrtc_target_policy)
+AUDIT_CASE("L1.39h", "KV decode eligibility (kv_layout_guard)", "kv_layout_guard,kv", HOST | LATEST | QUICK,
+           "cpu", "compile", "low", "cpu", "cpu", "KV_decode_eligibility", test_kv_layout_guard)
+AUDIT_CASE("L1.38h", "KV launch bounds (kv_grid_limits)", "kv_grid_limits,kv", HOST | LATEST | QUICK,
+           "cpu", "compile", "low", "cpu", "cpu", "KV_launch_bounds", test_kv_grid_limits)
+AUDIT_CASE("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", "qknorm_layout,nvrtc,reduction,qknorm", HOST | LATEST,
+           "nvrtc", "compile", "medium", "cpu,nvrtc", "default,strict", "QKNorm_grouping_and_wide_tiles", test_qknorm_layout)
+AUDIT_CASE("L1.32h", "Compiler decisions (fusion_contracts)", "fusion_contracts,fusion", HOST | LATEST | QUICK,
+           "cpu", "compile", "low", "cpu", "cpu", "Compiler_decisions", test_fusion_contracts)
+AUDIT_CASE("L1.25", "NVRTC multi-arch SASS zero-spill matrix (spill, bf16, large-C)", "spill,bf16,large-c,nvrtc", HOST | LATEST,
+           "nvrtc", "compile", "high", "cpu,nvrtc", "default,strict", "NVRTC_multi-arch_SASS_zero-spill_matrix", test_1_25_nvrtc_multi_arch_zero_spill)
+AUDIT_CASE("L1.26", "KV / Paged-KV sub-graph launch ABI parity (kv, abi)", "kv,abi,nvrtc", HOST | LATEST,
+           "nvrtc", "compile", "low", "cpu,nvrtc", "default,strict", "KV_/_Paged-KV_sub-graph_launch_ABI_parity", test_1_26_kv_subgraph_abi_parity)
+AUDIT_CASE("L1.27", "Zero-spill gate negative control (spill)", "spill,nvrtc", HOST | LATEST,
+           "nvrtc", "compile", "medium", "cpu,nvrtc", "default,strict", "Zero-spill_gate_negative_control", test_1_27_zero_spill_negative_control)
+AUDIT_CASE("L1.28", "v13-v14 Headless bad-DSL, defop & Arena JSON guards (dsl, defop)", "dsl,defop,nvrtc", HOST | LATEST,
+           "nvrtc", "compile", "high", "cpu,nvrtc", "default,strict", "v13-v14_Headless_bad-DSL,_defop_and_Arena_JSON_guards", test_1_28_headless_v13_v14_guards)
+AUDIT_CASE("L1.1a", "Staircase reduction boundaries (norm, reduction)", "norm,reduction", GPU_ONLY,
+           "gpu", "numerical", "high", "cpu,gpu", "default,strict", "Staircase_reduction_boundaries", test_1_1_staircase_reduction_boundaries)
+AUDIT_CASE("L1.1b", "Crosstalk & QKNorm isolation (qknorm, conv1)", "qknorm,conv1", GPU_ONLY,
+           "gpu", "numerical", "medium", "cpu,gpu", "default,strict", "Crosstalk_and_QKNorm_isolation", test_1_1_crosstalk_and_qknorm_isolation)
+AUDIT_CASE("L1.2", "Compiler fusion equivalence (fusion, micro-replay)", "fusion,micro-replay", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "Compiler_fusion_equivalence", test_1_2_compiler_fusion_equivalence)
+AUDIT_CASE("L1.3", "Accumulation & non-aligned dims (accum)", "accum", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Accumulation_and_non-aligned_dims", test_1_3_accumulation_and_nonaligned_dims)
+AUDIT_CASE("L1.4", "CUDA Graph & runtime isolation (graph)", "graph", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "CUDA_Graph_and_runtime_isolation", test_1_4_cuda_graph_and_runtime_isolation)
+AUDIT_CASE("L1.5", "v6 Arena, KV-cache, Safetensors & scaler (kv, safetensors)", "kv,safetensors", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v6_Arena,_KV-cache,_Safetensors_and_scaler", test_1_5_v6_arena_kvcache_safetensors_and_scaler)
+AUDIT_CASE("L1.6", "v6.1 GPU sampler & Qwen2 bias (sampler)", "sampler", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "v6.1_GPU_sampler_and_Qwen2_bias", test_1_6_v61_gpu_sampler_and_hf_qwen2_bias)
+AUDIT_CASE("L1.7", "v7 W4A16 AWQ/GPTQ & QLoRA (w4a16, qlora)", "w4a16,qlora", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu,files", "default,strict", "v7_W4A16_AWQ/GPTQ_and_QLoRA", test_1_7_v7_w4a16_awq_gptq_and_qlora)
+AUDIT_CASE("L1.8", "v7.1 Sharded KV/Emb & Qwen3 (kv, qwen3)", "kv,qwen3", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v7.1_Sharded_KV/Emb_and_Qwen3", test_1_8_v7_1_sharded_kv_emb_and_qwen3)
+AUDIT_CASE("L1.9", "v7.2 WMMA W4, speculative & bitmask (wmma, spec)", "wmma,spec", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v7.2_WMMA_W4,_speculative_and_bitmask", test_1_9_v7_2_wmma_w4_speculative_and_bitmask)
+AUDIT_CASE("L1.10", "v8.0 VLM primitives & multimodal prefill (vlm)", "vlm,kv", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu,files", "default,strict", "v8.0_VLM_primitives_and_multimodal_prefill", test_1_10_v8_0_vlm_primitives_and_multimodal_prefill)
+AUDIT_CASE("L1.11", "v9.0 Multi-row W4, specgraph, splitKV & kvsnap (splitkv)", "splitkv,kv", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v9.0_Multi-row_W4,_specgraph,_splitKV_and_kvsnap", test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap)
+AUDIT_CASE("L1.12", "v10.0 MoE decode, specgraph & VLM graph (moe)", "moe", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu,files", "default,strict", "v10.0_MoE_decode,_specgraph_and_VLM_graph", test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph)
+AUDIT_CASE("L1.13", "v11.0 Paged-KV, MoE offload & stateful SSM (paged_kv, ssm, gdn)", "paged_kv,ssm,gdn,kv", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v11.0_Paged-KV,_MoE_offload_and_stateful_SSM", test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm)
+AUDIT_CASE("L1.14", "v12.0 Diffusion solvers, skip & safetensors (diffusion, dit, unet)", "diffusion,dit,unet", GPU_ONLY,
+           "gpu", "runtime", "medium", "cpu,gpu,files", "default,strict", "v12.0_Diffusion_solvers,_skip_and_safetensors", test_1_14_v12_0_diffusion_solvers_skip_and_safetensors)
+AUDIT_CASE("L1.15", "v12.1 NVRTC cache, dynamic IR & grad accum (cache, accum)", "cache,accum,nvrtc", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,nvrtc,cache,files", "default,strict", "v12.1_NVRTC_cache,_dynamic_IR_and_grad_accum", test_1_15_v12_1_cache_dynir_and_grad_accum)
+AUDIT_CASE("L1.16", "v12.2 Checkpointing, asym Conv & diffusion ex (checkpoint, conv)", "checkpoint,conv", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "v12.2_Checkpointing,_asym_Conv_and_diffusion_ex", test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex)
+AUDIT_CASE("L1.17", "v12.3 Chunked prefill, spec mask & LoRA export (prefill, lora)", "prefill,lora,kv", GPU_ONLY,
+           "gpu", "runtime", "high", "cpu,gpu,files", "default,strict", "v12.3_Chunked_prefill,_spec_mask_and_LoRA_export", test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export)
+AUDIT_CASE("L1.36", "Focal loss and gradient (focal_extremes)", "focal_extremes", LATEST | QUICK,
+           "gpu", "numerical", "medium", "cpu,gpu", "default,strict", "Focal_loss_and_gradient", test_focal_extremes)
+AUDIT_CASE("L1.37", "Spatial softcap gradients (spatial_softcap)", "spatial_softcap", LATEST,
+           "gpu", "numerical", "high", "cpu,gpu", "default,strict", "Spatial_softcap_gradients", test_spatial_softcap)
+AUDIT_CASE("L1.18", "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", "bf16,fp8", LATEST,
+           "gpu,sm80+_and_multi-gpu_for_full_coverage", "runtime", "medium", "cpu,gpu,files", "default,strict", "v13.0_BF16/FP8_and_multi-GPU", test_1_18_v13_0_bf16_fp8_and_multigpu)
+AUDIT_CASE("L1.19", "v13.2 Custom defop & JIT opt (defop, jit)", "defop,jit,nvrtc", LATEST,
+           "gpu,sm80+_for_full_coverage", "runtime", "medium", "cpu,gpu,nvrtc,files", "default,strict", "v13.2_Custom_defop_and_JIT_opt", test_1_19_v13_2_custom_ops_and_jit_opt)
+AUDIT_CASE("L1.20", "v13.3 Web Studio & Safe DSL (studio, dsl)", "studio,dsl", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu,files", "default,strict", "v13.3_Web_Studio_and_Safe_DSL", test_1_20_v13_3_web_studio_and_safe_dsl)
+AUDIT_CASE("L1.21", "v14.0 Programmable hooks (hooks)", "hooks", LATEST,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "v14.0_Programmable_hooks", test_1_21_v14_programmable_hooks)
+AUDIT_CASE("L1.22", "v14.2 Perf kernels (perf, norm, conv)", "perf,norm,conv", LATEST,
+           "gpu,sm80+_for_full_coverage", "runtime", "high", "cpu,gpu", "default,strict", "v14.2_Perf_kernels", test_1_22_v14_2_perf_kernels)
+AUDIT_CASE("L1.23", "v14.3 Deep perf kernels (perf)", "perf", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_Deep_perf_kernels", test_1_23_v14_3_deep_perf)
+AUDIT_CASE("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", "w4a16,splitk", LATEST,
+           "gpu", "runtime", "low", "cpu,gpu", "default,strict", "v14.3_W4A16_Split-K_LM_head", test_1_23b_v14_3_w4a16_splitk_lmhead)
+AUDIT_CASE("L1.29", "NVRTC FP32 literals (literal_precision)", "literal_precision,nvrtc", LATEST,
+           "gpu", "runtime", "high", "cpu,gpu,nvrtc", "default,strict", "NVRTC_FP32_literals", test_literal_precision)
+AUDIT_CASE("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", "qknorm_dimensions,reduction,qknorm", LATEST,
+           "gpu", "numerical", "high", "cpu,gpu", "default,strict", "Standalone_QKNorm_gradients", test_qknorm_dimensions)
+AUDIT_CASE("L1.32", "Shared scale folding (scale_users, fusion_guard)", "scale_users,fusion_guard,fusion", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Shared_scale_folding", test_scale_users)
+AUDIT_CASE("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", "fusion_chains,fusion_guard,fusion,kv", LATEST,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "QKV_and_twin_epilogues", test_fusion_chains)
+AUDIT_CASE("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", "fusion_eps,fusion_guard,fusion", LATEST,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "Distinct_Q/K_epsilon", test_fusion_eps)
+AUDIT_CASE("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", "rope_dedup,fusion_guard,fusion", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "RoPE_2D_kernel_deduplication", test_rope_dedup)
+AUDIT_CASE("L1.38", "Long KV grid mapping (kv_grid)", "kv_grid,kv", LATEST | QUICK,
+           "gpu", "runtime", "low", "cpu,gpu", "default,strict", "Long_KV_grid_mapping", test_kv_grid)
+AUDIT_CASE("L1.38b", "Long KV prefill (kv_long)", "kv_long,kv", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Long_KV_prefill", test_kv_long)
+AUDIT_CASE("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", "paged_kv_grid,kv", LATEST,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Single-launch_paged_KV_boundaries", test_paged_kv_grid)
+AUDIT_CASE("L1.39", "Reject unsupported KV layouts (kv_layout)", "kv_layout,kv", LATEST,
+           "gpu", "runtime", "high", "cpu,gpu", "default,strict", "Reject_unsupported_KV_layouts", test_kv_layout)
+AUDIT_CASE("L1.40", "NVRTC architecture selection (nvrtc_targets)", "nvrtc_targets,nvrtc", LATEST,
+           "gpu,nvrtc", "runtime", "medium", "cpu,gpu,nvrtc", "default,strict", "NVRTC_architecture_selection", test_nvrtc_targets)
+AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST,
+           "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
+AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Simulated_sm_count_dispatch_sweep", test_1_24_sm_count_dispatch_sweep)
+AUDIT_CASE("L1.24b", "High-density sanitizer boundary & graph replay suite (san, nan, graph)", "san,nan,graph,conv1d", LATEST | SAN,
+           "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "High-density_sanitizer_boundary_and_graph_replay_suite", test_1_24b_sanitizer_boundary_suite)
+AUDIT_CASE("L2.math", "Stage-A/B FP64 & GPU math/grad audit (math, fd64)", "math,fd64", HOST,
+           "cpu/optional-gpu", "numerical", "high", "cpu,optional-gpu,files", "default,strict", "Stage-A/B_FP64_and_GPU_math/grad_audit", wrap_math)
+AUDIT_CASE("L2.tok", "ByteLevel BPE tokenizer audit (tokenizer)", "tokenizer", HOST,
+           "cpu", "runtime", "low", "cpu,files", "cpu", "ByteLevel_BPE_tokenizer_audit", wrap_tokenizer)
+AUDIT_CASE("L2.gram", "JSON/Regex grammar bitmask audit (grammar)", "grammar", HOST,
+           "cpu", "runtime", "medium", "cpu,files", "cpu", "JSON/Regex_grammar_bitmask_audit", wrap_grammar)
+AUDIT_CASE("L2.img", "Image I/O & Vision preprocessing audit (image)", "image", HOST | LATEST,
+           "cpu", "runtime", "low", "cpu,files", "cpu", "Image_I/O_and_Vision_preprocessing_audit", wrap_image)
+AUDIT_CASE("L2.aud", "Audio mel-spectrogram & WAV audit (audio)", "audio", HOST,
+           "cpu", "runtime", "low", "cpu,files", "cpu", "Audio_mel-spectrogram_and_WAV_audit", wrap_audio)
+AUDIT_CASE("L2.sec", "Malformed parser & Studio HTTP/JSON security audit (security, negative)", "security,negative", HOST | QUICK,
+           "cpu", "runtime", "low", "cpu,files", "cpu", "Malformed_parser_and_Studio_HTTP/JSON_security_audit", wrap_security)

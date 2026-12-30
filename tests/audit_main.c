@@ -18,6 +18,8 @@
 
 static const char *g_filter_substr = NULL;
 static int         g_list_only     = 0;
+static int g_gpu, g_plan;
+static const char *g_exact, *g_tag;
 static int         g_jobs          = 0;
 static int         g_all_archs     = 0;
 static int         g_cases_run     = 0;
@@ -85,22 +87,84 @@ static int ci_contains(const char *hay, const char *needle) {
     return 0;
 }
 
-int tkm_audit_filter_matches(const char *id, const char *desc) {
-    if (!g_filter_substr || !*g_filter_substr) return 1;
-    return ci_contains(id, g_filter_substr) || ci_contains(desc, g_filter_substr);
+/* Keep selection, listing and execution on the same descriptors. */
+enum { HOST = 1, LATEST = 2, SAN = 4, QUICK = 8, GPU_ONLY = 0 };
+typedef struct {
+    const char *id, *parent, *name, *tags;
+    unsigned flags;
+    const char *requires, *phase, *cost, *resources, *fp_modes, *coverage;
+    TkmAuditCaseFn fn;
+} AuditCase;
+
+#define AUDIT_CASE(id, name, tags, flags, requirements, phase, cost, resources, modes, coverage, fn) \
+    {id, NULL, name, tags, flags, requirements, phase, cost, resources, modes, coverage, fn},
+static const AuditCase registry[] = {
+#include "audit_cases.def"
+};
+#undef AUDIT_CASE
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
+static const char *case_name(const AuditCase *test) {
+    if (!g_gpu && !strcmp(test->id, "L2.math"))
+        return "Stage-A 98-Op FP64 FD64 & math laws (math, fd64)";
+    return test->name;
 }
 
-int tkm_audit_run_case(const char *id, const char *desc, TkmAuditCaseFn fn,
-                       int strict_ieee, int verbose) {
-    if (!tkm_audit_filter_matches(id, desc)) return 0;
-    g_cases_matched++;
+static int has_tag(const char *tags, const char *tag) {
+    size_t size = strlen(tag);
+    while (*tags) {
+        size_t len = strcspn(tags, ",");
+        if (size == len && !memcmp(tags, tag, len)) return 1;
+        tags += len;
+        if (*tags) ++tags;
+    }
+    return 0;
+}
+
+static int check_registry(void) {
+    for (size_t i = 0; i < ARRAY_LEN(registry); ++i) {
+        const AuditCase *test = &registry[i];
+        if ((strncmp(test->id, "L1.", 3) && strncmp(test->id, "L2.", 3)) ||
+            !test->id[3] || !test->fn || !*test->name || !*test->tags ||
+            !*test->requires || !*test->phase || !*test->cost || !*test->resources ||
+            !*test->fp_modes || !*test->coverage || strstr(test->tags, ",,") ||
+            strpbrk(test->tags, " \t\r\n") || ((test->flags & SAN) && (test->flags & HOST))) {
+            fprintf(stderr, "[Audit Registry] Invalid descriptor %s\n", test->id);
+            return 0;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (!strcmp(test->id, registry[j].id)) {
+                fprintf(stderr, "[Audit Registry] Duplicate id %s\n", test->id);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int selected(const AuditCase *test) {
+    if (g_exact) return !strcmp(test->id, g_exact);
+    if (g_tag) return has_tag(test->tags, g_tag);
+    return !g_filter_substr || ci_contains(test->id, g_filter_substr) ||
+           ci_contains(case_name(test), g_filter_substr);
+}
+
+static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
+    const char *id = test->id, *desc = case_name(test);
+    if (!selected(test)) return 0;
+    ++g_cases_matched;
     if (g_list_only) {
         printf("  %-12s %s\n", id, desc);
+        if (g_plan) {
+            printf("    tags=%s requires=%s phase=%s cost=%s resources=%s modes=%s coverage=%s\n",
+                   test->tags, test->requires, test->phase, test->cost, test->resources,
+                   test->fp_modes, test->coverage);
+        }
         return 0;
     }
     int before = g_parts_skipped;
     double t0 = tkm_audit_now_ms();
-    int fails = fn(strict_ieee, verbose);
+    int fails = test->fn(strict_ieee, verbose);
     double dt = tkm_audit_now_ms() - t0;
     const char *status = "PASS";
     if (fails == TKM_AUDIT_SKIP) {
@@ -112,7 +176,7 @@ int tkm_audit_run_case(const char *id, const char *desc, TkmAuditCaseFn fn,
         else if (fails > 0) status = "FAIL";
         else if (before != g_parts_skipped) { status = "PARTIAL"; ++g_partial; }
     }
-    if (fails || before != g_parts_skipped || verbose || g_filter_substr != NULL) {
+    if (fails || before != g_parts_skipped || verbose || g_filter_substr || g_tag || g_exact) {
         printf("  [%s] (%7.1f ms) %-10s %s%s\n", status, dt, id, desc,
                fails > 0 ? "  <-- DEFECT" : "");
     }
@@ -120,29 +184,27 @@ int tkm_audit_run_case(const char *id, const char *desc, TkmAuditCaseFn fn,
     return fails < 0 ? 1 : fails;
 }
 
-static int wrap_l2_headless_math(int strict_ieee, int verbose) {
-    return tkm_run_headless_math_audit(strict_ieee, verbose);
+int wrap_math(int strict_ieee, int verbose) {
+    return g_gpu ? tkm_run_layer2_math_audit(strict_ieee, verbose)
+                 : tkm_run_headless_math_audit(strict_ieee, verbose);
 }
-static int wrap_l2_gpu_math(int strict_ieee, int verbose) {
-    return tkm_run_layer2_math_audit(strict_ieee, verbose);
-}
-static int wrap_tokenizer(int strict_ieee, int verbose) {
+int wrap_tokenizer(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_tokenizer_audit(verbose);
 }
-static int wrap_grammar(int strict_ieee, int verbose) {
+int wrap_grammar(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_grammar_audit(verbose);
 }
-static int wrap_image(int strict_ieee, int verbose) {
+int wrap_image(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_image_audit(verbose);
 }
-static int wrap_audio(int strict_ieee, int verbose) {
+int wrap_audio(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_audio_audit(verbose);
 }
-static int wrap_security(int strict_ieee, int verbose) {
+int wrap_security(int strict_ieee, int verbose) {
     (void)strict_ieee;
     return tkm_run_security_audit(verbose);
 }
@@ -161,6 +223,11 @@ static void print_help(void) {
     printf("  --all-archs           Verify all supported SM architectures in NVRTC zero-spill audit\n");
     printf("  -f, --filter <substr> Run only cases whose ID or description matches <substr> (case-insensitive)\n");
     printf("  -j, --jobs <N>        NVRTC spill workers (1..64)\n");
+    printf("  --case <id>           Match one exact, case-sensitive ID\n");
+    printf("  --tag <tag>           Select an exact tag (see --plan)\n");
+    printf("  --quick               Run a small smoke suite\n");
+    printf("  --plan                Show selected descriptors without executing\n");
+    printf("  --self-test           Check the case registry without CUDA\n");
     printf("  --list                List matching audit cases without executing\n");
     printf("  -v, --verbose         Enable verbose diagnostics and compiler [Rule Hit] logs\n");
 }
@@ -171,21 +238,22 @@ int main(int argc, char **argv) {
     int verbose = 0;
     int force_headless = 0, require_gpu = 0, automatic = 0, fail_on_skip = 0;
 
-    int help = 0;
+    int help = 0, quick = 0, self_test = 0;
     const char *suite = NULL;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
             help = 1;
         } else if (!strcmp(arg, "--layer1") || !strcmp(arg, "--layer2") ||
-                   !strcmp(arg, "--latest") || !strcmp(arg, "--sanitizer-fast")) {
+                   !strcmp(arg, "--latest") || !strcmp(arg, "--quick") || !strcmp(arg, "--sanitizer-fast")) {
             if (suite && strcmp(suite, arg)) {
                 fprintf(stderr, "[Audit CLI] Conflicting suites: %s and %s\n", suite, arg);
                 return 2;
             }
             suite = arg;
-            run_l1 = !strcmp(arg, "--layer1");
-            run_l2 = !strcmp(arg, "--layer2");
+            quick = !strcmp(arg, "--quick");
+            run_l1 = quick || !strcmp(arg, "--layer1");
+            run_l2 = quick || !strcmp(arg, "--layer2");
             run_latest = !strcmp(arg, "--latest");
             run_san_fast = !strcmp(arg, "--sanitizer-fast");
         } else if (!strcmp(arg, "--strict-ieee")) strict_ieee = 1;
@@ -195,13 +263,19 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--auto")) automatic = 1;
         else if (!strcmp(arg, "--fail-on-skip")) fail_on_skip = 1;
         else if (!strcmp(arg, "--list")) g_list_only = 1;
+        else if (!strcmp(arg, "--plan")) g_plan = g_list_only = 1;
+        else if (!strcmp(arg, "--self-test")) self_test = 1;
         else if (!strcmp(arg, "--verbose") || !strcmp(arg, "-v")) verbose = 1;
-        else if (!strcmp(arg, "--filter") || !strcmp(arg, "-f")) {
-            if (g_filter_substr || i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
-                fprintf(stderr, "[Audit CLI] Supply exactly one nonempty filter value\n");
+        else if (!strcmp(arg, "--filter") || !strcmp(arg, "-f") ||
+                 !strcmp(arg, "--case") || !strcmp(arg, "--tag")) {
+            if (g_filter_substr || g_tag || g_exact || i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
+                fprintf(stderr, "[Audit CLI] Supply one nonempty --filter, --case or --tag\n");
                 return 2;
             }
-            g_filter_substr = argv[++i];
+            const char *value = argv[++i];
+            if (!strcmp(arg, "--case")) g_exact = value;
+            else if (!strcmp(arg, "--tag")) g_tag = value;
+            else g_filter_substr = value;
         } else if (!strcmp(arg, "--jobs") || !strcmp(arg, "-j")) {
             const char *value = i + 1 < argc ? argv[++i] : "";
             /* Bound the accumulator before multiplying, even for arbitrarily long input. */
@@ -236,6 +310,15 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (self_test) {
+        if (argc != 2) {
+            fprintf(stderr, "[Audit CLI] --self-test must run alone\n");
+            return 2;
+        }
+        if (!check_registry()) return 1;
+        printf("Audit registry OK: %zu cases\n", ARRAY_LEN(registry));
+        return 0;
+    }
     tkm_core_set_quiet_diag(!verbose);
     int count = force_headless ? 0 : tkm_audit_probe_devices();
     if (count < 0) return 1;
@@ -268,58 +351,36 @@ int main(int argc, char **argv) {
     }
 
     int total_fails = 0;
-    if (run_san_fast) {
-        total_fails += tkm_run_sanitizer_fast_audit(strict_ieee, verbose);
-    } else if (!has_gpu) {
-        if (run_l1) {
-            printf("=========================================================================================\n");
-            printf("  LAYER 1 (HEADLESS CI): STATIC ARENA, KERNEL ABI & NVRTC MULTI-SM 0-SPILL VERIFICATION \n");
-            printf("=========================================================================================\n");
-            int f1 = 0;
-            f1 += tkm_audit_run_case("L1.0", "Headless static arena, ABI & 20-arch NVRTC PTX (headless, nvrtc)",
-                                     tkm_run_headless_compiler_and_nvrtc_audit, strict_ieee, verbose);
-            f1 += tkm_run_guard_headless_audit(strict_ieee, verbose);
-            printf("-----------------------------------------------------------------------------------------\n");
-            printf("  Layer 1 (Headless) Summary: %d failure(s)\n", f1);
-            printf("=========================================================================================\n\n");
-            total_fails += f1;
+    g_gpu = has_gpu;
+    if (!check_registry()) return 1;
+    if (g_plan) printf("Execution plan (%d CPU workers, %d GPU workers)\n", tkm_audit_jobs(), has_gpu);
+    for (int layer = 1; layer <= 2; ++layer) {
+        if (!run_latest && !run_san_fast && !(layer == 1 ? run_l1 : run_l2)) continue;
+        if (run_san_fast && layer == 2) continue;
+        int layer_fails = 0;
+        /* Latest historically runs engine tests before the host and GPU guards. */
+        for (int pass = 0; pass <= (run_latest && layer == 1); ++pass) {
+            for (size_t i = 0; i < ARRAY_LEN(registry); ++i) {
+                const AuditCase *test = &registry[i];
+                if (test->id[1] - '0' != layer || (!has_gpu && !(test->flags & HOST))) continue;
+                if ((run_latest && !(test->flags & LATEST)) ||
+                    (run_san_fast && !(test->flags & SAN)) ||
+                    (quick && !(test->flags & QUICK))) continue;
+                if (run_latest && layer == 1 && pass != !!(test->flags & (HOST | SAN))) continue;
+                layer_fails += run_case(test, strict_ieee, verbose);
+            }
         }
-        if (run_l2) {
-            total_fails += tkm_audit_run_case("L2.math", "Stage-A 98-Op FP64 FD64 & math laws (math, fd64)",
-                                              wrap_l2_headless_math, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.tok", "ByteLevel BPE tokenizer audit (tokenizer)",
-                                              wrap_tokenizer, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.gram", "JSON/Regex grammar bitmask audit (grammar)",
-                                              wrap_grammar, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.img", "Image I/O & Vision preprocessing audit (image)",
-                                              wrap_image, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.aud", "Audio mel-spectrogram & WAV audit (audio)",
-                                              wrap_audio, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.sec", "Malformed parser & Studio HTTP/JSON security audit (security, negative)",
-                                              wrap_security, strict_ieee, verbose);
+        if (layer == 1 && !g_plan) {
+            const char *label = run_san_fast ? "Sanitizer-Fast" : run_latest ? "Latest Engine" :
+                                has_gpu ? "Layer 1" : "Layer 1 (Headless)";
+            printf("  %s Summary: %d failure(s)\n", label, layer_fails);
         }
-    } else if (run_latest) {
-        total_fails += tkm_run_latest_engine_audit(strict_ieee, verbose);
-        total_fails += tkm_run_guard_headless_audit(strict_ieee, verbose);
-        total_fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
-        total_fails += tkm_audit_run_case("L2.img", "Image I/O & Vision preprocessing audit (image)",
-                                          wrap_image, strict_ieee, verbose);
-    } else {
-        if (run_l1) total_fails += tkm_run_layer1_engine_audit(strict_ieee, verbose);
-        if (run_l2) {
-            total_fails += tkm_audit_run_case("L2.math", "Stage-A/B FP64 & GPU math/grad audit (math, fd64)",
-                                              wrap_l2_gpu_math, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.tok", "ByteLevel BPE tokenizer audit (tokenizer)",
-                                              wrap_tokenizer, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.gram", "JSON/Regex grammar bitmask audit (grammar)",
-                                              wrap_grammar, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.img", "Image I/O & Vision preprocessing audit (image)",
-                                              wrap_image, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.aud", "Audio mel-spectrogram & WAV audit (audio)",
-                                              wrap_audio, strict_ieee, verbose);
-            total_fails += tkm_audit_run_case("L2.sec", "Malformed parser & Studio HTTP/JSON security audit (security, negative)",
-                                              wrap_security, strict_ieee, verbose);
-        }
+        total_fails += layer_fails;
+    }
+    if (!g_cases_matched && (g_exact || g_tag)) {
+        fprintf(stderr, "[Audit CLI] No available case for %s '%s' in this mode\n",
+                g_exact ? "--case" : "--tag", g_exact ? g_exact : g_tag);
+        return 1;
     }
 
     if (g_list_only) {

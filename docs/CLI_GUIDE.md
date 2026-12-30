@@ -21,7 +21,11 @@ Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler
 
 ```bash
 tkm_audit.exe --verbose              # Run all tiers (-v is an alias for --verbose)
-tkm_audit.exe --list                 # List all audit case IDs and tags
+tkm_audit.exe --list                 # List available IDs and descriptions
+tkm_audit.exe --plan --tag kv        # Inspect metadata without executing cases
+tkm_audit.exe --case L1.2            # Run one exact ID
+tkm_audit.exe --quick                # Run the short smoke suite
+tkm_audit.exe --self-test            # Validate the registry without querying a GPU
 tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
 tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
 tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
@@ -33,7 +37,20 @@ tkm_audit.exe --latest --verbose     # Run latest release feature audits only (G
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
-Choose at most one of `--layer1`, `--layer2`, `--latest` and `--sanitizer-fast`. Unknown options, invalid values and conflicting modes exit with code 2 before CUDA initialization. Supply at most one filter and one worker count. An empty `--list` result is valid, but executing a filter with no matches exits with code 1.
+Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick` and `--sanitizer-fast`.
+Use one selector. `--case` and `--tag` require an exact case-sensitive ID or tag
+in the active suite. A missing exact match fails even during listing.
+`-f` keeps its case-insensitive substring behavior and permits an empty listing.
+Supply at most one worker count. Unknown options, invalid values and conflicting
+modes exit with code 2 before CUDA initialization.
+Executing zero cases fails.
+
+`--plan` shows capabilities, tags and approximate cost classes for the selected
+cases without running them. Cost classes use one RTX 3060 Laptop GPU baseline
+(low below 100 ms, medium below 1 s, high otherwise). Headless execution and
+cache state can change these costs. Use `--quick` only for smoke testing.
+Add new descriptors in `tests/audit_cases.def` and extend the independent
+inventory in `tests/audit_contract.py`.
 
 The default `--auto` mode selects hardware when a device is available and
 headless coverage when the device list is empty. A failed CUDA probe reports
