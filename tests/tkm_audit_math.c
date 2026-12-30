@@ -133,7 +133,7 @@ static int verify_dsl_against_cpu_ref(const char *label, const char *dsl, int ba
     int fail = 0;
     if (is_loss) {
         double lerr = fabs((double)gpu_loss - ref_loss);
-        if (!isfinite(gpu_loss) || lerr > atol) {
+        if (!tkm_audit_close(gpu_loss, ref_loss, atol)) {
             printf("  [L2.1 Loss FAIL] %-32s | GPU loss=%.6f vs FP64 ref=%.6f (err=%.2e)\n",
                    label, gpu_loss, ref_loss, lerr);
             fail = 1;
@@ -233,7 +233,7 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
         TkmRuntime *rt_ls = tkm_audit_compile_dsl("input: 1x1x16\nflow:\n  x: LayerScale(1e-3)", 1, 1, 1, 1, strict_ieee);
         float w_ls[16] = {0};
         tkm_audit_read_node_weights(rt_ls, 1, NULL, NULL, w_ls, NULL, 0);
-        if (fabsf(w_ls[0] - 1e-3f) > 1e-6f) {
+        if (!tkm_audit_close(w_ls[0], 1e-3f, 1e-6f)) {
             printf("  [L2.1 Init Spec FAIL] LayerScale(1e-3) initialized w_vec[0]=%.4f instead of 0.0010!\n", w_ls[0]);
             fails++;
         }
@@ -242,7 +242,7 @@ static int test_2_1_gpu_vs_cpu_fp64_suite(int strict_ieee, int verbose) {
         TkmRuntime *rt_xa = tkm_audit_compile_dsl("input: 1x1x16\nflow:\n  x: xATLU(0.35)", 1, 1, 1, 1, strict_ieee);
         float w_xa[16] = {0};
         tkm_audit_read_node_weights(rt_xa, 1, NULL, NULL, w_xa, NULL, 0);
-        if (fabsf(w_xa[0] - 0.35f) > 1e-6f) {
+        if (!tkm_audit_close(w_xa[0], 0.35f, 1e-6f)) {
             printf("  [L2.1 Init Spec FAIL] xATLU(0.35) initialized w_vec[0]=%.4f instead of 0.3500!\n", w_xa[0]);
             fails++;
         }
@@ -383,7 +383,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
             sum_dx    += dx[c];
             dot_dx_xh += dx[c] * y[c]; /* w=1, beta=0 -> y == xhat */
         }
-        if (fabs(sum_dx) > 5e-2 || fabs(dot_dx_xh) > 5e-2) {
+        if (!tkm_audit_close(sum_dx, 0.0, 5e-2) || !tkm_audit_close(dot_dx_xh, 0.0, 5e-2)) {
             printf("  [L2.2 LN Null-Space Law FAIL] C=128 sum(dx)=%+.4f, <dx,xhat>=%+.4f (expected 0.0)!\n",
                    sum_dx, dot_dx_xh);
             fails++;
@@ -397,7 +397,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         tkm_audit_pull_arena_tensor(rt_rms, 0, 1, dx, 256);
         double dot_x_dx = 0.0;
         for (int c = 0; c < 128; c++) dot_x_dx += (double)x[c] * dx[c];
-        if (fabs(dot_x_dx) > 5e-2) {
+        if (!tkm_audit_close(dot_x_dx, 0.0, 5e-2)) {
             printf("  [L2.2 RMSNorm Euler Orthogonality FAIL] C=128 <x,dx>=%+.4f (expected ~0.0)!\n", dot_x_dx);
             fails++;
         } else if (verbose) {
@@ -420,8 +420,8 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         tkm_audit_pull_arena_tensor(rt_ce, 0, 1, dz_ce, 20);
         double row_sum_ce = 0.0;
         for (int c = 0; c < C; c++) row_sum_ce += dz_ce[c];
-        if (fabs((double)l_ce - log(10.0)) > 2e-3 || fabs(row_sum_ce) > 2e-3 ||
-            fabs(dz_ce[3] - (-0.45)) > 2e-3 || fabs(dz_ce[0] - 0.05) > 2e-3) {
+        if (!tkm_audit_close((double)l_ce, log(10.0), 2e-3) || !tkm_audit_close(row_sum_ce, 0.0, 2e-3) ||
+            !tkm_audit_close(dz_ce[3], (-0.45), 2e-3) || !tkm_audit_close(dz_ce[0], 0.05, 2e-3)) {
             printf("  [L2.2 SoftmaxCE Closed-Form FAIL] loss=%.5f (exp %.5f), dz[3]=%.4f (exp -0.4500), sum=%.2e\n",
                    l_ce, log(10.0), dz_ce[3], row_sum_ce);
             fails++;
@@ -434,7 +434,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         TkmRuntime *rt_fl = tkm_audit_compile_dsl("input: 1x1x10\nflow:\n  l: SoftmaxFocal(2.0)", B, 1, 1, 1, strict_ieee);
         float l_fl = 0.0f;
         tkm_audit_exec_fwd_bwd_only(rt_fl, z0, lbl, NULL, 1, 1u, &l_fl);
-        if (fabs((double)l_fl - 0.81 * log(10.0)) > 2e-3) {
+        if (!tkm_audit_close((double)l_fl, 0.81 * log(10.0), 2e-3)) {
             printf("  [L2.2 SoftmaxFocal Closed-Form FAIL] loss=%.5f vs exact 0.81*ln(10)=%.5f\n", l_fl, 0.81 * log(10.0));
             fails++;
         }
@@ -444,7 +444,7 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
         TkmRuntime *rt_mse = tkm_audit_compile_dsl("input: 1x1x10\nflow:\n  l: SoftmaxMSE", B, 1, 1, 1, strict_ieee);
         float l_mse = 0.0f;
         tkm_audit_exec_fwd_bwd_only(rt_mse, z0, lbl, NULL, 1, 1u, &l_mse);
-        if (fabs((double)l_mse - 0.09) > 1e-3) {
+        if (!tkm_audit_close((double)l_mse, 0.09, 1e-3)) {
             printf("  [L2.2 SoftmaxMSE Closed-Form FAIL] loss=%.5f vs exact 0.09000\n", l_mse);
             fails++;
         }
@@ -615,7 +615,7 @@ static int test_2_4_extreme_values_and_cancellation_stress(int strict_ieee, int 
         for (int c = 0; c < 128; c++) {
             double expected = (c & 1) ? 1.0 : -1.0;
             double err = fabs((double)y[c] - expected);
-            if (err > max_err) max_err = err;
+            max_err = tkm_audit_max_error(max_err, err);
         }
         if (max_err > 1e-2 || !isfinite(max_err)) {
             printf("  [L2.4 LN Cancellation Stress FAIL] x=2048+/-2 MaxErr=%.4f (got[0]=%.4f, got[1]=%.4f; expected -1,+1)!\n",
@@ -817,7 +817,7 @@ static int test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(int strict_ieee, int ver
         tkm_compute_diff_stats(gdW_emb, ref.params[1].dW, (size_t)V * C, &st_emb);
         double loss_err = fabs((double)gpu_loss - ref_loss);
 
-        if (loss_err > 3e-3 || !tkm_stats_pass(&st_emb, 1.5e-2, 2.5e-2, 0.9995)) {
+        if (!isfinite(loss_err) || loss_err > 3e-3 || !tkm_stats_pass(&st_emb, 1.5e-2, 2.5e-2, 0.9995)) {
             printf("  [L2.5 TiedFC+Embedding FAIL] loss_err=%.2e dE MaxAbs=%.4e Cos=%.6f\n",
                    loss_err, st_emb.max_abs_err, st_emb.cosine_sim);
             fails++;
@@ -1075,7 +1075,7 @@ static int test_2_6_v7_qlora_gradients_and_convergence(int strict_ieee, int verb
         }
 
         double loss_rel = fabs((double)loss_gpu - loss_cpu) / fmax(1.0, fabs(loss_cpu));
-        if (loss_rel > 2e-2) {
+        if (!isfinite(loss_rel) || loss_rel > 2e-2) {
             printf("  [L2.6 QLoRA Loss FAIL] GPU=%.6f vs CPU=%.6f (rel=%.3e)\n", loss_gpu, loss_cpu, loss_rel);
             fails++;
         }
@@ -1404,6 +1404,21 @@ static float audit_grpo_target_reward(void *ctx,
     return ((float)hits / (float)comp_len) * 2.0f - 0.5f;
 }
 
+/* LoRA gradients span zero and large magnitudes. The worst absolute and
+   relative errors can occur on different elements. Require each element
+   to meet a bound at its own scale, plus directional agreement. */
+static int weighted_lora_grad_pass(const double *got, const double *ref,
+                                   size_t n, const TkmDiffStats *st) {
+    if (!n || !got || !ref || st->samples != n || st->has_nan_or_inf ||
+        !isfinite(st->cosine_sim) || st->cosine_sim < 0.999) return 0;
+    int nonzero = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!tkm_audit_close(got[i], ref[i], fmax(2e-2, 2e-2 * fabs(ref[i])))) return 0;
+        if (ref[i] != 0.0) nonzero = 1;
+    }
+    return nonzero;
+}
+
 static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int verbose) {
     int fails = 0;
 
@@ -1488,7 +1503,8 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
             "  emb: Embedding(32, 64)\n"
             "  a: { b: RMSNorm(1e-5) -> { q: FC(64, bias=false)->RoPE, k: FC(64, bias=false)->RoPE, v: FC(64, bias=false) }"
             " -> GQA(q=1, kv=1, d=64, causal=true) -> FC(64, bias=false), s: Identity } -> Add\n"
-            "  hd: FC(32, bias=false)\n";
+            /* Global LoRA defaults exclude terminal projections. */
+            "  hd: FC(32, bias=false, lora_r=4, lora_alpha=16)\n";
         enum { B = 2, S = 8, V = 32 };
         TkmRuntime *rt = tkm_audit_compile_dsl(dsl_lp, B, 1, 1, 1, strict_ieee);
         if (!rt) return fails + 1;
@@ -1572,7 +1588,14 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
 
         int head_r = 0, head_ns = 0, head_sn[3] = {0}, head_in = 0;
         float head_alpha = 0.0f;
-        tkm_st_node_lora_info(rt, head_nid, &head_r, &head_alpha, &head_ns, head_sn, &head_in);
+        if (!tkm_st_node_lora_info(rt, head_nid, &head_r, &head_alpha, &head_ns, head_sn, &head_in) ||
+            head_r != 4 || head_ns != 1 || head_in != 64 || head_sn[0] != V ||
+            !ref.params[head_nid].lora_dA[0] || !ref.params[head_nid].lora_dB[0]) {
+            fprintf(stderr, "  [L2.8 WeightedBwd FAIL] expected a 64x4 and 4x32 LoRA head\n");
+            tkm_cpu_ref_free(&ref);
+            tkm_runtime_free(rt);
+            return fails + 1;
+        }
         size_t nA = (size_t)head_in * (size_t)head_r;
         size_t nB = (size_t)head_r * (size_t)head_sn[0];
         float *gdA = (float*)malloc(nA * sizeof(float));
@@ -1585,19 +1608,23 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
         TkmDiffStats stA, stB;
         tkm_compute_diff_stats(gdAd, ref.params[head_nid].lora_dA[0], nA, &stA);
         tkm_compute_diff_stats(gdBd, ref.params[head_nid].lora_dB[0], nB, &stB);
+        int grad_a_ok = weighted_lora_grad_pass(gdAd, ref.params[head_nid].lora_dA[0], nA, &stA);
+        int grad_b_ok = weighted_lora_grad_pass(gdBd, ref.params[head_nid].lora_dB[0], nB, &stB);
         free(gdA); free(gdB); free(gdAd); free(gdBd);
 
         if (!lp_ok || !bw_ok || gpu_cnt[0] != 5 || gpu_cnt[1] != 5 ||
             !tkm_stats_pass(&st_tlp, 3e-2, 2e-2, 0.9999) ||
-            !tkm_stats_pass(&st_slp, 1e-1, 2e-2, 0.9999) ||
-            !tkm_stats_pass(&stA, 2e-2, 2e-2, 0.999) ||
-            !tkm_stats_pass(&stB, 2e-2, 2e-2, 0.999)) {
-            printf("  [L2.8 LogProb/WeightedBwd FAIL] lp=(%d,%d) tlpAbs=%.2e slpAbs=%.2e dA=%.5f dB=%.5f\n",
-                   lp_ok, bw_ok, st_tlp.max_abs_err, st_slp.max_abs_err, stA.cosine_sim, stB.cosine_sim);
+            !tkm_stats_pass(&st_slp, 1e-1, 2e-2, 0.9999) || !grad_a_ok || !grad_b_ok) {
+            printf("  [L2.8 LogProb/WeightedBwd FAIL] lp=(%d,%d) count=(%d,%d) tlpAbs=%.2e slpAbs=%.2e\n",
+                   lp_ok, bw_ok, gpu_cnt[0], gpu_cnt[1], st_tlp.max_abs_err, st_slp.max_abs_err);
+            printf("    dA[%zu] maxAbs=%.4g maxRel=%.4g cos=%.8f got=%.6g ref=%.6g\n",
+                   stA.samples, stA.max_abs_err, stA.max_rel_err, stA.cosine_sim, stA.worst_got, stA.worst_ref);
+            printf("    dB[%zu] maxAbs=%.4g maxRel=%.4g cos=%.8f got=%.6g ref=%.6g\n",
+                   stB.samples, stB.max_abs_err, stB.max_rel_err, stB.cosine_sim, stB.worst_got, stB.worst_ref);
             fails++;
         } else if (verbose) {
-            printf("  [L2.8 LogProb+WeightedBwd PASS] LogP MaxAbs=%.2e | Signed (+/-) LoRA dA=%.6f dB=%.6f\n",
-                   st_tlp.max_abs_err, stA.cosine_sim, stB.cosine_sim);
+            printf("  [L2.8 LogProb+WeightedBwd PASS] LogP MaxAbs=%.2e | Signed (+/-) LoRA dA[%zu]=%.6f dB[%zu]=%.6f\n",
+                   st_tlp.max_abs_err, nA, stA.cosine_sim, nB, stB.cosine_sim);
         }
         tkm_cpu_ref_free(&ref);
         tkm_runtime_free(rt);
@@ -1807,8 +1834,8 @@ static int test_2_9_v9_0_embedding_pooling_invariants(int strict_ieee, int verbo
         double exp_n = (double)raw_mean[d] / sqrt(sq_raw + 1e-12);
         double es = fabs((double)norm_mean[d] - exp_n);
         double e1 = fabs((double)one_mean[d] - (double)one_last[d]);
-        if (es > max_scale_err) max_scale_err = es;
-        if (e1 > max_single_err) max_single_err = e1;
+        max_scale_err = tkm_audit_max_error(max_scale_err, es);
+        max_single_err = tkm_audit_max_error(max_single_err, e1);
     }
 
     int bad_cap = tkm_runtime_embed_tokens(rt, seq, 9, TKM_EMBED_POOL_LAST, 1, raw_mean, 32) ||
@@ -1828,12 +1855,51 @@ static int test_2_9_v9_0_embedding_pooling_invariants(int strict_ieee, int verbo
     return fails;
 }
 
+/* The reference and candidate must both be useful before applying a tolerance. */
+static int audit_numeric_controls(void) {
+    const double clean[] = {0.0, 1.0}, bad[] = {0.0, NAN}, inf[] = {INFINITY, 1.0};
+    const double *pairs[][2] = {{clean, bad}, {bad, clean}, {clean, inf}, {inf, clean}};
+    TkmDiffStats st;
+    int fails = 0;
+    tkm_compute_diff_stats(clean, clean, 2, &st);
+    if (!tkm_stats_pass(&st, 0, 0, 1) || !tkm_audit_close(0.0, 0.0, 0.0)) ++fails;
+    if (tkm_stats_pass(&st, INFINITY, 0, 1) || tkm_stats_pass(&st, 0, NAN, 1) ||
+        tkm_stats_pass(&st, 0, 0, NAN)) ++fails;
+    /* Even identical finite inputs can overflow the squared norm. */
+    const double huge[] = {1.0e200};
+    tkm_compute_diff_stats(huge, huge, 1, &st);
+    if (tkm_stats_pass(&st, 0, 0, 1)) ++fails;
+    tkm_compute_diff_stats(clean, NULL, 2, &st);
+    if (tkm_stats_pass(&st, 0, 0, 1)) ++fails;
+    tkm_compute_diff_stats(NULL, clean, 2, &st);
+    if (tkm_stats_pass(&st, 0, 0, 1)) ++fails;
+    tkm_compute_diff_stats(clean, clean, 0, &st);
+    if (tkm_stats_pass(&st, 0, 0, 1)) ++fails;
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+        tkm_compute_diff_stats(pairs[i][0], pairs[i][1], 2, &st);
+        if (tkm_stats_pass(&st, 1, 1, 0)) ++fails;
+    }
+    const double expected[] = {0, 10}, mixed[] = {0.015, 10.05}, outlier[] = {0.03, 10.05};
+    const double zero[] = {0, 0};
+    tkm_compute_diff_stats(mixed, expected, 2, &st);
+    if (!weighted_lora_grad_pass(mixed, expected, 2, &st)) ++fails;
+    tkm_compute_diff_stats(outlier, expected, 2, &st);
+    if (weighted_lora_grad_pass(outlier, expected, 2, &st)) ++fails;
+    tkm_compute_diff_stats(zero, zero, 2, &st);
+    if (weighted_lora_grad_pass(zero, zero, 2, &st)) ++fails;
+    if (tkm_audit_close(0, NAN, 1) || tkm_audit_close(INFINITY, INFINITY, 1) ||
+        isfinite(tkm_audit_max_error(tkm_audit_max_error(0, NAN), 0))) ++fails;
+    if (fails) fprintf(stderr, "[FAIL] Invalid numerical controls: %d\n", fails);
+    return fails;
+}
+
 int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     (void)strict_ieee;
     printf("=========================================================================================\n");
     printf("  LAYER 2 (HEADLESS CI): 4TH-ORDER FP64 CALCULUS & ALGEBRAIC INVARIANT VERIFICATION     \n");
     printf("=========================================================================================\n");
     int fails = 0;
+    fails += audit_numeric_controls();
     int stage_a = tkm_cpu_ref_self_verify_fd64(verbose);
     if (stage_a > 0) {
         printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
@@ -1888,7 +1954,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
             xin[idx] = orig;
             double num = (-vals[0] + 8.0 * vals[1] - 8.0 * vals[2] + vals[3]) / (12.0 * h);
             double rel = fabs(ana - num) / fmax(1.0, fmax(fabs(ana), fabs(num)));
-            if (rel > max_fd) max_fd = rel;
+            max_fd = tkm_audit_max_error(max_fd, rel);
         }
         if (smf.max_abs_err > 1e-12 || smb.max_abs_err > 1e-12 || max_fd >= 1e-9) {
             printf("  [Headless M-RoPE FAIL] eq_fwd=%.2e eq_bwd=%.2e fd=%.2e\n",
@@ -1922,11 +1988,11 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
         for (int c = 0; c < 128; c++) {
             double exp_y = (c & 1) ? (2.0 / sqrt(4.0 + 1e-5)) : (-2.0 / sqrt(4.0 + 1e-5));
             double e = fabs(ref.acts[1][c] - exp_y);
-            if (e > max_err) max_err = e;
+            max_err = tkm_audit_max_error(max_err, e);
             sum_dx    += ref.grads[0][c];
             sum_dx_xh += ref.grads[0][c] * ref.acts[1][c];
         }
-        if (max_err > 1e-11 || fabs(sum_dx) > 1e-11 || fabs(sum_dx_xh) > 1e-5) {
+        if (max_err > 1e-11 || !tkm_audit_close(sum_dx, 0.0, 1e-11) || !tkm_audit_close(sum_dx_xh, 0.0, 1e-5)) {
             printf("  [Headless Invariant FAIL] LN cancellation/null-space error: y_err=%.2e sum_dx=%.2e sum_dx_xh=%.2e\n",
                    max_err, fabs(sum_dx), fabs(sum_dx_xh));
             fails++;
@@ -1950,7 +2016,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
         double n1 = sqrt(sq1), n2 = sqrt(sq2), diff = 0.0;
         for (int i = 0; i < 8; i++) {
             double e = fabs((a[i] / n1) - ((7.5 * a[i]) / n2));
-            if (e > diff) diff = e;
+            diff = tkm_audit_max_error(diff, e);
         }
         if (diff > 1e-14) {
             printf("  [Headless Embed L2 FAIL] scale invariance diff=%.2e\n", diff);
@@ -2918,6 +2984,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
     printf("=========================================================================================\n");
     int fails = 0;
+    fails += audit_numeric_controls();
     fails += test_2_1_gpu_vs_cpu_fp64_suite(strict_ieee, verbose);
     fails += test_2_2_analytical_identities_and_adjoints(strict_ieee, verbose);
     fails += test_2_3_directional_master_weight_fd(strict_ieee, verbose);

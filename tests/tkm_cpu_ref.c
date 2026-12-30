@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 // tests/tkm_cpu_ref.c -- Textbook Pure-C FP64 (double) Reference Engine & 4th-Order FD Self-Check
 
-#include "tkm_cpu_ref.h"
+#include "tkm_audit.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -3809,6 +3809,7 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
 
     const double h = 1e-5;
     double max_rel = 0.0;
+    size_t compared = 0;
 
     /* Check input gradients via 4th-order Richardson central difference (skip discrete token IDs) */
     if (!ref.graph->nodes[0].is_token_input) {
@@ -3823,7 +3824,8 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
             x[idx] = orig;
             double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
             double err = fabs(ana_dx[idx] - num) / fmax(1.0, fmax(fabs(ana_dx[idx]), fabs(num)));
-            if (err > max_rel) max_rel = err;
+            ++compared;
+            max_rel = tkm_audit_max_error(max_rel, err);
         }
     }
 
@@ -3865,13 +3867,14 @@ static int verify_graph_fd64(const char *case_name, const TkmGraph *g, int has_l
                 psets[s].val[idx] = orig;
                 double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
                 double err = fabs(saved_g[idx] - num) / fmax(1.0, fmax(fabs(saved_g[idx]), fabs(num)));
-                if (err > max_rel) max_rel = err;
+                ++compared;
+                max_rel = tkm_audit_max_error(max_rel, err);
             }
             free(saved_g);
         }
     }
 
-    int fail = !(max_rel < 1e-9);
+    int fail = !compared || !(max_rel < 1e-9);
     if (verbose || fail) {
         printf("  [Stage-A FP64 4th-Order FD] %-32s | MaxRelErr: %.2e | %s\n",
                case_name, max_rel, fail ? "FAIL!" : "PASS");
@@ -4057,7 +4060,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
             cref.cross_ctx[idx] = orig;
             double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
             double err = fabs(ana_dctx[idx] - num) / fmax(1.0, fmax(fabs(ana_dctx[idx]), fabs(num)));
-            if (err > max_rel) max_rel = err;
+            max_rel = tkm_audit_max_error(max_rel, err);
         }
         int fail = !(max_rel < 1e-9);
         if (verbose || fail) {
@@ -4110,7 +4113,7 @@ int tkm_cpu_ref_self_verify_fd64(int verbose) {
             cref.cond_vec[idx] = orig;
             double num = (-f_p2 + 8.0 * f_p1 - 8.0 * f_m1 + f_m2) / (12.0 * h);
             double err = fabs(ana_dc[idx] - num) / fmax(1.0, fmax(fabs(ana_dc[idx]), fabs(num)));
-            if (err > max_rel) max_rel = err;
+            max_rel = tkm_audit_max_error(max_rel, err);
         }
         int fail = !(max_rel < 1e-9);
         if (verbose || fail) {

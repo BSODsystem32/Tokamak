@@ -97,7 +97,11 @@ void k_w4a16_gemv_fwd_h(const __half * __restrict__ X,
 extern "C" void tkm_compute_diff_stats(const double *got, const double *ref, size_t n, TkmDiffStats *out) {
     memset(out, 0, sizeof(*out));
     out->cosine_sim = 1.0;
-    if (n == 0) return;
+    if (!n || !got || !ref) {
+        out->max_abs_err = out->max_rel_err = INFINITY;
+        return;
+    }
+    out->samples = n;
 
     double dot = 0.0, ng = 0.0, nr = 0.0;
     for (size_t i = 0; i < n; i++) {
@@ -125,6 +129,11 @@ extern "C" void tkm_compute_diff_stats(const double *got, const double *ref, siz
         ng  += g * g;
         nr  += r * r;
     }
+    if (!isfinite(dot) || !isfinite(ng) || !isfinite(nr)) {
+        out->has_nan_or_inf = 1;
+        out->max_abs_err = out->max_rel_err = INFINITY;
+        return;
+    }
     if (ng < 1e-24 && nr < 1e-24) {
         out->cosine_sim = 1.0;
     } else if (ng < 1e-24 || nr < 1e-24) {
@@ -135,7 +144,9 @@ extern "C" void tkm_compute_diff_stats(const double *got, const double *ref, siz
 }
 
 extern "C" int tkm_stats_pass(const TkmDiffStats *s, double atol, double rtol, double min_cos) {
-    if (s->has_nan_or_inf) return 0;
+    if (!s || !s->samples || s->has_nan_or_inf ||
+        !isfinite(s->max_abs_err) || !isfinite(s->max_rel_err) || !isfinite(s->cosine_sim) ||
+        !isfinite(atol) || !isfinite(rtol) || !isfinite(min_cos)) return 0;
     if (s->max_abs_err <= atol) return 1;
     if (s->max_rel_err > rtol) return 0;
     if (s->cosine_sim < min_cos) return 0;
@@ -344,7 +355,7 @@ static int test_1_1_staircase_reduction_boundaries(int strict_ieee, int verbose)
                 for (int c = 0; c < C; c++) {
                     double target = (c < C / 2) ? exp_pos : exp_neg;
                     double err = fabs((double)out[b * C + c] - target);
-                    if (err > max_err) max_err = err;
+                    max_err = tkm_audit_max_error(max_err, err);
                 }
             }
             if (max_err > 5e-3 || !isfinite(max_err)) {
@@ -391,12 +402,12 @@ static int test_1_1_crosstalk_and_qknorm_isolation(int strict_ieee, int verbose)
             for (int t = 0; t < 20; t++) {
                 for (int c = 0; c < 128; c++) {
                     double d = fabs((double)y0[t * 128 + c] - (double)y1[t * 128 + c]);
-                    if (d > causal_leak) causal_leak = d;
+                    causal_leak = tkm_audit_max_error(causal_leak, d);
                 }
             }
             for (size_t i = 35 * 128; i < n_out; i++) {
                 double d = fabs((double)y0[i] - (double)y1[i]);
-                if (d > batch_leak) batch_leak = d;
+                batch_leak = tkm_audit_max_error(batch_leak, d);
             }
             if (causal_leak > 0.0 || batch_leak > 0.0) {
                 printf("  [L1.1 Causal/Batch Isolation FAIL] causal_leak=%.2e batch_leak=%.2e\n", causal_leak, batch_leak);
@@ -1921,7 +1932,7 @@ static int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int
             for (int b = 0; b < B; b++) {
                 for (int c = 0; c < V; c++) {
                     double d = fabs((double)y_step[b * V + c] - (double)y_full[(b * S + s) * V + c]);
-                    if (d > worst_abs) worst_abs = d;
+                    worst_abs = tkm_audit_max_error(worst_abs, d);
                 }
             }
         }
@@ -5008,7 +5019,7 @@ static int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee
             double max_diff = 0.0;
             for (int i = 0; i < 8 * 64; i++) {
                 double d = fabs((double)y1[i] - (double)y2[i]);
-                if (d > max_diff) max_diff = d;
+                max_diff = tkm_audit_max_error(max_diff, d);
             }
             if (!ok_s || !ok_l || max_diff > 1e-5) {
                 printf("  [L1.13 Safetensors v11 RoundTrip FAIL] save=%d load=%d max_diff=%.3e\n", ok_s, ok_l, max_diff);
@@ -5147,7 +5158,7 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
             double max_d = 0.0;
             for (int i = 0; i < 8 * 8 * 3; i++) {
                 double d = fabs((double)y1[i] - (double)y2[i]);
-                if (d > max_d) max_d = d;
+                max_d = tkm_audit_max_error(max_d, d);
             }
             if (!ok_s || !ok_l || max_d > 1e-6) {
                 printf("  [L1.14 Safetensors v12 RoundTrip FAIL] save=%d load=%d max_diff=%.3e\n", ok_s, ok_l, max_d);
@@ -5206,7 +5217,7 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
             double max_cgd = 0.0;
             for (int i = 0; i < 4; i++) {
                 double d = fabs((double)cg1[i] - (double)cg2[i]);
-                if (d > max_cgd) max_cgd = d;
+                max_cgd = tkm_audit_max_error(max_cgd, d);
             }
             if (max_cgd > 1e-6) {
                 printf("  [L1.14 step_with_dout Zero-Grad FAIL] cond_grad drift=%.3e\n", max_cgd);
@@ -5265,7 +5276,7 @@ static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbo
                 double max_d = 0.0;
                 for (int i = 0; i < 4; i++) {
                     double d = fabs((double)y1[i] - (double)y2[i]);
-                    if (d > max_d) max_d = d;
+                    max_d = tkm_audit_max_error(max_d, d);
                 }
                 if (max_d > 1e-6) {
                     printf("  [L1.15 NVRTC Cache Parity FAIL] max_d=%.3e\n", max_d);
@@ -6125,7 +6136,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
             for (size_t i = 0; i < n16; i++) {
                 if (!isfinite(out16[i]) || !isfinite(outbf[i])) { finite_ok = 0; break; }
                 float d = fabsf(out16[i] - outbf[i]);
-                if (d > max_diff) max_diff = d;
+                max_diff = tkm_audit_max_error(max_diff, d);
             }
         }
         int fwd_ok = dtype_ok && finite_ok && (max_diff < 0.15f);
@@ -6345,7 +6356,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         if (pipe_ok) {
             for (size_t i = 0; i < nf; i++) {
                 float d = fabsf(ofull[i] - opipe[i]);
-                if (d > max_diff) max_diff = d;
+                max_diff = tkm_audit_max_error(max_diff, d);
             }
             if (max_diff > 1e-5f) pipe_ok = 0;
         }
@@ -6401,7 +6412,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         float col_diff = 0.0f;
         for (int i = 0; i < 8 * 64; i++) {
             float d = fabsf(out_cf[i] - out_cg[i]);
-            if (d > col_diff) col_diff = d;
+            col_diff = tkm_audit_max_error(col_diff, d);
         }
 
         float *wr = (float*)malloc(64 * 32 * sizeof(float));
@@ -6424,7 +6435,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         float row_diff = 0.0f;
         for (int i = 0; i < 8 * 32; i++) {
             float d = fabsf(out_rf[i] - out_rs[i]);
-            if (d > row_diff) row_diff = d;
+            row_diff = tkm_audit_max_error(row_diff, d);
         }
 
         int tp_ok = cg_ok && rs_ok && rs_oob_rejected && (col_diff < 1e-3f) && (row_diff < 2e-3f);
@@ -6521,7 +6532,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
                 tkm_runtime_forward(rl2, x_l, y2, 8 * 32);
                 for (int i = 0; i < 8 * 32; i++) {
                     float d = fabsf(y1[i] - y2[i]);
-                    if (d > st_diff) st_diff = d;
+                    st_diff = tkm_audit_max_error(st_diff, d);
                 }
                 if (st_diff > 0.02f) ok_lora_st = 0;
             }
@@ -6804,7 +6815,7 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
                     tkm_eval_math_expr_w_f64(sm->fwd_expr, (double)xin[i], 1.0, 0.0, &ref);
                     ref *= 0.75;
                     double err = fabs((double)yout[i] - ref);
-                    if (err > max_err) max_err = err;
+                    max_err = tkm_audit_max_error(max_err, err);
                 }
                 double tol = (pass == 1) ? 0.03 : 0.01;
                 if (max_err > tol) {
@@ -8662,7 +8673,7 @@ static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
             for (int i = 0; i < N; i++) {
                 float a = __half2float(h_ref[i]), b = __half2float(h_new[i]);
                 float d = fabsf(a - b);
-                if (!isfinite(b) || d > max_err) max_err = isfinite(b) ? d : 999.0f;
+                max_err = (float)tkm_audit_max_error(max_err, d);
             }
             if (max_err > 1e-2f) {
                 fprintf(stderr, "  [FAIL] L1.23b W128-G2 (%dx%d) max_err=%.5g\n", K, N, max_err);
@@ -8733,7 +8744,7 @@ static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
             for (int i = 0; i < N; i++) {
                 float a = __half2float(h_ref[i]), b = __half2float(h_qw[i]);
                 float d = fabsf(a - b);
-                if (!isfinite(b) || d > max_err) max_err = isfinite(b) ? d : 999.0f;
+                max_err = (float)tkm_audit_max_error(max_err, d);
             }
             if (max_err > 1e-2f) {
                 fprintf(stderr, "  [FAIL] L1.23b QW (%dx%d) max_err=%.5g\n", K, N, max_err);
