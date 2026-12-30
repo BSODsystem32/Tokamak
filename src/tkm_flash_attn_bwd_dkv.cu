@@ -507,7 +507,7 @@ static void tkm_launch_mma64_bwd_dkv_inst(const ActT *Q_p, const ActT *K_p, cons
         B, Seq, Q_H, KV_H, q_stride, kv_stride, sc, causal, softcap, window, win_2d, grid_w);
 }
 
-static bool tkm_probe_mma64_bwd_dkv(int hd, bool bf16) {
+bool tkm_probe_mma64_bwd_dkv(int hd, bool bf16) {
     const void *fn = hd == 64
         ? (bf16 ? (const void*)k_gqa_flash_attn_mma64_bwd_dkv<64, __nv_bfloat16> : (const void*)k_gqa_flash_attn_mma64_bwd_dkv<64, __half>)
         : (bf16 ? (const void*)k_gqa_flash_attn_mma64_bwd_dkv<128, __nv_bfloat16> : (const void*)k_gqa_flash_attn_mma64_bwd_dkv<128, __half>);
@@ -524,7 +524,9 @@ int tkm_gpu_launch_flash_attn_tc_bwd_dkv(TkmRuntime *rt, const TkmNode *n, int n
                                          int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128) && tkm_probe_mma64_bwd_dkv(hd, is_bf16)) {
+    const bool eligible = rt->sm_arch >= 80 && (hd == 64 || hd == 128);
+    if (eligible) CUDA_CHECK(cudaPeekAtLastError());
+    if (eligible && rt->mma64[hd == 128].dkv) {
         dim3 grid64(grid_kv.x, (unsigned int)((Seq + 63) / 64), 1);
         if (hd == 64 && is_bf16) {
             tkm_launch_mma64_bwd_dkv_inst<64, __nv_bfloat16>(
@@ -658,7 +660,14 @@ extern "C" int tkm_audit_fa2_direct_fwd_bwd(
     nst.d_save_istd = lse_p;
     TkmRuntime rt; memset(&rt, 0, sizeof(rt));
     rt.compute_dtype = is_bf16 ? TKM_DTYPE_BF16 : TKM_DTYPE_FP16;
-    rt.sm_arch = use_mma64 ? 86 : 75;
+    int device, major, minor;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    rt.sm_arch = major * 10 + minor;
+    // Explicit WMMA coverage keeps the zeroed capabilities even on SM80+.
+    if (use_mma64 && rt.sm_arch >= 80)
+        rt.mma64[HD == 128] = tkm_mma64_caps(HD, is_bf16 != 0, (mode_mask & 6) != 0);
     rt.stream = 0;
     rt.nstate = &nst;
 

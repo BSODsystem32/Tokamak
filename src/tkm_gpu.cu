@@ -2146,6 +2146,7 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
             CU_CHECK(cuModuleGetFunction(&rt->bwd_funcs[i], rt->nvrtc_mod, g->groups[i].bwd_sig.func_name));
         }
     }
+    bool probed_mma64[2] = {};
     /* v14.0.0: Bind Programmable Attention & GatedDeltaNet JIT Hook kernels */
     for (int i = 0; i < g->num_nodes; i++) {
         const TkmNode *n = &g->nodes[i];
@@ -2160,6 +2161,16 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
                 CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd, rt->nvrtc_mod, fname));
                 snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dkv_n%d", i);
                 CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd2, rt->nvrtc_mod, fname));
+            }
+        } else if (n->op == OP_GQA_ATTN && rt->sm_arch >= 80 &&
+                   (n->head_dim == 64 || n->head_dim == 128)) {
+            // The device and dtype are fixed before this walk. Do not query
+            // unused specializations or opt into backward SMEM for inference.
+            int slot = n->head_dim == 128;
+            if (!probed_mma64[slot]) {
+                rt->mma64[slot] = tkm_mma64_caps(n->head_dim,
+                    rt->compute_dtype == TKM_DTYPE_BF16, training_enabled != 0);
+                probed_mma64[slot] = true;
             }
         } else if (n->op == OP_GATED_DELTANET &&
                    (TKM_HAS_HOOK(n->ssm_decay_spec_id) || TKM_HAS_HOOK(n->ssm_beta_spec_id) || TKM_HAS_HOOK(n->ssm_state_spec_id))) {

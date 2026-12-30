@@ -13,6 +13,24 @@ const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt) {
     return rt ? &rt->graph : NULL;
 }
 
+/* Re-query the real per-specialization attributes independently of the graph walk. */
+int tkm_audit_check_mma64_caps(TkmRuntime *rt, int wanted, int training) {
+    if (!rt || !!rt->training_enabled != !!training) return 0;
+    TKM_SET_DEV(rt);
+    int major;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, rt->device_id));
+    bool bf16 = rt->compute_dtype == TKM_DTYPE_BF16;
+    for (int slot = 0; slot < 2; ++slot) {
+        int hd = slot ? 128 : 64;
+        bool active = major >= 8 && (wanted & (1 << slot));
+        const TkmMma64Caps &cap = rt->mma64[slot];
+        if (cap.fwd != (active && tkm_probe_mma64_fwd(hd, bf16)) ||
+            cap.dq != (active && training && tkm_probe_mma64_bwd_dq(hd, bf16)) ||
+            cap.dkv != (active && training && tkm_probe_mma64_bwd_dkv(hd, bf16))) return 0;
+    }
+    return 1;
+}
+
 int tkm_audit_runtime_strict(const TkmRuntime *rt) {
     return rt ? rt->strict_ieee : -1;
 }

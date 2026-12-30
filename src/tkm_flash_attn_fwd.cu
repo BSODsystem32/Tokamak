@@ -443,7 +443,7 @@ void k_gqa_flash_attn_mma64_fwd(const ActT * __restrict__ Q_ptr,
 #endif
 }
 
-static bool tkm_probe_mma64_fwd(int hd, bool bf16) {
+bool tkm_probe_mma64_fwd(int hd, bool bf16) {
     const void *fn = hd == 64
         ? (bf16 ? (const void*)k_gqa_flash_attn_mma64_fwd<64, __nv_bfloat16> : (const void*)k_gqa_flash_attn_mma64_fwd<64, __half>)
         : (bf16 ? (const void*)k_gqa_flash_attn_mma64_fwd<128, __nv_bfloat16> : (const void*)k_gqa_flash_attn_mma64_fwd<128, __half>);
@@ -458,7 +458,9 @@ int tkm_gpu_launch_flash_attn_tc_fwd(TkmRuntime *rt, const TkmNode *n, int nid,
                                      int q_stride, int kv_stride, float sc) {
     int hd = n->head_dim;
     int is_bf16 = (rt->compute_dtype == TKM_DTYPE_BF16) ? 1 : 0;
-    if (rt->sm_arch >= 80 && (hd == 64 || hd == 128) && tkm_probe_mma64_fwd(hd, is_bf16)) {
+    const bool eligible = rt->sm_arch >= 80 && (hd == 64 || hd == 128);
+    if (eligible) CUDA_CHECK(cudaPeekAtLastError());
+    if (eligible && rt->mma64[hd == 128].fwd) {
         dim3 grid64(grid.x, (unsigned int)((Seq + 63) / 64), 1);
         if (hd == 64 && is_bf16) {
             k_gqa_flash_attn_mma64_fwd<64, __nv_bfloat16><<<grid64, 128, 0, rt->stream>>>(
