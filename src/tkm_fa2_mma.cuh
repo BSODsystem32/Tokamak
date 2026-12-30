@@ -8,6 +8,25 @@
 
 #include "tkm_gpu_internal.cuh"
 
+// The element mask remains authoritative. Skip only tiles outside the union
+// of every row's window in this CTA. In dKV the causal direction is reversed.
+struct TkmFa2Tiles { int first, count; };
+
+template<int ROWS, int TILE, bool DKV>
+static __device__ __forceinline__ TkmFa2Tiles tkm_fa2_tiles(
+        int block, int seq, int causal, int window) {
+    static_assert(TILE > 0 && (TILE & (TILE - 1)) == 0, "Power-of-two loader tile");
+    const int row = block * ROWS;
+    if (DKV && row >= seq) return {0, 0};
+    const int radius = window > 0 ? window - 1 : seq;
+    const int left = DKV && causal ? 0 : radius;
+    const int right = !DKV && causal ? 0 : radius;
+    // Align down to a complete loader tile. Clip before adding a large radius.
+    const int first = (row > left ? row - left : 0) & ~(TILE - 1);
+    const int end = seq - row - ROWS <= right ? seq : row + ROWS + right;
+    return {first, 1 + (end - first - 1) / TILE};
+}
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 
 /* Convert generic shared-memory pointer to 32-bit shared address space offset */
