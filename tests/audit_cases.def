@@ -71,9 +71,9 @@ AUDIT_CASE("L1.21", "v14.0 Programmable hooks (hooks)", "hooks", LATEST,
            "gpu", "runtime", "high", "cpu,gpu", "default,strict", "v14.0_Programmable_hooks", test_1_21_v14_programmable_hooks)
 AUDIT_CASE("L1.22", "v14.2 Perf kernels (perf, norm, conv)", "perf,norm,conv", LATEST,
            "gpu,sm80+_for_full_coverage", "runtime", "high", "cpu,gpu", "default,strict", "v14.2_Perf_kernels", test_1_22_v14_2_perf_kernels)
-AUDIT_CASE("L1.23", "v14.3 Deep perf kernels (perf)", "perf", LATEST,
+AUDIT_CASE("L1.23", "v14.3 Deep perf kernels (perf)", "perf", LATEST | BENCH,
            "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_Deep_perf_kernels", test_1_23_v14_3_deep_perf)
-AUDIT_CASE("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", "w4a16,splitk", LATEST,
+AUDIT_CASE("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", "w4a16,splitk", LATEST | BENCH,
            "gpu", "runtime", "low", "cpu,gpu", "default,strict", "v14.3_W4A16_Split-K_LM_head", test_1_23b_v14_3_w4a16_splitk_lmhead)
 AUDIT_CASE("L1.29", "NVRTC FP32 literals (literal_precision)", "literal_precision,nvrtc", LATEST,
            "gpu", "runtime", "high", "cpu,gpu,nvrtc", "default,strict", "NVRTC_FP32_literals", test_literal_precision)
@@ -97,7 +97,7 @@ AUDIT_CASE("L1.39", "Reject unsupported KV layouts (kv_layout)", "kv_layout,kv",
            "gpu", "runtime", "high", "cpu,gpu", "default,strict", "Reject_unsupported_KV_layouts", test_kv_layout)
 AUDIT_CASE("L1.40", "NVRTC architecture selection (nvrtc_targets)", "nvrtc_targets,nvrtc", LATEST,
            "gpu,nvrtc", "runtime", "medium", "cpu,gpu,nvrtc", "default,strict", "NVRTC_architecture_selection", test_nvrtc_targets)
-AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST,
+AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST | BENCH,
            "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
 AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,
            "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Simulated_sm_count_dispatch_sweep", test_1_24_sm_count_dispatch_sweep)

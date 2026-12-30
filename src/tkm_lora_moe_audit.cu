@@ -13,6 +13,10 @@ const TkmGraph *tkm_runtime_get_graph(const TkmRuntime *rt) {
     return rt ? &rt->graph : NULL;
 }
 
+int tkm_audit_runtime_strict(const TkmRuntime *rt) {
+    return rt ? rt->strict_ieee : -1;
+}
+
 int tkm_audit_check_runtime_pointers(const TkmRuntime *rt) {
     if (!rt) return 1;
     int errs = 0;
@@ -70,6 +74,10 @@ TkmRuntime *tkm_audit_compile_dsl(const char *dsl_text, int batch_size,
     tkm_plan_memory_ex(g, training_enabled);
     char *cuda_src = tkm_codegen_cuda_string(g);
     TkmRuntime *rt = tkm_runtime_ignite_ex(g, cuda_src, training_enabled, strict_ieee);
+    if (rt && rt->strict_ieee != strict_ieee) {
+        fprintf(stderr, "[Audit runtime] expected strict_ieee=%d, got %d\n", strict_ieee, rt->strict_ieee);
+        exit(EXIT_FAILURE);
+    }
     free(cuda_src);
     tkm_graph_free(g);
     free(g);
