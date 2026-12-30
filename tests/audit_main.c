@@ -180,7 +180,7 @@ static const char *part_parent(const Part *part) {
 
 static const char *case_name(const AuditCase *test) {
     if (!g_gpu && !strcmp(test->id, "L2.math"))
-        return "Stage-A 98-Op FP64 FD64 & math laws (math, fd64)";
+        return "Stage-A sampled FP64 FD64 & math laws (math, fd64)";
     return test->name;
 }
 
@@ -225,7 +225,10 @@ static int selected(const AuditCase *test) {
     if (g_exact) return !strcmp(test->id, g_exact);
     if (g_tag) return has_tag(test->tags, g_tag);
     return !g_filter_substr || ci_contains(test->id, g_filter_substr) ||
-           ci_contains(case_name(test), g_filter_substr);
+           ci_contains(case_name(test), g_filter_substr) ||
+           /* Preserve old headless filters while printing the measured scope. */
+           (!g_gpu && !strcmp(test->id, "L2.math") &&
+            ci_contains("Stage-A 98-Op FP64 FD64 & math laws (math, fd64)", g_filter_substr));
 }
 
 #include "audit_report.h"
