@@ -19,6 +19,21 @@
 static const char *g_filter_substr = NULL;
 static int         g_list_only     = 0;
 static int g_gpu, g_plan;
+static int g_benchmark, g_strict, g_checked_training, g_checked_inference;
+
+int tkm_audit_benchmark(void) { return g_benchmark; }
+
+TkmRuntime *tkm_audit_ignite(const TkmGraph *graph, const char *src, int training, int strict_ieee) {
+    TKM_AUDIT_REQUIRE(strict_ieee == g_strict);
+    TkmRuntime *rt = tkm_runtime_ignite_ex(graph, src, training, strict_ieee);
+    if (rt) {
+        TKM_AUDIT_REQUIRE(tkm_audit_runtime_strict(rt) == g_strict);
+        if (training) ++g_checked_training;
+        else ++g_checked_inference;
+    }
+    return rt;
+}
+
 static const char *g_exact, *g_tag;
 static int         g_jobs          = 0;
 static int         g_all_archs     = 0;
@@ -88,7 +103,7 @@ static int ci_contains(const char *hay, const char *needle) {
 }
 
 /* Keep selection, listing and execution on the same descriptors. */
-enum { HOST = 1, LATEST = 2, SAN = 4, QUICK = 8, GPU_ONLY = 0 };
+enum { HOST = 1, LATEST = 2, SAN = 4, QUICK = 8, BENCH = 16, GPU_ONLY = 0 };
 typedef struct {
     const char *id, *parent, *name, *tags;
     unsigned flags;
@@ -301,6 +316,7 @@ static void print_help(void) {
     printf("Usage: tkm_audit [options]\n");
     printf("  --layer1              Run Layer 1 (Engine/NVRTC/Guards) only\n");
     printf("  --layer2              Run Layer 2 (Math/Tokenizer/Grammar/Image/Audio) only\n");
+    printf("  --benchmark           Include event timing for benchmark cases only (GPU)\n");
     printf("  --latest              Run latest v13-v14 + Guard tests only (GPU)\n");
     printf("  --sanitizer-fast      Run compact high-density GPU kernel boundary suite (for compute-sanitizer)\n");
     printf("  --auto                Select hardware when available (default)\n");
@@ -334,14 +350,15 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
             help = 1;
         } else if (!strcmp(arg, "--layer1") || !strcmp(arg, "--layer2") ||
-                   !strcmp(arg, "--latest") || !strcmp(arg, "--quick") || !strcmp(arg, "--sanitizer-fast")) {
+                   !strcmp(arg, "--benchmark") || !strcmp(arg, "--latest") || !strcmp(arg, "--quick") || !strcmp(arg, "--sanitizer-fast")) {
             if (suite && strcmp(suite, arg)) {
                 fprintf(stderr, "[Audit CLI] Conflicting suites: %s and %s\n", suite, arg);
                 return 2;
             }
             suite = arg;
             quick = !strcmp(arg, "--quick");
-            run_l1 = quick || !strcmp(arg, "--layer1");
+            g_benchmark = !strcmp(arg, "--benchmark");
+            run_l1 = quick || g_benchmark || !strcmp(arg, "--layer1");
             run_l2 = quick || !strcmp(arg, "--layer2");
             run_latest = !strcmp(arg, "--latest");
             run_san_fast = !strcmp(arg, "--sanitizer-fast");
@@ -391,7 +408,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[Audit CLI] Conflicting device modes\n");
         return 2;
     }
-    if (force_headless && (run_latest || run_san_fast)) {
+    if (force_headless && (g_benchmark || run_latest || run_san_fast)) {
         fprintf(stderr, "[Audit CLI] %s requires a CUDA GPU, incompatible with --headless\n", suite);
         return 2;
     }
@@ -409,11 +426,12 @@ int main(int argc, char **argv) {
         printf("Audit registry OK: %zu cases\n", ARRAY_LEN(registry));
         return 0;
     }
+    g_strict = strict_ieee;
     tkm_core_set_quiet_diag(!verbose);
     int count = force_headless ? 0 : tkm_audit_probe_devices();
     if (count < 0) return 1;
     int has_gpu = count > 0;
-    if (!has_gpu && (require_gpu || run_latest || run_san_fast)) {
+    if (!has_gpu && (g_benchmark || require_gpu || run_latest || run_san_fast)) {
         fprintf(stderr, "[Audit GPU] %s requires a CUDA GPU.\n", require_gpu ? "--require-gpu" : suite);
         return 1;
     }
@@ -427,12 +445,16 @@ int main(int argc, char **argv) {
            has_gpu ? "Full Hardware GPU" : "Headless CI (Compiler+NVRTC+FP64)",
            strict_ieee ? "Strict IEEE-754" : "Default --use_fast_math",
            tkm_audit_jobs());
+    printf("  Audit NVRTC --use_fast_math=%s (excludes public loader/Studio defaults and static kernels)\n",
+           strict_ieee ? "off" : "on");
     if (g_filter_substr) {
         printf("  Active Filter: '%s'\n", g_filter_substr);
     }
     printf("#########################################################################################\n\n");
 
     if (!g_list_only) {
+        /* Keep the header intact in combined stdout/stderr profiles. */
+        if (fflush(stdout)) return 1;
         int errs = tkm_verify_registry();
         if (errs > 0) {
             printf("[Registry Check] FAILED with %d errors!\n", errs);
@@ -466,11 +488,15 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < ARRAY_LEN(registry); ++i) {
                 const AuditCase *test = &registry[i];
                 if (test->id[1] - '0' != layer || (!has_gpu && !(test->flags & HOST))) continue;
-                if ((run_latest && !(test->flags & LATEST)) ||
+                if ((g_benchmark && !(test->flags & BENCH)) ||
+                    (run_latest && !(test->flags & LATEST)) ||
                     (run_san_fast && !(test->flags & SAN)) ||
                     (quick && !(test->flags & QUICK))) continue;
                 if (run_latest && layer == 1 && pass != !!(test->flags & (HOST | SAN))) continue;
                 layer_fails += run_case(test, strict_ieee, verbose);
+                /* A buffered result can straddle a write boundary. Finish it
+                   before the next test starts emitting diagnostics to stderr. */
+                if (!g_list_only && fflush(stdout)) return 1;
             }
         }
         if (layer == 1 && !g_plan) {
@@ -509,6 +535,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (verbose && (g_checked_training || g_checked_inference)) {
+        printf("  [Audit runtime] strict_ieee=%d checked training=%d inference=%d (direct initializations)\n",
+               g_strict, g_checked_training, g_checked_inference);
+    }
     double total_ms = tkm_audit_now_ms() - t_total_0;
     if (total_fails == 0) {
         printf(">>> [AUDIT RESULT: PASS] 0 failures across %d case(s) in %.2fs! <<<\n",

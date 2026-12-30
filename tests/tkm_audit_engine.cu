@@ -5642,14 +5642,14 @@ extern "C" int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_i
         tkm_optimize_and_bind(&g0);
         tkm_plan_memory_ex(&g0, 1);
         char *cu0 = tkm_codegen_cuda_string(&g0);
-        TkmRuntime *rt0 = tkm_runtime_ignite_ex(&g0, cu0, 1, strict_ieee);
+        TkmRuntime *rt0 = tkm_audit_ignite(&g0, cu0, 1, strict_ieee);
         free(cu0);
 
         tkm_parse_dsl(&g1, unet_b, 2);
         tkm_optimize_and_bind(&g1);
         tkm_plan_memory_ex(&g1, 1);
         char *cu1 = tkm_codegen_cuda_string(&g1);
-        TkmRuntime *rt1 = tkm_runtime_ignite_ex(&g1, cu1, 1, strict_ieee);
+        TkmRuntime *rt1 = tkm_audit_ignite(&g1, cu1, 1, strict_ieee);
         free(cu1);
 
         /* Standalone Asymmetric Conv(pad_rb=1) finite-difference check at bottom-right pixel (y=7, x=7) */
@@ -6072,7 +6072,7 @@ extern "C" int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int str
     return fails;
 }
 
-static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int dev, int training) {
+static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int dev, int training, int strict_ieee) {
     TkmGraph g;
     tkm_graph_init(&g);
     tkm_parse_dsl(&g, dsl, batch);
@@ -6080,14 +6080,16 @@ static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int 
     tkm_optimize_and_bind_ex(&g, 1, 1);
     tkm_plan_memory_ex(&g, training);
     char *src = tkm_codegen_cuda_string(&g);
-    TkmRuntime *rt = src ? tkm_runtime_ignite_on_device(&g, src, dev, training) : NULL;
+    /* Keep the device selection semantics of the public on-device loader. */
+    TKM_AUDIT_REQUIRE(cudaSetDevice(dev) == cudaSuccess);
+    TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, training, strict_ieee) : NULL;
+    TKM_AUDIT_REQUIRE(!rt || tkm_runtime_get_device(rt) == dev);
     free(src);
     tkm_graph_free(&g);
     return rt;
 }
 
 extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
-    (void)strict_ieee;
     int fails = 0;
     int gpu_maj = 0, gpu_min = 0;
     int dev_cnt = tkm_audit_probe_devices();
@@ -6333,9 +6335,9 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
         int dev0 = 0;
         int dev1 = (dev_cnt > 1) ? 1 : 0;
 
-        TkmRuntime *rfull = tkm_audit_compile_dsl_on_dev(dsl_full, 1, dev0, 0);
-        TkmRuntime *rs0   = tkm_audit_compile_dsl_on_dev(dsl_s0,   1, dev0, 0);
-        TkmRuntime *rs1   = tkm_audit_compile_dsl_on_dev(dsl_s1,   1, dev1, 0);
+        TkmRuntime *rfull = tkm_audit_compile_dsl_on_dev(dsl_full, 1, dev0, 0, strict_ieee);
+        TkmRuntime *rs0   = tkm_audit_compile_dsl_on_dev(dsl_s0,   1, dev0, 0, strict_ieee);
+        TkmRuntime *rs1   = tkm_audit_compile_dsl_on_dev(dsl_s1,   1, dev1, 0, strict_ieee);
 
         float *w1 = (float*)malloc(64 * 64 * sizeof(float));
         float *w2 = (float*)malloc(64 * 32 * sizeof(float));
@@ -6408,12 +6410,12 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
 
         int dev0 = 0, dev1 = (dev_cnt > 1) ? 1 : 0;
 
-        TkmRuntime *rcf = tkm_audit_compile_dsl_on_dev(dsl_col_full, 1, dev0, 0);
-        TkmRuntime *rc0 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev0, 0);
-        TkmRuntime *rc1 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev1, 0);
-        TkmRuntime *rrf = tkm_audit_compile_dsl_on_dev(dsl_row_full, 1, dev0, 0);
-        TkmRuntime *rr0 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev0, 0);
-        TkmRuntime *rr1 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev1, 0);
+        TkmRuntime *rcf = tkm_audit_compile_dsl_on_dev(dsl_col_full, 1, dev0, 0, strict_ieee);
+        TkmRuntime *rc0 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev0, 0, strict_ieee);
+        TkmRuntime *rc1 = tkm_audit_compile_dsl_on_dev(dsl_col_half, 1, dev1, 0, strict_ieee);
+        TkmRuntime *rrf = tkm_audit_compile_dsl_on_dev(dsl_row_full, 1, dev0, 0, strict_ieee);
+        TkmRuntime *rr0 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev0, 0, strict_ieee);
+        TkmRuntime *rr1 = tkm_audit_compile_dsl_on_dev(dsl_row_half, 1, dev1, 0, strict_ieee);
 
         float *wc = (float*)malloc(64 * 64 * sizeof(float));
         float *wc0 = (float*)malloc(64 * 32 * sizeof(float));
@@ -6709,7 +6711,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
             fprintf(stderr, "  [FAIL] Expected CSE (_t0) and tkm_sigmoidf in generated CUDA!\n");
             defop_ok = 0;
         }
-        TkmRuntime *rt = tkm_runtime_ignite(&ga, cu);
+        TkmRuntime *rt = tkm_audit_ignite(&ga, cu, 1, strict_ieee);
         free(cu);
         if (!rt) {
             fprintf(stderr, "  [FAIL] Failed to ignite graph with DSL defop!\n");
@@ -6772,7 +6774,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
 
         /* Test inference ignition with default codegen (relies on #define TKM_INFER_ONLY 1) */
         char *cu_full = tkm_codegen_cuda_string(&g);
-        TkmRuntime *rt = tkm_runtime_ignite_inference(&g, cu_full);
+        TkmRuntime *rt = tkm_audit_ignite(&g, cu_full, 0, strict_ieee);
         free(cu_full);
         if (!rt) {
             fprintf(stderr, "  [FAIL] Dedup + infer-only ignite failed!\n");
@@ -6829,7 +6831,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
                 fprintf(stderr, "  [FAIL] Expected __ldg_u4 in 128-bit vectorized codegen!\n");
                 vec4_ok = 0;
             }
-            TkmRuntime *rt = tkm_runtime_ignite_inference(&g, cu);
+            TkmRuntime *rt = tkm_audit_ignite(&g, cu, 0, strict_ieee);
             free(cu);
             if (!rt) {
                 fprintf(stderr, "  [FAIL] Vec4 ignite failed (pass=%d)!\n", pass);
@@ -7313,7 +7315,7 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
                 tkm_plan_memory_ex(&ag, 1);
                 if (dev_cnt > 0) {
                     char *csrc = tkm_codegen_cuda_string(&ag);
-                    TkmRuntime *art = csrc ? tkm_runtime_ignite(&ag, csrc) : NULL;
+                    TkmRuntime *art = csrc ? tkm_audit_ignite(&ag, csrc, 1, strict_ieee) : NULL;
                     if (!art) {
                         fprintf(stderr, "  [FAIL] Arena JSON runtime ignite failed\n");
                         ok = 0;
@@ -7421,7 +7423,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
             fprintf(stderr, "  [FAIL] Attention Hook JIT kernels not emitted.\n");
             ok = 0;
         }
-        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, 1, strict_ieee) : NULL;
         free(src);
         if (!rt) {
             fprintf(stderr, "  [FAIL] Failed to ignite Attention Hook runtime.\n");
@@ -7461,7 +7463,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
         tkm_optimize_and_bind(&gs);
         tkm_plan_memory(&gs);
         char *srcs = tkm_codegen_cuda_string(&gs);
-        TkmRuntime *rts = srcs ? tkm_runtime_ignite_ex(&gs, srcs, 1, strict_ieee) : NULL;
+        TkmRuntime *rts = srcs ? tkm_audit_ignite(&gs, srcs, 1, strict_ieee) : NULL;
         free(srcs);
         if (!rts) {
             fprintf(stderr, "  [FAIL] Failed to ignite SigmoidAttn runtime.\n");
@@ -7516,7 +7518,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
             ok = 0;
         }
         char *src = tkm_codegen_cuda_string(&g);
-        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, 1, strict_ieee) : NULL;
         free(src);
         if (!rt) {
             fprintf(stderr, "  [FAIL] Failed to ignite Multi-Input Epilogue runtime.\n");
@@ -7562,7 +7564,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
             fprintf(stderr, "  [FAIL] GatedDeltaNet Hook JIT D=32 single-warp specialization missing.\n");
             ok = 0;
         }
-        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, 1, strict_ieee) : NULL;
         free(src);
         if (!rt) {
             fprintf(stderr, "  [FAIL] Failed to ignite GatedDeltaNet Hook runtime.\n");
@@ -7610,7 +7612,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
                     fprintf(stderr, "  [FAIL] GDN Hook JIT D=%d specialization missing (%s / %s).\n", D_t, expect_lb[di], expect_fn[di]);
                     ok = 0;
                 }
-                TkmRuntime *rt2 = (ok && s2) ? tkm_runtime_ignite_ex(&g2, s2, 1, strict_ieee) : NULL;
+                TkmRuntime *rt2 = (ok && s2) ? tkm_audit_ignite(&g2, s2, 1, strict_ieee) : NULL;
                 tkm_free_string(s2);
                 if (!rt2) {
                     fprintf(stderr, "  [FAIL] GDN Hook JIT D=%d ignite failed.\n", D_t);
@@ -7676,7 +7678,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
         tkm_optimize_and_bind(&g);
         tkm_plan_memory(&g);
         char *src = tkm_codegen_cuda_string(&g);
-        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, 1, strict_ieee) : NULL;
         free(src);
         if (!rt) {
             fprintf(stderr, "  [FAIL] L1.21f HD=128 multi-hook attention ignite failed (check 48KB shmem cap).\n");
@@ -7754,7 +7756,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
         tkm_optimize_and_bind(&g);
         tkm_plan_memory(&g);
         char *src = tkm_codegen_cuda_string(&g);
-        TkmRuntime *rt = src ? tkm_runtime_ignite_ex(&g, src, 1, strict_ieee) : NULL;
+        TkmRuntime *rt = src ? tkm_audit_ignite(&g, src, 1, strict_ieee) : NULL;
         free(src);
         if (!rt) {
             fprintf(stderr, "  [FAIL] L1.21g CTA-Norm C=128 Twin-FC custom epilogue ignite failed.\n");
@@ -7880,7 +7882,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
                     }
                     tkm_plan_memory(&gnb);
                     char *csrc = tkm_codegen_cuda_string(&gnb);
-                    TkmRuntime *rt_nb = csrc ? tkm_runtime_ignite(&gnb, csrc) : NULL;
+                    TkmRuntime *rt_nb = csrc ? tkm_audit_ignite(&gnb, csrc, 1, strict_ieee) : NULL;
                     if (!rt_nb) {
                         fprintf(stderr, "  [FAIL] L1.21g bias-free Twin-FC 2-input epilogue NVRTC ignite failed.\n");
                         ok = 0;
@@ -7942,8 +7944,8 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
         } else {
             tkm_plan_memory_ex(&g, 0);
             char *csrc = tkm_codegen_cuda_string_ex(&g, 0);
-            TkmRuntime *rt_f16 = csrc ? tkm_runtime_ignite_inference(&g, csrc) : NULL;
-            TkmRuntime *rt_i8  = csrc ? tkm_runtime_ignite_inference(&g, csrc) : NULL;
+            TkmRuntime *rt_f16 = csrc ? tkm_audit_ignite(&g, csrc, 0, strict_ieee) : NULL;
+            TkmRuntime *rt_i8  = csrc ? tkm_audit_ignite(&g, csrc, 0, strict_ieee) : NULL;
             if (!rt_f16 || !rt_i8) {
                 fprintf(stderr, "  [FAIL] L1.22a ignite failed.\n");
                 ok = 0;
@@ -8007,7 +8009,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                 } else {
                     tkm_plan_memory_ex(&go, 0);
                     char *cs = tkm_codegen_cuda_string_ex(&go, 0);
-                    TkmRuntime *rto = cs ? tkm_runtime_ignite_inference(&go, cs) : NULL;
+                    TkmRuntime *rto = cs ? tkm_audit_ignite(&go, cs, 0, strict_ieee) : NULL;
                     if (!rto) {
                         fprintf(stderr, "  [FAIL] L1.22a odd N_out=%d ignite failed.\n", k);
                         ok = 0;
@@ -8203,7 +8205,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                         fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d did not emit float4/uint4 vec4 kernel!\n", C, is_ln);
                         ok = 0;
                     } else {
-                        TkmRuntime *rt = tkm_runtime_ignite(&g, csrc);
+                        TkmRuntime *rt = tkm_audit_ignite(&g, csrc, 1, strict_ieee);
                         if (!rt) {
                             fprintf(stderr, "  [FAIL] L1.22b norm C=%d ln=%d ignite failed\n", C, is_ln);
                             ok = 0;
@@ -8297,7 +8299,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                         ok = 0;
                     }
                     if (ok) {
-                        TkmRuntime *rt = tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee);
+                        TkmRuntime *rt = tkm_audit_ignite(&g, csrc, 1, strict_ieee);
                         if (!rt) {
                             fprintf(stderr, "  [FAIL] L1.22c JIT FA2 case %d ignite failed\n", c);
                             ok = 0;
@@ -8384,7 +8386,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
                         ok = 0;
                     }
                     if (ok) {
-                        TkmRuntime *rt = tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee);
+                        TkmRuntime *rt = tkm_audit_ignite(&g, csrc, 1, strict_ieee);
                         if (!rt) {
                             fprintf(stderr, "  [FAIL] L1.22d GDN DSL case %d ignite failed\n", c);
                             ok = 0;
@@ -8438,7 +8440,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
             } else {
                 tkm_plan_memory_ex(&g, 1);
                 char *csrc = tkm_codegen_cuda_string_ex(&g, 1);
-                TkmRuntime *rt = csrc ? tkm_runtime_ignite_ex(&g, csrc, 1, strict_ieee) : NULL;
+                TkmRuntime *rt = csrc ? tkm_audit_ignite(&g, csrc, 1, strict_ieee) : NULL;
                 free(csrc);
                 if (!rt) {
                     fprintf(stderr, "  [FAIL] L1.22e BF16 resident dataset ignite failed\n");
@@ -8619,22 +8621,25 @@ extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
                     fprintf(stderr, "  [FAIL] L1.23a CPU mel(128) failed\n");
                     ok = 0;
                 } else {
-                    /* Warmup + measure GPU Mel 30s latency */
+                    /* Always check the 128-bin output. Only repeat for requested timings. */
                     if (!tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel)) {
                         fprintf(stderr, "  [FAIL] L1.23a GPU mel(128) failed\n");
                         ok = 0;
                     } else {
-                        cudaEvent_t ev0, ev1;
-                        TKM_AUDIT_REQUIRE(cudaEventCreate(&ev0) == cudaSuccess);
-                        TKM_AUDIT_REQUIRE(cudaEventCreate(&ev1) == cudaSuccess);
-                        TKM_AUDIT_REQUIRE(cudaEventRecord(ev0) == cudaSuccess);
-                        int gok = tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel);
-                        TKM_AUDIT_REQUIRE(cudaEventRecord(ev1) == cudaSuccess);
-                        TKM_AUDIT_REQUIRE(cudaEventSynchronize(ev1) == cudaSuccess);
+                        int gok = 1;
                         float gpu_ms = 0.0f;
-                        TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&gpu_ms, ev0, ev1) == cudaSuccess);
-                        TKM_AUDIT_REQUIRE(cudaEventDestroy(ev0) == cudaSuccess);
-                        TKM_AUDIT_REQUIRE(cudaEventDestroy(ev1) == cudaSuccess);
+                        if (tkm_audit_benchmark()) {
+                            cudaEvent_t ev0, ev1;
+                            TKM_AUDIT_REQUIRE(cudaEventCreate(&ev0) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventCreate(&ev1) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventRecord(ev0) == cudaSuccess);
+                            gok = tkm_gpu_whisper_log_mel(pcm, N, n_mels, n_frames, gpu_mel);
+                            TKM_AUDIT_REQUIRE(cudaEventRecord(ev1) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventSynchronize(ev1) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventElapsedTime(&gpu_ms, ev0, ev1) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventDestroy(ev0) == cudaSuccess);
+                            TKM_AUDIT_REQUIRE(cudaEventDestroy(ev1) == cudaSuccess);
+                        }
                         if (!gok) {
                             fprintf(stderr, "  [FAIL] L1.23a GPU mel(128) timed run failed\n");
                             ok = 0;
@@ -8648,7 +8653,7 @@ extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
                                 fprintf(stderr, "  [FAIL] L1.23a mel(128) GPU vs CPU max_err=%.6g > 1e-4\n", max_err128);
                                 ok = 0;
                             }
-                            if (verbose) {
+                            if (tkm_audit_benchmark()) {
                                 printf("    L1.23a Whisper GPU Mel (30s, 128-bin): %.3f ms | err80=%.2e err128=%.2e\n",
                                        gpu_ms, max_err80, max_err128);
                             }
@@ -8728,7 +8733,7 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
                 fprintf(stderr, "  [FAIL] L1.23b W128-G2 (%dx%d) max_err=%.5g\n", K, N, max_err);
                 ok = 0;
             }
-            if (verbose && c < 2) {
+            if (ok && tkm_audit_benchmark() && c < 2) {
                 cudaEvent_t e0, e1, e2;
                 TKM_AUDIT_REQUIRE(cudaEventCreate(&e0) == cudaSuccess);
                 TKM_AUDIT_REQUIRE(cudaEventCreate(&e1) == cudaSuccess);
@@ -8813,7 +8818,7 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
                 fprintf(stderr, "  [FAIL] L1.23b QW (%dx%d) max_err=%.5g\n", K, N, max_err);
                 ok = 0;
             }
-            if (verbose && c < 3) {
+            if (ok && tkm_audit_benchmark() && c < 3) {
                 cudaEvent_t e0, e1, e2;
                 TKM_AUDIT_REQUIRE(cudaEventCreate(&e0) == cudaSuccess);
                 TKM_AUDIT_REQUIRE(cudaEventCreate(&e1) == cudaSuccess);
@@ -9030,7 +9035,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
     }
 
     /* Throughput microbenchmark: mma64 vs WMMA 32x16 */
-    if (ok && verbose) {
+    if (ok && tkm_audit_benchmark()) {
         struct BenchCfg { const char *name; int B, Seq, Q_H, KV_H, HD, is_bf16; };
         const BenchCfg cfgs[] = {
             { "B2 S512  H12/4 HD64  FP16", 2,  512, 12, 4,  64, 0 },
@@ -9096,6 +9101,7 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             float wf = 0, wb = 0, mf = 0, mb = 0;
             time_path(0, wf, wb);
             time_path(1, mf, mb);
+            TKM_AUDIT_REQUIRE(wf > 0 && wb > 0 && mf > 0 && mb > 0);
             printf("    [L1.23c Bench] %s | Fwd: %.3f -> %.3f ms (%.2fx) | Bwd: %.3f -> %.3f ms (%.2fx) | Total: %.2fx\n",
                    bc.name, wf, mf, wf / mf, wb, mb, wb / mb, (wf + wb) / (mf + mb));
 

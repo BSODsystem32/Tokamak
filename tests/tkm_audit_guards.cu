@@ -663,7 +663,7 @@ extern "C" int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose)
         tkm_optimize_and_bind(g);
         tkm_plan_memory_ex(g, 1);
         char *src = tkm_codegen_cuda_string(g);
-        TkmRuntime *rt = tkm_runtime_ignite_ex(g, src, 1, strict_ieee);
+        TkmRuntime *rt = tkm_audit_ignite(g, src, 1, strict_ieee);
         if (src) tkm_free_string(src);
         tkm_graph_free(g);
         free(g);

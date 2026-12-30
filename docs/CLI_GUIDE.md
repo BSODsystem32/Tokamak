@@ -32,12 +32,26 @@ tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target 
 tkm_audit.exe --jobs 8               # Parallel NVRTC spill workers (1-64, auto-detected by default)
 tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
 tkm_audit.exe --layer2               # Run Layer 2 (FP64/GPU math & codecs) only
-tkm_audit.exe --strict-ieee          # Strict IEEE-754 tolerances
-tkm_audit.exe --latest --verbose     # Run latest release feature audits only (GPU required)
+tkm_audit.exe --strict-ieee          # Omit NVRTC --use_fast_math for audit compilations
+tkm_audit.exe --benchmark            # Correctness + GPU timings (L1.23, L1.23b, L1.23c)
+tkm_audit.exe --benchmark --case L1.23c
+tkm_audit.exe --latest --verbose     # Run latest release feature audits only (requires GPU)
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
-Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick` and `--sanitizer-fast`.
+Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick`, `--benchmark` and `--sanitizer-fast`.
+
+`--verbose` prints diagnostics without adding timed iterations. Only
+`--benchmark` requests CUDA event timings. This suite needs a GPU (sm_80+
+for L1.23c). Ordinary runs still check Whisper outputs, GEMV and FA2 parity,
+and exercise the Studio benchmark endpoint as an API contract.
+
+The legacy Strict IEEE-754 banner means audit-controlled NVRTC compilations
+omit `--use_fast_math`. Direct runtime checks include training, inference
+and explicit device placement. Static kernels, library calls and tests of
+public loader or Studio defaults keep their own math settings. This option
+does not change test tolerances, disable FMA or guarantee IEEE conformance.
+
 Use one selector. `--case` and `--tag` require an exact case-sensitive ID or tag
 in the active suite. A missing exact match fails even during listing.
 `-f` keeps its case-insensitive substring behavior and permits an empty listing.
