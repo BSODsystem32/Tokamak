@@ -386,18 +386,18 @@ if ($WantAudit) {
 }
 
 $Examples = @(
-    [PSCustomObject]@{ Name = "mnist_idx";            Src = "examples\mnist_idx.c";            Extra = @();                                                                      Libs = "" },
-    [PSCustomObject]@{ Name = "cifar10_bin";          Src = "examples\cifar10_bin.c";          Extra = @();                                                                      Libs = "" },
-    [PSCustomObject]@{ Name = "hf_llm_chat";          Src = "examples\hf_llm_chat.c";          Extra = @("tkm_tokenizer", "tkm_grammar");                                        Libs = "" },
-    [PSCustomObject]@{ Name = "tkm_serve";            Src = "examples\tkm_serve.c";            Extra = @("tkm_tokenizer", "tkm_grammar", "tkm_image", "tkm_audio");              Libs = "ws2_32.lib" },
-    [PSCustomObject]@{ Name = "hf_vlm_chat";          Src = "examples\hf_vlm_chat.c";          Extra = @("tkm_tokenizer", "tkm_grammar", "tkm_image");                           Libs = "" },
-    [PSCustomObject]@{ Name = "hf_whisper_asr";       Src = "examples\hf_whisper_asr.c";       Extra = @("tkm_tokenizer", "tkm_audio");                                          Libs = "" },
-    [PSCustomObject]@{ Name = "tiny_llm_train";       Src = "examples\tiny_llm_train.c";       Extra = @("tkm_tokenizer");                                                       Libs = "" },
-    [PSCustomObject]@{ Name = "qlora_finetune";       Src = "examples\qlora_finetune.c";       Extra = @("tkm_tokenizer");                                                       Libs = "" },
-    [PSCustomObject]@{ Name = "align_finetune";       Src = "examples\align_finetune.c";       Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
-    [PSCustomObject]@{ Name = "tiny_diffusion_train"; Src = "examples\tiny_diffusion_train.c"; Extra = @("tkm_image");                                                           Libs = "" },
-    [PSCustomObject]@{ Name = "hf_diffusion";         Src = "examples\hf_diffusion.c";         Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
-    [PSCustomObject]@{ Name = "sdk_minimal";          Src = "examples\sdk_minimal.c";          Extra = @();                                                                      Libs = "" }
+    [PSCustomObject]@{ Name = "mnist_idx"; Icon = "sdk";            Src = "examples\mnist_idx.c";            Extra = @();                                                                      Libs = "" },
+    [PSCustomObject]@{ Name = "cifar10_bin"; Icon = "sdk";          Src = "examples\cifar10_bin.c";          Extra = @();                                                                      Libs = "" },
+    [PSCustomObject]@{ Name = "hf_llm_chat"; Icon = "chat";          Src = "examples\hf_llm_chat.c";          Extra = @("tkm_tokenizer", "tkm_grammar");                                        Libs = "" },
+    [PSCustomObject]@{ Name = "tkm_serve"; Icon = "serve";            Src = "examples\tkm_serve.c";            Extra = @("tkm_tokenizer", "tkm_grammar", "tkm_image", "tkm_audio");              Libs = "ws2_32.lib" },
+    [PSCustomObject]@{ Name = "hf_vlm_chat"; Icon = "chat";          Src = "examples\hf_vlm_chat.c";          Extra = @("tkm_tokenizer", "tkm_grammar", "tkm_image");                           Libs = "" },
+    [PSCustomObject]@{ Name = "hf_whisper_asr"; Icon = "asr";       Src = "examples\hf_whisper_asr.c";       Extra = @("tkm_tokenizer", "tkm_audio");                                          Libs = "" },
+    [PSCustomObject]@{ Name = "tiny_llm_train"; Icon = "train";       Src = "examples\tiny_llm_train.c";       Extra = @("tkm_tokenizer");                                                       Libs = "" },
+    [PSCustomObject]@{ Name = "qlora_finetune"; Icon = "train";       Src = "examples\qlora_finetune.c";       Extra = @("tkm_tokenizer");                                                       Libs = "" },
+    [PSCustomObject]@{ Name = "align_finetune"; Icon = "train";       Src = "examples\align_finetune.c";       Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
+    [PSCustomObject]@{ Name = "tiny_diffusion_train"; Icon = "train"; Src = "examples\tiny_diffusion_train.c"; Extra = @("tkm_image");                                                           Libs = "" },
+    [PSCustomObject]@{ Name = "hf_diffusion"; Icon = "sdk";         Src = "examples\hf_diffusion.c";         Extra = @("tkm_tokenizer", "tkm_image");                                          Libs = "" },
+    [PSCustomObject]@{ Name = "sdk_minimal"; Icon = "sdk";          Src = "examples\sdk_minimal.c";          Extra = @();                                                                      Libs = "" }
 )
 
 if ($WantExamples) {
@@ -417,14 +417,23 @@ if ($WantExamples) {
     }
 }
 
-# --- Resource file (tkm.ico) ---
-$ResFile = ""
-if ($WantTkm -and (Test-Path "src\tkm.rc")) {
-    $rcCmd = Get-Command rc.exe -ErrorAction SilentlyContinue
-    if ($rcCmd) {
-        $ResFile = "src\tkm.res"
-        if (Test-NeedsRebuild -Output $ResFile -Inputs @("src\tkm.rc", "tkm.ico")) {
-            $CJobs += [PSCustomObject]@{ Name = "src\tkm.rc"; Output = $ResFile; Command = "rc.exe /nologo src\tkm.rc" }
+# Compile one shared resource per requested icon, including both example link modes.
+$IconResources = @{}
+$families = @()
+if ($WantTkm) { $families += "tkm" }
+if ($WantAudit) { $families += "audit" }
+if ($WantExamples) { $families += $Examples.Icon | Sort-Object -Unique }
+if ($families.Count -and (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+    foreach ($family in $families) {
+        $icon = if ($family -eq "tkm") { "tkm.ico" } else { "assets/brand/tools/$family.ico" }
+        $res = "build\obj\extra\$family.res"
+        $IconResources[$family] = $res
+        if (Test-NeedsRebuild -Output $res -Inputs @("src\tkm.rc", $icon)) {
+            $CJobs += [PSCustomObject]@{
+                Name    = "$family.res"
+                Output  = $res
+                Command = "rc.exe /nologo /fo $res /d TKM_ICON=$icon src\tkm.rc"
+            }
         } else {
             $script:SkippedCount++
         }
@@ -510,9 +519,10 @@ $ExeLinkJobs = @()
 
 if ($WantTkm) {
     $tkmDeps = @("build\obj\extra\main.obj", "build\obj\extra\tkm_studio.obj", "tkm_static.lib")
-    if ($ResFile -ne "") { $tkmDeps += $ResFile }
+    $ResFile = $IconResources["tkm"]
+    if ($ResFile) { $tkmDeps += $ResFile }
     if (Test-NeedsRebuild -Output "tkm.exe" -Inputs $tkmDeps) {
-        $resArg = if ($ResFile -ne "") { "`"$ResFile`"" } else { "" }
+        $resArg = if ($ResFile) { "`"$ResFile`"" } else { "" }
         $ExeLinkJobs += [PSCustomObject]@{
             Name    = "tkm.exe"
             Output  = "tkm.exe"
@@ -531,6 +541,7 @@ if ($WantAudit) {
         "build\obj\extra\tkm_audio.obj",
         "build\obj\extra\tkm_studio.obj"
     )
+    if ($IconResources["audit"]) { $auditExtra += $IconResources["audit"] }
     $auditInputs = $auditExtra + $AuditObjs + @("tkm_static.lib")
     if (Test-NeedsRebuild -Output "tkm_audit.exe" -Inputs $auditInputs) {
         $auditArgs = (($auditExtra + $AuditObjs) | ForEach-Object { "`"$_`"" }) -join " "
@@ -548,6 +559,7 @@ if ($WantExamples) {
     foreach ($ex in $Examples) {
         $extraObjs = @()
         foreach ($e in $ex.Extra) { $extraObjs += "build\obj\extra\$e.obj" }
+        if ($IconResources[$ex.Icon]) { $extraObjs += $IconResources[$ex.Icon] }
         $extraArgs = ($extraObjs | ForEach-Object { "`"$_`"" }) -join " "
 
         # DLL example
