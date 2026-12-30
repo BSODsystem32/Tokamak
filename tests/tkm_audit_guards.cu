@@ -613,7 +613,7 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
         }
     }
 
-    /* 3. CUDA Graph Capture + Dynamic Replay Bit-Exact Equivalence across v11-v14 ops */
+    /* 3. CUDA Graph Capture + Dynamic Replay numerical equivalence across v11-v14 ops */
     {
         const char *dsl =
             "input: 1x8x64\n"
@@ -635,12 +635,18 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
             const TkmGraph *gg = tkm_runtime_get_graph(rt_graph);
             TkmCpuRef tmp;
             tkm_cpu_ref_init(&tmp, gg);
-            tkm_cpu_ref_sync_params_from_gpu(&tmp, rt_graph, 0);
+            int synced = tkm_cpu_ref_sync_params_from_gpu(&tmp, rt_graph, 0);
             for (int i = 1; i < gg->num_nodes; i++) {
-                if (!gg->nodes[i].dead) tkm_audit_push_node_params(rt_eager, i, &tmp.params[i]);
+                if (!gg->nodes[i].dead && !tkm_audit_push_node_params(rt_eager, i, &tmp.params[i])) synced = 0;
             }
             tkm_cpu_ref_free(&tmp);
 
+            if (!synced) {
+                fprintf(stderr, "[L1.24b Graph-vs-Eager FAIL] parameter setup failed\n");
+                tkm_runtime_free(rt_graph);
+                tkm_runtime_free(rt_eager);
+                return fails + 1;
+            }
             float x1[2 * 8 * 64], x2[2 * 8 * 64];
             uint8_t l1[16], l2[16];
             for (int i = 0; i < 2 * 8 * 64; i++) {
@@ -650,13 +656,17 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
             for (int i = 0; i < 16; i++) { l1[i] = (uint8_t)(i % 12); l2[i] = (uint8_t)((i * 5 + 3) % 12); }
 
             /* Step 1 (captures graph) + Step 2 (replays graph with DIFFERENT input/labels/lr) */
+            const void *first_exec = NULL;
             float lg1 = tkm_runtime_step(rt_graph, x1, l1, 1e-3f);
             float le1 = tkm_audit_step_eager(rt_eager,   x1, l1, 1e-3f);
+            int state1 = tkm_audit_compare_adamw_step(rt_graph, rt_eager, 1, &first_exec);
             float lg2 = tkm_runtime_step(rt_graph, x2, l2, 2e-3f);
             float le2 = tkm_audit_step_eager(rt_eager,   x2, l2, 2e-3f);
-            if (!isfinite(lg1) || !isfinite(lg2) || fabsf(lg1 - le1) > 1e-4f || fabsf(lg2 - le2) > 1e-4f) {
-                printf("  [L1.24b Graph-vs-Eager Replay FAIL] step1=(%.6f vs %.6f) step2=(%.6f vs %.6f)\n",
-                       lg1, le1, lg2, le2);
+            int state2 = tkm_audit_compare_adamw_step(rt_graph, rt_eager, 2, &first_exec);
+            if (!state1 || !state2 || !tkm_audit_close(lg1, le1, 1e-4) ||
+                !tkm_audit_close(lg2, le2, 1e-4)) {
+                printf("  [L1.24b Graph-vs-Eager Replay FAIL] state=%d/%d step1=(%.6f vs %.6f) step2=(%.6f vs %.6f)\n",
+                       state1, state2, lg1, le1, lg2, le2);
                 fails++;
             }
             tkm_runtime_free(rt_graph);

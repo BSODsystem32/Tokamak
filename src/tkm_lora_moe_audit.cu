@@ -390,6 +390,52 @@ float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *
     return h_loss;
 }
 
+/* The two-step AdamW guard runs on the same device with the same initial
+   tensors. Verify the optimizer update as well as the reported loss. */
+int tkm_audit_compare_adamw_step(TkmRuntime *graph, TkmRuntime *eager, int step,
+                                 const void **first_exec) {
+    if (!graph || !eager || !graph->graph_captured || !graph->step_exec ||
+        !graph->d_seed || !eager->d_seed || !first_exec ||
+        graph->h_sgd.count <= 0 || graph->h_sgd.count != eager->h_sgd.count) return 0;
+    if (step == 1) *first_exec = graph->step_exec;
+    if (*first_exec != graph->step_exec) return 0;
+    CUDA_CHECK(cudaStreamSynchronize(graph->stream));
+    CUDA_CHECK(cudaStreamSynchronize(eager->stream));
+    uint32_t s1, s2;
+    CUDA_CHECK(cudaMemcpy(&s1, graph->d_seed, sizeof(s1), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&s2, eager->d_seed, sizeof(s2), cudaMemcpyDeviceToHost));
+    if (s1 != s2) return 0;
+
+    const SgdTensorList *a = &graph->h_sgd, *b = &eager->h_sgd;
+    for (int i = 0; i < a->count; ++i) {
+        if (a->size[i] <= 0 || a->size[i] != b->size[i]) return 0;
+        const float *left[] = {a->master[i], a->grad[i], a->vel[i], a->var[i]};
+        const float *right[] = {b->master[i], b->grad[i], b->vel[i], b->var[i]};
+        const char *names[] = {"weight", "gradient", "m", "v"};
+        const float atol[] = {1e-4f, 1e-3f, 1e-4f, 1e-5f};
+        size_t bytes = (size_t)a->size[i] * sizeof(float);
+        float *values = (float*)malloc(2 * bytes);
+        if (!values) return 0;
+        float *other = values + a->size[i];
+        for (int k = 0; k < 4; ++k) {
+            if (!left[k] || !right[k]) { free(values); return 0; }
+            CUDA_CHECK(cudaMemcpy(values, left[k], bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(other, right[k], bytes, cudaMemcpyDeviceToHost));
+            for (int j = 0; j < a->size[i]; ++j) {
+                if (!isfinite(values[j]) || !isfinite(other[j]) ||
+                    fabsf(values[j] - other[j]) > atol[k]) {
+                    fprintf(stderr, "[L1.24b] step %d tensor %d %s[%d]: graph=%g eager=%g\n",
+                            step, i, names[k], j, values[j], other[j]);
+                    free(values);
+                    return 0;
+                }
+            }
+        }
+        free(values);
+    }
+    return 1;
+}
+
 static int ptr_in_range(const void *p, const void *base, size_t bytes) {
     if (!p || !base || bytes == 0) return 0;
     uintptr_t up = (uintptr_t)p, ub = (uintptr_t)base;

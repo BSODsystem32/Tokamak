@@ -6,12 +6,14 @@
 
 #include "tkm.h"
 #include "tkm_cpu_ref.h"
+#include <math.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct {
+    size_t samples;
     double max_abs_err;
     double max_rel_err;
     double cosine_sim;
@@ -20,6 +22,17 @@ typedef struct {
     double worst_got;
     double worst_ref;
 } TkmDiffStats;
+
+/* Only for checks whose contract calls for a finite value. Poison tests
+   and the infinite focal endpoint have their own explicit expectations. */
+static inline int tkm_audit_close(double got, double ref, double atol) {
+    return isfinite(got) && isfinite(ref) && isfinite(atol) && fabs(got - ref) <= atol;
+}
+
+static inline double tkm_audit_max_error(double previous, double error) {
+    if (!isfinite(previous) || !isfinite(error)) return INFINITY;
+    return error > previous ? error : previous;
+}
 
 void tkm_compute_diff_stats(const double *got, const double *ref, size_t n, TkmDiffStats *out);
 int  tkm_stats_pass(const TkmDiffStats *s, double atol, double rtol, double min_cos);
@@ -49,6 +62,8 @@ int   tkm_audit_exec_fwd_bwd_only(TkmRuntime *rt, const float *h_input, const ui
 int   tkm_audit_exec_fwd_bwd_i32(TkmRuntime *rt, const float *h_input, const int32_t *h_tokens,
                                  const int32_t *h_labels_i32, float *out_loss);
 float tkm_audit_step_eager(TkmRuntime *rt, const float *h_input, const uint8_t *h_labels, float lr);
+int   tkm_audit_compare_adamw_step(TkmRuntime *graph, TkmRuntime *eager, int step,
+                                    const void **first_exec);
 int   tkm_audit_inspect_step_graph(TkmRuntime *rt, int verbose);
 
 int   tkm_audit_push_node_params(TkmRuntime *rt, int nid, const TkmCpuNodeParams *src);
