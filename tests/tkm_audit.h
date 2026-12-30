@@ -114,6 +114,14 @@ int    tkm_audit_is_list_mode(void);
     int fn(int strict_ieee, int verbose);
 #include "audit_cases.def"
 #undef AUDIT_CASE
+typedef enum {
+    PART_ROOT,
+#define AUDIT_PART(key, id, owner, parent, name, mode) key,
+#include "audit_parts.def"
+#undef AUDIT_PART
+} TkmAuditPart;
+int tkm_audit_part(TkmAuditPart key);
+int tkm_audit_exact_part(TkmAuditPart key);
 
 /* v7.0.0 W4A16 & LoRA Audit Hooks (implemented in src/tkm_gpu.cu) */
 int   tkm_st_node_quant_info(const TkmRuntime *rt, int nid,

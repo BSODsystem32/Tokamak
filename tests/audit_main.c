@@ -104,6 +104,62 @@ static const AuditCase registry[] = {
 #undef AUDIT_CASE
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
+typedef struct {
+    const char *id, *owner, *name;
+    TkmAuditPart parent;
+    int mode;
+} Part;
+enum { EITHER, GPU_PART, HOST_PART };
+#define AUDIT_PART(key, id, owner, parent, name, mode) {id, owner, name, parent, mode},
+static const Part parts[] = {
+    {NULL, NULL, NULL, PART_ROOT, EITHER},
+#include "audit_parts.def"
+};
+#undef AUDIT_PART
+static TkmAuditPart g_part;
+static int g_subcases, g_entered;
+
+static int available(const Part *part) {
+    return part->mode == EITHER || part->mode == (g_gpu ? GPU_PART : HOST_PART);
+}
+
+/* The parent keeps control of shared setup. An exact child must be reached
+   by its parent, and may run its own descendants but never its siblings. */
+int tkm_audit_part(TkmAuditPart key) {
+    if (g_part == PART_ROOT) return 1;
+    if (key == g_part) {
+        ++g_entered;
+        return 1;
+    }
+    return parts[key].parent == g_part || parts[g_part].parent == key;
+}
+
+int tkm_audit_exact_part(TkmAuditPart key) {
+    return g_part == key;
+}
+
+static int check_parts(void) {
+    for (size_t i = 1; i < ARRAY_LEN(parts); ++i) {
+        const Part *part = &parts[i];
+        if (!*part->name || !*part->id || (size_t)part->parent >= i) return 0;
+        if (part->parent && (strcmp(parts[part->parent].owner, part->owner) ||
+                             parts[part->parent].mode != part->mode)) return 0;
+        int owners = 0;
+        for (size_t j = 0; j < ARRAY_LEN(registry); ++j) {
+            if (!strcmp(part->id, registry[j].id)) return 0;
+            if (!strcmp(part->owner, registry[j].id)) ++owners;
+        }
+        if (owners != 1) return 0;
+        for (size_t j = 1; j < i; ++j)
+            if (!strcmp(part->id, parts[j].id)) return 0;
+    }
+    return 1;
+}
+
+static const char *part_parent(const Part *part) {
+    return part->parent ? parts[part->parent].id : part->owner;
+}
+
 static const char *case_name(const AuditCase *test) {
     if (!g_gpu && !strcmp(test->id, "L2.math"))
         return "Stage-A 98-Op FP64 FD64 & math laws (math, fd64)";
@@ -122,6 +178,10 @@ static int has_tag(const char *tags, const char *tag) {
 }
 
 static int check_registry(void) {
+    if (!check_parts()) {
+        fprintf(stderr, "[Audit Registry] Duplicate or invalid subcase\n");
+        return 0;
+    }
     for (size_t i = 0; i < ARRAY_LEN(registry); ++i) {
         const AuditCase *test = &registry[i];
         if ((strncmp(test->id, "L1.", 3) && strncmp(test->id, "L2.", 3)) ||
@@ -143,6 +203,7 @@ static int check_registry(void) {
 }
 
 static int selected(const AuditCase *test) {
+    if (g_part) return !strcmp(test->id, parts[g_part].owner);
     if (g_exact) return !strcmp(test->id, g_exact);
     if (g_tag) return has_tag(test->tags, g_tag);
     return !g_filter_substr || ci_contains(test->id, g_filter_substr) ||
@@ -150,12 +211,35 @@ static int selected(const AuditCase *test) {
 }
 
 static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
-    const char *id = test->id, *desc = case_name(test);
     if (!selected(test)) return 0;
+    if (g_subcases) {
+        for (size_t i = 1; i < ARRAY_LEN(parts); ++i) {
+            const Part *part = &parts[i];
+            if (!strcmp(part->owner, test->id) && available(part)) {
+                printf("  %-28s %s (parent=%s)\n", part->id, part->name, part_parent(part));
+                ++g_cases_matched;
+            }
+        }
+        return 0;
+    }
+    AuditCase child;
+    if (g_part) {
+        const Part *part = &parts[g_part];
+        child = *test;
+        child.id = part->id;
+        child.parent = part_parent(part);
+        child.name = part->name;
+        child.requires = part->mode == GPU_PART ? "gpu" : test->requires;
+        child.cost = "parent-estimate-only";
+        child.coverage = part->id;
+        test = &child;
+    }
+    const char *id = test->id, *desc = case_name(test);
     ++g_cases_matched;
     if (g_list_only) {
         printf("  %-12s %s\n", id, desc);
         if (g_plan) {
+            if (test->parent) printf("    parent=%s\n", test->parent);
             printf("    tags=%s requires=%s phase=%s cost=%s resources=%s modes=%s coverage=%s\n",
                    test->tags, test->requires, test->phase, test->cost, test->resources,
                    test->fp_modes, test->coverage);
@@ -165,6 +249,10 @@ static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
     int before = g_parts_skipped;
     double t0 = tkm_audit_now_ms();
     int fails = test->fn(strict_ieee, verbose);
+    if (g_part && !g_entered && !fails) {
+        fprintf(stderr, "[Audit Registry] Selected subcase %s was not reached\n", id);
+        fails = TKM_AUDIT_ERROR;
+    }
     double dt = tkm_audit_now_ms() - t0;
     const char *status = "PASS";
     if (fails == TKM_AUDIT_SKIP) {
@@ -224,6 +312,7 @@ static void print_help(void) {
     printf("  -f, --filter <substr> Run only cases whose ID or description matches <substr> (case-insensitive)\n");
     printf("  -j, --jobs <N>        NVRTC spill workers (1..64)\n");
     printf("  --case <id>           Match one exact, case-sensitive ID\n");
+    printf("  --subcases            List child IDs under matching aggregates\n");
     printf("  --tag <tag>           Select an exact tag (see --plan)\n");
     printf("  --quick               Run a small smoke suite\n");
     printf("  --plan                Show selected descriptors without executing\n");
@@ -263,6 +352,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--auto")) automatic = 1;
         else if (!strcmp(arg, "--fail-on-skip")) fail_on_skip = 1;
         else if (!strcmp(arg, "--list")) g_list_only = 1;
+        else if (!strcmp(arg, "--subcases")) g_subcases = g_list_only = 1;
         else if (!strcmp(arg, "--plan")) g_plan = g_list_only = 1;
         else if (!strcmp(arg, "--self-test")) self_test = 1;
         else if (!strcmp(arg, "--verbose") || !strcmp(arg, "-v")) verbose = 1;
@@ -352,6 +442,19 @@ int main(int argc, char **argv) {
 
     int total_fails = 0;
     g_gpu = has_gpu;
+    for (size_t i = 1; g_exact && i < ARRAY_LEN(parts); ++i) {
+        if (strcmp(parts[i].id, g_exact)) continue;
+        if (g_subcases) {
+            fprintf(stderr, "[Audit CLI] --subcases requires a top-level selector\n");
+            return 2;
+        }
+        if (!available(&parts[i])) {
+            fprintf(stderr, "[Audit CLI] %s requires %s\n", g_exact,
+                    parts[i].mode == HOST_PART ? "--headless" : "a GPU");
+            return 2;
+        }
+        g_part = (TkmAuditPart)i;
+    }
     if (!check_registry()) return 1;
     if (g_plan) printf("Execution plan (%d CPU workers, %d GPU workers)\n", tkm_audit_jobs(), has_gpu);
     for (int layer = 1; layer <= 2; ++layer) {

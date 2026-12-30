@@ -160,6 +160,12 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
         for (int ci = 0; ci < NUM_C; ci++) {
             int C = Cs[ci];
             for (int tpl = 0; tpl < NUM_TPL; tpl++) {
+                static const TkmAuditPart templates[] = {
+                    PART_L1_25_STANDALONENORM, PART_L1_25_FUSEDCTANORMACT,
+                    PART_L1_25_ADALN, PART_L1_25_QKNORM, PART_L1_25_TWINGLU
+                };
+                static_assert(sizeof(templates) / sizeof(templates[0]) == NUM_TPL, "spill templates");
+                if (!tkm_audit_part(templates[tpl])) continue;
                 char dsl[1024];
                 const char *tname = "";
                 switch (tpl) {
@@ -219,6 +225,10 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
     }
 
     double t0 = tkm_audit_now_ms();
+    if (!nj) {
+        fprintf(stderr, "[L1.25 FAIL] no generated modules\n");
+        return fails + 1;
+    }
     spill_run_parallel(jobs, nj);
     double t1 = tkm_audit_now_ms();
 

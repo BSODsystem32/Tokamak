@@ -320,97 +320,109 @@ static int test_2_2_analytical_identities_and_adjoints(int strict_ieee, int verb
     int fails = 0;
 
     /* 1. Adjoint Dot-Product Identity <A(v), u> == <v, A*(u)> on Linear Operators */
-    const struct { const char *name; const char *dsl; } linear_ops[] = {
-        { "Adjoint: FC(48)",          "input: 1x2x32\nflow:\n  f: FC(48)" },
-        { "Adjoint: Conv(3x3,p=1)",   "input: 8x8x4\nflow:\n  c: Conv(c=8, k=3, s=1, p=1)" },
-        { "Adjoint: AvgPool(2)",      "input: 8x8x6\nflow:\n  p: AvgPool(2)" }
-    };
-    for (size_t i = 0; i < sizeof(linear_ops) / sizeof(linear_ops[0]); i++) {
-        TkmRuntime *rt = tkm_audit_compile_dsl(linear_ops[i].dsl, 2, 1, 1, 1, strict_ieee);
-        const TkmGraph *g = tkm_runtime_get_graph(rt);
-        /* Zero bias if present so operator is strictly homogeneous linear */
-        for (int nid = 1; nid < g->num_nodes; nid++) {
-            int C = g->nodes[nid].C;
-            if (C > 0) {
-                float *zb = (float*)calloc((size_t)C, sizeof(float));
-                TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, nid, NULL, zb, NULL, NULL));
-                free(zb);
+    if (tkm_audit_part(PART_L2_2_ADJOINT)) {
+        const struct { const char *name; const char *dsl; } linear_ops[] = {
+            { "Adjoint: FC(48)",          "input: 1x2x32\nflow:\n  f: FC(48)" },
+            { "Adjoint: Conv(3x3,p=1)",   "input: 8x8x4\nflow:\n  c: Conv(c=8, k=3, s=1, p=1)" },
+            { "Adjoint: AvgPool(2)",      "input: 8x8x6\nflow:\n  p: AvgPool(2)" }
+        };
+        for (size_t i = 0; i < sizeof(linear_ops) / sizeof(linear_ops[0]); i++) {
+            TkmRuntime *rt = tkm_audit_compile_dsl(linear_ops[i].dsl, 2, 1, 1, 1, strict_ieee);
+            TKM_AUDIT_REQUIRE(rt);
+            const TkmGraph *g = tkm_runtime_get_graph(rt);
+            TKM_AUDIT_REQUIRE(g && g->num_nodes > 1);
+            /* Zero bias if present so operator is strictly homogeneous linear */
+            for (int nid = 1; nid < g->num_nodes; nid++) {
+                int C = g->nodes[nid].C;
+                if (C > 0) {
+                    float *zb = (float*)calloc((size_t)C, sizeof(float));
+                    TKM_AUDIT_REQUIRE(zb);
+                    TKM_AUDIT_REQUIRE(tkm_audit_write_node_weights(rt, nid, NULL, zb, NULL, NULL));
+                    free(zb);
+                }
             }
+            size_t n_v = tkm_runtime_input_elements(rt);
+            int last = g->num_nodes - 1; while (last > 0 && g->nodes[last].dead) last--;
+            size_t n_u = (size_t)2 * g->nodes[last].H * g->nodes[last].W * g->nodes[last].C;
+
+            float *v = (float*)malloc(n_v * sizeof(float));
+            float *u = (float*)malloc(n_u * sizeof(float));
+            TKM_AUDIT_REQUIRE(v && u && n_v && n_u);
+            for (size_t k = 0; k < n_v; k++) v[k] = round_to_fp16_as_f32(0.5f * sinf((float)(k + 1) * 0.37f));
+            for (size_t k = 0; k < n_u; k++) u[k] = round_to_fp16_as_f32(0.5f * cosf((float)(k + 2) * 0.41f));
+
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, v, NULL, u, 1, 1u, NULL));
+            double *Av = (double*)malloc(n_u * sizeof(double));
+            double *Atu = (double*)malloc(n_v * sizeof(double));
+            TKM_AUDIT_REQUIRE(Av && Atu);
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last, 0, Av,  n_u));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0,    1, Atu, n_v));
+
+            double lhs = 0.0, rhs = 0.0;
+            for (size_t k = 0; k < n_u; k++) lhs += Av[k] * (double)u[k];
+            for (size_t k = 0; k < n_v; k++) rhs += (double)v[k] * Atu[k];
+            double rel = fabs(lhs - rhs) / fmax(1.0, fabs(lhs));
+            if (rel > 5e-3 || !isfinite(rel)) {
+                printf("  [L2.2 %s FAIL] <Av,u>=%.6f vs <v,A*u>=%.6f (RelErr=%.2e)\n",
+                       linear_ops[i].name, lhs, rhs, rel);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.2 %s PASS] <Av,u>=%.5f == <v,A*u>=%.5f (RelErr=%.2e)\n",
+                       linear_ops[i].name, lhs, rhs, rel);
+            }
+            free(v); free(u); free(Av); free(Atu);
+            tkm_runtime_free(rt);
         }
-        size_t n_v = tkm_runtime_input_elements(rt);
-        int last = g->num_nodes - 1; while (last > 0 && g->nodes[last].dead) last--;
-        size_t n_u = (size_t)2 * g->nodes[last].H * g->nodes[last].W * g->nodes[last].C;
-
-        float *v = (float*)malloc(n_v * sizeof(float));
-        float *u = (float*)malloc(n_u * sizeof(float));
-        for (size_t k = 0; k < n_v; k++) v[k] = round_to_fp16_as_f32(0.5f * sinf((float)(k + 1) * 0.37f));
-        for (size_t k = 0; k < n_u; k++) u[k] = round_to_fp16_as_f32(0.5f * cosf((float)(k + 2) * 0.41f));
-
-        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, v, NULL, u, 1, 1u, NULL));
-        double *Av = (double*)malloc(n_u * sizeof(double));
-        double *Atu = (double*)malloc(n_v * sizeof(double));
-        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last, 0, Av,  n_u));
-        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0,    1, Atu, n_v));
-
-        double lhs = 0.0, rhs = 0.0;
-        for (size_t k = 0; k < n_u; k++) lhs += Av[k] * (double)u[k];
-        for (size_t k = 0; k < n_v; k++) rhs += (double)v[k] * Atu[k];
-        double rel = fabs(lhs - rhs) / fmax(1.0, fabs(lhs));
-        if (rel > 5e-3 || !isfinite(rel)) {
-            printf("  [L2.2 %s FAIL] <Av,u>=%.6f vs <v,A*u>=%.6f (RelErr=%.2e)\n",
-                   linear_ops[i].name, lhs, rhs, rel);
-            fails++;
-        } else if (verbose) {
-            printf("  [L2.2 %s PASS] <Av,u>=%.5f == <v,A*u>=%.5f (RelErr=%.2e)\n",
-                   linear_ops[i].name, lhs, rhs, rel);
-        }
-        free(v); free(u); free(Av); free(Atu);
-        tkm_runtime_free(rt);
     }
 
     /* 2. LN Null-Space Laws (sum(dx) == 0 and sum(dx * xhat) == 0 for C=128)
           & RMSNorm Euler Homogeneity Orthogonality (<x, dx> == 0 for C=128) */
     {
-        TkmRuntime *rt_ln = tkm_audit_compile_dsl("input: 1x1x128\nflow:\n  n: LN", 2, 1, 1, 1, strict_ieee);
         float x[256], dy[256];
         for (int i = 0; i < 256; i++) {
             x[i]  = round_to_fp16_as_f32(1.2f * sinf((float)(i + 1) * 0.29f) + 0.5f);
             dy[i] = round_to_fp16_as_f32(0.8f * cosf((float)(i + 3) * 0.43f) - 0.3f);
         }
-        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_ln, x, NULL, dy, 1, 1u, NULL));
-        double y[256], dx[256];
-        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 1, 0, y,  256));
-        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 0, 1, dx, 256));
-        double sum_dx = 0.0, dot_dx_xh = 0.0;
-        for (int c = 0; c < 128; c++) {
-            sum_dx    += dx[c];
-            dot_dx_xh += dx[c] * y[c]; /* w=1, beta=0 -> y == xhat */
+        double dx[256];
+        if (tkm_audit_part(PART_L2_2_LN)) {
+            double y[256];
+            TkmRuntime *rt_ln = tkm_audit_compile_dsl("input: 1x1x128\nflow:\n  n: LN", 2, 1, 1, 1, strict_ieee);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_ln, x, NULL, dy, 1, 1u, NULL));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 1, 0, y,  256));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_ln, 0, 1, dx, 256));
+            double sum_dx = 0.0, dot_dx_xh = 0.0;
+            for (int c = 0; c < 128; c++) {
+                sum_dx    += dx[c];
+                dot_dx_xh += dx[c] * y[c]; /* w=1, beta=0 -> y == xhat */
+            }
+            if (!tkm_audit_close(sum_dx, 0.0, 5e-2) || !tkm_audit_close(dot_dx_xh, 0.0, 5e-2)) {
+                printf("  [L2.2 LN Null-Space Law FAIL] C=128 sum(dx)=%+.4f, <dx,xhat>=%+.4f (expected 0.0)!\n",
+                       sum_dx, dot_dx_xh);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.2 LN Null-Space Law PASS] C=128 sum(dx)=%+.2e, <dx,xhat>=%+.2e\n", sum_dx, dot_dx_xh);
+            }
+            tkm_runtime_free(rt_ln);
         }
-        if (!tkm_audit_close(sum_dx, 0.0, 5e-2) || !tkm_audit_close(dot_dx_xh, 0.0, 5e-2)) {
-            printf("  [L2.2 LN Null-Space Law FAIL] C=128 sum(dx)=%+.4f, <dx,xhat>=%+.4f (expected 0.0)!\n",
-                   sum_dx, dot_dx_xh);
-            fails++;
-        } else if (verbose) {
-            printf("  [L2.2 LN Null-Space Law PASS] C=128 sum(dx)=%+.2e, <dx,xhat>=%+.2e\n", sum_dx, dot_dx_xh);
-        }
-        tkm_runtime_free(rt_ln);
 
-        TkmRuntime *rt_rms = tkm_audit_compile_dsl("input: 1x1x128\nflow:\n  n: RMSNorm", 2, 1, 1, 1, strict_ieee);
-        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_rms, x, NULL, dy, 1, 1u, NULL));
-        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_rms, 0, 1, dx, 256));
-        double dot_x_dx = 0.0;
-        for (int c = 0; c < 128; c++) dot_x_dx += (double)x[c] * dx[c];
-        if (!tkm_audit_close(dot_x_dx, 0.0, 5e-2)) {
-            printf("  [L2.2 RMSNorm Euler Orthogonality FAIL] C=128 <x,dx>=%+.4f (expected ~0.0)!\n", dot_x_dx);
-            fails++;
-        } else if (verbose) {
-            printf("  [L2.2 RMSNorm Euler Orthogonality PASS] C=128 <x,dx>=%+.2e\n", dot_x_dx);
+        if (tkm_audit_part(PART_L2_2_RMSNORM)) {
+            TkmRuntime *rt_rms = tkm_audit_compile_dsl("input: 1x1x128\nflow:\n  n: RMSNorm", 2, 1, 1, 1, strict_ieee);
+            TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt_rms, x, NULL, dy, 1, 1u, NULL));
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt_rms, 0, 1, dx, 256));
+            double dot_x_dx = 0.0;
+            for (int c = 0; c < 128; c++) dot_x_dx += (double)x[c] * dx[c];
+            if (!tkm_audit_close(dot_x_dx, 0.0, 5e-2)) {
+                printf("  [L2.2 RMSNorm Euler Orthogonality FAIL] C=128 <x,dx>=%+.4f (expected ~0.0)!\n", dot_x_dx);
+                fails++;
+            } else if (verbose) {
+                printf("  [L2.2 RMSNorm Euler Orthogonality PASS] C=128 <x,dx>=%+.2e\n", dot_x_dx);
+            }
+            tkm_runtime_free(rt_rms);
         }
-        tkm_runtime_free(rt_rms);
     }
 
     /* 3. Closed-Form Softmax & Loss Sinks at Uniform Zero Logits z = 0 */
-    {
+    if (tkm_audit_part(PART_L2_2_LOSS)) {
         const int C = 10, B = 2;
         float z0[20] = {0};
         uint8_t lbl[2] = { 3, 7 };
@@ -1428,21 +1440,23 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
     int fails = 0;
 
     /* 1. VLM Primitives GPU vs FP64 (PosEmbed2D bilinear & bucket, PixelShuffle) */
-    fails += verify_dsl_against_cpu_ref(
-        "PosEmbed2D(bilinear)->FC",
-        "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bilinear) -> FC(8)",
-        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
-    fails += verify_dsl_against_cpu_ref(
-        "PosEmbed2D(bucket)->FC",
-        "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bucket) -> FC(8)",
-        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
-    fails += verify_dsl_against_cpu_ref(
-        "PixelShuffle(2)->FC",
-        "input: 4x4x8\nflow:\n  p: PixelShuffle(2) -> FC(16)",
-        2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_8_VISION)) {
+        fails += verify_dsl_against_cpu_ref(
+            "PosEmbed2D(bilinear)->FC",
+            "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bilinear) -> FC(8)",
+            2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+        fails += verify_dsl_against_cpu_ref(
+            "PosEmbed2D(bucket)->FC",
+            "input: 6x6x8\nflow:\n  p: PosEmbed2D(grid=3, mode=bucket) -> FC(8)",
+            2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+        fails += verify_dsl_against_cpu_ref(
+            "PixelShuffle(2)->FC",
+            "input: 4x4x8\nflow:\n  p: PixelShuffle(2) -> FC(16)",
+            2, 1.5e-2, 2.5e-2, 0.999, strict_ieee, verbose);
+    }
 
     /* 2. 3D M-RoPE Explicit Spatial (t,h,w) GPU Fwd+Bwd vs FP64 CPU Reference */
-    {
+    if (tkm_audit_part(PART_L2_8_MROPE)) {
         const char *dsl_mrope =
             "input: 1x4x64\n"
             "flow:\n"
@@ -1498,7 +1512,7 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
     }
 
     /* 3. Per-Token LogProbs & Weighted LoRA Backward vs FP64 Reference */
-    {
+    if (tkm_audit_part(PART_L2_8_WEIGHTEDBWD)) {
         const char *dsl_lp =
             "input: tokens 1x8\n"
             "quant: w4a16(group=16)\n"
@@ -1638,7 +1652,7 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
     }
 
     /* 4. Single-Base DPO (log2 step0 + margin growth + 0-bit W4A16 Freeze) & SimPO Convergence */
-    {
+    if (tkm_audit_part(PART_L2_8_DPO)) {
         const char *dsl_align =
             "input: tokens 1x10\n"
             "quant: w4a16(group=16)\n"
@@ -1735,7 +1749,7 @@ static int test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(int strict_ieee, int ve
     }
 
     /* 5. Online GRPO Group Rollout + Reward Callback + LogProb Shift + W4A16 Immutability */
-    {
+    if (tkm_audit_part(PART_L2_8_GRPO)) {
         const char *dsl_grpo =
             "input: tokens 1x8\n"
             "quant: w4a16(group=16)\n"
@@ -1906,18 +1920,20 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     printf("  LAYER 2 (HEADLESS CI): 4TH-ORDER FP64 CALCULUS & ALGEBRAIC INVARIANT VERIFICATION     \n");
     printf("=========================================================================================\n");
     int fails = 0;
-    fails += audit_numeric_controls();
-    int stage_a = tkm_cpu_ref_self_verify_fd64(verbose);
-    if (stage_a > 0) {
-        printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
-        fails += stage_a;
-    } else {
-        printf("  [Stage A PASS] All %d operators & fused/GQA/Conv/Loss/Embedding/VLM/M-RoPE FP64 formulas verified (< 1e-9).\n",
-               tkm_get_spec_count());
+    if (tkm_audit_part(PART_L2_CONTROLS)) fails += audit_numeric_controls();
+    if (tkm_audit_part(PART_L2_HOST_FD64)) {
+        int stage_a = tkm_cpu_ref_self_verify_fd64(verbose);
+        if (stage_a > 0) {
+            printf("  [Stage A FAIL] %d CPU FP64 reference formula(s) failed 4th-order Richardson FD!\n", stage_a);
+            fails += stage_a;
+        } else {
+            printf("  [Stage A PASS] All %d operators & fused/GQA/Conv/Loss/Embedding/VLM/M-RoPE FP64 formulas verified (< 1e-9).\n",
+                   tkm_get_spec_count());
+        }
     }
 
     /* Headless FP64 3D M-RoPE Equivalence (t==h==w vs 1D RoPE) + Spatial Coords Richardson FD */
-    {
+    if (tkm_audit_part(PART_L2_HOST_MROPE)) {
         TkmGraph *g1 = (TkmGraph*)calloc(1, sizeof(TkmGraph));
         TkmGraph *g3 = (TkmGraph*)calloc(1, sizeof(TkmGraph));
         tkm_parse_dsl(g1, "input: 1x4x64\nflow:\n  r: RoPE", 1);
@@ -1977,8 +1993,9 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     }
 
     /* Verify LN null-space, RMSNorm Euler homogeneity, and SoftmaxFocal saturation on pure CPU reference */
-    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
-    if (g) {
+    if (tkm_audit_part(PART_L2_HOST_NORM)) {
+        TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+        TKM_AUDIT_REQUIRE(g != NULL);
         tkm_parse_dsl(g, "input: 1x1x128\nflow:\n  a: LN", 2);
         tkm_optimize_and_bind(g);
         tkm_plan_memory(g);
@@ -2013,7 +2030,7 @@ int tkm_run_headless_math_audit(int strict_ieee, int verbose) {
     }
 
     /* Verify L2-normalized CPU mean-pool scale invariance */
-    {
+    if (tkm_audit_part(PART_L2_HOST_POOL)) {
         double a[8] = { 1.25, -0.5, 2.0, 0.75, -1.5, 0.25, 3.0, -2.5 };
         double sq1 = 0.0, sq2 = 0.0;
         for (int i = 0; i < 8; i++) {
@@ -2991,19 +3008,31 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("  LAYER 2: MULTI-TIER MATHEMATICAL, ANALYTICAL & BOUNDARY STRESS VERIFICATION SUITE      \n");
     printf("=========================================================================================\n");
     int fails = 0;
-    fails += audit_numeric_controls();
-    fails += test_2_1_gpu_vs_cpu_fp64_suite(strict_ieee, verbose);
-    fails += test_2_2_analytical_identities_and_adjoints(strict_ieee, verbose);
-    fails += test_2_3_directional_master_weight_fd(strict_ieee, verbose);
-    fails += test_2_4_extreme_values_and_cancellation_stress(strict_ieee, verbose);
-    fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
-    fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
-    fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
-    fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
-    fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
-    fails += test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(strict_ieee, verbose);
-    fails += test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(strict_ieee, verbose);
-    fails += test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_CONTROLS)) fails += audit_numeric_controls();
+    if (tkm_audit_part(PART_L2_1))
+        fails += test_2_1_gpu_vs_cpu_fp64_suite(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_2))
+        fails += test_2_2_analytical_identities_and_adjoints(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_3))
+        fails += test_2_3_directional_master_weight_fd(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_4))
+        fails += test_2_4_extreme_values_and_cancellation_stress(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_5))
+        fails += test_2_5_v6_llm_tiedfc_large_vocab_and_adamw(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_6))
+        fails += test_2_6_v7_qlora_gradients_and_convergence(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_7))
+        fails += test_2_7_v7_1_softcap_window_and_chunked_ce(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_8))
+        fails += test_2_8_v8_0_dpo_simpo_grpo_and_vlm_calculus(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_9))
+        fails += test_2_9_v9_0_embedding_pooling_invariants(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_10))
+        fails += test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_11))
+        fails += test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(strict_ieee, verbose);
+    if (tkm_audit_part(PART_L2_12))
+        fails += test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(strict_ieee, verbose);
     printf("-----------------------------------------------------------------------------------------\n");
     printf("  Layer 2 Summary: %d failure(s)\n", fails);
     printf("=========================================================================================\n\n");

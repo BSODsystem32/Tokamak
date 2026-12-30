@@ -874,16 +874,22 @@ extern "C" int test_qknorm_dimensions(int strict_ieee, int verbose) {
     char dsl[512];
     const int dims[] = {2, 4, 6, 8, 10, 30, 48, 64, 66, 80, 96, 128, 130, 256, 514};
     for (int hd : dims) {
+        if (!tkm_audit_part(hd == 30 ? PART_L1_31_QKNORM_PARTIALWARP : PART_L1_31_QKNORM_DIMENSIONS))
+            continue;
         snprintf(dsl, sizeof(dsl), "input: 1x5x%d\nflow:\n  x: QKNorm(d=%d)", 3*hd, hd);
         fails += attention_compare_ref(dsl, strict_ieee, verbose);
     }
-    const char *after_act = "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)";
-    fails += compare_fused_vs_unfused("SiLU before QKNorm", after_act, 1, strict_ieee, verbose);
-    fails += attention_compare_ref(after_act, strict_ieee, verbose);
-    // Five tiles on two blocks require multiple passes, including a one-row tail.
-    fails += attention_compare_ref("input: 1x65x60\nflow:\n  x: QKNorm(c=60, d=30)", strict_ieee, verbose, 2);
-    // Also retain the large input under the production launch policy.
-    fails += attention_compare_ref("input: 1x4097x60\nflow:\n  x: QKNorm(d=30)", strict_ieee, verbose);
+    if (tkm_audit_part(PART_L1_31_QKNORM_SILU)) {
+        const char *after_act = "input: 1x5x60\nflow:\n  x: SiLU -> QKNorm(d=30)";
+        fails += compare_fused_vs_unfused("SiLU before QKNorm", after_act, 1, strict_ieee, verbose);
+        fails += attention_compare_ref(after_act, strict_ieee, verbose);
+    }
+    if (tkm_audit_part(PART_L1_31_QKNORM_TAIL)) {
+        // Five tiles on two blocks require multiple passes, including a one-row tail.
+        fails += attention_compare_ref("input: 1x65x60\nflow:\n  x: QKNorm(c=60, d=30)", strict_ieee, verbose, 2);
+        // Also retain the large input under the production launch policy.
+        fails += attention_compare_ref("input: 1x4097x60\nflow:\n  x: QKNorm(d=30)", strict_ieee, verbose);
+    }
     return fails;
 }
 
@@ -1799,7 +1805,7 @@ extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee,
     int fails = 0;
 
     /* 1. Inference Liveness Arena Compression Check (> 55% VRAM savings on 4-layer Transformer) */
-    {
+    if (tkm_audit_part(PART_L1_5_ARENA)) {
         const char *dsl_4l =
             "input: 1x32x128\n"
             "flow:\n"
@@ -1823,7 +1829,7 @@ extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee,
     }
 
     /* 2. Stateful KV-Cache: Chunked Prefill (19 = 16 + 3) + 8 Static-Graph Decode Steps vs Full Seq=27 */
-    {
+    if (tkm_audit_part(PART_L1_5_KVDECODE)) {
         const char *dsl_full =
             "input: 1x27x128\nflow:\n"
             "  blk x 2: {\n"
@@ -1914,7 +1920,7 @@ extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee,
     }
 
     /* 3. Token-LM KV-Cache (d=128 LLaMA-3 RoPE + Embedding + TiedFC) + Reset Determinism */
-    {
+    if (tkm_audit_part(PART_L1_5_TOKENKV)) {
         const char *dsl_tok =
             "input: tokens 1x16\nflow:\n"
             "  emb: Embedding(160, 256)\n"
@@ -1969,7 +1975,7 @@ extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee,
 
     /* 4. Pure-C .safetensors Round-Trip (Fused QKV3x + Twin2x + SwishW + TiedFC),
           HF BF16/F16 Transpose + Split-Half RoPE Import, and Corrupt Header Guards */
-    {
+    if (tkm_audit_part(PART_L1_5_SAFETENSORS)) {
         const char *dsl_st =
             "input: tokens 1x8\nflow:\n"
             "  emb: Embedding(96, 64)\n"
@@ -2145,7 +2151,7 @@ extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee,
     }
 
     /* 5. In-Graph Dynamic Loss Scaler Inf/NaN Skip & Scale Backoff Probe */
-    {
+    if (tkm_audit_part(PART_L1_5_LOSSSCALER)) {
         const char *dsl_dyn =
             "input: tokens 1x8\n"
             "optimizer: adamw(beta1=0.9, beta2=0.98, eps=1e-8, wd=0.01, grad_clip=1.0, loss_scale=dynamic)\n"
@@ -3722,7 +3728,7 @@ extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int stric
     int fails = 0;
 
     /* 1. Multi-Row W4A16 & W8A16 GEMV (rows = 1, 2, 6, 8, 9) vs Exact FP64 Reference */
-    {
+    if (tkm_audit_part(PART_L1_11_MULTIROW)) {
         const char *dsl_w4 = "input: 1x1x80\nflow:\n  x: FC(72, bias=false, quant=w4a16, group=16)\n";
         const char *dsl_w8 = "input: 1x1x80\nflow:\n  x: FC(72, bias=false, quant=w8a16, group=16)\n";
         enum { K = 80, N = 72, G = 16 };
@@ -3804,7 +3810,7 @@ extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int stric
     }
 
     /* 2. Static spec_exec CUDA Graph Capture & Dynamic num_draft (1, 3, 5, 7 + fallback 9) */
-    {
+    if (tkm_audit_part(PART_L1_11_SPECGRAPH)) {
         const char *dsl_lm =
             "input: tokens 1x16\n"
             "quant: w4a16(group=16)\n"
@@ -3892,7 +3898,7 @@ extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int stric
     }
 
     /* 3. Split-KV Flash-Decoding across Long Context (pos=64, 300, 900; FP16/INT8/INT4; d=64 softcap+win & d=128) */
-    {
+    if (tkm_audit_part(PART_L1_11_SPLITKV)) {
         struct SplitCase { const char *name; const char *dsl_64; int kv_type; double tol_abs; double tol_cos; };
         static const char *dsl_d64 =
             "input: tokens 1x64\nflow:\n"
@@ -3994,7 +4000,7 @@ extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int stric
     }
 
     /* 4. TkmKvSnapshot A -> B -> A 0-ULP Interleaved Exact Parity (FP16, INT8, INT4) */
-    {
+    if (tkm_audit_part(PART_L1_11_SNAPSHOT)) {
         const char *dsl_snap =
             "input: tokens 1x8\nflow:\n"
             "  emb: Embedding(vocab=32, dim=64)\n"
@@ -4059,7 +4065,7 @@ extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int stric
     }
 
     /* 5. tkm_runtime_hidden_dim & Chunked Embedding Extraction (POOL_LAST & POOL_MEAN, L2 norm) */
-    {
+    if (tkm_audit_part(PART_L1_11_EMBEDDING)) {
         /* Notice vocab=160 > hidden=128 to verify hidden_dim skips the LM head, with d=64 */
         const char *dsl_emb =
             "input: tokens 1x4\nflow:\n"
@@ -4150,49 +4156,51 @@ extern "C" int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_iee
     int fails = 0;
 
     /* 1. W4A16 & W8A16 Quantized OP_MOE_FFN Forward Parity vs FP64 Dequantized Ground Truth */
-    for (int qi = 0; qi < 2; qi++) {
-        const char *qmode = (qi == 0) ? "w4a16(group=32)" : "w8a16(group=32)";
-        char dsl[512];
-        snprintf(dsl, sizeof(dsl),
-            "input: 1x5x64\n"
-            "quant: %s\n"
-            "flow:\n"
-            "  m: MoE(experts=4, top_k=2, interm=64, norm_topk=true)",
-            qmode);
-        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 0, strict_ieee);
-        if (!rt) { fails++; continue; }
+    if (tkm_audit_part(PART_L1_12_QUANTMOE)) {
+        for (int qi = 0; qi < 2; qi++) {
+            const char *qmode = (qi == 0) ? "w4a16(group=32)" : "w8a16(group=32)";
+            char dsl[512];
+            snprintf(dsl, sizeof(dsl),
+                "input: 1x5x64\n"
+                "quant: %s\n"
+                "flow:\n"
+                "  m: MoE(experts=4, top_k=2, interm=64, norm_topk=true)",
+                qmode);
+            TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 0, strict_ieee);
+            if (!rt) { fails++; continue; }
 
-        TkmCpuRef cref;
-        tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt));
-        TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 0));
+            TkmCpuRef cref;
+            tkm_cpu_ref_init(&cref, tkm_runtime_get_graph(rt));
+            TKM_AUDIT_REQUIRE(tkm_cpu_ref_sync_params_from_gpu(&cref, rt, 0));
 
-        float xin[2 * 5 * 64], got_f[2 * 5 * 64];
-        double dxin[2 * 5 * 64], got_d[2 * 5 * 64];
-        for (int i = 0; i < 2 * 5 * 64; i++) {
-            float v = 0.35f * sinf((float)(i + 3) * 0.29f);
-            xin[i] = v;
-            dxin[i] = (double)v;
+            float xin[2 * 5 * 64], got_f[2 * 5 * 64];
+            double dxin[2 * 5 * 64], got_d[2 * 5 * 64];
+            for (int i = 0; i < 2 * 5 * 64; i++) {
+                float v = 0.35f * sinf((float)(i + 3) * 0.29f);
+                xin[i] = v;
+                dxin[i] = (double)v;
+            }
+            TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt, xin, got_f, 2 * 5 * 64) == (size_t)(2 * 5 * 64));
+            tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
+            for (int i = 0; i < 2 * 5 * 64; i++) got_d[i] = (double)got_f[i];
+
+            TkmDiffStats ds;
+            tkm_compute_diff_stats(got_d, cref.acts[1], 2 * 5 * 64, &ds);
+            if (!tkm_stats_pass(&ds, 2e-2, 2.5e-2, 0.999)) {
+                printf("  [L1.12 MoE %s FAIL] MaxAbs=%.3e MaxRel=%.3e Cos=%.6f\n",
+                       qmode, ds.max_abs_err, ds.max_rel_err, ds.cosine_sim);
+                fails++;
+            } else if (verbose) {
+                printf("  [L1.12 MoE %-16s PASS] MaxAbs=%.2e Cos=%.6f vs dequantized FP64 ref\n",
+                       qmode, ds.max_abs_err, ds.cosine_sim);
+            }
+            tkm_cpu_ref_free(&cref);
+            tkm_runtime_free(rt);
         }
-        TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt, xin, got_f, 2 * 5 * 64) == (size_t)(2 * 5 * 64));
-        tkm_cpu_ref_forward(&cref, dxin, NULL, 1);
-        for (int i = 0; i < 2 * 5 * 64; i++) got_d[i] = (double)got_f[i];
-
-        TkmDiffStats ds;
-        tkm_compute_diff_stats(got_d, cref.acts[1], 2 * 5 * 64, &ds);
-        if (!tkm_stats_pass(&ds, 2e-2, 2.5e-2, 0.999)) {
-            printf("  [L1.12 MoE %s FAIL] MaxAbs=%.3e MaxRel=%.3e Cos=%.6f\n",
-                   qmode, ds.max_abs_err, ds.max_rel_err, ds.cosine_sim);
-            fails++;
-        } else if (verbose) {
-            printf("  [L1.12 MoE %-16s PASS] MaxAbs=%.2e Cos=%.6f vs dequantized FP64 ref\n",
-                   qmode, ds.max_abs_err, ds.cosine_sim);
-        }
-        tkm_cpu_ref_free(&cref);
-        tkm_runtime_free(rt);
     }
 
     /* 2. Sparse MoE Transformer KV-Cache Prefill + Decode CUDA Graph + Static SpecVerify CUDA Graph */
-    {
+    if (tkm_audit_part(PART_L1_12_MOEKV)) {
         const char *moe_lm =
             "input: tokens 1x8\n"
             "quant: w4a16(group=64)\n"
@@ -4268,7 +4276,7 @@ extern "C" int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_iee
     }
 
     /* 3. Multimodal Training CUDA Graph Pointer Invariance (Captured Step Replayed With & Without Vision Features) */
-    {
+    if (tkm_audit_part(PART_L1_12_MULTIMODAL)) {
         const char *mm_dsl =
             "input: tokens 1x4\n"
             "lora: r=4, alpha=8\n"
@@ -4310,7 +4318,7 @@ extern "C" int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_iee
 
     /* 4. Unaligned Odd-Dimension Grouped WMMA MoE Fwd+Bwd Parity vs FP64 CPU Ref
        Locks in scalar fallback & tail zero-padding for rows%32!=0, C%8!=0, interm%8!=0. */
-    {
+    if (tkm_audit_part(PART_L1_12_GROUPEDMOE)) {
         const char *odd_moe_dsl =
             "input: 1x19x68\n"
             "flow:\n"
@@ -6089,15 +6097,18 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
         fprintf(stderr, "[L1.18] Unable to query GPU capabilities\n");
         return TKM_AUDIT_ERROR;
     }
-    if (dev_cnt < 2)
+    const int pipeline = tkm_audit_part(PART_L1_18_PIPELINE);
+    const int tensor_parallel = tkm_audit_part(PART_L1_18_TENSORPARALLEL);
+    if (dev_cnt < 2 && (pipeline || tensor_parallel))
         tkm_audit_skip_part("L1.18 cross-device pipeline and collectives",
                             "only one GPU, running single-device simulations");
     int has_bf16_hw = ((gpu_maj * 10 + gpu_min) >= 80) ? 1 : 0;
 
     /* ---- 1. Native BF16 Transformer Forward (WMMA BF16 GQA) & AdamW Training ---- */
-    if (!has_bf16_hw) {
+    if (!has_bf16_hw && tkm_audit_part(PART_L1_18_TRANSFORMER)) {
         tkm_audit_skip_part("L1.18 BF16 Native Transformer", "requires sm_80");
-    } else {
+        if (tkm_audit_exact_part(PART_L1_18_TRANSFORMER)) return TKM_AUDIT_SKIP;
+    } else if (has_bf16_hw && tkm_audit_part(PART_L1_18_TRANSFORMER)) {
         const char *dsl_fp16 =
             "input: tokens 1x16\n"
             "flow:\n"
@@ -6200,7 +6211,7 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     }
 
     /* ---- 2. FP8 (E4M3FN & E5M2) Storage, Dequant & GEMM Equivalence ---- */
-    {
+    if (tkm_audit_part(PART_L1_18_FP8)) {
         const char *dsl_ref =
             "input: 1x16x64\n"
             "flow:\n"
@@ -6308,7 +6319,7 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     }
 
     /* ---- 3. Multi-GPU / Multi-Stream Pipeline Parallelism Equivalence ---- */
-    {
+    if (pipeline) {
         const char *dsl_full = has_bf16_hw
             ? "dtype: bf16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n  l2: FC(32, bias=false)\n"
             : "dtype: fp16\ninput: 1x8x64\nflow:\n  l1: FC(64, bias=false) -> RMSNorm(1e-5) -> SiLU\n  l2: FC(32, bias=false)\n";
@@ -6389,7 +6400,7 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     }
 
     /* ---- 4. Tensor Parallelism: Column-Parallel All-Gather & Row-Parallel All-Reduce ---- */
-    {
+    if (tensor_parallel) {
         const char *dsl_col_full = "input: 1x8x64\nflow:\n  l: FC(64, bias=false)\n";
         const char *dsl_col_half = "input: 1x8x64\nflow:\n  l: FC(32, bias=false)\n";
         const char *dsl_row_full = "input: 1x8x64\nflow:\n  l: FC(32, bias=false)\n";
@@ -6467,9 +6478,10 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     }
 
     /* ---- 5. BF16 Non-TC Attention (hd=32), LoRA, Safetensors & Explicit Rejection ---- */
-    if (!has_bf16_hw) {
+    if (!has_bf16_hw && tkm_audit_part(PART_L1_18_ATTENTION)) {
         tkm_audit_skip_part("L1.18 BF16 attention and LoRA", "requires sm_80");
-    } else {
+        if (tkm_audit_exact_part(PART_L1_18_ATTENTION)) return TKM_AUDIT_SKIP;
+    } else if (has_bf16_hw && tkm_audit_part(PART_L1_18_ATTENTION)) {
         const char *dsl_hd32_f16 =
             "dtype: fp16\n"
             "input: 1x8x64\n"
@@ -6566,7 +6578,7 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     }
 
     /* 6. v13.0.1 One-shot inference loader APIs (tkm_load_string_inference / tkm_load_buffer_inference) */
-    {
+    if (tkm_audit_part(PART_L1_18_LOADER)) {
         const char *inf_dsl_fp16 =
             "input: 1x8x32\n"
             "dtype: fp16\n"
@@ -6610,7 +6622,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     (void)strict_ieee;
 
     /* 1. Symbolic Auto-Diff verification across all built-in OP_USER_FLUID paper ops */
-    {
+    if (tkm_audit_part(PART_L1_19_SYMBOLIC)) {
         int ad_ok = 1;
         int checked = 0;
         tkm_reset_custom_ops();
@@ -6661,7 +6673,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     }
 
     /* 2. Graph-Scoped DSL defop isolation + GPU training + Twin-Branch fusion + where()/sigmoid() */
-    {
+    if (tkm_audit_part(PART_L1_19_DEFOP)) {
         int defop_ok = 1;
         const char *dsl_a =
             "defop MyAct(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
@@ -6723,7 +6735,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     }
 
     /* 3. Structural Kernel Deduplication & Inference-Only Backward Skipping */
-    {
+    if (tkm_audit_part(PART_L1_19_DEDUP)) {
         int dedup_ok = 1;
         const char *dsl =
             "input: 1x16x128\n"
@@ -6786,7 +6798,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     }
 
     /* 4. 128-bit uint4 Vectorized Pointwise Path (FP16 & BF16) + True PTX __ldg_u4 */
-    {
+    if (tkm_audit_part(PART_L1_19_VECTORIZED)) {
         int vec4_ok = 1;
         const char *dsl =
             "input: 1x8x256\n"
@@ -6855,7 +6867,7 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     }
 
     /* Subtest 6: CR regression checks (domain-restricted ops, depth limit, literals, redefinition safety) */
-    {
+    if (tkm_audit_part(PART_L1_19_DOMAINS)) {
         int cr_ok = 1;
         tkm_reset_custom_ops();
 
@@ -6975,7 +6987,7 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
     int fails = 0;
 
     /* 1. Safe DSL parse & optimize wrappers (non-fatal error trapping) */
-    {
+    if (tkm_audit_part(PART_L1_20_SAFEDSL)) {
         int ok = 1;
         char err[256] = "";
         TkmGraph g;
@@ -7044,7 +7056,7 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
     }
 
     /* 2. Studio HTTP API dispatcher (HTML UI, /api/info, /api/ops, /api/formula/analyze, /api/graph/compile, /api/graph/bench) */
-    {
+    if (tkm_audit_part(PART_L1_20_STUDIO)) {
         int ok = 1;
         const char *ct = NULL;
         char *body = NULL;
@@ -7347,7 +7359,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-variable AST, comparison/logic ops, softplus/clamp & Richardson gradcheck */
-    {
+    if (tkm_audit_part(PART_L1_21_FORMULA)) {
         int ok = 1;
         const char *vars[] = { "s", "q", "k", "h", "nh", "w" };
         double vals[] = { 1.35, 10.0, 4.0, 2.0, 8.0, 0.85 };
@@ -7390,7 +7402,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 2. Programmable Attention Hooks (SoftCap+ALiBi+Mask+Learnable w, Non-Softmax SigmoidAttn, KV Guard) */
-    {
+    if (tkm_audit_part(PART_L1_21_ATTENTION)) {
         int ok = 1;
         const char *dsl_score =
             "defop AlibiW(s, q, k, h, nh, w=1.0) = 30.0 * tanh((w * s - pow(2.0, -8.0 * (h + 1.0) / nh) * (q - k)) / 30.0)\n"
@@ -7476,7 +7488,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 3. Multi-Input GEMM / FFN Epilogue (2-input Twin-FC + 3-input Gated Residual with w) */
-    {
+    if (tkm_audit_part(PART_L1_21_EPILOGUE)) {
         int ok = 1;
         const char *dsl_epi =
             "defop SwiGLUMod(g, u) = silu(g) * (u + 0.1 * tanh(u))\n"
@@ -7528,7 +7540,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 4. Programmable SSM / GatedDeltaNet Hooks (MambaDecay + TempBeta(w) + LinearGLA state_update) */
-    {
+    if (tkm_audit_part(PART_L1_21_SSM)) {
         int ok = 1;
         const char *dsl_ssm =
             "defop MambaDecay(a) = exp(-softplus(a))\n"
@@ -7625,7 +7637,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 5. Tokamak Studio v14.0.0 Multi-Mode Formula Lab API */
-    {
+    if (tkm_audit_part(PART_L1_21_STUDIO)) {
         int ok = 1;
         const char *ct = NULL; char *body = NULL; size_t blen = 0;
         const char *req_attn = "{\"name\":\"AlibiSoftCap\",\"mode\":\"attn_score\",\"expr\":\"50.0 * tanh((s - pow(2.0, -8.0 * (h + 1.0) / nh) * (q - k)) / 50.0)\",\"has_w\":false}";
@@ -7649,7 +7661,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 6. HD=128 Multi-Hook Attention (separate score w + norm w2 + mask fval) & Safetensors Round-Trip */
-    {
+    if (tkm_audit_part(PART_L1_21_MULTIHOOK)) {
         int ok = 1;
         const char *dsl =
             "defop WinMask(q, k, default=8.0) = abs(q - k) < fval\n"
@@ -7728,7 +7740,7 @@ extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     }
 
     /* 7. CTA-Norm C=128 Twin-FC Custom Epilogue, mod(a,b) trunc diff, Reserved Names & Parser Guards */
-    {
+    if (tkm_audit_part(PART_L1_21_TWINFC)) {
         int ok = 1;
         /* 7a. CTA-Norm C=128 Twin-FC custom epilogue + RMSNorm */
         const char *dsl_cta =
@@ -7902,7 +7914,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* L1.22a: W4A16/W8A16 LOP3/uint4/half-warp GEMV & Vectorized FP16/INT8 Split-KV */
-    {
+    if (tkm_audit_part(PART_L1_22_GEMV)) {
         int ok = 1;
         /* Qwen2.5-0.5B-like dims: K=896 (triggers half-warp uint4/int4 fast path) + K=2048 (full-warp) */
         const char *dsl_w4_kv =
@@ -8022,7 +8034,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
 
     /* L1.22b: v14.2 PR #2 — cuBLASLt Epilogue Fusion (BIAS / RELU_BIAS / GELU_BIAS, Fwd+Bwd+BF16+Odd)
      *         & 128-bit float4 Vectorized RMSNorm / LayerNorm (C=256, 512, 1024, 2048) */
-    {
+    if (tkm_audit_part(PART_L1_22_EPILOGUE)) {
         int ok = 1;
         /* 1. Compare fused cuBLASLt Epilogue (enable_peephole=1) vs unfused (enable_peephole=0) on BIAS, RELU_BIAS, GELU_BIAS */
         const char *epi_dsls[5] = {
@@ -8223,7 +8235,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     /* L1.22c: v14.2 PR #3 — FlashAttention-2 Ampere cp.async Double-Buffering
      *         (Built-in FA2 HD=64/80/96/128 FP16+BF16, causal/non-causal/softcap/window/tail-Seq
      *          & v14 Hook JIT Attention HD=64/128 double-buf + HD=256 single-buf) */
-    {
+    if (tkm_audit_part(PART_L1_22_FA2)) {
         int ok = 1;
         /* 1. Built-in FA2 across HD={64,80,96,128}, FP16 & BF16, tail Seq=37 (non-multiple of 16) */
         const char *fa2_dsls[6] = {
@@ -8317,7 +8329,7 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     /* L1.22d: v14.2 PR #4 — GatedDeltaNet Chunk-wise WY Parallel Tensor Core Training
      *         (Exact Fwd+Bwd numerical equivalence vs recurrence across T=32/45/64, D=32/48/64/128,
      *          BF16 support, decay=/beta= JIT gate hooks, and state_update= recurrence fallback) */
-    {
+    if (tkm_audit_part(PART_L1_22_GDN)) {
         int ok = 1;
         /* 1. Direct kernel-level equivalence: WY vs Recurrence (Fwd Out + Bwd dQKV/dBA/db_ba) */
         const int cfgs[4][4] = {
@@ -8403,13 +8415,14 @@ extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
 
     /* L1.22e: v14.2.2 Full-Audit Hardening Regression
      *         (BF16 resident dataset encoding + BF16 GDN Chunk-WY >65504 dynamic range) */
-    {
+    if (tkm_audit_part(PART_L1_22_BF16)) {
         int ok = 1;
         int sm_maj = 0;
         if (cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess)
             return TKM_AUDIT_ERROR;
         if (sm_maj < 8) {
             tkm_audit_skip_part("L1.22e BF16 dataset and GDN", "requires sm_80");
+            if (tkm_audit_exact_part(PART_L1_22_BF16)) return TKM_AUDIT_SKIP;
         } else {
             /* 1. BF16 resident dataset training parity */
             const char *bf16_ds_dsl =

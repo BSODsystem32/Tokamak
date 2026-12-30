@@ -34,8 +34,43 @@ def check(exe, gpu):
     result = command(exe, "--headless", "--case", "L1.39h")
     if "0 failures across 1 case(s)" not in result or "[PASS]" not in result:
         raise AssertionError("selected host case did not execute")
+    check_list(exe, {"L1.25." + name for name in
+                     ("StandaloneNorm", "FusedCtaNormAct", "AdaLN", "QKNorm", "TwinGLU")},
+               "--headless", "--subcases", "--case", "L1.25")
+    check_list(exe, {"L2.Host.FD64", "L2.Host.MRoPE", "L2.Host.Norm", "L2.Host.Pool", "L2.Controls"},
+               "--headless", "--subcases", "--case", "L2.math")
+    for child in ("L2.1", "L2.2.RMSNorm"):
+        result = command(exe, "--headless", "--case", child, expected_exit=2)
+        if f"{child} requires a GPU" not in result:
+            raise AssertionError(f"wrong mode accepted for {child}")
+    for child in ("L2.Host", "L1.25.QK"):
+        result = command(exe, "--headless", "--case", child, expected_exit=1)
+        if "No available case" not in result:
+            raise AssertionError(f"missing exact child not diagnosed: {child}")
+    result = command(exe, "--headless", "--case", "L2.Host.Pool", "--subcases", expected_exit=2)
+    if "--subcases requires a top-level selector" not in result:
+        raise AssertionError("unexpected nested selection diagnostic")
+    pool = command(exe, "--headless", "--case", "L2.Host.Pool", "--verbose")
+    if "Headless Embed L2 PASS" not in pool or "Stage A PASS" in pool or "M-RoPE PASS" in pool:
+        raise AssertionError("headless math subcase did not run in isolation")
     if gpu:
         check_list(exe, {"L1.40"}, "--require-gpu", "--tag", "nvrtc_targets")
+        math = command(exe, "--require-gpu", "--subcases", "--case", "L2.math")
+        if set(re.findall(r"(?m)^\s*L2\.(\d+)\s", math)) != set(map(str, range(1, 13))):
+            raise AssertionError("incomplete math group coverage")
+        result = command(exe, "--require-gpu", "--case", "L2.Host.Pool", expected_exit=2)
+        if "L2.Host.Pool requires --headless" not in result:
+            raise AssertionError("wrong mode accepted for the host-only subcase")
+        for child in ("L2.2.RMSNorm", "L2.8.WeightedBwd", "L1.31.QKNorm.PartialWarp", "L1.18.Loader"):
+            result = command(exe, "--require-gpu", "--case", child, "--verbose", timeout=300)
+            if child not in result or "[PARTIAL]" in result or "0 failures across 1 case(s)" not in result:
+                raise AssertionError(f"did not execute {child} independently")
+            if child == "L2.2.RMSNorm" and ("RMSNorm Euler Orthogonality PASS" not in result
+                                           or "LN Null-Space" in result or "Stage A PASS" in result):
+                raise AssertionError("nested math selector ran wrong checks")
+        jit = command(exe, "--headless", "--case", "L1.25.QKNorm", "--verbose", timeout=300)
+        if "PASS] 6 kernel modules x fast archs" not in jit:
+            raise AssertionError("expected only three QKNorm widths in both dtypes")
         check_list(exe, {"L1.2"}, "--require-gpu", "--case", "L1.2")
         legacy = command(exe, "--list", "-f", "L1.2", "--require-gpu")
         if not re.search(r"(?m)^\s*L1\.20\s", legacy):
