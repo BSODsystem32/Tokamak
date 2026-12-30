@@ -276,7 +276,7 @@ uninstall:
 gate: tkm tkm_audit
 	sh scripts/check_spills.sh $(if $(filter 1,$(MULTI_SM)),,--lint-only)
 	./tkm verify-registry
-	./tkm_audit
+	./tkm_audit --require-gpu
 	@if command -v compute-sanitizer >/dev/null 2>&1; then \
 		for tool in memcheck initcheck synccheck racecheck; do \
 			echo "[Gate] compute-sanitizer --tool $$tool --error-exitcode 1 ./tkm_audit --sanitizer-fast"; \

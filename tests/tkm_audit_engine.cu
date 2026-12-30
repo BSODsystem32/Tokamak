@@ -1203,6 +1203,10 @@ static int test_nvrtc_targets(int strict_ieee, int verbose) {
     }
     const char *off = getenv("TKM_NO_CACHE");
     bool cached = !(off && (!strcmp(off, "1") || !strcmp(off, "true") || !strcmp(off, "TRUE")));
+    if (top < sm)
+        tkm_audit_skip_part("L1.40 native image", "device target unavailable in NVRTC");
+    if (!lower)
+        tkm_audit_skip_part("L1.40 lower image", "no lower supported NVRTC target");
     if (verbose || !lower || top < sm)
         printf("  [L1.40 %s] device=%d top=%d native=%s lower=%s cache=%s\n",
                !lower || top < sm ? "PARTIAL" : "coverage", sm, top,
@@ -6069,13 +6073,21 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
     int gpu_maj = 0, gpu_min = 0;
-    cudaDeviceGetAttribute(&gpu_maj, cudaDevAttrComputeCapabilityMajor, 0);
-    cudaDeviceGetAttribute(&gpu_min, cudaDevAttrComputeCapabilityMinor, 0);
+    int dev_cnt = tkm_audit_probe_devices();
+    if (dev_cnt <= 0 ||
+        cudaDeviceGetAttribute(&gpu_maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&gpu_min, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess) {
+        fprintf(stderr, "[L1.18] Unable to query GPU capabilities\n");
+        return TKM_AUDIT_ERROR;
+    }
+    if (dev_cnt < 2)
+        tkm_audit_skip_part("L1.18 cross-device pipeline and collectives",
+                            "only one GPU, running single-device simulations");
     int has_bf16_hw = ((gpu_maj * 10 + gpu_min) >= 80) ? 1 : 0;
 
     /* ---- 1. Native BF16 Transformer Forward (WMMA BF16 GQA) & AdamW Training ---- */
     if (!has_bf16_hw) {
-        if (verbose) printf("  [L1.18 BF16 Native Transformer] SKIP (sm_%d%d < sm_80)\n", gpu_maj, gpu_min);
+        tkm_audit_skip_part("L1.18 BF16 Native Transformer", "requires sm_80");
     } else {
         const char *dsl_fp16 =
             "input: tokens 1x16\n"
@@ -6260,10 +6272,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         size_t n4 = re4  ? tkm_runtime_forward(re4,  inp, oe4,  16 * 32) : 0;
         size_t n5 = re5  ? tkm_runtime_forward(re5,  inp, oe5,  16 * 32) : 0;
 
-        int dev_maj = 0, dev_min = 0;
-        cudaDeviceGetAttribute(&dev_maj, cudaDevAttrComputeCapabilityMajor, 0);
-        cudaDeviceGetAttribute(&dev_min, cudaDevAttrComputeCapabilityMinor, 0);
-        int expect_native_tc = ((dev_maj * 10 + dev_min) >= 89) ? 1 : 0;
+        int expect_native_tc = (gpu_maj * 10 + gpu_min) >= 89;
         int got_native_tc = re4 ? tkm_runtime_has_native_fp8_tc(re4) : -1;
 
         float d_e4 = 0.0f, d_e5 = 0.0f;
@@ -6301,7 +6310,6 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
             ? "dtype: bf16\ninput: 1x8x64\nflow:\n  l2: FC(32, bias=false)\n"
             : "dtype: fp16\ninput: 1x8x64\nflow:\n  l2: FC(32, bias=false)\n";
 
-        int dev_cnt = tkm_gpu_device_count();
         int dev0 = 0;
         int dev1 = (dev_cnt > 1) ? 1 : 0;
 
@@ -6362,8 +6370,8 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         }
         if (!pipe_ok) fails++;
         if (verbose || !pipe_ok) {
-            printf("  [L1.18 Multi-GPU/Stream Pipeline Parallelism] %s (devs=%d p2p=%d max_diff=%.3e)\n",
-                   pipe_ok ? "PASS" : "FAIL", dev_cnt, pipe ? tkm_pipeline_uses_p2p(pipe, 0) : 0, max_diff);
+            printf("  [L1.18 %s Pipeline Parallelism] %s (devs=%d p2p=%d max_diff=%.3e)\n",
+                   dev_cnt > 1 ? "Multi-GPU" : "Single-GPU", pipe_ok ? "PASS" : "FAIL", dev_cnt, pipe ? tkm_pipeline_uses_p2p(pipe, 0) : 0, max_diff);
         }
 
         tkm_pipeline_free(pipe);
@@ -6378,7 +6386,6 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         const char *dsl_row_full = "input: 1x8x64\nflow:\n  l: FC(32, bias=false)\n";
         const char *dsl_row_half = "input: 1x8x32\nflow:\n  l: FC(32, bias=false)\n";
 
-        int dev_cnt = tkm_gpu_device_count();
         int dev0 = 0, dev1 = (dev_cnt > 1) ? 1 : 0;
 
         TkmRuntime *rcf = tkm_audit_compile_dsl_on_dev(dsl_col_full, 1, dev0, 0);
@@ -6441,8 +6448,8 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
         int tp_ok = cg_ok && rs_ok && rs_oob_rejected && (col_diff < 1e-3f) && (row_diff < 2e-3f);
         if (!tp_ok) fails++;
         if (verbose || !tp_ok) {
-            printf("  [L1.18 Tensor Parallelism (Col Gather & Row Reduce)] %s (col_diff=%.3e row_diff=%.3e oob_guard=%d)\n",
-                   tp_ok ? "PASS" : "FAIL", col_diff, row_diff, rs_oob_rejected);
+            printf("  [L1.18 %s Tensor Parallelism (Col Gather & Row Reduce)] %s (col_diff=%.3e row_diff=%.3e oob_guard=%d)\n",
+                   dev_cnt > 1 ? "Multi-GPU" : "Single-GPU", tp_ok ? "PASS" : "FAIL", col_diff, row_diff, rs_oob_rejected);
         }
 
         free(wc); free(wc0); free(wc1); free(wr);
@@ -6452,7 +6459,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
 
     /* ---- 5. BF16 Non-TC Attention (hd=32), LoRA, Safetensors & Explicit Rejection ---- */
     if (!has_bf16_hw) {
-        if (verbose) printf("  [L1.18 BF16 Non-TC Attn, LoRA/Safetensors & Guards] SKIP (sm_%d%d < sm_80)\n", gpu_maj, gpu_min);
+        tkm_audit_skip_part("L1.18 BF16 attention and LoRA", "requires sm_80");
     } else {
         const char *dsl_hd32_f16 =
             "dtype: fp16\n"
@@ -6777,8 +6784,12 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
             "out: Smish -> Scale(0.75)\n";
         for (int pass = 0; pass < 2; pass++) {
             int sm_maj = 0;
-            cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0);
-            if (pass == 1 && sm_maj < 8) continue;
+            if (cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess)
+                return TKM_AUDIT_ERROR;
+            if (pass == 1 && sm_maj < 8) {
+                tkm_audit_skip_part("L1.19 BF16 vectorized path", "requires sm_80");
+                continue;
+            }
 
             TkmGraph g;
             tkm_graph_init(&g);
@@ -8386,8 +8397,11 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     {
         int ok = 1;
         int sm_maj = 0;
-        cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0);
-        if (sm_maj >= 8) {
+        if (cudaDeviceGetAttribute(&sm_maj, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess)
+            return TKM_AUDIT_ERROR;
+        if (sm_maj < 8) {
+            tkm_audit_skip_part("L1.22e BF16 dataset and GDN", "requires sm_80");
+        } else {
             /* 1. BF16 resident dataset training parity */
             const char *bf16_ds_dsl =
                 "dtype: bf16\n"
@@ -8498,7 +8512,7 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
             }
         }
         if (!ok) fails++;
-        if (verbose || !ok) printf("  [L1.22e v14.2.2 Full-Audit Hardening (BF16 Resident Dataset + BF16 GDN WY)] %s\n", ok ? "PASS" : "FAIL");
+        if (sm_maj >= 8 && (verbose || !ok)) printf("  [L1.22e v14.2.2 Full-Audit Hardening (BF16 Resident Dataset + BF16 GDN WY)] %s\n", ok ? "PASS" : "FAIL");
     }
 
     return fails;
@@ -8788,10 +8802,14 @@ static int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
     int maj = 0;
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaError_t probe = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+    if (probe != cudaSuccess) {
+        fprintf(stderr, "[L1.23c] GPU capability query failed: %s\n", cudaGetErrorString(probe));
+        return TKM_AUDIT_ERROR;
+    }
     if (maj < 8) {
-        if (verbose) printf("  [L1.23c v14.3.0 FA2 mma.sync 64x64] SKIP (sm_%d < sm_80)\n", maj * 10);
-        return 0;
+        printf("  [L1.23c] FA2 MMA64 requires sm_80 or later\n");
+        return TKM_AUDIT_SKIP;
     }
 
     struct Fa2Case {

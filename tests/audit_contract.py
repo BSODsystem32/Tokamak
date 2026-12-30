@@ -17,9 +17,9 @@ GPU = HOST | SAN | RECENT | {"L1.1a", "L1.1b"} | {f"L1.{i}" for i in range(2, 18
 SPILL = {"L1.25", "L1.27"}
 
 
-def command(exe, *options, expected_exit=0, env=None):
+def command(exe, *options, expected_exit=0, env=None, timeout=60):
     result = subprocess.run([str(exe), *options], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            encoding="utf-8", errors="replace", env=env, timeout=60)
+                            encoding="utf-8", errors="replace", env=env, timeout=timeout)
     if result.returncode != expected_exit:
         raise AssertionError(f"{options}: expected exit {expected_exit}, got {result.returncode}\n{result.stdout[-750:]}")
     return result.stdout
@@ -84,11 +84,17 @@ def check(exe, gpu):
     if "matched 0 audit cases" not in miss:
         raise AssertionError("missing zero-match diagnostic")
     hidden = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
-    for options, env, code in ((("--headless", "--latest"), None, 2), (("--latest",), hidden, 1)):
+    for suite in ("--latest", "--sanitizer-fast"):
         for extra in ((), ("--list",)):
-            rejected = command(exe, *options, *extra, env=env, expected_exit=code)
-            if "--latest requires a CUDA GPU" not in rejected or "[AUDIT RESULT: PASS]" in rejected:
-                raise AssertionError(f"{options + extra}: expected GPU requirement, got {rejected[-500:]}")
+            conflict = command(exe, "--headless", suite, *extra, expected_exit=2)
+            if "[Audit CLI]" not in conflict or "Mode=" in conflict:
+                raise AssertionError(f"{suite}: expected incompatible headless mode")
+            rejected = command(exe, suite, *extra, env=hidden, expected_exit=1)
+            # Hosted runners can lack a usable driver even with all devices hidden.
+            no_device = f"{suite} requires a CUDA GPU" in rejected
+            probe_error = "[Audit GPU] cudaGetDeviceCount failed:" in rejected
+            if not (no_device or probe_error) or "Mode=" in rejected or "[AUDIT RESULT:" in rejected:
+                raise AssertionError(f"{suite}: expected a GPU diagnostic, got {rejected[-500:]}")
     smoke = command(exe, "--headless", "--jobs", "1", "-f", "kv_layout_guard")
     if "Jobs=1" not in smoke or "L1.39h" not in smoke or "0 failures across 1 case(s)" not in smoke:
         raise AssertionError("headless single-case execution changed")
@@ -104,8 +110,25 @@ def check(exe, gpu):
             raise AssertionError(f"invalid options reached execution: {options}")
     check_list(exe, set(), "--headless", "-f", "no-such-audit-case")
     check_list(exe, SPILL, "--headless", "-j", "64", "-f", "spill")
+    for conflict in (("--headless", "--require-gpu"), ("--auto", "--require-gpu"),
+                     ("--auto", "--headless")):
+        command(exe, "--list", *conflict, expected_exit=2)
     if gpu:
-        check_list(exe, GPU | MATH)
+        required = command(exe, "--require-gpu", "--list", expected_exit=1, env=hidden)
+        if "[Audit GPU]" not in required or "Mode=" in required:
+            raise AssertionError("missing hardware must not report an audit pass")
+        if "Mode=Headless CI" not in command(exe, "--auto", "--list", env=hidden):
+            raise AssertionError("auto did not select headless on an empty device list")
+        check_list(exe, GPU | MATH, "--require-gpu")
+        # Keep a pre-existing GPU mask, even when CI exposes GPUs by UUID.
+        first = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+        single = dict(os.environ, CUDA_VISIBLE_DEVICES=first)
+        partial = command(exe, "--require-gpu", "--fail-on-skip", "-f", "L1.18",
+                          env=single, expected_exit=1, timeout=300)
+        if ("[PARTIAL]" not in partial or "cross-device" not in partial or
+                "partial=1 skipped_cases=0" not in partial or "[AUDIT RESULT: FAIL]" not in partial or
+                "--fail-on-skip requires complete coverage" not in partial):
+            raise AssertionError("single-device simulation was not marked partial")
         check_list(exe, GPU, "--layer1")
         check_list(exe, MATH, "--layer2")
         check_list(exe, RECENT | (HOST - {"L1.0"}) | SAN | {"L2.img"}, "--latest")

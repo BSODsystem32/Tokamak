@@ -602,7 +602,7 @@ if ($IsGate) {
     & .\tkm.exe verify-registry
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & .\tkm_audit.exe
+    & .\tkm_audit.exe --require-gpu
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $sanPath = $null

@@ -285,12 +285,11 @@ jobs:
             nvcc --version
             make -j"$(nproc)"
             python3 tests/audit_contract.py --gpu
-            # This mode fails if the CUDA runtime cannot access a GPU.
-            ./tkm_audit --sanitizer-fast
+            ./tkm_audit --require-gpu --sanitizer-fast
             make gate MULTI_SM=1
-            ./tkm_audit -f qknorm_dimensions --strict-ieee --verbose
-            TKM_NO_CACHE=1 ./tkm_audit -f nvrtc_targets --verbose
-            ./tkm_audit -f spill --all-archs -v
+            ./tkm_audit --require-gpu -f qknorm_dimensions --strict-ieee --verbose
+            TKM_NO_CACHE=1 ./tkm_audit --require-gpu --fail-on-skip -f nvrtc_targets --verbose
+            ./tkm_audit --require-gpu -f spill --all-archs -v
           } 2>&1 | tee "$RUNNER_TEMP/tokamak-gpu-gate.log"
 
       - name: Preserve hardware verification evidence
