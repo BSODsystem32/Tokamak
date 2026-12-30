@@ -39,6 +39,24 @@ tkm_audit.exe --latest --verbose     # Run latest release feature audits only (r
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
 
+Each execution gets a fresh fixture directory under the system temporary
+directory. Set `TKM_AUDIT_TMPDIR` to an existing writable parent to override
+the location. Relative report paths resolve in the original caller directory,
+including on failed setup. Listing and planning do not create fixtures.
+An unexpected leftover fails cleanup and prints the directory for inspection.
+The command exits with a failure even if all cases passed. JSON and JSONL
+set `passed` to false and add `cleanup_failed: true` to the summary.
+JUnit adds one `audit.workspace_cleanup` error and preserves each case's
+original result. If the original directory cannot be restored, the audit
+refuses to write a report from the private directory.
+
+The audit uses a private Tokamak JIT cache, ignoring the caller's
+`TKM_CACHE_DIR`. L1.15 uses its own cold/warm pair even with `TKM_NO_CACHE=1`.
+L1.40 isolates its target images from both caches and respects disabled
+caching, as do other ordinary cases. The audit leaves the CUDA driver
+cache settings and normal application behavior unchanged. Run `python tests/test_audit_workspace.py`
+with optional `--gpu` to verify isolation and cleanup.
+
 Choose at most one suite from `--layer1`, `--layer2`, `--latest`, `--quick`, `--benchmark`, `--sanitizer-fast` and `--sanitizer-profile NAME`.
 
 A named profile selects exact GPU cases and requires complete coverage.

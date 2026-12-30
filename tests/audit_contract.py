@@ -76,10 +76,10 @@ def run_ci(exe):
 
 
 def check_fixture_failure(exe):
-    # Make a required fixture impossible to open even with administrator privileges.
+    # Inject a missing parent inside the isolated fixture workspace.
     with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / "tkm_sec_test_bad.gguf").mkdir()
-        result = subprocess.run([str(exe), "--headless", "-f", "L2.sec"], cwd=tmp,
+        fail = dict(os.environ, TKM_AUDIT_FAIL_FIXTURE="gguf", TKM_AUDIT_TMPDIR=tmp)
+        result = subprocess.run([str(exe), "--headless", "-f", "L2.sec"], cwd=tmp, env=fail,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 encoding="utf-8", errors="replace", timeout=60)
         if (result.returncode != 1 or "[FAIL][setup]" not in result.stdout

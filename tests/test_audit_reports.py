@@ -87,12 +87,12 @@ def check(exe, directory, gpu):
     command(exe, "--require-gpu", "--json", str(missing), env=env, expected_exit=1)
     assert not json.loads(missing.read_text(encoding="utf-8"))["summary"]["passed"]
 
-    # A directory in place of a mandatory fixture triggers the exit() setup path.
-    (directory / "tkm_sec_test_bad.gguf").mkdir()
+    # Failed setup must restore the caller before writing a relative report.
+    fail = dict(os.environ, TKM_AUDIT_FAIL_FIXTURE="gguf", TKM_AUDIT_TMPDIR=str(directory))
     for fmt in ("json", "junit"):
         path = directory / ("setup." + fmt)
-        result = subprocess.run([str(exe), "--headless", "--case", "L2.sec", "--" + fmt, str(path)],
-                                cwd=directory, capture_output=True, timeout=60)
+        result = subprocess.run([str(exe), "--headless", "--case", "L2.sec", "--" + fmt, path.name],
+                                cwd=directory, env=fail, capture_output=True, timeout=60)
         assert result.returncode == 1 and b"[Reproduce]" in result.stdout
         if fmt == "json":
             doc = json.loads(path.read_text(encoding="utf-8"))

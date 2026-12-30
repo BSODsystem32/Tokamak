@@ -280,6 +280,7 @@ static int selected(const AuditCase *test) {
             ci_contains("Stage-A 98-Op FP64 FD64 & math laws (math, fd64)", g_filter_substr));
 }
 
+#include "audit_workspace.h"
 #include "audit_report.h"
 
 static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
@@ -584,6 +585,10 @@ int main(int argc, char **argv) {
         g_part = (TkmAuditPart)i;
     }
     if (!check_registry()) return 1;
+    if (!g_list_only && !start_workspace()) {
+        fprintf(stderr, "[Audit workspace] Cannot create a private fixture directory or configure cache\n");
+        return 1;
+    }
     if (g_plan) printf("Execution plan (%d CPU workers, %d GPU workers)\n", tkm_audit_jobs(), has_gpu);
     if (profile) {
         printf("Sanitizer profile: %s\n", profile->name);

@@ -69,7 +69,10 @@ static void put_u32_be(uint8_t *p, uint32_t v) {
  * ========================================================================= */
 static int test_gguf_negative(int verbose) {
     int fails = 0;
-    const char *tmp = "tkm_sec_test_bad.gguf";
+    /* Keep the required open failure reproducible inside a private run. */
+    const char *fault = getenv("TKM_AUDIT_FAIL_FIXTURE");
+    const char *tmp = fault && !strcmp(fault, "gguf")
+        ? "missing-directory/tkm_sec_test_bad.gguf" : "tkm_sec_test_bad.gguf";
 
     /* 1a. Empty file */
     TKM_AUDIT_REQUIRE(write_temp_bytes(tmp, NULL, 0));
