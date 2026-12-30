@@ -119,6 +119,7 @@ jobs:
           ./tkm numcheck
           python3 -B -m unittest discover -s tests -p 'test_ci_*.py'
           python3 tests/test_audit_contract.py
+          python3 tests/test_audit_profile.py
           python3 scripts/ci/metrics.py phase "Headless and strict audits"
           python3 tests/audit_contract.py --ci
 
@@ -174,6 +175,8 @@ jobs:
           python -B -m unittest discover -s tests -p "test_ci_*.py"
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_contract.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_profile.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python scripts\ci\metrics.py phase "Headless and strict audits"
           if %ERRORLEVEL% neq 0 exit /b 1
