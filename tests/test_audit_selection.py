@@ -26,6 +26,9 @@ def check(exe, gpu):
         result = command(exe, "--headless", "--list", *options, expected_exit=2)
         if "[Audit CLI]" not in result or "Mode=" in result:
             raise AssertionError(f"invalid options reached execution: {options}")
+    launch = command(exe, "--headless", "--case", "L1.38h", "--verbose")
+    if "[Launch contract] shape and resource limits OK" not in launch:
+        raise AssertionError("headless launch controls did not execute")
     plan = command(exe, "--headless", "--plan", "--tag", "kv")
     if (not all(key in plan for key in ("tags=", "requires=", "phase=", "cost=", "resources=",
                                          "modes=", "coverage=", "Total matching audit cases:"))
