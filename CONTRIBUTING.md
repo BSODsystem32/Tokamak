@@ -35,6 +35,25 @@ You do not need to run the entire audit suite while iterating on a single kernel
 ./tkm_audit --sanitizer-fast        # Run the compact high-density GPU boundary target
 ```
 
+### Recording a baseline
+
+After a successful build, run `python tests/audit_contract.py` to compare the
+headless lists against the independent baseline. Add `--gpu` on hardware.
+For timings, reuse the log of a single unfiltered verbose audit:
+
+```bash
+./tkm_audit --headless --all-archs --verbose > headless.log 2>&1 &&
+  python3 tests/audit_profile.py headless.log > profile.json
+```
+
+For a verbose hardware log, pass `--gpu` to the profiler. Use `--layer1` for
+a Layer 1 run. Save the command, exit code, revision, toolkit, GPU and
+cache state beside the log. Compare like modes only. GPU verbose runs also
+include microbenchmarks. The profile counts registered cases and sums their
+rounded timings. It rejects incomplete L1.40 target coverage even if the
+top-level callback passed. It cannot establish branch coverage or replace
+the process exit code. Run `python tests/test_audit_profile.py` to test the parser.
+
 ## CUDA Kernel & Safety Requirements
 
 The minimum supported source-build toolkit is CUDA 12.6. The default static spill sweeps use the following targets. Cross-compiling a kernel checks register allocation for that toolkit and target. Record the GPU actually used for execution separately.
