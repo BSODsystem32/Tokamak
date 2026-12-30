@@ -12,10 +12,8 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
-#include <errno.h>
 #ifdef _WIN32
 #include <direct.h>
-#include <process.h>
 #define tkm_test_mkdir(d) _mkdir(d)
 #define tkm_test_rmdir(d) _rmdir(d)
 #else
@@ -1211,23 +1209,6 @@ static int audit_nvrtc_arch_probe(int strict, int sm, int target, int *buf, cons
     return !ok;
 }
 
-static bool audit_nvrtc_temp_dir(char *dir, size_t cap) {
-#ifdef _WIN32
-    const char *root = getenv("TEMP");
-    int pid = _getpid();
-#else
-    const char *root = getenv("TMPDIR");
-    int pid = (int)getpid();
-#endif
-    for (int i = 0; i < 32; ++i) {
-        int n = snprintf(dir, cap, "%s/tkm_nvrtc_%d_%d", root && *root ? root : ".", pid, i);
-        if (n <= 0 || (size_t)n >= cap) return false;
-        if (tkm_test_mkdir(dir) == 0) return true;
-        if (errno != EEXIST) return false;
-    }
-    return false;
-}
-
 extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
     int fails = 0;
     const int archs[] = {89, 75, 90, 80};
@@ -1250,8 +1231,10 @@ extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
     int *buf = NULL;
     if (!top) return 1;
     AUDIT_CUDA(cudaMalloc(&buf, bytes));
-    char dir[960];
-    if (!audit_nvrtc_temp_dir(dir, sizeof(dir))) {
+    // The CLI is already in a fresh workspace. Never share entries with
+    // L1.15, the ordinary runtime cache or the caller's CUDA cache.
+    const char dir[] = "target-cache";
+    if (tkm_test_mkdir(dir) != 0) {
         fprintf(stderr, "[L1.40] Cannot create isolated NVRTC cache directory\n");
         tkm_audit_problem("Cannot create isolated NVRTC cache directory");
         AUDIT_CUDA(cudaFree(buf));
@@ -5368,13 +5351,13 @@ extern "C" int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int v
             "input: 1x1x8\n"
             "flow:\n"
             "  h: FC(8) -> LN -> SiLU -> FC(4)\n";
-        tkm_nvrtc_cache_clear(NULL);
+        TKM_AUDIT_REQUIRE(tkm_audit_cache_probe(1));
         tkm_nvrtc_cache_reset_stats();
 
         TkmRuntime *rt1 = tkm_audit_compile_dsl(dsl_cache, 1, 1, 1, 0, strict_ieee);
         size_t hits1 = 0, misses1 = 0;
         tkm_nvrtc_cache_get_stats(&hits1, &misses1);
-        if (!rt1 || misses1 < 1) {
+        if (!rt1 || hits1 || misses1 != 1) {
             printf("  [L1.15 NVRTC Cache Cold Compile FAIL] rt1=%p misses=%zu\n", (void*)rt1, misses1);
             fails++;
             if (rt1) tkm_runtime_free(rt1);
@@ -5385,26 +5368,26 @@ extern "C" int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int v
 
             size_t wbytes = tkm_runtime_weight_bytes(rt1), written = 0;
             void *wbuf = malloc(wbytes);
-            tkm_save_weights_buffer(rt1, wbuf, wbytes, &written);
+            TKM_AUDIT_REQUIRE(wbuf && wbytes && tkm_save_weights_buffer(rt1, wbuf, wbytes, &written) && written == wbytes);
             tkm_runtime_free(rt1);
 
             tkm_nvrtc_cache_reset_stats();
             TkmRuntime *rt2 = tkm_audit_compile_dsl(dsl_cache, 1, 1, 1, 0, strict_ieee);
             size_t hits2 = 0, misses2 = 0;
             tkm_nvrtc_cache_get_stats(&hits2, &misses2);
-            if (!rt2 || hits2 < 1 || misses2 != 0) {
+            if (!rt2 || hits2 != 1 || misses2 != 0) {
                 printf("  [L1.15 NVRTC Cache Warm Hit FAIL] rt2=%p hits=%zu misses=%zu\n",
                        (void*)rt2, hits2, misses2);
                 fails++;
             } else {
-                tkm_load_weights_buffer(rt2, wbuf, written);
+                TKM_AUDIT_REQUIRE(tkm_load_weights_buffer(rt2, wbuf, written));
                 TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt2, xin, y2, 4) == (size_t)(4));
                 double max_d = 0.0;
                 for (int i = 0; i < 4; i++) {
                     double d = fabs((double)y1[i] - (double)y2[i]);
                     max_d = tkm_audit_max_error(max_d, d);
                 }
-                if (max_d > 1e-6) {
+                if (!isfinite(max_d) || memcmp(y1, y2, sizeof(y1))) {
                     printf("  [L1.15 NVRTC Cache Parity FAIL] max_d=%.3e\n", max_d);
                     fails++;
                 } else if (verbose) {
@@ -5415,6 +5398,7 @@ extern "C" int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int v
             if (rt2) tkm_runtime_free(rt2);
             free(wbuf);
         }
+        TKM_AUDIT_REQUIRE(tkm_audit_cache_probe(0));
     }
 
     /* 2. Native CUDA-Graph Gradient Accumulation (B=2 x4 == B=8 x1) + In-VRAM Cosine LR Schedule */

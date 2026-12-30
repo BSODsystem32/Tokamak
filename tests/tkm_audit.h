@@ -101,6 +101,7 @@ int   tkm_audit_benchmark(void);
 int   tkm_audit_runtime_strict(const TkmRuntime *rt);
 TkmRuntime *tkm_audit_ignite(const TkmGraph *graph, const char *src, int training, int strict_ieee);
 int   tkm_audit_control_checks(void);
+int   tkm_audit_cache_probe(int probe);
 int   tkm_audit_inject(const char *fault);
 int   tkm_audit_probe_devices(void);  /* negative on a runtime error */
 enum { TKM_AUDIT_SKIP = -1, TKM_AUDIT_ERROR = -2 };

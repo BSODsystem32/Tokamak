@@ -213,7 +213,7 @@ static void json_case(FILE *out, const Outcome *r) {
     fputc('}', out);
 }
 
-static void json_report(FILE *out, int lines, int passed) {
+static void json_report(FILE *out, int lines, int passed, int clean) {
     if (!lines) fputs("{\"cases\":[", out);
     for (size_t i = 0; i < recorded; ++i) {
         if (i && !lines) fputc(',', out);
@@ -222,9 +222,9 @@ static void json_report(FILE *out, int lines, int passed) {
     }
     if (!lines) fputs("],\"summary\":", out);
     fprintf(out, "{\"type\":\"summary\",\"version\":1,\"passed\":%s,"
-                 "\"recorded\":%zu,\"partial\":%d,\"skipped\":%d,\"skipped_parts\":%d}%s\n",
+                 "\"recorded\":%zu,\"partial\":%d,\"skipped\":%d,\"skipped_parts\":%d%s}%s\n",
             passed ? "true" : "false", recorded, g_partial, g_skipped, g_parts_skipped,
-            lines ? "" : "}");
+            clean ? "" : ",\"cleanup_failed\":true", lines ? "" : "}");
 }
 
 static const char *junit_element(const Outcome *r) {
@@ -234,8 +234,9 @@ static const char *junit_element(const Outcome *r) {
     return require_complete || !g_cases_run ? "failure" : "skipped";
 }
 
-static void junit_report(FILE *out) {
-    int errors = !recorded, failures = 0, skipped = 0;
+static void junit_report(FILE *out, int clean) {
+    size_t tests = (recorded ? recorded : 1) + !clean;
+    int errors = (!recorded) + (!clean), failures = 0, skipped = 0;
     for (size_t i = 0; i < recorded; ++i) {
         const char *tag = junit_element(&outcomes[i]);
         if (!tag) continue;
@@ -244,7 +245,7 @@ static void junit_report(FILE *out) {
         else ++skipped;
     }
     fprintf(out, "<testsuite name=\"tkm_audit\" tests=\"%zu\" errors=\"%d\" failures=\"%d\" skipped=\"%d\">\n",
-            recorded ? recorded : (size_t)1, errors, failures, skipped);
+            tests, errors, failures, skipped);
     if (!recorded)
         fputs("<testcase name=\"audit\"><error message=\"No cases executed\"/></testcase>\n", out);
     for (size_t i = 0; i < recorded; ++i) {
@@ -266,23 +267,29 @@ static void junit_report(FILE *out) {
             if (r->samples[k]) fprintf(out, "\n%s_wall_ms=%.6f", stages[k], r->stage[k]);
         fputs("</system-out></testcase>\n", out);
     }
+    if (!clean)
+        fputs("<testcase name=\"audit.workspace_cleanup\">"
+              "<error message=\"Workspace cleanup failed\"/></testcase>\n", out);
     fputs("</testsuite>\n", out);
 }
 
 static int finish_report(int passed) {
     finished = 1;
-    if (!destination) return 1;
+    int clean = finish_workspace();
+    if (clean < 0) return 0;
+    if (!clean) passed = 0;
+    if (!destination) return clean;
     FILE *out = fopen(destination, "wbx");
     if (!out) {
         fprintf(stderr, "[Audit report] Cannot create new file '%s'\n", destination);
         return 0;
     }
-    if (!strcmp(format, "--junit")) junit_report(out);
-    else json_report(out, !strcmp(format, "--jsonl"), passed);
+    if (!strcmp(format, "--junit")) junit_report(out, clean);
+    else json_report(out, !strcmp(format, "--jsonl"), passed, clean);
     int ok = !ferror(out);
     if (fclose(out) != 0) ok = 0;
     if (!ok) fprintf(stderr, "[Audit report] Write failed for '%s'\n", destination);
-    return ok;
+    return ok && clean;
 }
 
 /* TKM_AUDIT_REQUIRE and fatal runtime checks can exit inside a case. */

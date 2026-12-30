@@ -123,6 +123,7 @@ jobs:
           python3 tests/test_audit_controls.py
           python3 tests/test_audit_selection.py
           python3 tests/test_audit_reports.py
+          python3 tests/test_audit_workspace.py
           python3 tests/test_audit_operators.py
           python3 tests/test_audit_profile.py
           python3 scripts/ci/metrics.py phase "Headless and strict audits"
@@ -192,6 +193,8 @@ jobs:
           python tests\test_audit_profile.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_reports.py
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python tests\test_audit_workspace.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_operators.py
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -306,6 +309,7 @@ jobs:
             python3 tests/test_audit_controls.py --gpu
             python3 tests/test_audit_selection.py --gpu
             python3 tests/test_audit_reports.py --gpu
+            python3 tests/test_audit_workspace.py --gpu
             python3 tests/test_audit_operators.py --gpu
             ./tkm_audit --require-gpu --sanitizer-fast
             make gate MULTI_SM=1
