@@ -7,6 +7,7 @@
 #include <math.h>
 #include <ctype.h>
 #include <stdio.h>
+#include "tkm_coord_ref.h"
 
 static double sigmoid_f64(double x) {
     if (x >= 0.0) {
@@ -1231,7 +1232,7 @@ double tkm_cpu_ref_forward_i32(TkmCpuRef *ref, const double *input, const int32_
         int C = n->C;
 
         if (n->cat == CAT_COORD) {
-            memcpy(out, in0, (size_t)rows * C * sizeof(double));
+            coord_forward(ref, n, is_eval);
             continue;
         }
 

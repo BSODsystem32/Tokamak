@@ -41,6 +41,7 @@ typedef struct {
 
 typedef struct {
     TkmGraph         *graph;
+    uint32_t          coord_seed; /* Per-step seed for training augmentations */
     TkmCpuNodeParams *params;
     double          **acts;    /* [B * H * W * C] per node */
     double          **grads;   /* [B * H * W * C] per node */

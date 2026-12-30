@@ -78,6 +78,17 @@ after building both executables to compare names with `tkm list-ops` and
 print a Markdown table. The legacy headless `-f 98-Op` filter still selects
 L2.math. The number in that filter does not measure coverage.
 
+Use `--require-gpu --case L2.Coord --verbose` for a separate FP16 training
+and evaluation check. A scalar CPU reference uses the same seeded integer
+streams and evaluates the mappings, normalized bilinear sampling and pixel
+operations in double. Fixtures exercise each registered coordinate operator
+(including reflected shifts), RGB fusion, mono input and a group split.
+They check replay, seed variation, evaluation bypass and the runtime's
+gradient policy. Gradients stop at image input and pass through between
+groups. This check does not estimate mathematical derivatives of random
+transforms. Run `python tests/test_audit_operators.py --gpu` to compare
+the exercised names with the registry.
+
 Write a new results file with one of the following options. Existing files
 are protected. Report creation or write errors fail the command. Use a
 distinct path for each invocation and check the process exit code.

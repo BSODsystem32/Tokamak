@@ -302,6 +302,7 @@ jobs:
             python3 tests/test_audit_modes.py --gpu
             python3 tests/test_audit_selection.py --gpu
             python3 tests/test_audit_reports.py --gpu
+            python3 tests/test_audit_operators.py --gpu
             ./tkm_audit --require-gpu --sanitizer-fast
             make gate MULTI_SM=1
             ./tkm_audit --require-gpu -f qknorm_dimensions --strict-ieee --verbose

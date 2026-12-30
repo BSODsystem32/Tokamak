@@ -3007,6 +3007,120 @@ static int test_2_12_v12_0_diffusion_dit_unet_vae_and_mse_calculus(int strict_ie
     return fails;
 }
 
+/* The input and upstream gradient are exactly representable in FP16.
+   Check both sides of a group boundary and the input stop-gradient rule. */
+static int audit_coord_fixture(const char *name, const char *ops, const char *rng,
+                               int channels, int groups, int strict_ieee, int verbose) {
+    enum { B = 8, H = 5, W = 7, MAX_N = B * H * W * 3 };
+    static const uint32_t seeds[] = {0x13579bdfu, 0x6042ab19u};
+    TKM_AUDIT_REQUIRE((channels == 1 || channels == 3) && groups > 0);
+    char dsl[512];
+    snprintf(dsl, sizeof(dsl), "input: %dx%dx%d\nprng: %s\nflow:\n  a: %s", H, W, channels, rng, ops);
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
+    TKM_AUDIT_REQUIRE(rt);
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    TKM_AUDIT_REQUIRE(g && g->num_nodes > 1);
+    int last = g->num_nodes - 1, count = B * H * W * channels;
+    TKM_AUDIT_REQUIRE(g->num_groups == groups && g->groups[groups-1].out_node_id == last);
+    TkmCpuRef ref;
+    tkm_cpu_ref_init(&ref, g);
+    float x[MAX_N], dy[MAX_N], eval[MAX_N];
+    double input[MAX_N], grad[MAX_N], got[MAX_N], first[MAX_N], worst = 0;
+    for (int i = 0; i < count; ++i) {
+        input[i] = x[i] = (1 + (i * 37 + i / 7) % 127) / 128.0f;
+        grad[i] = dy[i] = (1 + i % 13) / 16.0f;
+    }
+    int failed = 0, changed = 0, varied = 0;
+    for (int trial = 0; trial < 3 && !failed; ++trial) {
+        ref.coord_seed = seeds[trial % 2];
+        tkm_cpu_ref_forward(&ref, input, NULL, 0);
+        tkm_cpu_ref_backward(&ref, NULL, grad);
+        TKM_AUDIT_REQUIRE(tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, ref.coord_seed, NULL));
+        TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, last, 0, got, count));
+        for (int i = 0; i < count; ++i) {
+            double want = ref.acts[last][i], err = fabs(got[i] - want);
+            /* One half rounding per group plus fast single-precision transcendentals. */
+            if (!isfinite(err) || err > 3e-4 * groups || (trial == 2 && first[i] != got[i])) {
+                tkm_audit_replay_part(PART_L2_COORD);
+                tkm_audit_problem("%s trial=%d output[%d] expected=%.9g actual=%.9g replay=%d",
+                                  name, trial, i, want, got[i], trial == 2 && first[i] != got[i]);
+                printf("  [L2.Coord FAIL] %s seed=%08x i=%d got=%.9g expected=%.9g\n",
+                       name, ref.coord_seed, i, got[i], want);
+                failed = 1;
+                break;
+            }
+            if (trial == 0) first[i] = got[i];
+            if (trial == 1 && first[i] != got[i]) varied = 1;
+            if (fabs(want - input[i]) > .001) changed = 1;
+            if (err > worst) worst = err;
+        }
+        for (int j = 0; j < groups && !failed; ++j) {
+            int anchor = g->groups[j].anchor_id;
+            TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, anchor, 1, got, count));
+            for (int i = 0; i < count; ++i) {
+                double want = anchor == 0 ? 0 : grad[i];
+                if (got[i] != want || ref.grads[anchor][i] != want) {
+                    tkm_audit_replay_part(PART_L2_COORD);
+                    tkm_audit_problem("%s trial=%d dX[%d,%d] expected=%g gpu=%g cpu=%g",
+                                      name, trial, anchor, i, want, got[i], ref.grads[anchor][i]);
+                    printf("  [L2.Coord FAIL] %s dX[%d,%d] expected=%g gpu=%g cpu=%g\n",
+                           name, anchor, i, want, got[i], ref.grads[anchor][i]);
+                    failed = 1;
+                    break;
+                }
+            }
+        }
+    }
+    tkm_cpu_ref_forward(&ref, input, NULL, 1);
+    TKM_AUDIT_REQUIRE(tkm_runtime_forward(rt, x, eval, count) == (size_t)count);
+    for (int i = 0; i < count && !failed; ++i) {
+        if (eval[i] != x[i] || ref.acts[last][i] != input[i]) {
+            tkm_audit_replay_part(PART_L2_COORD);
+            tkm_audit_problem("%s eval[%d] should bypass augmentation", name, i);
+            printf("  [L2.Coord FAIL] %s eval[%d] should bypass augmentation\n", name, i);
+            failed = 1;
+        }
+    }
+    if (!failed && (!changed || !varied)) {
+        tkm_audit_replay_part(PART_L2_COORD);
+        tkm_audit_problem("%s changed=%d seed_variation=%d", name, changed, varied);
+        printf("  [L2.Coord FAIL] %s changed=%d seed_variation=%d\n", name, changed, varied);
+        failed = 1;
+    }
+    if (verbose && !failed) {
+        printf("  [L2.Coord PASS] %s rng=%s groups=%d max_abs=%.3g\n", name, rng, groups, worst);
+        TKM_AUDIT_REQUIRE(fflush(stdout) == 0);
+    }
+    tkm_cpu_ref_free(&ref);
+    tkm_runtime_free(rt);
+    return failed;
+}
+
+static int audit_coord_semantics(int strict_ieee, int verbose) {
+    static const struct { const char *name, *ops; } fixtures[] = {
+        {"BorderReflect", "BorderReflect -> RandShift(3)"},
+        {"RandShift", "RandShift(3)"}, {"RandRotate", "RandRotate(23)"},
+        {"RandScale", "RandScale(0.25)"}, {"RandFlipX", "RandFlipX(0.5)"},
+        {"RandFlipY", "RandFlipY(0.5)"}, {"RandElastic", "RandElastic(1.2, r=3)"},
+        {"RandNoise", "RandNoise(0.13)"}, {"RandCutout", "RandCutout(2)"},
+        {"RandBrightness", "RandBrightness(0.3)"}, {"RandContrast", "RandContrast(0.4)"},
+        {"RandSaturation", "RandSaturation(0.35)"}, {"RandHue", "RandHue(0.12)"},
+        {"RandGrayscale", "RandGrayscale(0.5)"}, {"RandChannelScale", "RandChannelScale(0.25)"},
+        {"RandSolarize", "RandSolarize(0.42)"}, {"RandErasing", "RandErasing(2)"}
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(fixtures)/sizeof(fixtures[0]); ++i)
+        failures += audit_coord_fixture(fixtures[i].name, fixtures[i].ops, "wang", 3, 1, strict_ieee, verbose);
+    failures += audit_coord_fixture("RGB", "BorderReflect -> RandRotate(19) -> RandShift(2)"
+                                    " -> RandBrightness(0.1) -> RandHue(0.08) -> RandNoise(0.03)",
+                                    "philox", 3, 1, strict_ieee, verbose);
+    failures += audit_coord_fixture("Mono", "RandShift(2) -> RandErasing(2)",
+                                    "pcg32", 1, 1, strict_ieee, verbose);
+    failures += audit_coord_fixture("Split", "RandBrightness(0.2) -> RandShift(2)",
+                                    "xorshift32", 3, 2, strict_ieee, verbose);
+    return failures;
+}
+
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     srand(1u);
     printf("=========================================================================================\n");
@@ -3014,6 +3128,7 @@ int tkm_run_layer2_math_audit(int strict_ieee, int verbose) {
     printf("=========================================================================================\n");
     int fails = 0;
     if (tkm_audit_part(PART_L2_CONTROLS)) fails += audit_numeric_controls();
+    if (tkm_audit_part(PART_L2_COORD)) fails += audit_coord_semantics(strict_ieee, verbose);
     if (tkm_audit_part(PART_L2_1))
         fails += test_2_1_gpu_vs_cpu_fp64_suite(strict_ieee, verbose);
     if (tkm_audit_part(PART_L2_2))
