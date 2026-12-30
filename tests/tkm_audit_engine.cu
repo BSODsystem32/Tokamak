@@ -330,7 +330,7 @@ extern "C" int tkm_audit_pull_arena_tensor(TkmRuntime *rt, int nid, int is_grad,
 /* =========================================================================
    Pillar 1.1: Structural Probes, Reduction Boundaries & 0-ULP Cross-Talk
    ========================================================================= */
-static int test_1_1_staircase_reduction_boundaries(int strict_ieee, int verbose) {
+extern "C" int test_1_1_staircase_reduction_boundaries(int strict_ieee, int verbose) {
     /* Exact zero-mean, unit-variance staircase (+1 on first C/2, -1 on last C/2):
        If cross-warp (C > 64) or cross-CTA-loop (C > 512) reduction is broken,
        Warp 0 sees all +1 (mean=1, var=0 -> LN outputs 0 instead of +1)! */
@@ -407,7 +407,7 @@ static int test_1_1_staircase_reduction_boundaries(int strict_ieee, int verbose)
     return fails;
 }
 
-static int test_1_1_crosstalk_and_qknorm_isolation(int strict_ieee, int verbose) {
+extern "C" int test_1_1_crosstalk_and_qknorm_isolation(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* A. Causal GQA Temporal 0-ULP Isolation on non-aligned Seq=35 */
@@ -659,7 +659,7 @@ static int compare_fused_vs_unfused(const char *name, const char *dsl, int batch
     return ok ? 0 : 1;
 }
 
-static int test_literal_precision(int strict_ieee, int verbose) {
+extern "C" int test_literal_precision(int strict_ieee, int verbose) {
     int dev, major;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
@@ -869,7 +869,7 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     return fails;
 }
 
-static int test_qknorm_dimensions(int strict_ieee, int verbose) {
+extern "C" int test_qknorm_dimensions(int strict_ieee, int verbose) {
     int fails = 0;
     char dsl[512];
     const int dims[] = {2, 4, 6, 8, 10, 30, 48, 64, 66, 80, 96, 128, 130, 256, 514};
@@ -887,14 +887,14 @@ static int test_qknorm_dimensions(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_scale_users(int strict_ieee, int verbose) {
+extern "C" int test_scale_users(int strict_ieee, int verbose) {
     int fails = 0;
     fails += compare_fused_vs_unfused("Shared scale",
         "input: 1x4x64\nflow:\n  a: Scale(2) -> { x: Scale(3), y: SiLU } -> Add", 1, strict_ieee, verbose);
     return fails;
 }
 
-static int test_fusion_chains(int strict_ieee, int verbose) {
+extern "C" int test_fusion_chains(int strict_ieee, int verbose) {
     int fails = 0;
     fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> Bias, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
     fails += attention_compare_ref("input: 1x5x64\nflow:\n  a: { q: FC(64, bias=false) -> Bias -> QKNorm(d=64), k: FC(64, bias=false) -> QKNorm(d=64), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", strict_ieee, verbose, 0, true);
@@ -910,7 +910,7 @@ static int test_fusion_chains(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_fusion_eps(int strict_ieee, int verbose) {
+extern "C" int test_fusion_eps(int strict_ieee, int verbose) {
     int fails = 0;
     fails += compare_fused_vs_unfused("Q-only norm",
         "input: 2x3x64\nflow:\n  a: { q: FC(64, bias=false)->QKNorm, k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true)", 1, strict_ieee, verbose);
@@ -927,7 +927,7 @@ static int test_fusion_eps(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_rope_dedup(int strict_ieee, int verbose) {
+extern "C" int test_rope_dedup(int strict_ieee, int verbose) {
     int fails = 0;
     fails += attention_compare_ref("input: 2x3x64\nflow:\n  a: RoPE(d=64)\n  b: FC(64, bias=false) -> RoPE(d=64, mode=2d)", strict_ieee, verbose);
     return fails;
@@ -938,7 +938,7 @@ static __global__ void audit_kv_rows(int *out, int len) {
     if (row < len) out[row] = row + 1;
 }
 
-static int test_kv_grid(int strict_ieee, int verbose) {
+extern "C" int test_kv_grid(int strict_ieee, int verbose) {
     int fails = 0;
     const size_t bytes = 65537 * sizeof(int);
     int *buf = NULL;
@@ -963,7 +963,7 @@ static int test_kv_grid(int strict_ieee, int verbose) {
 extern "C" int tkm_audit_paged_step(TkmRuntime *rt, int rows, int hd, TkmKvQuantType quant,
                                     const __half *values, __half *output);
 
-static int test_paged_kv_grid(int strict, int verbose) {
+extern "C" int test_paged_kv_grid(int strict, int verbose) {
     int fails = 0;
     // Cover the generic FP16 kernel and both specialized writer/reader pairs.
     const struct { int hd; TkmKvQuantType quant; } cases[] = {
@@ -1016,7 +1016,7 @@ static int test_paged_kv_grid(int strict, int verbose) {
     return fails;
 }
 
-static int test_kv_long(int strict, int verbose) {
+extern "C" int test_kv_long(int strict, int verbose) {
     /* Window 1 keeps this linear and makes the last token its own reference. */
     const char *dsl = "input: 1x65537x64\nflow:\n"
         "  a: { q: FC(64, bias=false), k: FC(64, bias=false), v: FC(64, bias=false) } -> GQA(q=1, kv=1, d=64, causal=true, window=1)\n";
@@ -1083,7 +1083,7 @@ static int test_kv_long(int strict, int verbose) {
     return fails;
 }
 
-static int test_kv_layout(int strict_ieee, int verbose) {
+extern "C" int test_kv_layout(int strict_ieee, int verbose) {
     int fails = 0;
     const char *layouts[] = {
         "  a: { q: FC(64), k: FC(64), v: FC(64) } -> GQA(q=1, kv=1, d=64, score=Shift)",
@@ -1184,7 +1184,7 @@ static bool audit_nvrtc_temp_dir(char *dir, size_t cap) {
     return false;
 }
 
-static int test_nvrtc_targets(int strict_ieee, int verbose) {
+extern "C" int test_nvrtc_targets(int strict_ieee, int verbose) {
     int fails = 0;
     const int archs[] = {89, 75, 90, 80};
     if (tkm_nvrtc_target(120, TKM_DTYPE_FP16, archs, 4) != 90 ||
@@ -1237,7 +1237,7 @@ static int test_nvrtc_targets(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
+extern "C" int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */
     fails += compare_fused_vs_unfused(
@@ -1347,7 +1347,7 @@ static double focal_binary_loss(double z, double gamma) {
     return gamma == 0.0 ? ce : ce * pow(1.0 / (1.0 + exp(z)), gamma);
 }
 
-static int test_focal_extremes(int strict_ieee, int verbose) {
+extern "C" int test_focal_extremes(int strict_ieee, int verbose) {
     int dev, major;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
@@ -1410,7 +1410,7 @@ static int test_focal_extremes(int strict_ieee, int verbose) {
 /* =========================================================================
    Pillar 1.3: Gradient Accumulation (+=) & Non-Aligned Dimension Sweep
    ========================================================================= */
-static int test_spatial_softcap(int strict_ieee, int verbose) {
+extern "C" int test_spatial_softcap(int strict_ieee, int verbose) {
     int dev, major;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
@@ -1439,7 +1439,7 @@ static int test_spatial_softcap(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_3_accumulation_and_nonaligned_dims(int strict_ieee, int verbose) {
+extern "C" int test_1_3_accumulation_and_nonaligned_dims(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* Test += accumulation when an upstream tensor feeds multiple branches including Twin-Branch or Pool */
@@ -1540,7 +1540,7 @@ static int test_1_3_accumulation_and_nonaligned_dims(int strict_ieee, int verbos
    Pillar 1.4: CUDA Graph 0-ULP Multi-Step Replay, GraphNode Introspection,
                Multi-Runtime c_tkm_sgd Isolation & Sequence Label Binding
    ========================================================================= */
-static int test_1_4_cuda_graph_and_runtime_isolation(int strict_ieee, int verbose) {
+extern "C" int test_1_4_cuda_graph_and_runtime_isolation(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* A. 5-Step Eager Stream vs Captured CUDA Graph 0-ULP Bitwise Identity + Graph Node Introspection */
@@ -1795,7 +1795,7 @@ static void sync_runtime_weights_a_to_b(TkmRuntime *src, TkmRuntime *dst) {
     }
 }
 
-static int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int verbose) {
+extern "C" int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Inference Liveness Arena Compression Check (> 55% VRAM savings on 4-layer Transformer) */
@@ -2197,7 +2197,7 @@ static int test_1_5_v6_arena_kvcache_safetensors_and_scaler(int strict_ieee, int
     return fails;
 }
 
-static int test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(int strict_ieee, int verbose) {
+extern "C" int test_1_6_v61_gpu_sampler_and_hf_qwen2_bias(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. In-Graph GPU Sampler: Greedy Exactness, Dynamic Config Update, Seed Determinism,
@@ -2475,7 +2475,7 @@ static uint16_t audit_f32_to_f16_bits(float v) {
     return (uint16_t)(sign | ((uint32_t)e << 10) | m);
 }
 
-static int test_1_7_v7_w4a16_awq_gptq_and_qlora(int strict_ieee, int verbose) {
+extern "C" int test_1_7_v7_w4a16_awq_gptq_and_qlora(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. W4A16 GEMV (rows=1 & rows=4) vs Dequant+cuBLAS (rows=8) vs Analytical FP64 Ref */
@@ -2787,7 +2787,7 @@ static int write_raw_st_file(const char *path, const char *hdr_json, const void 
     return ok;
 }
 
-static int test_1_8_v7_1_sharded_kv_emb_and_qwen3(int strict_ieee, int verbose) {
+extern "C" int test_1_8_v7_1_sharded_kv_emb_and_qwen3(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-Shard index.json + [row0:row1] Slice + TKM_ST_ADD_ONE + TKM_ST_TILE_HEADS + Corrupt Shard Rejection */
@@ -3116,7 +3116,7 @@ static int test_1_8_v7_1_sharded_kv_emb_and_qwen3(int strict_ieee, int verbose) 
     return fails;
 }
 
-static int test_1_9_v7_2_wmma_w4_speculative_and_bitmask(int strict_ieee, int verbose) {
+extern "C" int test_1_9_v7_2_wmma_w4_speculative_and_bitmask(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. WMMA W4A16 (5 <= rows <= 256) vs Analytical FP64 Across Tile Boundaries */
@@ -3461,7 +3461,7 @@ static int test_1_9_v7_2_wmma_w4_speculative_and_bitmask(int strict_ieee, int ve
     return fails;
 }
 
-static int test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(int strict_ieee, int verbose) {
+extern "C" int test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. TKM_ST_PERMUTE_CONV_OIHW 4D [C_out, C_in, kH, kW] Safetensors Patch-Conv Load */
@@ -3718,7 +3718,7 @@ static int test_1_10_v8_0_vlm_primitives_and_multimodal_prefill(int strict_ieee,
     return fails;
 }
 
-static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ieee, int verbose) {
+extern "C" int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-Row W4A16 & W8A16 GEMV (rows = 1, 2, 6, 8, 9) vs Exact FP64 Reference */
@@ -4146,7 +4146,7 @@ static int test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap(int strict_ie
 /* =========================================================================
    Level 1.12: v10.0.0 Sparse MoE Quantized Kernels, KV-Decode/SpecGraph & VLM Graph
    ========================================================================= */
-static int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_ieee, int verbose) {
+extern "C" int test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. W4A16 & W8A16 Quantized OP_MOE_FFN Forward Parity vs FP64 Dequantized Ground Truth */
@@ -4756,7 +4756,7 @@ extern "C" int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int ve
     return fails;
 }
 
-static int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee, int verbose) {
+extern "C" int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Block-Table Paged KV-Cache (FP16 & INT8), Prefix CoW Cache Hit & fork_seq Tail Split */
@@ -5048,7 +5048,7 @@ static int test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm(int strict_ieee
     return fails;
 }
 
-static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_ieee, int verbose) {
+extern "C" int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-Solver Determinism & CFG Batching inside Captured diff_fwd_exec */
@@ -5245,7 +5245,7 @@ static int test_1_14_v12_0_diffusion_solvers_skip_and_safetensors(int strict_iee
     return fails;
 }
 
-static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbose) {
+extern "C" int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Persistent NVRTC CUBIN/PTX Disk Cache Cold Miss -> Warm Hit & Bitwise Output Parity */
@@ -5492,7 +5492,7 @@ static int test_1_15_v12_1_cache_dynir_and_grad_accum(int strict_ieee, int verbo
     return fails;
 }
 
-static int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_ieee, int verbose) {
+extern "C" int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Activation Checkpointing Training Parity (6-Layer Transformer + Dropout + GradAccum=2 + AdamW) */
@@ -5782,7 +5782,7 @@ static int test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex(int strict_ieee,
     return fails;
 }
 
-static int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int strict_ieee, int verbose) {
+extern "C" int test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Chunked Prefill + Decode Interleaving + CoW Prefix Cache Audit (`#7`) */
@@ -6078,7 +6078,7 @@ static TkmRuntime *tkm_audit_compile_dsl_on_dev(const char *dsl, int batch, int 
     return rt;
 }
 
-static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
+extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
     int gpu_maj = 0, gpu_min = 0;
@@ -6605,7 +6605,7 @@ static int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) {
+extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) {
     int fails = 0;
     (void)strict_ieee;
 
@@ -6970,7 +6970,7 @@ static int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) 
     return fails;
 }
 
-static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose) {
+extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
 
@@ -7343,7 +7343,7 @@ static int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verbose)
     return fails;
 }
 
-static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
+extern "C" int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-variable AST, comparison/logic ops, softplus/clamp & Richardson gradcheck */
@@ -7897,7 +7897,7 @@ static int test_1_21_v14_programmable_hooks(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
+extern "C" int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
 
@@ -8535,7 +8535,7 @@ static int test_1_22_v14_2_perf_kernels(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
+extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
 
@@ -8657,7 +8657,7 @@ static int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
+extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
 
@@ -8845,7 +8845,7 @@ static int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
+extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
     (void)strict_ieee;
     int fails = 0;
     int maj = 0;
@@ -9104,90 +9104,5 @@ static int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
     if (verbose || !ok) {
         printf("  [L1.23c v14.3.0 FA2 mma.sync.m16n8k16 + ldmatrix 64x64] %s\n", ok ? "PASS" : "FAIL");
     }
-    return fails;
-}
-
-extern "C" int tkm_run_latest_engine_audit(int strict_ieee, int verbose) {
-    printf("=========================================================================================\n");
-    printf("  LAYER 1 (LATEST): v13.0-v14.4 BF16/FP8, CUSTOM OPS, STUDIO, HOOKS & PERF GATE          \n");
-    printf("=========================================================================================\n");
-    int fails = 0;
-    fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.37", "Spatial softcap gradients (spatial_softcap)", test_spatial_softcap, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.18", "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.19", "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.20", "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.21", "v14.0 Programmable hooks (hooks)", test_1_21_v14_programmable_hooks, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.22", "v14.2 Perf kernels (perf, norm, conv)", test_1_22_v14_2_perf_kernels, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23", "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.32", "Shared scale folding (scale_users, fusion_guard)", test_scale_users, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
-    printf("-----------------------------------------------------------------------------------------\n");
-    printf("  Latest Engine Summary: %d failure(s)\n", fails);
-    printf("=========================================================================================\n\n");
-    return fails;
-}
-
-extern "C" int tkm_run_layer1_engine_audit(int strict_ieee, int verbose) {
-    printf("=========================================================================================\n");
-    printf("  LAYER 1: NVRTC / .CU KERNEL, MEMORY, FUSION & CUDA GRAPH AUDIT (ZERO-CALCULUS)        \n");
-    printf("=========================================================================================\n");
-    int fails = 0;
-    fails += tkm_audit_run_case("L1.0",   "Headless static arena, ABI & 20-arch NVRTC PTX (headless, nvrtc)", tkm_run_headless_compiler_and_nvrtc_audit, strict_ieee, verbose);
-    fails += tkm_run_guard_headless_audit(strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.1a",  "Staircase reduction boundaries (norm, reduction)", test_1_1_staircase_reduction_boundaries, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.1b",  "Crosstalk & QKNorm isolation (qknorm, conv1)", test_1_1_crosstalk_and_qknorm_isolation, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.2",   "Compiler fusion equivalence (fusion, micro-replay)", test_1_2_compiler_fusion_equivalence, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.3",   "Accumulation & non-aligned dims (accum)", test_1_3_accumulation_and_nonaligned_dims, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.4",   "CUDA Graph & runtime isolation (graph)", test_1_4_cuda_graph_and_runtime_isolation, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.5",   "v6 Arena, KV-cache, Safetensors & scaler (kv, safetensors)", test_1_5_v6_arena_kvcache_safetensors_and_scaler, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.6",   "v6.1 GPU sampler & Qwen2 bias (sampler)", test_1_6_v61_gpu_sampler_and_hf_qwen2_bias, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.7",   "v7 W4A16 AWQ/GPTQ & QLoRA (w4a16, qlora)", test_1_7_v7_w4a16_awq_gptq_and_qlora, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.8",   "v7.1 Sharded KV/Emb & Qwen3 (kv, qwen3)", test_1_8_v7_1_sharded_kv_emb_and_qwen3, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.9",   "v7.2 WMMA W4, speculative & bitmask (wmma, spec)", test_1_9_v7_2_wmma_w4_speculative_and_bitmask, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.10",  "v8.0 VLM primitives & multimodal prefill (vlm)", test_1_10_v8_0_vlm_primitives_and_multimodal_prefill, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.11",  "v9.0 Multi-row W4, specgraph, splitKV & kvsnap (splitkv)", test_1_11_v9_0_multirow_w4_specgraph_splitkv_and_kvsnap, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.12",  "v10.0 MoE decode, specgraph & VLM graph (moe)", test_1_12_v10_0_moe_decode_specgraph_and_vlm_graph, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.13",  "v11.0 Paged-KV, MoE offload & stateful SSM (paged_kv, ssm, gdn)", test_1_13_v11_0_paged_kv_moe_offload_and_stateful_ssm, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.14",  "v12.0 Diffusion solvers, skip & safetensors (diffusion, dit, unet)", test_1_14_v12_0_diffusion_solvers_skip_and_safetensors, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.15",  "v12.1 NVRTC cache, dynamic IR & grad accum (cache, accum)", test_1_15_v12_1_cache_dynir_and_grad_accum, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.16",  "v12.2 Checkpointing, asym Conv & diffusion ex (checkpoint, conv)", test_1_16_v12_2_checkpoint_asymconv_and_diffusion_ex, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.17",  "v12.3 Chunked prefill, spec mask & LoRA export (prefill, lora)", test_1_17_v12_3_chunked_prefill_spec_mask_and_lora_export, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.36", "Focal loss and gradient (focal_extremes)", test_focal_extremes, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.37", "Spatial softcap gradients (spatial_softcap)", test_spatial_softcap, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.18",  "v13.0 BF16/FP8 & multi-GPU (bf16, fp8)", test_1_18_v13_0_bf16_fp8_and_multigpu, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.19",  "v13.2 Custom defop & JIT opt (defop, jit)", test_1_19_v13_2_custom_ops_and_jit_opt, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.20",  "v13.3 Web Studio & Safe DSL (studio, dsl)", test_1_20_v13_3_web_studio_and_safe_dsl, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.21",  "v14.0 Programmable hooks (hooks)", test_1_21_v14_programmable_hooks, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.22",  "v14.2 Perf kernels (perf, norm, conv)", test_1_22_v14_2_perf_kernels, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23",  "v14.3 Deep perf kernels (perf)", test_1_23_v14_3_deep_perf, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23b", "v14.3 W4A16 Split-K LM head (w4a16, splitk)", test_1_23b_v14_3_w4a16_splitk_lmhead, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.29", "NVRTC FP32 literals (literal_precision)", test_literal_precision, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.31", "Standalone QKNorm gradients (qknorm_dimensions)", test_qknorm_dimensions, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.32", "Shared scale folding (scale_users, fusion_guard)", test_scale_users, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.33", "QKV and twin epilogues (fusion_chains, fusion_guard)", test_fusion_chains, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.34", "Distinct Q/K epsilon (fusion_eps, fusion_guard)", test_fusion_eps, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.35", "RoPE 2D kernel deduplication (rope_dedup, fusion_guard)", test_rope_dedup, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38", "Long KV grid mapping (kv_grid)", test_kv_grid, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38b", "Long KV prefill (kv_long)", test_kv_long, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38c", "Single-launch paged KV boundaries (paged_kv_grid)", test_paged_kv_grid, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.39", "Reject unsupported KV layouts (kv_layout)", test_kv_layout, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.40", "NVRTC architecture selection (nvrtc_targets)", test_nvrtc_targets, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", test_1_23c_v14_3_fa2_mma64, strict_ieee, verbose);
-    fails += tkm_run_guard_gpu_audit(strict_ieee, verbose);
-    printf("-----------------------------------------------------------------------------------------\n");
-    printf("  Layer 1 Summary: %d failure(s)\n", fails);
-    printf("=========================================================================================\n\n");
     return fails;
 }

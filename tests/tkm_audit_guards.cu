@@ -147,7 +147,7 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
     return src;
 }
 
-static int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
+extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
     static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
     enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 5 };
     TkmSpillJob jobs[NUM_C * NUM_TPL * 2];
@@ -296,7 +296,7 @@ static int test_spill_log_evidence(void) {
     return fails;
 }
 
-static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
+extern "C" int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
     /* 1024 threads x 2 CTAs/SM => <= 32 registers/thread; 64 volatile loads must stay live. */
     const char *probe =
         "extern \"C\" __global__ void __launch_bounds__(1024, 2)\n"
@@ -344,7 +344,7 @@ static int test_1_27_zero_spill_negative_control(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.26  KV-Cache / Paged-KV sub-graph launch ABI parity
    ========================================================================= */
-static int test_1_26_kv_subgraph_abi_parity(int strict_ieee, int verbose) {
+extern "C" int test_1_26_kv_subgraph_abi_parity(int strict_ieee, int verbose) {
     (void)strict_ieee;
     static const int Cs[] = { 24, 128, 256, 512, 514, 1024, 4096 };
     static const int seqs[] = { 1, 5, 16, 33 };
@@ -490,7 +490,7 @@ static int conv1d_sweep_one(const TkmConv1dSweepCase *cs, int strict_ieee, int v
     return fails;
 }
 
-static int test_1_24_sm_count_dispatch_sweep(int strict_ieee, int verbose) {
+extern "C" int test_1_24_sm_count_dispatch_sweep(int strict_ieee, int verbose) {
     /* dw_tot = k * (C / groups) * C ; BW = B * W_out.
      * Dispatch: 1D-CTA (dw_tot<=256 && BW>=128) | 2D-CTA (dw_tot<=clamp(sm*256,4096,20480) && BW>=bw_min)
      *           | atomic fallback. Cases are chosen to straddle each threshold at different sm_count. */
@@ -511,7 +511,7 @@ static int test_1_24_sm_count_dispatch_sweep(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.28  v13-v14 Headless Guards: Bad-DSL Fail-Fast, defop, Arena JSON
    ========================================================================= */
-static int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
+extern "C" int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
     int fails = 0;
     /* 1. 13+ Invalid DSL shape/config fail-fast guards (no process spawn needed) */
     static const struct { const char *name; const char *dsl; } bad_cases[] = {
@@ -604,7 +604,7 @@ static int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
 /* =========================================================================
    L1.24b  Compact High-Density GPU Boundary Suite (--sanitizer-fast)
    ========================================================================= */
-static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
+extern "C" int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. Multi-warp SoftmaxMSE / SoftmaxFocal (C=131 odd > 32) + NaN poison propagation */
@@ -745,7 +745,7 @@ static int test_1_24b_sanitizer_boundary_suite(int strict_ieee, int verbose) {
 /* =========================================================================
    Public entry points
    ========================================================================= */
-static int test_qknorm_layout(int strict_ieee, int verbose) {
+extern "C" int test_qknorm_layout(int strict_ieee, int verbose) {
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
     if (!g) return 1;
     char err[512] = {};
@@ -775,7 +775,7 @@ static int test_qknorm_layout(int strict_ieee, int verbose) {
 }
 
 /* Check optimizer decisions even on hosted runners without a GPU. */
-static int test_fusion_contracts(int strict_ieee, int verbose) {
+extern "C" int test_fusion_contracts(int strict_ieee, int verbose) {
     (void)strict_ieee;
     const struct {
         const char *name, *dsl;
@@ -835,7 +835,7 @@ static int test_fusion_contracts(int strict_ieee, int verbose) {
     return fails;
 }
 
-static int test_kv_grid_limits(int, int) {
+extern "C" int test_kv_grid_limits(int, int) {
     const int lengths[] = {1, 65535, 65536, 65537, 131071, INT_MAX};
     for (int len : lengths) {
         dim3 grid = tkm_kv_grid(2, 3, len);
@@ -847,7 +847,7 @@ static int test_kv_grid_limits(int, int) {
            tkm_kv_write_blocks(257, 256) != 2;
 }
 
-static int test_kv_layout_guard(int, int) {
+extern "C" int test_kv_layout_guard(int, int) {
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
     if (!g) return 1;
     const char *dsl = "input: 2x3x64\nflow:\n  a: { q: FC(64)->RoPE(d=64),"
@@ -876,7 +876,7 @@ static int test_kv_layout_guard(int, int) {
     return !ok;
 }
 
-static int test_nvrtc_target_policy(int, int) {
+extern "C" int test_nvrtc_target_policy(int, int) {
     // Unsorted, with holes, duplicates and a target above the device.
     const int archs[] = {90, 75, 80, 80, 120};
     return tkm_nvrtc_target(86, TKM_DTYPE_FP16, archs, 5) != 80 ||
@@ -888,43 +888,4 @@ static int test_nvrtc_target_policy(int, int) {
            tkm_nvrtc_target(70, TKM_DTYPE_FP16, archs, 5) != 0 ||
            tkm_nvrtc_target(86, TKM_DTYPE_FP16, archs, 0) != 0 ||
            tkm_nvrtc_target(86, TKM_DTYPE_FP16, NULL, 1) != 0;
-}
-
-extern "C" int tkm_run_guard_headless_audit(int strict_ieee, int verbose) {
-    int fails = 0;
-    fails += tkm_audit_run_case("L1.40h", "NVRTC host target selection (nvrtc_policy)", test_nvrtc_target_policy, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.39h", "KV decode eligibility (kv_layout_guard)", test_kv_layout_guard, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.38h", "KV launch bounds (kv_grid_limits)", test_kv_grid_limits, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.31h", "QKNorm grouping and wide tiles (qknorm_layout)", test_qknorm_layout, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.32h", "Compiler decisions (fusion_contracts)",
-                                test_fusion_contracts, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.25", "NVRTC multi-arch SASS zero-spill matrix (spill, bf16, large-C)",
-                                test_1_25_nvrtc_multi_arch_zero_spill, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.26", "KV / Paged-KV sub-graph launch ABI parity (kv, abi)",
-                                test_1_26_kv_subgraph_abi_parity, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.27", "Zero-spill gate negative control (spill)",
-                                test_1_27_zero_spill_negative_control, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.28", "v13-v14 Headless bad-DSL, defop & Arena JSON guards (dsl, defop)",
-                                test_1_28_headless_v13_v14_guards, strict_ieee, verbose);
-    return fails;
-}
-
-extern "C" int tkm_run_guard_gpu_audit(int strict_ieee, int verbose) {
-    int fails = 0;
-    fails += tkm_audit_run_case("L1.24",  "Simulated sm_count dispatch sweep (conv1d, sm)",
-                                test_1_24_sm_count_dispatch_sweep, strict_ieee, verbose);
-    fails += tkm_audit_run_case("L1.24b", "High-density sanitizer boundary & graph replay suite (san, nan, graph)",
-                                test_1_24b_sanitizer_boundary_suite, strict_ieee, verbose);
-    return fails;
-}
-
-extern "C" int tkm_run_sanitizer_fast_audit(int strict_ieee, int verbose) {
-    printf("=========================================================================================\n");
-    printf("  SANITIZER-FAST TARGET: HIGH-DENSITY KERNEL BOUNDARIES, SM SWEEP & CUDA GRAPH REPLAY   \n");
-    printf("=========================================================================================\n");
-    int fails = tkm_run_guard_gpu_audit(strict_ieee, verbose);
-    printf("-----------------------------------------------------------------------------------------\n");
-    printf("  Sanitizer-Fast Summary: %d failure(s)\n", fails);
-    printf("=========================================================================================\n\n");
-    return fails;
 }

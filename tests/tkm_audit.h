@@ -110,9 +110,10 @@ double tkm_audit_now_ms(void);
 int    tkm_audit_jobs(void);
 int    tkm_audit_all_archs(void);
 int    tkm_audit_is_list_mode(void);
-int    tkm_audit_filter_matches(const char *id, const char *desc);
-int    tkm_audit_run_case(const char *id, const char *desc, TkmAuditCaseFn fn,
-                          int strict_ieee, int verbose);
+#define AUDIT_CASE(id, name, tags, flags, requirements, phase, cost, resources, modes, coverage, fn) \
+    int fn(int strict_ieee, int verbose);
+#include "audit_cases.def"
+#undef AUDIT_CASE
 
 /* v7.0.0 W4A16 & LoRA Audit Hooks (implemented in src/tkm_gpu.cu) */
 int   tkm_st_node_quant_info(const TkmRuntime *rt, int nid,
@@ -165,14 +166,6 @@ int   tkm_st_write_moe_shared_w8a16(TkmRuntime *rt, int nid,
 int   tkm_audit_dequant_moe_shared_to_f32(TkmRuntime *rt, int nid,
                                           float *h_sh_gu_cs2, float *h_sh_dn_sc, float *h_sh_gate_c);
 int   tkm_audit_dequant_gdn_to_f32(TkmRuntime *rt, int nid, float *h_W_full);
-
-/* Layer 1: Engine / Kernel / Memory / Graph Audit Suite (Zero Calculus Dependency) */
-int tkm_run_layer1_engine_audit(int strict_ieee, int verbose);
-int tkm_run_latest_engine_audit(int strict_ieee, int verbose);
-int tkm_run_headless_compiler_and_nvrtc_audit(int strict_ieee, int verbose);
-int tkm_run_guard_headless_audit(int strict_ieee, int verbose);
-int tkm_run_guard_gpu_audit(int strict_ieee, int verbose);
-int tkm_run_sanitizer_fast_audit(int strict_ieee, int verbose);
 
 /* Layer 2: Multi-Tier Mathematical, Analytical Ground-Truth & Boundary Stress Suite */
 int tkm_run_layer2_math_audit(int strict_ieee, int verbose);
