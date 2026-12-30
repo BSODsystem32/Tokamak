@@ -13,7 +13,7 @@ HOST = set("L1.0 L1.40h L1.39h L1.38h L1.31h L1.32h L1.25 L1.26 L1.27 L1.28".spl
 MATH = set("L2.math L2.tok L2.gram L2.img L2.aud L2.sec".split())
 SAN = {"L1.24", "L1.24b"}
 RECENT = set(("L1.36 L1.37 L1.18 L1.19 L1.20 L1.21 L1.22 L1.23 L1.23b L1.29 L1.31 "
-              "L1.32 L1.33 L1.34 L1.35 L1.38 L1.38b L1.38c L1.39 L1.40 L1.23c").split())
+              "L1.32 L1.33 L1.34 L1.35 L1.38 L1.38b L1.38c L1.39 L1.40 L1.41 L1.23c").split())
 GPU = HOST | SAN | RECENT | {"L1.1a", "L1.1b"} | {f"L1.{i}" for i in range(2, 18)}
 SPILL = {"L1.25", "L1.27"}
 

@@ -826,24 +826,28 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot],
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, kv_stride);
+            tkm_check_launch("k_paged_kv_write_q8", n->id, wr_blks, 256);
             k_gqa_paged_attn_fwd_q8<64, 8><<<grid_attn, 256, 0, rt->stream>>>(
                 Q_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
                 pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot], out_ptr,
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
                 n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+            tkm_check_launch("k_gqa_paged_attn_fwd_q8", n->id, grid_attn, 256);
         } else {
             k_paged_kv_write_q8<128><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
                 pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot],
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, kv_stride);
+            tkm_check_launch("k_paged_kv_write_q8", n->id, wr_blks, 256);
             k_gqa_paged_attn_fwd_q8<128, 8><<<grid_attn, 256, 0, rt->stream>>>(
                 Q_p, pk->d_k_pool_q8[slot], pk->d_v_pool_q8[slot],
                 pk->d_k_pool_sc[slot], pk->d_v_pool_sc[slot], out_ptr,
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
                 n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+            tkm_check_launch("k_gqa_paged_attn_fwd_q8", n->id, grid_attn, 256);
         }
     } else {
         unsigned wr_blks = tkm_kv_write_blocks((size_t)B_run * act_clen * n->kv_heads * (hd / 2), 256);
@@ -851,24 +855,28 @@ static void launch_gqa_paged_step(TkmRuntime *rt, const TkmNode *n, int slot,
             K_p, V_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot],
             pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
             B_run, act_clen, seq_cap, pk->max_blocks_per_seq, n->kv_heads, hd, kv_stride);
+        tkm_check_launch("k_paged_kv_write_h", n->id, wr_blks, 256);
         if (hd == 64) {
             k_gqa_paged_attn_fwd_h<64, 8><<<grid_attn, 256, 0, rt->stream>>>(
                 Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
                 n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+            tkm_check_launch("k_gqa_paged_attn_fwd_h", n->id, grid_attn, 256);
         } else if (hd == 128) {
             k_gqa_paged_attn_fwd_h<128, 8><<<grid_attn, 256, 0, rt->stream>>>(
                 Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
                 n->q_heads, n->kv_heads, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+            tkm_check_launch("k_gqa_paged_attn_fwd_h", n->id, grid_attn, 256);
         } else {
             k_gqa_paged_attn_generic_h<<<grid_attn, 32, 0, rt->stream>>>(
                 Q_p, pk->d_k_pool_h[slot], pk->d_v_pool_h[slot], out_ptr,
                 pk->d_block_table, pk->d_seq_ids, pk->d_base_pos,
                 B_run, act_clen, seq_cap, pk->max_blocks_per_seq,
                 n->q_heads, n->kv_heads, hd, q_stride, sc, n->causal, n->attn_softcap, n->sliding_window);
+            tkm_check_launch("k_gqa_paged_attn_generic_h", n->id, grid_attn, 32);
         }
     }
 }

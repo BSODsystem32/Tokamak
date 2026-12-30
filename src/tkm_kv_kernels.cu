@@ -1148,12 +1148,14 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
                 rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                 n->kv_heads, kv_stride);
+            tkm_check_launch("k_kvcache_write_q8", n->id, wr_blks, 256);
         } else {
             k_kvcache_write_q8<128><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
                 rt->kv.d_k_sc[slot], rt->kv.d_v_sc[slot],
                 rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                 n->kv_heads, kv_stride);
+            tkm_check_launch("k_kvcache_write_q8", n->id, wr_blks, 256);
         }
         if (use_split) {
             dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
@@ -1166,10 +1168,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_q8", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<64><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             } else {
                 k_gqa_splitkv_part_q8<128, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
@@ -1178,10 +1182,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_q8", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<128><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             }
         } else {
             if (hd == 64) {
@@ -1191,6 +1197,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_q8", n->id, grid_kv, 256);
             } else {
                 k_gqa_kvcache_attn_fwd_q8<128, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q8[slot], rt->kv.d_v_q8[slot],
@@ -1198,6 +1205,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_q8", n->id, grid_kv, 256);
             }
         }
     } else if (rt->kv.kv_quant == TKM_KV_INT4) {
@@ -1210,6 +1218,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 rt->kv.d_k_ex_val[slot], rt->kv.d_k_ex_idx[slot],
                 rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                 n->kv_heads, kv_stride);
+            tkm_check_launch("k_kvcache_write_q4", n->id, wr_blks, 256);
         } else {
             k_kvcache_write_q4<128><<<wr_blks, 256, 0, rt->stream>>>(
                 K_p, V_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1218,6 +1227,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                 rt->kv.d_k_ex_val[slot], rt->kv.d_k_ex_idx[slot],
                 rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                 n->kv_heads, kv_stride);
+            tkm_check_launch("k_kvcache_write_q4", n->id, wr_blks, 256);
         }
         if (use_split) {
             dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
@@ -1232,10 +1242,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_q4", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<64><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             } else {
                 k_gqa_splitkv_part_q4<128, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1246,10 +1258,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_q4", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<128><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             }
         } else {
             if (hd == 64) {
@@ -1261,6 +1275,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_q4", n->id, grid_kv, 256);
             } else {
                 k_gqa_kvcache_attn_fwd_q4<128, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_q4[slot], rt->kv.d_v_q4[slot],
@@ -1270,6 +1285,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_q4", n->id, grid_kv, 256);
             }
         }
     } else {
@@ -1278,6 +1294,7 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
             K_p, V_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
             rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
             n->kv_heads, hd, kv_stride);
+        tkm_check_launch("k_kvcache_write_h", n->id, wr_blks, 256);
         if (use_split) {
             dim3 g_part(grid_kv.x, grid_kv.y, n_splits);
             dim3 g_red = grid_kv;
@@ -1288,10 +1305,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_h", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<64><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             } else {
                 k_gqa_splitkv_part_h<128, 4><<<g_part, 128, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
@@ -1299,10 +1318,12 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_part_h", n->id, g_part, 128);
                 k_gqa_splitkv_reduce_h<128><<<g_red, 32, 0, rt->stream>>>(
                     rt->kv.d_splitkv_ml, rt->kv.d_splitkv_acc, out_ptr,
                     rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->causal, n->sliding_window, n_splits);
+                tkm_check_launch("k_gqa_splitkv_reduce_h", n->id, g_red, 32);
             }
         } else {
             if (hd == 64) {
@@ -1311,12 +1332,14 @@ void tkm_gpu_launch_gqa_kvcache_step(TkmRuntime *rt, const TkmNode *n, int slot,
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_h", n->id, grid_kv, 256);
             } else {
                 k_gqa_kvcache_attn_fwd_h<128, 8><<<grid_kv, 256, 0, rt->stream>>>(
                     Q_p, rt->kv.d_k_cache[slot], rt->kv.d_v_cache[slot],
                     out_ptr, rt->kv.d_kv_pos, d_dyn_clen, B, clen, seq_cap, rt->kv.max_seq_len,
                     n->q_heads, n->kv_heads, q_stride, sc, n->causal,
                     n->attn_softcap, n->sliding_window);
+                tkm_check_launch("k_gqa_kvcache_attn_fwd_h", n->id, grid_kv, 256);
             }
         }
     }

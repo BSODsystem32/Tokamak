@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 import re
 
-from audit_contract import check_list, command
+from audit_contract import GPU, MATH, check_list, command
 
 
 def check(exe, gpu):
-    if "registry OK: 57 cases" not in command(exe, "--self-test"):
+    if f"registry OK: {len(GPU | MATH)} cases" not in command(exe, "--self-test"):
         raise AssertionError("unexpected top-level registry")
     check_list(exe, {"L1.40h"}, "--headless", "--tag", "nvrtc_policy")
     check_list(exe, {"L1.38h"}, "--headless", "--case", "L1.38h")
@@ -58,6 +58,13 @@ def check(exe, gpu):
         raise AssertionError("headless math subcase did not run in isolation")
     if gpu:
         check_list(exe, {"L1.40"}, "--require-gpu", "--tag", "nvrtc_targets")
+        check_list(exe, {"L1.41"}, "--require-gpu", "--tag", "pending_errors")
+        # This isolated subprocess is outside the sanitizer profiles.
+        pending = command(exe, "--require-gpu", "--case", "L1.41", "--verbose",
+                          env=dict(os.environ, TKM_AUDIT_PENDING_ERROR="1"))
+        if ("[dispatch] graph replay=1" not in pending or
+                not re.search(r"\[dispatch\] pending=([1-9]\d*) preserved=\1\b", pending)):
+            raise AssertionError("missing graph replay or pending-error evidence")
         math = command(exe, "--require-gpu", "--subcases", "--case", "L2.math")
         if set(re.findall(r"(?m)^\s*L2\.(\d+)\s", math)) != set(map(str, range(1, 13))):
             raise AssertionError("incomplete math group coverage")
