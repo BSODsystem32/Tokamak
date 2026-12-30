@@ -89,10 +89,10 @@ static void record_skip(const char *part, const char *reason) {
 
 static void make_command(const char *id) {
     snprintf(active->command, sizeof(active->command),
-             "tkm_audit --case %s %s%s%s%s%s%s%s --jobs %d", id,
+             "tkm_audit --case %s %s%s%s%s%s%s%s --jobs %d --compile-memory-mb %d", id,
              g_gpu ? "--require-gpu" : "--headless", run_suite ? " " : "", run_suite ? run_suite : "",
              strict_mode ? " --strict-ieee" : "", g_all_archs ? " --all-archs" : "",
-             require_complete ? " --fail-on-skip" : "", run_verbose ? " --verbose" : "", tkm_audit_jobs());
+             require_complete ? " --fail-on-skip" : "", run_verbose ? " --verbose" : "", tkm_audit_jobs(), tkm_audit_compile_mb());
 }
 
 void tkm_audit_replay_part(TkmAuditPart key) {

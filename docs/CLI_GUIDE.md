@@ -29,7 +29,7 @@ tkm_audit.exe --self-test            # Validate the registry and host controls w
 tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
 tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
 tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
-tkm_audit.exe --jobs 8               # Parallel NVRTC spill workers (1-64, auto-detected by default)
+tkm_audit.exe --jobs 8               # Upper bound for PTX and spill workers (1-64)
 tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
 tkm_audit.exe --layer2               # Run Layer 2 (FP64/GPU math & codecs) only
 tkm_audit.exe --strict-ieee          # Omit NVRTC --use_fast_math for audit compilations
@@ -38,6 +38,18 @@ tkm_audit.exe --benchmark --case L1.23c
 tkm_audit.exe --latest --verbose     # Run latest release feature audits only (requires GPU)
 tkm_audit.exe --headless             # Force CPU/NVRTC headless CI mode
 ```
+
+L1.0 prepares graph, arena, signature and source data serially. L1.0 and
+L1.25 share a bounded compiler queue. Each job owns its NVRTC program.
+Results are collected in descriptor order after joining the workers.
+Use `--jobs 1` for serial execution. The default is at most eight workers.
+`--compile-memory-mb N` limits admission using 256 MiB per worker (default
+2048, range 256–16384). This is a scheduling estimate. Actual peak memory
+depends on the compiler and the input. A failed thread start reduces the
+worker count. The calling thread also consumes jobs. Use `--plan` for the
+effective limit and `--verbose` for actual worker and job counts.
+Run `python tests/test_audit_scheduler.py` to compare serial and parallel
+coverage and check memory limits.
 
 Each execution gets a fresh fixture directory under the system temporary
 directory. Set `TKM_AUDIT_TMPDIR` to an existing writable parent to override

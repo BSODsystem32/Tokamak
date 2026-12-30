@@ -36,6 +36,7 @@ TkmRuntime *tkm_audit_ignite(const TkmGraph *graph, const char *src, int trainin
 
 static const char *g_exact, *g_tag;
 static int         g_jobs          = 0;
+static int         g_compile_mb    = 0;
 static int         g_all_archs     = 0;
 static int         g_cases_run     = 0;
 static int         g_cases_matched = 0;
@@ -76,6 +77,16 @@ static int detect_default_jobs(void) {
     if (n < 1) n = 1;
     if (n > 8) n = 8;
     return n;
+}
+
+/* Admission estimate for independent compiler instances, not a hard
+   allocator limit. Preserve the existing automatic ceiling of eight. */
+int tkm_audit_compile_mb(void) { return g_compile_mb ? g_compile_mb : 2048; }
+
+int tkm_audit_compile_limit(void) {
+    int budget = tkm_audit_compile_mb() / 256;
+    int requested = tkm_audit_jobs();
+    return budget < requested ? budget : requested;
 }
 
 int tkm_audit_jobs(void) {
@@ -386,7 +397,8 @@ static void print_help(void) {
     printf("  --strict-ieee         Disable --use_fast_math in NVRTC\n");
     printf("  --all-archs           Verify all supported SM architectures in NVRTC zero-spill audit\n");
     printf("  -f, --filter <substr> Run only cases whose ID or description matches <substr> (case-insensitive)\n");
-    printf("  -j, --jobs <N>        NVRTC spill workers (1..64)\n");
+    printf("  --jobs N, -j N        Upper bound on NVRTC workers (1-64, default up to 8)\n");
+    printf("  --compile-memory-mb N NVRTC admission budget (256-16384 MiB, default 2048)\n");
     printf("  --case <id>           Match one exact, case-sensitive ID\n");
     printf("  --json|--jsonl|--junit <path>  Write results to one new file\n");
     printf("  --subcases            List child IDs under matching aggregates\n");
@@ -467,22 +479,24 @@ int main(int argc, char **argv) {
             if (!strcmp(arg, "--case")) g_exact = value;
             else if (!strcmp(arg, "--tag")) g_tag = value;
             else g_filter_substr = value;
-        } else if (!strcmp(arg, "--jobs") || !strcmp(arg, "-j")) {
+        } else if (!strcmp(arg, "--jobs") || !strcmp(arg, "-j") || !strcmp(arg, "--compile-memory-mb")) {
+            int memory = !strcmp(arg, "--compile-memory-mb");
+            int *dest = memory ? &g_compile_mb : &g_jobs;
+            int lo = memory ? 256 : 1, hi = memory ? 16384 : 64;
             const char *value = i + 1 < argc ? argv[++i] : "";
-            /* Bound the accumulator before multiplying, even for arbitrarily long input. */
-            int jobs = 0;
-            if (!g_jobs) {
+            int number = 0;
+            if (!*dest) {
                 for (const char *p = value; *p; ++p) {
-                    if (*p < '0' || *p > '9') { jobs = 0; break; }
-                    jobs = jobs * 10 + (*p - '0');
-                    if (jobs > 64) break;
+                    if (*p < '0' || *p > '9') { number = 0; break; }
+                    number = number * 10 + (*p - '0');
+                    if (number > hi) break;
                 }
             }
-            if (jobs < 1 || jobs > 64) {
-                fprintf(stderr, "[Audit CLI] Supply --jobs once with a decimal integer in [1, 64]\n");
+            if (number < lo || number > hi) {
+                fprintf(stderr, "[Audit CLI] Supply %s once with a decimal integer in [%d, %d]\n", arg, lo, hi);
                 return 2;
             }
-            g_jobs = jobs;
+            *dest = number;
         } else {
             fprintf(stderr, "[Audit CLI] Unknown argument '%s'. See --help.\n", arg);
             return 2;
@@ -517,7 +531,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[Audit CLI] --self-test must run alone\n");
             return 2;
         }
-        if (!check_registry() || !tkm_audit_control_checks()) return 1;
+        if (!check_registry() || !tkm_audit_control_checks() || !tkm_audit_scheduler_checks()) return 1;
         printf("Audit registry OK: %zu cases\n", ARRAY_LEN(registry));
         return 0;
     }
@@ -590,6 +604,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (g_plan) printf("Execution plan (%d CPU workers, %d GPU workers)\n", tkm_audit_jobs(), has_gpu);
+    if (g_plan) printf("NVRTC limit: %d workers, %d MiB budget\n",
+                       tkm_audit_compile_limit(), tkm_audit_compile_mb());
     if (profile) {
         printf("Sanitizer profile: %s\n", profile->name);
         for (int i = 0; profile->ids[i]; ++i) {

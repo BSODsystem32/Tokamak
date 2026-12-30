@@ -910,7 +910,8 @@ extern "C" int tkm_nvrtc_cache_clear(const char *cache_dir) {
     return removed;
 }
 
-extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee) {
+extern "C" int tkm_audit_nvrtc_ptx_log(const char *cuda_src, int strict_ieee, char **compile_log) {
+    if (compile_log) *compile_log = NULL;
     if (!cuda_src) return 0;
     size_t full_len = strlen(NVRTC_STANDALONE_PRELUDE) + strlen(cuda_src) + 64;
     char *full_src = (char*)malloc(full_len);
@@ -930,13 +931,12 @@ extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee)
     nvrtcResult res = nvrtcCompileProgram(prog, num_opts, opts);
     if (res != NVRTC_SUCCESS) {
         size_t lsz = 0;
-        nvrtcGetProgramLogSize(prog, &lsz);
-        char *log = (char*)malloc(lsz + 1);
-        if (log) {
-            nvrtcGetProgramLog(prog, log);
-            log[lsz] = '\0';
-            fprintf(stderr, "=== NVRTC Headless Audit Compile Log ===\n%s\n", log);
-            free(log);
+        if (compile_log && nvrtcGetProgramLogSize(prog, &lsz) == NVRTC_SUCCESS && lsz && lsz < SIZE_MAX) {
+            char *log = (char*)malloc(lsz + 1);
+            if (log && nvrtcGetProgramLog(prog, log) == NVRTC_SUCCESS) {
+                log[lsz] = '\0';
+                *compile_log = log;
+            } else free(log);
         }
         nvrtcDestroyProgram(&prog);
         free(full_src);
@@ -946,6 +946,14 @@ extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee)
     int ok = (nvrtcGetPTXSize(prog, &ptx_sz) == NVRTC_SUCCESS && ptx_sz > 64);
     nvrtcDestroyProgram(&prog);
     free(full_src);
+    return ok;
+}
+
+extern "C" int tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee) {
+    char *log = NULL;
+    int ok = tkm_audit_nvrtc_ptx_log(cuda_src, strict_ieee, &log);
+    if (log) fprintf(stderr, "=== NVRTC Headless Audit Compile Log ===\n%s\n", log);
+    free(log);
     return ok;
 }
 
