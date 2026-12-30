@@ -13,29 +13,53 @@ Thank you for your interest in contributing to **Tokamak**! Because Tokamak is a
 2. **Build**:
    - **Linux**: `make -j`
    - **Windows (PowerShell)**: `.\build.bat core` (fast dev loop) or `.\build.bat all` (full SDK + 22 examples)
-3. **Run the One-Command CR & Safety Gate (recommended before opening a PR)**:
-   - **Linux**: `make gate` (add `MULTI_SM=1` to also run the cross-arch PTXAS zero-spill sweep)
-   - **Windows**: `.\build.bat gate` (set `$env:MULTI_SM="1"` for the full 7-SM `sm_75..sm_120` zero-spill sweep)
+3. **Check the change on the intended device.** For a quick developer gate,
+   use `make gate` on Linux or `.\build.bat gate` on Windows. This builds
+   the core, lints shared memory, checks the registry and runs the default
+   audit with `--require-gpu`. Both raw gates fail if no GPU is available.
+   They can skip Compute Sanitizer if the tool is missing. Use the `gate`
+   profile below to require all four tools and retain their results.
+   For a static cross-architecture sweep, add `MULTI_SM=1` to `make gate`
+   or set `$env:MULTI_SM="1"` in PowerShell before the Windows gate.
 
-   The `gate` target runs:
-   1. Incremental parallel build of core binaries (`tkm`, `tkm_audit`).
-   2. Static 2D `__shared__` bank-conflict lint (`scripts/check_spills.{ps1,sh}`).
-   3. `tkm verify-registry` and full `tkm_audit` (including multi-arch NVRTC SASS zero-spill, KV/Paged-KV sub-graph ABI parity, and simulated `sm_count` dispatch sweeps).
-   4. All 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) with `--error-exitcode 1` on `tkm_audit --sanitizer-fast` when a CUDA GPU is present.
+For review evidence, build first, keep the tracked checkout clean and use
+[verification profiles](docs/CLI_GUIDE.md#verification-profiles) from the
+repository root. They require Git, Python 3.10+ (standard library), `nvcc`
+and a matching NVRTC installation. Use `python3` on Linux. The example
+assumes CUDA 13.3. Match `--cuda` to your installed major.minor version
+and use a fresh output directory per invocation.
+
+```powershell
+python tests/run_audit.py ci --cuda 13.3 --out reports/ci
+if ($LASTEXITCODE -ne 0) { throw "Inspect reports/ci" }
+python tests/run_audit.py gpu-strict --cuda 13.3 --out reports/gpu-strict
+if ($LASTEXITCODE -ne 0) { throw "Inspect reports/gpu-strict" }
+python tests/run_audit.py gate --cuda 13.3 --out reports/gate
+if ($LASTEXITCODE -ne 0) { throw "Inspect reports/gate" }
+```
+
+The first command checks the full headless JIT matrix. The other two
+require hardware. The `gate` profile enables the multi-SM sweep and
+requires all four Compute Sanitizer tools.
+It records each tool separately for L1.24 and L1.24b. Run relevant named
+sanitizer profiles separately for other kernels. Keep reports out of
+commits and release packages. Repeat the checks after any source or binary change.
 
 ### Fast Targeted Iteration with `tkm_audit`
 
 You do not need to run the entire audit suite while iterating on a single kernel or subsystem:
 
 ```bash
-./tkm_audit --list                  # List all audit case IDs and tags
-./tkm_audit -f conv1d               # Run only matching cases (case-insensitive)
-./tkm_audit -f spill --all-archs    # Run NVRTC SASS zero-spill across all supported SM archs
-./tkm_audit --headless --layer1     # Reproduce GitHub CI headless Layer-1 checks locally
+./tkm_audit --list                  # Show IDs and descriptions for this mode
+./tkm_audit --plan                  # Include tags and selection metadata
+./tkm_audit -f conv1d               # Match an ID or description on a GPU
+./tkm_audit --tag conv1d            # Match the exact tag on a GPU
+./tkm_audit -f spill --all-archs    # Check the full project JIT matrix and spill controls
+./tkm_audit --headless --layer1     # Run the host Layer 1 subset with default math
 ./tkm_audit --sanitizer-fast        # Run the compact high-density GPU boundary target
 ```
 
-### Recording a baseline
+### Recording a timing baseline
 
 After a successful build, run `python tests/audit_contract.py` to compare the
 headless lists against the independent baseline. Add `--gpu` on hardware.
@@ -61,7 +85,7 @@ The minimum supported source-build toolkit is CUDA 12.6. The default static spil
 
 | Toolkit | Static sweep targets |
 | --- | --- |
-| CUDA 12.6 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90` |
+| CUDA 12.x (12.6+) | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90` |
 | CUDA 13.x | All of the above plus `sm_100`, `sm_120` |
 
 The NVRTC audit intersects its target list with the architectures the installed NVRTC supports. BF16 tests start at `sm_80`. Use `tkm_audit -f spill --all-archs` for the full JIT matrix even when `MULTI_SM=1` is set for the static sweep.
@@ -85,20 +109,33 @@ when changing kernel signatures.
 
 See [CI diagnostics and toolkit checks](docs/CI.md) for phase timings, cache validation and local helper tests.
 
-Automatic checks use CPU-only runners with CUDA 12.6 on Ubuntu 22.04 and Windows Server 2022, plus CUDA 13.3 on Ubuntu. Both platforms run the headless NVRTC audit with `--all-archs`. The separate strict IEEE pass uses the fast target list.
+Automatic builds use Ubuntu 22.04 with CUDA 12.6 and 13.3 and Windows
+Server 2022 with CUDA 12.6. Both platforms run `ci` and `ci-strict`.
+Linux runs `static`, Windows runs `lint`. Both exercise the profile,
+workspace, scheduler, round and workflow regression tests without requiring
+a GPU. The separate Linux 12.6 job builds `tkm_audit` with ASan and UBSan
+and disables leak detection. Release builds on both systems use CUDA 12.6
+and run **both** full headless suites, including Layer 2 in strict mode.
 
-For a trusted revision, maintainers can manually dispatch **Tokamak CI** with `run_gpu_sanitizer` enabled on a runner with all three labels `self-hosted`, `linux` and `gpu`. This job requires a visible GPU and Compute Sanitizer. Its log is retained as a workflow artifact for 14 days.
+For a trusted revision, maintainers can manually dispatch **Tokamak CI**
+with `run_gpu_sanitizer` on a runner labeled `self-hosted`, `linux` and
+`gpu`. It requires a visible GPU and Compute Sanitizer. It runs hardware
+regressions, `gpu-fast`, `gate`, `gpu-qknorm` and `gpu-spill`.
+The hardware log and profile artifacts are retained for
+14 days. The additional full `gpu-strict` pass above is a local check.
+Record the tested GPU and any missing coverage. A single GPU leaves the
+cross-device part of L1.18 untested even when the profile exits successfully.
 
 | Check | GitHub Actions (Automatic, CPU) | Local Contributor Gate (GPU) |
 | :--- | :--- | :--- |
-| Full C/CUDA build + 22 examples + SDK link | Linux + Windows | `make -j` / `.\build.bat all` |
+| Full C/CUDA build + 22 examples + SDK link | Linux + Windows | `make -j` plus example and SDK targets or `.\build.bat all` |
 | Static 2D `__shared__` bank-conflict lint | Linux + Windows | `scripts/check_spills.{sh,ps1}` |
 | Multi-SM PTXAS zero-spill sweep | Linux (`check_spills.sh`) | `MULTI_SM=1` (`sm_75..120` on CUDA 13.x) |
-| Registry, `numcheck`, headless Layer-1 & `--strict-ieee` | Linux + Windows | `tkm_audit --headless --layer1` |
+| Registry, `numcheck` and headless checks | Linux + Windows | `tkm verify-registry`, `tkm numcheck`, `ci` and `ci-strict` |
 | QKNorm layout, wide tile compilation and CPU FP64 gradients | Linux + Windows headless audit | `tkm_audit -f qknorm_layout` and `tkm_audit --headless -f fd64` |
 | QKNorm numerical GPU regression | Manual GPU workflow only | `tkm_audit -f qknorm_dimensions --strict-ieee` |
 | CodeQL static security & UB analysis | Linux | — |
-| **Live GPU `tkm_audit` (NVRTC SASS, FlashAttn, MoE, GDN, KV)** | *Skipped (no GPU)* | **Required** (`make gate` / `.\build.bat gate`) |
+| **Live GPU `tkm_audit` (NVRTC SASS, FlashAttn, MoE, GDN, KV)** | *Skipped (no GPU)* | **Required** (`gate` profile) |
 | **4-Tool `compute-sanitizer` (`memcheck`/`initcheck`/`synccheck`/`racecheck`)** | *Skipped (no GPU)* | **Required** for any kernel/codegen/graph PR |
 
 Because automatic PR checks cannot execute CUDA kernels on real hardware, **PRs that modify `.cu`/`.cuh` kernels, `src/tkm_codegen.c`, or CUDA Graph/runtime paths MUST include local GPU verification output** (your GPU model, CUDA version, `tkm_audit` summary, and 4-tool `compute-sanitizer` pass) in the PR description. PRs missing hardware verification evidence for kernel changes will be asked to provide it before code review begins.

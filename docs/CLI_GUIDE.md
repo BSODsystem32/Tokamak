@@ -19,15 +19,18 @@ tkm doctor --json        # Machine-readable JSON output for CI & cluster health 
 ### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
-```bash
+The following examples use the Windows executable name. Use
+`.\tkm_audit.exe` from PowerShell or `./tkm_audit` on Linux.
+
+```text
 tkm_audit.exe --verbose              # Run all tiers (-v is an alias for --verbose)
 tkm_audit.exe --list                 # List available IDs and descriptions
 tkm_audit.exe --plan --tag kv        # Inspect metadata without executing cases
 tkm_audit.exe --case L1.2            # Run one exact ID
 tkm_audit.exe --quick                # Run the short smoke suite
 tkm_audit.exe --self-test            # Validate the registry and host controls without querying a GPU
-tkm_audit.exe -f conv1d              # Filter cases by ID, name, or tag (case-insensitive)
-tkm_audit.exe -f spill --all-archs   # Run NVRTC SASS zero-spill across all supported SM archs
+tkm_audit.exe -f conv1d              # Match IDs or descriptions, ignoring case
+tkm_audit.exe -f spill --all-archs   # Check all project JIT targets supported by NVRTC
 tkm_audit.exe --sanitizer-fast       # Compact high-density GPU boundary target for compute-sanitizer
 tkm_audit.exe --jobs 8               # Upper bound for PTX and spill workers (1-64)
 tkm_audit.exe --layer1               # Run Layer 1 (engine/arena/NVRTC/Graph/CR guards) only
@@ -136,7 +139,9 @@ does not change test tolerances, disable FMA or guarantee IEEE conformance.
 
 Use one selector. `--case` and `--tag` require an exact case-sensitive ID or tag
 in the active suite. A missing exact match fails even during listing.
-`-f` keeps its case-insensitive substring behavior and permits an empty listing.
+`-f` searches IDs and descriptions case-insensitively and permits an
+empty listing. Use `--plan` to inspect tags. For example, on a GPU,
+`-f conv1d` selects L1.24, while `--tag conv1d` also selects L1.24b.
 Supply at most one worker count. Unknown options, invalid values and conflicting
 modes exit with code 2 before CUDA initialization.
 Executing zero cases fails.
@@ -193,6 +198,9 @@ Use `reproduce` with the same binary, driver and visible devices. It selects
 the recorded mode and case, narrowed to a child when known. A non-null
 `spill` object records JIT diagnostics. L1.27 deliberately spills in its
 negative control. Its byte counts are expected, separate from L1.25.
+A successful L1.25 check adds `zero_spill` with the NVRTC version, the
+`all_archs` flag and `modules`. Each module gives its `id`, `channels`,
+`dtype` and verified `sms`. A child run reports just the modules it tested.
 `primary_sm` describes visible device 0. Input metadata covers the shared
 fixed-seed forward/backward helper (batch x height x width x channels).
 Unknown values and mixed successful inputs use null.
@@ -223,21 +231,100 @@ single GPU or a missing native or lower NVRTC target in `L1.40`.
 Skipped cases do not count as executed. `--fail-on-skip` rejects both
 statuses. An execution with no completed cases always fails.
 
-On headless CI machines without a physical GPU, `tkm_audit` automatically runs static arena/ABI verification, real in-memory NVRTC PTX compilation, and 4th-order Richardson FP64 calculus self-verification (`< 1e-9` relative error).
+Use `--headless` explicitly in CPU-only jobs. It includes host checks,
+in-memory NVRTC compilation and Layer 2 CPU tests. It supplies no GPU
+execution evidence.
 
-`--latest` and `--sanitizer-fast` require a visible CUDA GPU, including with `--list`. Both return a nonzero status with `--headless` or when no GPU is available. An execution that runs zero cases fails.
+On this revision `--latest` selects 33 cases. Both `--latest` and
+`--sanitizer-fast` require a visible CUDA GPU even with
+`--list`. They fail with `--headless` or when no GPU is available.
 
-For a single-command pre-PR verification (incremental core build, static 2D `__shared__` bank-conflict lint, `tkm verify-registry`, full `tkm_audit`, and 4-tool `compute-sanitizer --error-exitcode 1` on `--sanitizer-fast`), run:
+### Verification profiles
+
+After building `tkm` and `tkm_audit`, run `tests/run_audit.py` from a
+clean tracked checkout. Use Git, Python 3.10+ and CUDA 12.6 or later.
+Put `nvcc` on PATH and load the matching NVRTC library. On Windows use
+`python` and run standalone `static` from an MSVC developer shell.
+The examples use a CUDA 13.3 installation. Replace `13.3` with `12.6`
+for the CUDA 12.6 jobs. Omitting `--cuda` uses the detected Toolkit.
 
 ```bash
-# Linux (add MULTI_SM=1 to also run the cross-arch .cu PTXAS zero-spill sweep)
-make gate
-sh scripts/check_spills.sh           # Static SMEM lint + Multi-SM .cu zero-spill sweep (--strict for zero-exception)
-
-# Windows (set $env:MULTI_SM="1" to also run the 7-SM .cu PTXAS zero-spill sweep)
-.\build.bat gate
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_spills.ps1
+python3 tests/run_audit.py ci --cuda 13.3 --out reports/ci &&
+python3 tests/run_audit.py ci-strict --cuda 13.3 --out reports/ci-strict
 ```
+
+Each invocation needs a **new directory**. Stop on any nonzero exit.
+These profiles select fixed commands and verify their evidence.
+The numbers below count top-level case IDs for this revision. The runner
+checks the actual ID set even if the count matches.
+
+| Profile | Required coverage |
+| --- | --- |
+| `ci` | 16 headless, both layers, all project JIT targets |
+| `ci-strict` | 10 headless Layer 1, strict math, fast JIT targets |
+| `release` / `release-strict` | 16 headless each, both layers, default / strict, fast JIT targets |
+| `asan` | 16 headless on the separately instrumented Linux build |
+| `lint` / `static` | Shared-memory lint alone / lint plus the full static PTXAS sweep |
+| `gate` | 57 GPU cases, registry, lint, static sweep and four tools on two cases each |
+| `gpu-strict` | 51 GPU Layer 1 cases with strict NVRTC math |
+| `gpu-fast` | L1.24 and L1.24b without instrumentation |
+| `gpu-qknorm` | Strict L1.31 on hardware |
+| `gpu-spill` | L1.25 and L1.27 in GPU mode, all project JIT targets |
+
+`asan` runs the given executable. The Linux job builds it with `SANITIZE=1`
+and disables leak detection. The profile itself cannot certify build flags.
+The named `--sanitizer-profile` suites are independent of these profiles.
+
+The 16 headless cases include 10 Layer 1 IDs and six Layer 2 IDs. The
+57 GPU cases include 51 Layer 1 IDs and the same six Layer 2 IDs. L1.40h
+checks target selection on the host. L1.40 exercises native and lower
+NVRTC targets on hardware. The verifier rejects partial L1.40 coverage.
+There are 75 separately selectable child IDs. Use `--subcases` in both
+modes to see the 71 GPU and ten headless selections. Six are shared.
+
+For hardware checks, see the [contributor commands](../CONTRIBUTING.md).
+The `gate` profile calls `make gate MULTI_SM=1` or `.\build.bat gate` with
+`MULTI_SM=1` and sets `TKM_GATE_REPORT` for the main audit. It requires
+a visible GPU and runs memcheck, initcheck, synccheck and racecheck on
+`--sanitizer-fast`. Check that each command names the platform's audit
+executable and that the final gate result agrees with all four summaries.
+Missing tools, errors and race warnings fail the profile.
+Both raw gate targets require a GPU. They default to shared-memory
+lint for the static checks and can skip Compute Sanitizer if it is
+missing. The `gate` profile also requires the static sweep and all four
+tools.
+
+#### Reading a report
+
+1. Check the command exit and `manifest.json`. It records the revision,
+   platform, Toolkit, command, elapsed time, exit code and file hashes.
+   Audit profiles also record the binary hash. A failed preflight may
+   leave only a failure manifest. The runner rejects a different
+   `GITHUB_SHA`, tracked changes or a binary change during a run.
+2. Read `command.log` and, for executable profiles, `audit.json`. Confirm
+   mode, math settings, exact case IDs and the final summary. An abrupt
+   stop, missing summary or disagreement between files invalidates the run.
+   The only accepted gap is L1.18's single-GPU cross-device limitation.
+   This leaves `PARTIAL` in the manifest. Use multiple visible GPUs to
+   test that path. Raw `--fail-on-skip` rejects this gap too. A full L1.18
+   PASS requires both multi-GPU pipeline and tensor-parallel results.
+   Standalone profiles reject output from `--verify-round`.
+3. For Zero-Spill, separate static, JIT and control results. The static
+   sweep covers 12 translation units on SM 75, 80, 86, 89 and 90 with
+   CUDA 12.x, adding 100 and 120 with CUDA 13.x. L1.25 checks 68 modules.
+   Full JIT uses the five listed targets on 12.6, adding 100 and 120 on
+   13.3. Fast JIT omits 89 and 100. BF16 excludes 75. The full matrices
+   therefore contain 306 and 442 module-target pairs respectively.
+   The fast matrices contain 238 and 306. Verify the SM list in each
+   module of `zero_spill` as well as the total.
+   L1.27 must observe an actual spill in its negative probe.
+4. In Actions, open the job summary and download the matching run attempt's
+   `audit-*` or `gpu-gate-*` artifact. The release publishes only the four
+   named packages. For diagnosis, use the same revision and settings,
+   inspect the failing case's `reproduce` command and repeat the original
+   profile in a fresh directory. A successful subset proves only that subset.
+   For a missing matrix entry, compare `nvcc --version` to `zero_spill.nvrtc`
+   and check the per-module SM list before rerunning.
 
 ### Finite-Difference Calculus Check (`numcheck`)
 Mathematically audits analytical CUDA gradients against coherent directional finite-difference secant limits on exact FP16 steps:

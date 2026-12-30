@@ -80,6 +80,11 @@ Tokamak employs **In-Register Symbolic Micro-Replay**:
 Tokamak plans activation and gradient memory statically at compile time via `tkm_plan_memory_ex(g, training_enabled)`:
 * **Zero-Byte Register Confinement**: Every node internal to a `PlasmaGroup` (`i != out_node_id`) is marked `Register-Only` (`out_buf_id = -1`, `out_bytes = 0`), consuming **0 bytes** of VRAM.
 * **Best-Fit Liveness Interval Coloring (`d_arena`)**: Materialized forward activations are tracked across a two-phase timeline `[live_birth, live_death]` (`0 .. N-1` forward, `N .. 2N-1` backward consumers such as GEMM inputs, GQA inputs, and `branch_in` micro-replay). Dead buffers are recycled into 256-byte-aligned holes, saving over 55% of inference activation VRAM on multi-layer Transformers while preserving every activation still needed by backward passes in training mode.
+  The planner tries offset zero and each distinct end offset in first-seen
+  order. A reused address contributes only one candidate. Every tensor at
+  that address keeps its own lifetime for conflict and gap checks. L1.0
+  checks placement across inference, training and a return to inference
+  on a graph with a skip connection and mixed slice sizes.
 * **Strictly Disjoint `d_grad_arena` (`grad_offset`)**: Because backward kernels zero `d_grad_arena` once at step start and accumulate via `+=`, `grad_offset` remains strictly disjoint across all materialized nodes (`grad_arena_bytes == 0` in inference mode).
 * **Runtime NVRTC target selection**: The compiler queries the loaded NVRTC library and picks the highest supported generic target at or below the device capability, starting at SM75 for FP16 and SM80 for BF16. It tries a native CUBIN for an exact match. A lower target uses PTX so the driver can JIT for the device. With no eligible target compilation fails. The driver must support the PTX version emitted by the toolkit. The cache key includes the selected target and device, and new entries are stored only after a successful module load.
 * **Per-Runtime Device State**: Optimizer tensor descriptors (`d_sgd`), dynamic loss-scaler state (`d_opt_state`), KV-Cache buffers (`d_k_cache`, `d_v_cache`, `d_kv_pos`), cuBLAS workspaces, streams, and captured `cudaGraphExec_t` instances are owned exclusively by each `TkmRuntime`.
@@ -219,9 +224,40 @@ To prevent kernel indexing, shared-memory, fusion, or CUDA Graph bugs from corru
    * Static liveness-overlap disjointness proofs (training & inference), `Register-Only` confinement, kernel ABI binding checks, and in-memory NVRTC PTX compilation checks (including ViT `PosEmbed2D`+`PixelShuffle`, 3D `M-RoPE`, `Conv1D`, `CrossGQA`, `GatedDeltaNet`, and v12 Diffusion `@<scope>` skip-DAG ops `TimeEmbed`/`CondInput`/`GroupNorm`/`AdaLN`/`Unpatchify`/`Upsample2D`/`Concat`/`MSELoss`).
    * Staircase reduction boundary probes ($C = 32 \dots 514$), causal/batch `0-ULP` cross-talk probes, per-head `QKNorm` `save_istd` isolation ($d = 64$ & $d = 128$), fused-vs-unfused compiler equivalence, `+=` multi-branch gradient accumulation, CUDA Graph Driver API node inspection (`cuGraphKernelNodeGetParams`), multi-runtime isolation, `FP16`/`INT8`/`INT4` `KV-Cache` prefill+decode vs. eager equivalence, Block-Table Paged KV-Cache (`FP16` & `INT8` ragged `B=3`, CoW prefix block reuse, `fork_seq` tail split, per-sequence bitmask sampling), stateful `GatedDeltaNet` + causal `Conv1D` decode & `spec_exec` rollback, Token-Grouped `MoE` & 2-stream Pinned Host Offload (`FP16`/`W8A16`/`W4A16`), `v11`/`v12` `.safetensors` round-trips (including 1D `.bias[r0:r1]` slicing & `4D [O,I,1,1] <-> 2D [O,I]` bridging), Diffusion multi-solver/CFG consistency, `GroupNorm`/`Odd-Bias`/`step_with_dout` `accum_param=0` zero-grad checks, Multi-Row GEMV, Split-KV Flash-Decoding, `TkmKvSnapshot` `0-ULP` restore, dynamic loss-scaler Inf injection probes, and **CR Safety Guards (`tkm_audit_guards.cu`)**: dynamic `sm_count` dispatch sweeps (`20..192`), multi-SM NVRTC SASS zero-spill verification (`-f spill --all-archs`), single-source `PlasmaGroup` launch-dimension ABI parity, KV/Paged-KV sub-graph parity, non-finite/boundary stress probes, and the compact `--sanitizer-fast` target for 4-tool `compute-sanitizer`.
 2. **Layer 2 — Multi-Tier Mathematical, Tokenizer, Grammar, Image & Audio Codec Verification (`tkm_cpu_ref.c`, `tkm_audit_math.c`, `tkm_audit_grammar.c`, `tkm_audit_image.c`, `tkm_audit_audio.c`)**:
-   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference for all 98 registered operator specs (including dynamic evaluation of all formula-defined `OP_USER_FLUID` operators, `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
+   * **Stage-A Self-Verified FP64 Reference**: Pure-C `double` reference and sampled graph checks (including dynamic evaluation of all formula-defined `OP_USER_FLUID` operators, `TimeEmbed`/`CondInput`, `GroupNorm`, `AdaLN`/`AdaRMSNorm`, `Unpatchify`, `Upsample2D` nearest/bilinear, `Concat`, `MSELoss`, spatial broadcast `Add`/`Mul`, odd-channel `Bias`, `Conv1D` dense/grouped/depthwise-causal, `PosEmbed1D`, `CrossGQA` internal & external context, multi-chunk `GatedDeltaNet` + LoRA, `OP_MOE_FFN` with Shared Expert `shared_gate=true/false` + LoRA, `RoPE(mode=2d)`, `GQA(d=80, window_2d)` & non-causal spatial `GQA`, `Embedding`, zero-copy `TiedFC`, `PosEmbed2D`, `PixelShuffle`, `3D M-RoPE`, and formula-only `SwishW`), self-verified against 4th-order Richardson extrapolated central differences to $< 10^{-9}$ relative error.
    * **Stage-B GPU vs. FP64 Ground Truth**: Full forward, input-gradient (`dX`), and parameter-gradient (`dW`, `dbias`, `dw_vec`, `dbeta`, LoRA `dA`/`dB`) verification across `DiT`/`UNet`/`VAE` + `MSELoss` pipelines, external `CrossGQA` (`tkm_runtime_get_cross_context_grads`), `GatedDeltaNet` `W4A16`/`W8A16` QLoRA, `MoE` `W4A16` QLoRA + SharedGate, synthetic `mmproj.gguf` CLIP ViT end-to-end loading/encoding, `.gguf` `0-ULP` `Q4_0`/`Q8_0` + `Q4_K`, multimodal SFT/VLM-DPO, 4,096-vocab `TkmVocabTrie` grammar audit, pure-C PNG (including `tkm_image_save_png_memory` & `tkm_image_from_float_nhwc`)/JPEG/BMP/PPM image audit, and pure-C WAV/Sinc-Resampler/Stockham-RFFT-400/Slaney-Mel audio audit.
 
+### Interpreting coverage
+
+The registry validates operator definitions and fusion rules. The FD64
+inventory counts operators in sampled, passing graphs. Of 98 entries in
+the current inventory, 51 appear in single-operator checks and 27 appear
+only in composites. Another 17 are coordinate operators, two are metadata
+and `Flatten` has no FD64 sample. A CPU reference implementation can
+exist without a dedicated gradient check. `L2.Coord` tests the coordinate
+policies separately on hardware. Recompute the table after changing the
+registry with `python tests/test_audit_operators.py --table`.
+
+The case registry in `tests/audit_cases.def` drives selection. A separate
+inventory in `tests/audit_contract.py` defines the IDs expected in each
+suite. This catches a missing descriptor even when the remaining tests
+all pass. A top-level count includes neither the number of sampled graphs
+nor the number of subcases that ran. An unmet device requirement can
+leave a case partially covered. Inspect the individual coverage notes.
+
+Each execution uses an isolated workspace and Tokamak cache. L1.0 and
+L1.25 queue independent NVRTC jobs and collect their results in descriptor
+order. Only an explicit `--verify-round` can reuse successful compile
+checks between passes. `--independent` disables that reuse. The report
+records fresh and reused work separately. GPU execution and L1.27 controls
+run independently. The driver cache has its own lifetime.
+
+The [verification profiles](CLI_GUIDE.md#verification-profiles) compare
+the actual exit code, verbose log, case IDs, math mode and JSON summary.
+For L1.25 the verifier checks every module's dtype, channel count and SM
+list against the expected matrix. L1.27 must reject a deliberately spilling
+probe. The static PTXAS sweep checks translation units separately. Neither
+cross-compilation nor shared-memory lint proves execution on another GPU.
 
 ---
 
