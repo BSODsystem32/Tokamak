@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="Tokamak AUDIT">
+<path transform="matrix(1 0 0 1 50 50)" fill="#08B682" fill-rule="evenodd" d="M-2 -49L-43 -25V21L-26 11V-15L-2 -29Z"/>
+<path transform="matrix(1 0 0 1 50 50)" fill="#62EAC4" fill-rule="evenodd" d="M2 -49L43 -25V21L26 11V-15L2 -29Z"/>
+<path transform="matrix(1 0 0 1 50 50)" fill="#08B682" fill-rule="evenodd" d="M-41 25L0 49L41 25L24 15L0 29L-24 15Z"/>
+<path transform="matrix(1 0 0 1 50 50)" fill="#62EAC4" fill-rule="evenodd" d="M-41 25L-20 37L0 29L-24 15Z"/>
+<path transform="matrix(1 0 0 1 50 50)" fill="#151923" fill-rule="evenodd" d="M0 -27L24 -14V14L0 27L-24 14V-14Z"/>
+<path transform="matrix(1 0 0 1 50 50)" fill="none" stroke="#FFF9EC" stroke-width="6" stroke-linejoin="round" stroke-linecap="square" d="M-16 0L-5 11L17 -12"/>
+</svg>

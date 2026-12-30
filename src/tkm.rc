@@ -1,2 +1,7 @@
-// Fusion Core, 16-256 px. rc.exe runs from the repository root.
-IDI_ICON1 ICON ".\\tkm.ico"
+// One Fusion Core icon per executable. Paths are relative to the repository root.
+#ifndef TKM_ICON
+#define TKM_ICON tkm.ico
+#endif
+#define TKM_STRINGIFY_INNER(x) #x
+#define TKM_STRINGIFY(x) TKM_STRINGIFY_INNER(x)
+IDI_ICON1 ICON TKM_STRINGIFY(TKM_ICON)
