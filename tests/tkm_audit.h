@@ -148,7 +148,9 @@ typedef enum {
 #include "audit_parts.def"
 #undef AUDIT_PART
 } TkmAuditPart;
-enum { TKM_AUDIT_TARGET_LIMIT = 12 };
+/* Shared by the L1.25 producer and the report. Reject excess jobs before
+   writing either the source/label arrays or the retained result. */
+enum { TKM_AUDIT_TARGET_LIMIT = 12, TKM_AUDIT_MODULE_LIMIT = 96 };
 /* A serial producer owns source and labels until all workers have joined.
    Each worker writes only its job's result. */
 typedef struct {

@@ -44,7 +44,7 @@ def fixture(profile="ci", cuda="13.3", partial=False):
             records = [dict(id=key, dtype=dt, channels=c, sms=sms[int(dt == "bf16"):])
                        for key, c, dt in modules()]
             row["zero_spill"] = dict(nvrtc=cuda, all_archs=full, modules=records)
-            lines.append(f"[L1.25 Multi-Arch NVRTC Zero-Spill PASS] 68 kernel modules x "
+            lines.append(f"[L1.25 Multi-Arch NVRTC Zero-Spill PASS] {len(records)} kernel modules x "
                          f"{'all' if full else 'fast'} archs")
         if name == "L1.27":
             row["spill"] = dict(case=name, target_sm=75, store_bytes=4, load_bytes=8, negative_control=True)
@@ -106,7 +106,7 @@ class Verification(unittest.TestCase):
                 with self.subTest(profile=profile, cuda=cuda):
                     result = check_audit(profile, *fixture(profile, cuda), cuda)
                     if profile == "ci":
-                        self.assertEqual(result["jit"]["checks"], 442 if cuda == "13.3" else 306)
+                        self.assertEqual(result["jit"]["checks"], 533 if cuda == "13.3" else 369)
                     if profile in ("ci-strict", "release-strict"):
                         self.assertEqual(len(result["case_ids"]), len(HOST) if profile == "ci-strict" else len(HOST | MATH))
         with self.assertRaises(ValueError):
@@ -192,6 +192,29 @@ class Verification(unittest.TestCase):
         doc["cases"][0] = doc["cases"][1]
         with self.assertRaises(ValueError):
             check_audit("ci", log, doc, "13.3")
+
+    def test_jit_module_keys(self):
+        keys = list(modules())
+        self.assertEqual(len(keys), 82)
+        self.assertEqual(len(set(keys)), len(keys))
+        for dtype in ("fp16", "bf16"):
+            for part in ("JitWindow", "JitNonCausal"):
+                self.assertIn(("L1.25." + part, 128, dtype), keys)
+        for fault in ("wrong_dim", "wrong_part", "truncated", "extra"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                log, doc = fixture()
+                matrix = next(row for row in doc["cases"] if row["id"] == "L1.25")["zero_spill"]
+                entries = matrix["modules"]
+                entry = next(row for row in entries if row["id"] == "L1.25.JitWindow" and row["channels"] == 128)
+                if fault == "wrong_dim":
+                    entry["channels"] = 514
+                elif fault == "wrong_part":
+                    entry["id"] = "L1.25.JitNonCausal"
+                elif fault == "truncated":
+                    del entries[80:]
+                else:
+                    entries.append(dict(entry))
+                check_audit("ci", log, doc, "13.3")
 
     def test_missing_spill_evidence(self):
         for damage in ("missing", "duplicate", "sm", "dtype", "version", "control", "fast"):

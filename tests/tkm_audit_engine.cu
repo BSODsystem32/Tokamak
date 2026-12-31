@@ -1629,6 +1629,95 @@ extern "C" int test_sampling_candidates(int strict, int verbose) {
     return fails;
 }
 
+// The two hooks have different numbers of query heads. A shared buffer
+// must cover the larger hook and remain valid across steps and replay.
+static int check_jit_attention_replay(int strict, int verbose) {
+    const char *dsl =
+        "defop ReplayScore(s) = s * 1.0\ninput: 1x37x64\nflow:\n"
+        "  a: { q: FC(128), k: FC(64), v: FC(64) } -> "
+        "GQA(q=2, kv=1, d=64, causal=true, window=17, score=ReplayScore)\n"
+        "  b: { q: FC(160), k: FC(160), v: FC(160) } -> "
+        "GQA(q=1, kv=1, d=160, causal=false, score=ReplayScore)\n"
+        "  out: FC(8) -> SoftmaxCE\n";
+    std::vector<uint8_t> initial;
+    float loss[2][3] = {};
+    size_t count[2] = {};
+    float *master[2] = {}, *velocity[2] = {};
+    bool ok = true;
+    for (int mode = 0; mode < 2 && ok; ++mode) {
+        TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 2, 1, 1, 1, strict);
+        if (!rt) { ok = false; break; }
+        const TkmGraph *g = tkm_runtime_get_graph(rt);
+        int hooks = 0;
+        for (int i = 0; i < g->num_nodes; ++i) {
+            const TkmNode &n = g->nodes[i];
+            hooks += !n.dead && n.op == OP_GQA_ATTN && TKM_HAS_HOOK(n.attn_score_spec_id);
+        }
+        size_t bytes = tkm_runtime_weight_bytes(rt), written = 0;
+        if (mode == 0) {
+            initial.resize(bytes);
+            ok = bytes && tkm_save_weights_buffer(rt, initial.data(), bytes, &written) && written == bytes;
+        } else {
+            ok = bytes == initial.size() && tkm_load_weights_buffer(rt, initial.data(), bytes);
+        }
+        ok = ok && hooks == 2;
+        float x[2 * 37 * 64];
+        uint8_t y[2 * 37];
+        for (int step = 0; step < 3 && ok; ++step) {
+            for (int i = 0; i < 2 * 37 * 64; ++i)
+                x[i] = 0.25f * sinf((i + 17 * step) * 0.037f);
+            for (int i = 0; i < 2 * 37; ++i)
+                y[i] = (uint8_t)((i + step) % 8);
+            loss[mode][step] = mode ? tkm_audit_step_eager(rt, x, y, 0.01f)
+                                    : tkm_runtime_step(rt, x, y, 0.01f);
+            ok = isfinite(loss[mode][step]) && loss[mode][step] > 0;
+        }
+        if (ok && mode == 0) ok = tkm_audit_inspect_step_graph(rt, verbose) == 0;
+        if (ok) ok = tkm_audit_snapshot_weights(rt, &master[mode], NULL, &velocity[mode],
+                                                 &count[mode], NULL) != 0;
+        tkm_runtime_free(rt);
+    }
+    ok = ok && count[0] && count[0] == count[1];
+    bool updated = false;
+    for (int s = 0; s < 3 && ok; ++s)
+        ok = fabsf(loss[0][s] - loss[1][s]) <= 1e-5f;
+    for (size_t i = 0; i < count[0] && ok; ++i) {
+        ok = fabsf(master[0][i] - master[1][i]) <= 1e-6f &&
+             fabsf(velocity[0][i] - velocity[1][i]) <= 1e-6f;
+        updated |= velocity[0][i] != 0.0f;
+    }
+    for (int i = 0; i < 2; ++i) { free(master[i]); free(velocity[i]); }
+    if (!ok || !updated || verbose)
+        printf("  JIT attention replay vs eager (%zu weights): %s\n", count[0], ok && updated ? "PASS" : "FAIL");
+    return !ok || !updated;
+}
+
+extern "C" int test_jit_dkv_slices(int strict, int verbose) {
+    int fails = check_jit_attention_replay(strict, verbose);
+    char dsl[640];
+    // Cover two and four warp pairs, including unaligned last columns.
+    for (int d : {80, 96, 128, 130, 144, 160, 192, 194, 208, 256}) {
+        snprintf(dsl, sizeof(dsl), "defop SliceScore(s) = s * 1.0\ninput: 1x37x%d\nflow:\n"
+                 "  a: { q: FC(%d), k: FC(%d), v: FC(%d) } -> GQA(q=2, kv=1, d=%d, %s, score=SliceScore)\n",
+                 2 * d, 2 * d, d, d, d, d > 128 ? "causal=false" : "causal=true, window=17");
+        fails += window_compare_ref(dsl, strict, verbose);
+    }
+    fails += window_compare_ref("defop WideIdentity(s) = s * 1.0\ninput: 1x19x256\nflow:\n"
+        "  a: { q: FC(256), k: FC(256), v: FC(256) } -> GQA(q=1, kv=1, d=256, causal=false, score=WideIdentity)\n",
+        strict, verbose);
+    int dev, major;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return fails + 1;
+    if (major >= 8)
+        fails += window_compare_ref(
+            "defop TailIdentity(s) = s * 1.0\ndtype: bf16\ninput: 1x33x194\nflow:\n"
+            "  a: { q: FC(194), k: FC(194), v: FC(194) }"
+            " -> GQA(q=1, kv=1, d=194, causal=false, score=TailIdentity)\n",
+            strict, verbose);
+    return fails;
+}
+
 extern "C" int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */

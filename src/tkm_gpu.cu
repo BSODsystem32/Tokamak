@@ -3,6 +3,7 @@
 
 /* src/tkm_gpu.cu -- Core GPU Runtime Lifecycle, Graph Execution & Optimizer Engine */
 #include "tkm_gpu_internal.cuh"
+#include "tkm_jit_attention.h"
 
 __global__ void k_f32_to_f16(const float * __restrict__ src, __half * __restrict__ dst, int n, int is_bf16) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1917,6 +1918,10 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         }
     } else if (n->op == OP_GQA_ATTN) {
         size_t lsz = (size_t)rows * n->q_heads * sizeof(float);
+        // A single scratch buffer covers the largest training hook. dQ and
+        // dKV run consecutively on rt->stream, including graph replay.
+        if (st->jit_hook_bwd && st->jit_hook_bwd2 && !st->jit_attn_legacy && lsz > rt->jit_attn_delta_bytes)
+            rt->jit_attn_delta_bytes = lsz;
         if (share_ckpt_save) {
             st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
             *ckpt_cur_off += (lsz + 255u) & ~(size_t)255u;
@@ -2154,12 +2159,23 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
         if (n->op == OP_GQA_ATTN &&
             (TKM_HAS_HOOK(n->attn_score_spec_id) || TKM_HAS_HOOK(n->attn_mask_spec_id) || TKM_HAS_HOOK(n->attn_norm_spec_id))) {
             char fname[64];
-            snprintf(fname, sizeof(fname), "tkm_jit_attn_fwd_n%d", i);
-            CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_fwd, rt->nvrtc_mod, fname));
+            // Callers can pass CUDA source emitted by an older library. Bind
+            // every hook in this node to the same launch ABI. A missing v2
+            // symbol is the only reason to try the old entry points.
+            snprintf(fname, sizeof(fname), "tkm_jit_attn_fwd_n%d_v2", i);
+            CUresult found = cuModuleGetFunction(&rt->nstate[i].jit_hook_fwd, rt->nvrtc_mod, fname);
+            if (found == CUDA_ERROR_NOT_FOUND) {
+                rt->nstate[i].jit_attn_legacy = true;
+                snprintf(fname, sizeof(fname), "tkm_jit_attn_fwd_n%d", i);
+                CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_fwd, rt->nvrtc_mod, fname));
+            } else {
+                CU_CHECK(found);
+            }
             if (training_enabled) {
-                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dq_n%d", i);
+                const char *suffix = rt->nstate[i].jit_attn_legacy ? "" : "_v2";
+                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dq_n%d%s", i, suffix);
                 CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd, rt->nvrtc_mod, fname));
-                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dkv_n%d", i);
+                snprintf(fname, sizeof(fname), "tkm_jit_attn_bwd_dkv_n%d%s", i, suffix);
                 CU_CHECK(cuModuleGetFunction(&rt->nstate[i].jit_hook_bwd2, rt->nvrtc_mod, fname));
             }
         } else if (n->op == OP_GQA_ATTN && rt->sm_arch >= 80 &&
@@ -2458,6 +2474,8 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
         init_node_resources(rt, &rt->h_sgd, i, off_ptr);
     }
     free(ckpt_blk_offsets);
+    if (rt->jit_attn_delta_bytes)
+        CUDA_CHECK(cudaMalloc(&rt->jit_attn_delta, rt->jit_attn_delta_bytes));
     rt->total_sgd_elems = (rt->h_sgd.count > 0) ? rt->h_sgd.offset[rt->h_sgd.count] : 0;
     upload_sgd_tensor_list(rt);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -4786,7 +4804,8 @@ static void execute_forward_range(TkmRuntime *rt, int is_eval, int valid_example
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
                         &sc, &caus, &scap, &win, &w2d, &gw
                     };
-                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_fwd, grid.x, grid.y, 1, 64, 1, 1,
+                    const int threads = rt->nstate[i].jit_attn_legacy ? 64 : 64 * tkm_jit_query_groups(hd);
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_fwd, grid.x, grid.y, 1, threads, 1, 1,
                                             0, (CUstream)rt->stream, kargs, NULL));
                     break;
                 }
@@ -5292,19 +5311,26 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                     int qh = n->q_heads, kvh = n->kv_heads, caus = n->causal;
                     float scap = n->attn_softcap;
                     int win = n->sliding_window, w2d = n->window_2d, gw = n->W;
+                    // The v2 dQ signature appends a single argument. The driver
+                    // reads the parameter count encoded in the loaded function.
+                    const bool legacy = rt->nstate[i].jit_attn_legacy;
                     void *kargs_q[] = {
                         &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dQ_p, &hdw_p, &hdw2_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
-                        &sc, &caus, &scap, &win, &w2d, &gw
+                        &sc, &caus, &scap, &win, &w2d, &gw, &rt->jit_attn_delta
                     };
-                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd, grid_q.x, grid_q.y, 1, 64, 1, 1,
+                    const int dq_threads = legacy ? 64 : 64 * tkm_jit_query_groups(hd);
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd, grid_q.x, grid_q.y, 1, dq_threads, 1, 1,
                                             0, (CUstream)rt->stream, kargs_q, NULL));
+                    const void *row_data = legacy ? (const void*)O_p : (const void*)rt->jit_attn_delta;
                     void *kargs_kv[] = {
-                        &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dK_p, &dV_p,
+                        &Q_p, &K_p, &V_p, &row_data, &dO_p, &lse_p, &hw_p, &hw2_p, &dK_p, &dV_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
                         &sc, &caus, &scap, &win, &w2d, &gw
                     };
-                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd2, grid_kv.x, grid_kv.y, 1, 64, 1, 1,
+                    // Extra warps split columns, sharing scores in the same CTA.
+                    const int dkv_threads = legacy ? 64 : 64 * tkm_jit_dkv_groups(hd);
+                    CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd2, grid_kv.x, grid_kv.y, 1, dkv_threads, 1, 1,
                                             0, (CUstream)rt->stream, kargs_kv, NULL));
                     break;
                 }
@@ -6350,6 +6376,7 @@ void tkm_runtime_free(TkmRuntime *rt) {
     if (rt->d_valid_lbl_cnt) cudaFree(rt->d_valid_lbl_cnt);
     if (rt->d_col_ws)        cudaFree(rt->d_col_ws);
     if (rt->d_w4_dequant_ws) cudaFree(rt->d_w4_dequant_ws);
+    if (rt->jit_attn_delta) cudaFree(rt->jit_attn_delta);
     if (rt->d_lora_tmp_ws)   cudaFree(rt->d_lora_tmp_ws);
     if (rt->d_lora_dtmp_ws)  cudaFree(rt->d_lora_dtmp_ws);
     if (rt->d_cublas_ws)     cudaFree(rt->d_cublas_ws);

@@ -121,11 +121,17 @@ compiled kernel entries from a separate check.
 
 | Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
 | --- | ---: | ---: | --- |
-| Linux CUDA 12.6 | 306 | 238 | 1,335 entries |
-| Linux CUDA 13.3 | 442 | 306 | 1,869 entries |
-| Windows CUDA 12.6 | 306 | 238 | Shared-memory lint only |
+| Linux CUDA 12.6 | 369 | 287 | 1,335 entries |
+| Linux CUDA 13.3 | 533 | 369 | 1,869 entries |
+| Windows CUDA 12.6 | 369 | 287 | Shared-memory lint only |
 
-On these builds L1.25 covers 68 modules. L1.27 must separately detect
+L1.25 covers 82 modules. The original 68 are joined by causal window
+attention (D64/80/96/128) and noncausal attention (D128/160/256) in FP16 and BF16.
+For these hooks, `channels` records the actual head dimension.
+The producer and report share a 96-module bound,
+and duplicate keys or a truncated matrix fail verification.
+
+L1.27 must separately detect
 its deliberate spill. Headless coverage cannot establish that a kernel
 ran on hardware.
 

@@ -114,6 +114,14 @@ def check(exe, directory, gpu):
         assert all(qk["stage_wall_ms"][s] is not None for s in ("compile", "gpu", "cpu_ref"))
         spill, = report("json", "jit.json", "--headless", "--case", "L1.25.QKNorm", "--all-archs")
         assert "--all-archs" in spill["reproduce"] and spill["stage_wall_ms"]["compile"] > 0
+        for kind, dims in (("JitWindow", (64, 80, 96, 128)),
+                           ("JitNonCausal", (128, 160, 256))):
+            key = "L1.25." + kind
+            detail, = report("json", kind + ".json", "--headless", "--case", key)
+            records = detail["zero_spill"]["modules"]
+            assert len(records) == 2 * len(dims)
+            assert {(r["id"], r["channels"], r["dtype"]) for r in records} == {
+                (key, d, dtype) for d in dims for dtype in ("fp16", "bf16")}
         # Keep the first visible device even on runners using UUID masks.
         first = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
         for fmt in ("json", "junit"):
