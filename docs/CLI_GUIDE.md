@@ -265,8 +265,8 @@ checks the actual ID set even if the count matches.
 | `release` / `release-strict` | 16 headless each, both layers, default / strict, fast JIT targets |
 | `asan` | 16 headless on the separately instrumented Linux build |
 | `lint` / `static` | Shared-memory lint alone / lint plus the full static PTXAS sweep |
-| `gate` | 63 GPU cases, registry, lint, static sweep and four tools on two cases each |
-| `gpu-strict` | 57 GPU Layer 1 cases with strict NVRTC math |
+| `gate` | 64 GPU cases, registry, lint, static sweep and four tools on two cases each |
+| `gpu-strict` | 58 GPU Layer 1 cases with strict NVRTC math |
 | `gpu-fast` | L1.24 and L1.24b without instrumentation |
 | `gpu-qknorm` | Strict L1.31 on hardware |
 | `gpu-spill` | L1.25 and L1.27 in GPU mode, all project JIT targets |
@@ -276,7 +276,7 @@ and disables leak detection. The profile itself cannot certify build flags.
 The named `--sanitizer-profile` suites are independent of these profiles.
 
 The 16 headless cases include 10 Layer 1 IDs and six Layer 2 IDs. The
-63 GPU cases include 57 Layer 1 IDs and the same six Layer 2 IDs. L1.40h
+64 GPU cases include 58 Layer 1 IDs and the same six Layer 2 IDs. L1.40h
 checks target selection on the host. L1.40 exercises native and lower
 NVRTC targets on hardware. The verifier rejects partial L1.40 coverage.
 L1.41 verifies CUDA launch diagnostics and graph replay. Run

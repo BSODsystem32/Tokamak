@@ -860,18 +860,43 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     auto round_input = [bf](float v) {
         return bf ? __bfloat162float(__float2bfloat16(v)) : __half2float(__float2half(v));
     };
+    auto sample = [](uint32_t &v) {
+        v ^= v << 13;
+        v ^= v >> 17;
+        v ^= v << 5;
+        return int(v >> 22);
+    };
+    const bool bf_window = window_inputs && bf && g->nodes[last].op == OP_GQA_ATTN &&
+                           g->nodes[last].sliding_window > 0;
+    uint32_t bits = 0xf718b6a9u;
+    if (bf_window) {
+        // Keep the BF16 projection independent of rand() calls in earlier
+        // cases. Match the initial weight variance (2 / fan-in) and give
+        // both implementations exactly the same rounded weights.
+        const int packed = g->nodes[last].in0;
+        TKM_AUDIT_REQUIRE(packed >= 0);
+        const auto &p = g->nodes[packed];
+        const int fc = p.op == OP_QKNORM ? p.in0 : packed;
+        TKM_AUDIT_REQUIRE(fc >= 0 && g->nodes[fc].op == OP_FC_QKV_FUSED);
+        auto &param = ref.params[fc];
+        TKM_AUDIT_REQUIRE(param.W && param.in_dim > 0 && param.out_dim > 0);
+        const float bound = sqrtf(6.0f / param.in_dim);
+        for (int j = 0; j < param.in_dim * param.out_dim; ++j) {
+            float value = (sample(bits) - 511.5f) / 512.0f;
+            param.W[j] = round_input(value * bound);
+        }
+        TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, fc, &param));
+    }
     // Periodic dY can nearly cancel in X^T dQ and X^T dK for sliding
     // windows. Use reproducible, decorrelated signs without touching rand().
     uint32_t state = 0x91e10da5u;
     for (size_t i = 0; i < n; ++i) {
-        xd[i] = x[i] = round_input(sinf(0.071f*i) + 0.3f);
-        float grad = 0.5f*cosf(0.123f*i);
-        if (window_inputs) {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            grad = (int(state >> 22) - 512) / 1024.0f;
-        }
+        // In BF16, periodic X also correlates rounding errors across the
+        // reduction in dW. Match the variance of the sine with uniform X.
+        float signal = bf_window ? (sample(bits) - 511.5f) * (sqrtf(1.5f) / 512.0f)
+                                 : sinf(0.071f*i);
+        xd[i] = x[i] = round_input(signal + 0.3f);
+        float grad = window_inputs ? (sample(state) - 512) / 1024.0f : 0.5f*cosf(0.123f*i);
         dyd[i] = dy[i] = round_input(grad);
     }
     int fails = !tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1u, NULL);
@@ -1714,6 +1739,85 @@ extern "C" int test_jit_dkv_slices(int strict, int verbose) {
             "defop TailIdentity(s) = s * 1.0\ndtype: bf16\ninput: 1x33x194\nflow:\n"
             "  a: { q: FC(194), k: FC(194), v: FC(194) }"
             " -> GQA(q=1, kv=1, d=194, causal=false, score=TailIdentity)\n",
+            strict, verbose);
+    return fails;
+}
+
+// For a short graph, retain the no-window loops when block two cannot
+// discard a whole tile. Compare emitted code without matching local names.
+static int check_short_window_loops(const char *dsl) {
+    TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+    if (!g) return 1;
+    char err[256] = {};
+    bool ok = tkm_parse_dsl_safe(g, dsl, 1, err, sizeof(err)) &&
+              tkm_optimize_and_bind_safe(g, err, sizeof(err));
+    if (ok) {
+        tkm_plan_memory_ex(g, 1);
+        int last = g->num_nodes - 1;
+        while (last > 0 && g->nodes[last].dead) --last;
+        TkmNode &n = g->nodes[last];
+        ok = n.op == OP_GQA_ATTN && n.sliding_window == 32;
+        if (ok) {
+            char *wide = tkm_codegen_cuda_string(g);
+            n.sliding_window = 0;
+            char *full = tkm_codegen_cuda_string(g);
+            n.sliding_window = 17;
+            char *narrow = tkm_codegen_cuda_string(g);
+            ok = wide && full && narrow && !strcmp(wide, full) && strcmp(narrow, full);
+            free(narrow);
+            free(full);
+            free(wide);
+        }
+    }
+    if (!ok) printf("  [JIT window FAIL] short sequence loop selection: %s\n", err);
+    tkm_graph_free(g);
+    free(g);
+    return !ok;
+}
+
+extern "C" int test_jit_window(int strict, int verbose) {
+    const struct { int hd, window; bool causal; } cases[] = {
+        {80, 17, true}, {64, 1, false}, {128, 17, true}, {96, 7, true},
+        {64, 64, false}, {96, 0, false}, {128, 0, true}, {160, 0, false}
+    };
+    int fails = 0;
+    for (const auto &c : cases) {
+        char dsl[512];
+        snprintf(dsl, sizeof(dsl),
+            "defop IdentityScore(s) = s * 1.0\n"
+            "input: 1x131x%d\nflow:\n"
+            "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
+            " -> GQA(q=1, kv=1, d=%d, causal=%s, window=%d, score=IdentityScore)\n",
+            c.hd, c.hd, c.hd, c.hd, c.hd, c.causal ? "true" : "false", c.window);
+        fails += window_compare_ref(dsl, strict, verbose);
+    }
+    const char *short_gqa =
+        "defop IdentityScore(s) = s * 1.0\ninput: 1x65x256\nflow:\n"
+        "  a: { q: FC(256), k: FC(64), v: FC(64) }"
+        " -> GQA(q=4, kv=1, d=64, causal=true, window=32, score=IdentityScore)\n";
+    fails += check_short_window_loops(short_gqa);
+    fails += window_compare_ref(short_gqa, strict, verbose);
+    // Exercise a single CTA, an effectively full window and the last
+    // partially filled query tile with two heads sharing the same keys.
+    fails += window_compare_ref(
+        "defop IdentityScore(s) = s * 1.0\ninput: 1x32x96\nflow:\n"
+        "  a: { q: FC(96), k: FC(96), v: FC(96) }"
+        " -> GQA(q=1, kv=1, d=96, causal=false, window=17, score=IdentityScore)\n",
+        strict, verbose);
+    fails += window_compare_ref(
+        "defop IdentityScore(s) = s * 1.0\ninput: 1x131x128\nflow:\n"
+        "  a: { q: FC(128), k: FC(128), v: FC(128) }"
+        " -> GQA(q=1, kv=1, d=128, causal=false, window=128, score=IdentityScore)\n",
+        strict, verbose);
+    int dev, major;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return fails + 1;
+    if (major >= 8)
+        fails += window_compare_ref(
+            "defop IdentityScore(s) = s * 1.0\ndtype: bf16\ninput: 1x131x192\nflow:\n"
+            "  a: { q: FC(192), k: FC(96), v: FC(96) }"
+            " -> GQA(q=2, kv=1, d=96, causal=false, window=17, score=IdentityScore)\n",
             strict, verbose);
     return fails;
 }
