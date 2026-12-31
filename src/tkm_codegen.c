@@ -2220,6 +2220,37 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
         const int query_tiles = (hd_tiles + query_groups - 1) / query_groups;
         int acc_regs = query_tiles * 8;
         int can_db = (hd <= 128 && (hd % 16) == 0);
+        /* Emit the original offset-free loads for unwindowed nodes. A window
+           can skip only whole 16-row tiles. The residual mask stays in the
+           score loop and dKV reverses the causal direction. */
+        const int seq = n->H * n->W;
+        // With fewer than four full query blocks, require the second
+        // block to skip at least one whole key tile. Otherwise indexing
+        // can cost more than trimming a few rows in the tail block.
+        const int window = n->sliding_window;
+        const int clip = seq > 32 && window > 0 && window <= seq / 2 &&
+                         (seq >= 4 * 32 || window - 1 <= 16);
+        const char *first_key = clip ? "kv_start" : "0";
+        const char *key_offset = clip ? "kv_start + " : "";
+        const char *key_range = clip ?
+            "    const int radius = window > 0 ? window - 1 : Seq;\n"
+            "    const int kv_start = ((q_blk * 32 > radius ? q_blk * 32 - radius : 0) & ~15);\n"
+            "    const int reach = (causal ? 0 : radius);\n"
+            "    const int kv_end = (Seq - (q_blk * 32 + 32) <= reach) ? Seq : (q_blk * 32 + 32) + reach;\n"
+            "    const int num_tiles = (kv_end - kv_start + 15) >> 4;\n"
+            :
+            "    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;\n"
+            "    const int num_tiles = (kv_end + 15) >> 4;\n";
+        const char *query_range = clip ?
+            "        const int radius = window > 0 ? window - 1 : Seq;\n"
+            "        const int q_start = causal ? kv_blk * 32 : ((kv_blk * 32 > radius ? kv_blk * 32 - radius : 0) & ~15);\n"
+            "        const int reach = radius;\n"
+            "        const int q_end = (Seq - (kv_blk * 32 + 32) <= reach) ? Seq : (kv_blk * 32 + 32) + reach;\n"
+            "        const int num_tiles = (q_end - q_start + 15) >> 4;\n"
+            :
+            "        const int q_start = causal ? (kv_blk * 32) : 0;\n"
+            "        if (q_start >= Seq) continue;\n"
+            "        const int num_tiles = (Seq - q_start + 15) >> 4;\n";
         int use_norm = (sp_norm != NULL);
         int score_has_w = (sp_score && (sp_score->res_flags & RES_PARAM_WEIGHT));
         int norm_has_w  = (sp_norm  && (sp_norm->res_flags  & RES_PARAM_WEIGHT));
@@ -2272,14 +2303,13 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "    }\n"
             "    __syncthreads();\n"
             "    float m_row = -1e30f, l_row = 0.0f;\n"
-            "    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;\n"
-            "    const int num_tiles = (kv_end + 15) >> 4;\n",
+            "%s",
             query_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, query_groups, query_tiles,
             def_w_score, def_w_norm,
             hd_pad,
             can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_k[1][16][HPAD];\n    alignas(16) __shared__ __half s_v[1][16][HPAD];\n#endif\n"
                    : "    alignas(16) __shared__ __half s_k[1][16][HPAD];\n    alignas(16) __shared__ __half s_v[1][16][HPAD];\n",
-            s_pad, s_pad, acc_regs, acc_regs);
+            s_pad, s_pad, acc_regs, acc_regs, key_range);
 
         if (can_db) {
             sb_printf(sb,
@@ -2287,10 +2317,10 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    const int use_cp = ((((unsigned long long)b_k | (unsigned long long)b_v) & 15ULL) == 0ULL) && ((kv_row_stride & 7) == 0);\n"
                 "    if (num_tiles > 0) {\n"
                 "        if (use_cp) {\n"
-                "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, HD, tid);\n"
+                "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, %s, Seq, HD, tid);\n"
                 "        } else {\n"
                 "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
-                "                int r = i / HD16, c = i %% HD16; int g_r = r;\n"
+                "                int r = i / HD16, c = i %% HD16; int g_r = %sr;\n"
                 "                s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "                s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "            }\n"
@@ -2298,7 +2328,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    }\n"
                 "#endif\n"
                 "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
-                "        int kv_base = t_idx * 16;\n"
+                "        int kv_base = %st_idx * 16;\n"
                 "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
                 "        int cur = t_idx & 1;\n"
                 "        if (use_cp) {\n"
@@ -2322,17 +2352,17 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "            s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "        }\n"
                 "        __syncthreads();\n"
-                "#endif\n");
+                "#endif\n", first_key, key_offset, key_offset);
         } else {
             sb_printf(sb,
                 "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
-                "        int kv_base = t_idx * 16; const int cur = 0;\n"
+                "        int kv_base = %st_idx * 16; const int cur = 0;\n"
                 "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                 "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                 "            s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "            s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "        }\n"
-                "        __syncthreads();\n");
+                "        __syncthreads();\n", key_offset);
         }
         sb_printf(sb,
             "        #pragma unroll (HD > 192 ? 4 : 0)\n"
@@ -2511,13 +2541,12 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        }\n"
                 "        delta[((size_t)b * Q_H + q_h) * Seq + q_pos] = D_row;\n"
                 "    }\n"
-                "    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;\n"
-                "    const int num_tiles = (kv_end + 15) >> 4;\n",
+                "%s",
                 query_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, query_groups, query_tiles, def_w_score, def_w_norm,
                 hd_pad, hd_pad,
                 can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_kv[16][HPAD];\n#endif\n"
                        : "    alignas(16) __shared__ __half s_kv[16][HPAD];\n",
-                s_pad, s_pad, s_pad, acc_regs, acc_regs);
+                s_pad, s_pad, s_pad, acc_regs, acc_regs, key_range);
 
             if (can_db) {
                 sb_printf(sb,
@@ -2525,10 +2554,10 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "    const int use_cp = ((((unsigned long long)b_k | (unsigned long long)b_v) & 15ULL) == 0ULL) && ((kv_row_stride & 7) == 0);\n"
                     "    if (num_tiles > 0) {\n"
                     "        if (use_cp) {\n"
-                    "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, HD, tid);\n"
+                    "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, %s, Seq, HD, tid);\n"
                     "        } else {\n"
                     "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
-                    "                int r = i / HD16, c = i %% HD16; int g_r = r;\n"
+                    "                int r = i / HD16, c = i %% HD16; int g_r = %sr;\n"
                     "                s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "                s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "            }\n"
@@ -2536,7 +2565,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "    }\n"
                     "#endif\n"
                     "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
-                    "        int kv_base = t_idx * 16;\n"
+                    "        int kv_base = %st_idx * 16;\n"
                     "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
                     "        int cur = t_idx & 1;\n"
                     "        if (use_cp) {\n"
@@ -2574,11 +2603,11 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "        for (int ks = 0; ks < HD16; ks += 16) {\n"
                     "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
                     "        }\n"
-                    "#endif\n");
+                    "#endif\n", first_key, key_offset, key_offset);
             } else {
                 sb_printf(sb,
                     "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
-                    "        int kv_base = t_idx * 16;\n"
+                    "        int kv_base = %st_idx * 16;\n"
                     "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2597,7 +2626,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "        #pragma unroll 1\n"
                     "        for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
                     "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
-                    "        }\n");
+                    "        }\n", key_offset);
             }
             sb_printf(sb,
                 "        __syncwarp();\n"
@@ -2763,15 +2792,13 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
                 "        const __half *b_q  = Q_ptr    + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
                 "        const __half *b_do = dOut_ptr + (size_t)b * Seq * out_stride + q_h * HD;\n"
-                "        const int q_start = causal ? (kv_blk * 32) : 0;\n"
-                "        if (q_start >= Seq) continue;\n"
-                "        const int num_tiles = (Seq - q_start + 15) >> 4;\n",
+                "%s",
                 dkv_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, dkv_groups, dkv_tiles,
                 hd_pad, hd_pad,
                 dkv_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_q[2][16][HPAD];\n    alignas(16) __shared__ __half s_do[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_qdo[16][HPAD];\n#endif\n"
                        : "    alignas(16) __shared__ __half s_qdo[16][HPAD];\n",
                 s_pad, s_pad, s_pad, s_pad, dkv_tiles * 8, dkv_tiles * 8, dkv_tiles * 8,
-                def_w_score, def_w_norm);
+                def_w_score, def_w_norm, query_range);
 
             if (dkv_db) {
                 sb_printf(sb,
