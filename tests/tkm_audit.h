@@ -104,6 +104,7 @@ int   tkm_audit_control_checks(void);
 int   tkm_audit_cache_probe(int probe);
 int   tkm_audit_inject(const char *fault);
 int   tkm_audit_probe_devices(void);  /* negative on a runtime error */
+int   tkm_audit_supports_bf16(void);  /* current device, negative on a query error */
 enum { TKM_AUDIT_SKIP = -1, TKM_AUDIT_ERROR = -2 };
 void  tkm_audit_skip_part(const char *part, const char *reason);
 int   tkm_audit_nvrtc_verify_ptx(const char *cuda_src, int strict_ieee);

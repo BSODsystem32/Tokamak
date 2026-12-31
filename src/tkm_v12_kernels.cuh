@@ -911,7 +911,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
                                  int B, int q_len, int kv_len_cap,
                                  int q_heads, int kv_heads, int hd,
                                  int q_stride, int kv_stride, int out_stride,
-                                 float scale, int accum_dq, int is_bf16, float softcap = 0.0f) {
+                                 float scale, int accum_dq, int is_bf16, float softcap,
+                                 float * __restrict__ delta) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int total_warps = B * q_len * q_heads;
@@ -946,16 +947,24 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
         dq_acc[c] = 0.0f;
     }
     D_val = v12_warp_sum(D_val);
+    if (MAX_CPR == 2 && lane == 0) delta[warp_global] = D_val;
     float lse = lse_in[((size_t)b * (size_t)q_len + (size_t)qi) * (size_t)q_heads + (size_t)qh];
 
     for (int kj = 0; kj < kv_len; kj++) {
         const __half *k_vec = kb + (size_t)kj * (size_t)kv_stride;
         const __half *v_vec = vb + (size_t)kj * (size_t)kv_stride;
         float dot = 0.0f, dov = 0.0f;
+        float k_local[MAX_CPR];
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
-            if (d < hd) {
+            if (MAX_CPR == 2) {
+                // The narrow head can retain K for the dQ update.
+                k_local[c] = d < hd ? tkm_ld_act(&k_vec[d], is_bf16) : 0.0f;
+                float v = d < hd ? tkm_ld_act(&v_vec[d], is_bf16) : 0.0f;
+                dot = fmaf(q_reg[c], k_local[c], dot);
+                dov = fmaf(do_reg[c], v, dov);
+            } else if (d < hd) {
                 dot = fmaf(q_reg[c],  tkm_ld_act(&k_vec[d], is_bf16), dot);
                 dov = fmaf(do_reg[c], tkm_ld_act(&v_vec[d], is_bf16), dov);
             }
@@ -973,7 +982,8 @@ void k_v12_spatial_attn_bwd_dq_h(const __half * __restrict__ Q,
         #pragma unroll
         for (int c = 0; c < MAX_CPR; c++) {
             int d = lane + c * 32;
-            if (d < hd) dq_acc[c] = fmaf(ds, tkm_ld_act(&k_vec[d], is_bf16), dq_acc[c]);
+            if (MAX_CPR == 2) dq_acc[c] = fmaf(ds, k_local[c], dq_acc[c]);
+            else if (d < hd) dq_acc[c] = fmaf(ds, tkm_ld_act(&k_vec[d], is_bf16), dq_acc[c]);
         }
     }
 
@@ -1002,7 +1012,8 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                                   int B, int q_len, int kv_len_cap,
                                   int q_heads, int kv_heads, int hd,
                                   int q_stride, int kv_stride, int out_stride,
-                                  float scale, int accum_dkv, int is_bf16, float softcap = 0.0f) {
+                                  float scale, int accum_dkv, int is_bf16, float softcap,
+                                  const float * __restrict__ delta) {
     int warp_global = (blockIdx.x * 8) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int kv_len = d_kv_len ? *d_kv_len : kv_len_cap;
@@ -1044,7 +1055,7 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
                 int d = lane + c * 32;
                 q_loc[c]  = (d < hd) ? tkm_ld_act(&q_vec[d], is_bf16)  : 0.0f;
                 do_loc[c] = (d < hd) ? tkm_ld_act(&do_vec[d], is_bf16) : 0.0f;
-                float ov  = (d < hd) ? tkm_ld_act(&o_vec[d], is_bf16)  : 0.0f;
+                float ov  = (MAX_CPR != 2 && d < hd) ? tkm_ld_act(&o_vec[d], is_bf16)  : 0.0f;
                 dot   = fmaf(q_loc[c],  k_reg[c], dot);
                 dov   = fmaf(do_loc[c], v_reg[c], dov);
                 D_val = fmaf(do_loc[c], ov,       D_val);
@@ -1052,7 +1063,8 @@ void k_v12_spatial_attn_bwd_dkv_h(const __half * __restrict__ Q,
             dot   = v12_warp_sum(dot) * scale;
             dov   = v12_warp_sum(dov);
             size_t row = ((size_t)b * q_len + qi) * q_heads + qh;
-            D_val = v12_warp_sum(D_val);
+            // Only the narrow specialization shares dQ's row dot product.
+            D_val = (MAX_CPR == 2) ? delta[row] : v12_warp_sum(D_val);
             float lse = lse_in[row];
             float slope = 1.0f;
             if (softcap > 0.0f) {

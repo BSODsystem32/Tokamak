@@ -869,6 +869,26 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     const bool bf_window = window_inputs && bf && g->nodes[last].op == OP_GQA_ATTN &&
                            g->nodes[last].sliding_window > 0;
     uint32_t bits = 0xf718b6a9u;
+    if (g->nodes[last].op == OP_CROSS_ATTN) {
+        // Each output projection has q_heads * head_dim inputs, which can
+        // be much wider than C. Scale the test matrices by their own fan-in
+        // so three consecutive attention blocks do not saturate the scores.
+        for (int i = 1; i <= last; ++i) {
+            const auto &node = g->nodes[i];
+            if (node.dead || node.op != OP_CROSS_ATTN) continue;
+            auto &param = ref.params[i];
+            int width = node.q_heads * node.head_dim;
+            int size = param.in_dim * param.out_dim;
+            TKM_AUDIT_REQUIRE(param.W && size > width * node.C &&
+                              (!node.ctx_dim || node.ctx_dim == node.C));
+            for (int j = 0; j < size; ++j) {
+                int fan_in = j < size - width * node.C ? node.C : width;
+                float xw = (sample(bits) - 512) / 512.0f;
+                param.W[j] = round_input(xw * sqrtf(3.0f / fan_in));
+            }
+            TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, i, &param));
+        }
+    }
     if (bf_window) {
         // Keep the BF16 projection independent of rand() calls in earlier
         // cases. Match the initial weight variance (2 / fan-in) and give
@@ -1995,21 +2015,30 @@ extern "C" int test_focal_extremes(int strict_ieee, int verbose) {
 /* =========================================================================
    Pillar 1.3: Gradient Accumulation (+=) & Non-Aligned Dimension Sweep
    ========================================================================= */
-extern "C" int test_spatial_softcap(int strict_ieee, int verbose) {
+extern "C" int tkm_audit_supports_bf16(void) {
     int dev, major;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
-        return 1;
+        return -1;
+    return major >= 8;
+}
+
+extern "C" int test_spatial_softcap(int strict_ieee, int verbose) {
+    int has_bf16 = tkm_audit_supports_bf16();
+    if (has_bf16 < 0) return 1;
     // D64 and D128 exercise standard attention against the same FP64 oracle.
-    // The remaining widths cover all three spatial template sizes.
+    // The remaining widths cover all four spatial template sizes.
     const struct { int d, q; float cap; int kv; } cases[] = {
         {40, 2, 0.25f, 1}, {64, 2, 0.25f, 1}, {128, 2, 0.25f, 1},
         {160, 1, 0.25f, 1}, {160, 2, 0.25f, 1}, {192, 2, 0.25f, 1}, {256, 2, 0.25f, 1},
         {160, 2, 0.0f, 1}, {160, 2, 0.001f, 1}, {160, 2, 1000.0f, 1},
         {40, 4, 0.25f, 2}, // Two independent pairs of query heads sharing K/V.
+        {8, 2, 0.25f, 1}, {32, 2, 0.0f, 1}, {62, 2, 0.25f, 1}, {48, 1, 0.25f, 1},
+        {66, 2, 0.25f, 1}, {130, 1, 0.25f, 1}, {194, 1, 0.25f, 1},
+        {258, 1, 0.25f, 1}, {512, 1, 0.25f, 1},
     };
     int fails = 0;
-    for (int bf = 0; bf <= (major >= 8); ++bf) {
+    for (int bf = 0; bf <= has_bf16; ++bf) {
         for (const auto &tc : cases) {
             int c = tc.q * tc.d, kv_width = tc.kv * tc.d;
             char dsl[384];
@@ -2019,6 +2048,37 @@ extern "C" int test_spatial_softcap(int strict_ieee, int verbose) {
                      " -> GQA(q=%d, kv=%d, d=%d, causal=false, softcap=%g)\n",
                      bf ? "bf16" : "fp16", c, c, kv_width, kv_width, tc.q, tc.kv, tc.d, tc.cap);
             fails += attention_compare_ref(dsl, strict_ieee, verbose);
+        }
+        // Each CrossGQA uses the previous output as both input and context.
+        // Exercise a wider row count followed by a narrower one on the same
+        // stream. For d <= 128 only BF16 takes the spatial path.
+        char cross[384];
+        snprintf(cross, sizeof(cross),
+                 "dtype: %s\ninput: 1x7x64\nflow:\n"
+                 "  a: CrossGQA(q=4, kv=2, d=160)\n"
+                 "  b: CrossGQA(q=1, kv=1, d=256)\n"
+                 "  c: CrossGQA(q=2, kv=1, d=64)\n", bf ? "bf16" : "fp16");
+        fails += attention_compare_ref(cross, strict_ieee, verbose);
+        // Small non-warp-aligned heads use the original cross-attention path.
+        snprintf(cross, sizeof(cross),
+                 "dtype: %s\ninput: 1x19x64\nflow:\n"
+                 "  a: CrossGQA(q=1, kv=1, d=62)\n"
+                 "  b: CrossGQA(q=4, kv=2, d=48)\n"
+                 "  c: CrossGQA(q=2, kv=1, d=66)\n", bf ? "bf16" : "fp16");
+        fails += attention_compare_ref(cross, strict_ieee, verbose);
+        if (bf) {
+            // Both passes use the same row workspace. The larger allocation
+            // is needed by the second node even though its heads are smaller.
+            const char *large =
+                "dtype: bf16\ninput: 1x256x64\nflow:\n"
+                "  a: CrossGQA(q=1, kv=1, d=32)\n"
+                "  b: CrossGQA(q=2, kv=1, d=30)\n";
+            fails += attention_compare_ref(large, strict_ieee, verbose);
+            const char *grouped =
+                "dtype: bf16\ninput: 1x256x96\nflow:\n"
+                "  a: { q: FC(96), k: FC(48), v: FC(48) }"
+                " -> GQA(q=2, kv=1, d=48, causal=false, softcap=0.25)\n";
+            fails += attention_compare_ref(grouped, strict_ieee, verbose);
         }
     }
     return fails;
