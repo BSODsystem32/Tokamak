@@ -2477,16 +2477,32 @@ static int test_2_10_v10_0_moe_gguf_and_multimodal_grad_calculus(int strict_ieee
     return fails;
 }
 
+static float cross_bf16_input(uint32_t *seed) {
+    *seed = 1664525u * *seed + 1013904223u;
+    return ((int)(*seed >> 24) - 128) / 256.0f;
+}
+
 static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, int verbose) {
     int fails = 0;
 
     /* 1. External CrossGQA Encoder-Decoder Forward + Backward + Encoder Context Gradients */
-    {
-        const char *dsl =
-            "input: 1x7x64\n"
-            "flow:\n"
-            "  x: CrossGQA(q=2, kv=1, d=64, ctx_dim=96)";
-        int B = 2, S_q = 7, C_q = 64, S_kv = 13, C_ctx = 96;
+    int has_bf16 = tkm_audit_supports_bf16();
+    if (has_bf16 < 0) return 1;
+    static const struct {
+        int d, q, kv, bf16;
+    } cases[] = {
+        {64, 7, 13, 0}, {160, 7, 13, 0}, {256, 7, 13, 0},
+        // Check both length cutoffs, including the widest eligible head.
+        {32, 256, 255, 1}, {32, 256, 257, 1},
+        {64, 255, 256, 1}, {64, 256, 256, 1}
+    };
+    for (size_t wi = 0; wi < sizeof(cases) / sizeof(cases[0]); ++wi) {
+        int B = 2, S_q = cases[wi].q, C_q = 64, S_kv = cases[wi].kv, C_ctx = 96;
+        int bf16 = cases[wi].bf16 && has_bf16;
+        char dsl[192];
+        snprintf(dsl, sizeof(dsl), "dtype: %s\ninput: 1x%dx64\nflow:\n"
+                 "  x: CrossGQA(q=2, kv=1, d=%d, ctx_dim=96)",
+                 bf16 ? "bf16" : "fp16", S_q, cases[wi].d);
         TkmRuntime *rt = tkm_audit_compile_dsl(dsl, B, 1, 1, 1, strict_ieee);
         if (!rt) {
             fails++;
@@ -2508,18 +2524,24 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             double *cd = (double*)malloc(c_len * sizeof(double));
             float  *df = (float*)malloc(x_len * sizeof(float));
             double *dd = (double*)malloc(x_len * sizeof(double));
+            // A fixed grid keeps the new BF16 inputs exactly representable
+            // in both references, with independent values on adjacent rows.
+            uint32_t seed = 0x29b30241u;
             for (size_t i = 0; i < x_len; i++) {
-                float v = round_to_fp16_as_f32(0.45f * sinf((float)(i + 1) * 0.31f));
+                float v = bf16 ? cross_bf16_input(&seed) :
+                           round_to_fp16_as_f32(0.45f * sinf((float)(i + 1) * 0.31f));
                 xf[i] = v; xd[i] = (double)v;
-                float dv = round_to_fp16_as_f32(0.35f * cosf((float)(i + 3) * 0.27f));
+                float dv = bf16 ? cross_bf16_input(&seed) :
+                           round_to_fp16_as_f32(0.35f * cosf((float)(i + 3) * 0.27f));
                 df[i] = dv; dd[i] = (double)dv;
             }
             for (size_t i = 0; i < c_len; i++) {
-                float v = round_to_fp16_as_f32(0.40f * cosf((float)(i + 2) * 0.23f));
+                float v = bf16 ? cross_bf16_input(&seed) :
+                           round_to_fp16_as_f32(0.40f * cosf((float)(i + 2) * 0.23f));
                 cf[i] = v; cd[i] = (double)v;
             }
 
-            tkm_runtime_set_cross_context(rt, cf, S_kv, C_ctx);
+            TKM_AUDIT_REQUIRE(tkm_runtime_set_cross_context(rt, cf, S_kv, C_ctx));
             tkm_cpu_ref_set_cross_context(&cref, cd, S_kv, C_ctx);
 
             float gloss = 0.0f;
@@ -2533,7 +2555,7 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             double *dcd = (double*)malloc(c_len * sizeof(double));
             TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 1, 0, yg, x_len));
             TKM_AUDIT_REQUIRE(tkm_audit_pull_arena_tensor(rt, 0, 1, dxg, x_len));
-            tkm_runtime_get_cross_context_grads(rt, dcf, c_len);
+            TKM_AUDIT_REQUIRE(tkm_runtime_get_cross_context_grads(rt, dcf, c_len));
             for (size_t i = 0; i < c_len; i++) dcd[i] = (double)dcf[i];
 
             TkmDiffStats sy, sdx, sdc;
@@ -2543,11 +2565,13 @@ static int test_2_11_v11_0_crossattn_gdn_moe_qlora_and_mmproj(int strict_ieee, i
             if (!tkm_stats_pass(&sy, 2e-2, 3e-2, 0.999) ||
                 !tkm_stats_pass(&sdx, 3e-2, 4e-2, 0.998) ||
                 !tkm_stats_pass(&sdc, 3e-2, 4e-2, 0.998)) {
-                printf("  [L2.11 CrossGQA ExtCtx FAIL] FwdCos=%.5f dXCos=%.5f dCtxCos=%.5f\n",
+                printf("  [L2.11 CrossGQA ExtCtx FAIL] %s d=%d q=%d kv=%d FwdCos=%.5f dXCos=%.5f dCtxCos=%.5f\n",
+                       bf16 ? "bf16" : "fp16", cases[wi].d, S_q, S_kv,
                        sy.cosine_sim, sdx.cosine_sim, sdc.cosine_sim);
                 fails++;
             } else if (verbose) {
-                printf("  [L2.11 CrossGQA ExtCtx PASS] FwdCos=%.6f dXCos=%.6f dCtxCos=%.6f\n",
+                printf("  [L2.11 CrossGQA ExtCtx PASS] %s d=%d q=%d kv=%d FwdCos=%.6f dXCos=%.6f dCtxCos=%.6f\n",
+                       bf16 ? "bf16" : "fp16", cases[wi].d, S_q, S_kv,
                        sy.cosine_sim, sdx.cosine_sim, sdc.cosine_sim);
             }
             free(xf); free(xd); free(cf); free(cd); free(df); free(dd);

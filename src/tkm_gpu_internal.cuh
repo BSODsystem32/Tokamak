@@ -564,8 +564,8 @@ struct TkmRuntime {
     int             use_i32_labels;
     __half         *d_col_ws;
     __half         *d_w4_dequant_ws;
-    float          *jit_attn_delta;
-    size_t          jit_attn_delta_bytes;
+    float          *attn_delta;
+    size_t          attn_delta_bytes;
     size_t          w4_dequant_ws_elems;
     __half         *d_lora_tmp_ws;
     __half         *d_lora_dtmp_ws;

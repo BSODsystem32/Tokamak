@@ -67,7 +67,7 @@ FILES = [
     "gdn_chunk", "audio_gpu", "gpu", "quant_moe_kernels", "kv_infer",
     "paged_kv", "diffusion", "multigpu",
 ]
-ENTRIES = [12, 12, 12, 20, 9, 2, 131, 44, 3, 13, 8, 1]
+ENTRIES = [12, 12, 12, 20, 9, 2, 133, 44, 3, 13, 8, 1]
 TARGETS = {"12.6": [75, 80, 86, 89, 90], "13.3": [75, 80, 86, 89, 90, 100, 120]}
 NVCC = r"""#!/bin/sh
 set -eu

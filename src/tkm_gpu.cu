@@ -1285,6 +1285,18 @@ static size_t compute_node_ckpt_save_bytes(const TkmGraph *g, int nid) {
     return total;
 }
 
+// Two channels per lane pay off on sufficiently large query grids.
+// Use the same shape test for workspace sizing and backward dispatch.
+static bool spatial_delta_candidate(const TkmNode *n, bool bf16) {
+    const bool cross = n->op == OP_CROSS_ATTN;
+    const int width = n->head_dim;
+    const int queries = n->H * n->W;
+    // CrossGQA also checks the active context length at launch.
+    if (cross && (!bf16 || queries < 256 || width > 64)) return false;
+    if (!cross && width >= 64) return false;
+    return width <= 32 || queries >= 512 || (queries >= 128 && n->q_heads >= 2);
+}
+
 static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, size_t *ckpt_cur_off) {
     if (!is_node_resource_active(&rt->graph, nid)) return;
     const TkmNode *n = &rt->graph.nodes[nid];
@@ -1739,6 +1751,9 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         CUDA_CHECK(cudaMalloc(&st->d_cross_k, (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
         CUDA_CHECK(cudaMalloc(&st->d_cross_v, (size_t)rt->graph.batch_size * (size_t)kv_cap * (size_t)KV_dim * sizeof(__half)));
         if (rt->training_enabled) {
+            size_t bytes = (size_t)max_q * qh * sizeof(float);
+            if (spatial_delta_candidate(n, rt->compute_dtype == TKM_DTYPE_BF16) && bytes > rt->attn_delta_bytes)
+                rt->attn_delta_bytes = bytes;
             CUDA_CHECK(cudaMalloc(&st->d_cross_lse, (size_t)max_q * (size_t)qh * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&st->d_cross_dq,  (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
             CUDA_CHECK(cudaMalloc(&st->d_cross_do,  (size_t)max_q * (size_t)Q_dim * sizeof(__half)));
@@ -1918,10 +1933,13 @@ static void init_node_resources(TkmRuntime *rt, SgdTensorList *sgd, int nid, siz
         }
     } else if (n->op == OP_GQA_ATTN) {
         size_t lsz = (size_t)rows * n->q_heads * sizeof(float);
-        // A single scratch buffer covers the largest training hook. dQ and
-        // dKV run consecutively on rt->stream, including graph replay.
-        if (st->jit_hook_bwd && st->jit_hook_bwd2 && !st->jit_attn_legacy && lsz > rt->jit_attn_delta_bytes)
-            rt->jit_attn_delta_bytes = lsz;
+        // dQ and dKV run consecutively on rt->stream. A single row
+        // workspace covers every eligible attention node, including replay.
+        const bool hook = st->jit_hook_bwd && st->jit_hook_bwd2;
+        const bool reuse_delta = hook ? !st->jit_attn_legacy
+                                      : spatial_delta_candidate(n, rt->compute_dtype == TKM_DTYPE_BF16);
+        if (rt->training_enabled && reuse_delta && lsz > rt->attn_delta_bytes)
+            rt->attn_delta_bytes = lsz;
         if (share_ckpt_save) {
             st->d_save_istd = (float*)(rt->d_ckpt_aux_arena + *ckpt_cur_off);
             *ckpt_cur_off += (lsz + 255u) & ~(size_t)255u;
@@ -2474,8 +2492,8 @@ static TkmRuntime *tkm_runtime_ignite_mode_dev(const TkmGraph *g_in, const char 
         init_node_resources(rt, &rt->h_sgd, i, off_ptr);
     }
     free(ckpt_blk_offsets);
-    if (rt->jit_attn_delta_bytes)
-        CUDA_CHECK(cudaMalloc(&rt->jit_attn_delta, rt->jit_attn_delta_bytes));
+    if (rt->attn_delta_bytes)
+        CUDA_CHECK(cudaMalloc(&rt->attn_delta, rt->attn_delta_bytes));
     rt->total_sgd_elems = (rt->h_sgd.count > 0) ? rt->h_sgd.offset[rt->h_sgd.count] : 0;
     upload_sgd_tensor_list(rt);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -3376,27 +3394,34 @@ static void exec_cross_attn_bwd(TkmRuntime *rt, int nid, const TkmNode *n, int B
         k_cross_attn_bwd_dkv_h<<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
             st->d_cross_dk, st->d_cross_dv, B_run, q_len, kv_len, qh, kvh, hd, sc);
+    } else if (spatial_delta_candidate(n, is_bf16) && kv_len >= 256) {
+        k_v12_spatial_attn_bwd_dq_h<2><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, rt->attn_delta);
+        k_v12_spatial_attn_bwd_dkv_h<2><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
+            st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, rt->attn_delta);
     } else if (hd <= 128) {
         k_v12_spatial_attn_bwd_dq_h<4><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
         k_v12_spatial_attn_bwd_dkv_h<4><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
     } else if (hd <= 192) {
         k_v12_spatial_attn_bwd_dq_h<6><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
         k_v12_spatial_attn_bwd_dkv_h<6><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
     } else {
         k_v12_spatial_attn_bwd_dq_h<16><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dq, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
         k_v12_spatial_attn_bwd_dkv_h<16><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
             st->d_cross_q, st->d_cross_k, st->d_cross_v, st->d_cross_o, st->d_cross_do, st->d_cross_lse,
-            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16);
+            st->d_cross_dk, st->d_cross_dv, NULL, B_run, q_len, kv_len, qh, kvh, hd, Q_dim, KV_dim, Q_dim, sc, 0, is_bf16, 0.0f, NULL);
     }
 
     if (st->d_dbias) {
@@ -5317,12 +5342,12 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                     void *kargs_q[] = {
                         &Q_p, &K_p, &V_p, &O_p, &dO_p, &lse_p, &hw_p, &hw2_p, &dQ_p, &hdw_p, &hdw2_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
-                        &sc, &caus, &scap, &win, &w2d, &gw, &rt->jit_attn_delta
+                        &sc, &caus, &scap, &win, &w2d, &gw, &rt->attn_delta
                     };
                     const int dq_threads = legacy ? 64 : 64 * tkm_jit_query_groups(hd);
                     CU_CHECK(cuLaunchKernel(rt->nstate[i].jit_hook_bwd, grid_q.x, grid_q.y, 1, dq_threads, 1, 1,
                                             0, (CUstream)rt->stream, kargs_q, NULL));
-                    const void *row_data = legacy ? (const void*)O_p : (const void*)rt->jit_attn_delta;
+                    const void *row_data = legacy ? (const void*)O_p : (const void*)rt->attn_delta;
                     void *kargs_kv[] = {
                         &Q_p, &K_p, &V_p, &row_data, &dO_p, &lse_p, &hw_p, &hw2_p, &dK_p, &dV_p,
                         &B, &Seq, &qh, &kvh, &q_stride, &kv_stride,
@@ -5345,33 +5370,42 @@ void tkm_gpu_execute_backward_pass_ex(TkmRuntime *rt, int start_nid, int accum_p
                     int q_warps  = B * Seq * n->q_heads;
                     int kv_warps = B * Seq * n->kv_heads;
                     int out_stride = n->q_heads * hd;
-                    if (hd <= 128) {
+                    if (spatial_delta_candidate(n, is_bf16)) {
+                        k_v12_spatial_attn_bwd_dq_h<2><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
+                            Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
+                            rt->nstate[i].d_save_istd, dQ_p, NULL,
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, rt->attn_delta);
+                        k_v12_spatial_attn_bwd_dkv_h<2><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
+                            Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
+                            rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, rt->attn_delta);
+                    } else if (hd <= 128) {
                         k_v12_spatial_attn_bwd_dq_h<4><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                         k_v12_spatial_attn_bwd_dkv_h<4><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                     } else if (hd <= 192) {
                         k_v12_spatial_attn_bwd_dq_h<6><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                         k_v12_spatial_attn_bwd_dkv_h<6><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                     } else {
                         k_v12_spatial_attn_bwd_dq_h<16><<<(q_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dQ_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                         k_v12_spatial_attn_bwd_dkv_h<16><<<(kv_warps + 7) / 8, 256, 0, rt->stream>>>(
                             Q_p, K_p, V_p, (const __half*)out_act, (const __half*)dout,
                             rt->nstate[i].d_save_istd, dK_p, dV_p, NULL,
-                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap);
+                            B, Seq, Seq, n->q_heads, n->kv_heads, hd, q_stride, kv_stride, out_stride, sc, 1, is_bf16, n->attn_softcap, NULL);
                     }
                 }
                 break;
@@ -6376,7 +6410,7 @@ void tkm_runtime_free(TkmRuntime *rt) {
     if (rt->d_valid_lbl_cnt) cudaFree(rt->d_valid_lbl_cnt);
     if (rt->d_col_ws)        cudaFree(rt->d_col_ws);
     if (rt->d_w4_dequant_ws) cudaFree(rt->d_w4_dequant_ws);
-    if (rt->jit_attn_delta) cudaFree(rt->jit_attn_delta);
+    if (rt->attn_delta) cudaFree(rt->attn_delta);
     if (rt->d_lora_tmp_ws)   cudaFree(rt->d_lora_tmp_ws);
     if (rt->d_lora_dtmp_ws)  cudaFree(rt->d_lora_dtmp_ws);
     if (rt->d_cublas_ws)     cudaFree(rt->d_cublas_ws);
