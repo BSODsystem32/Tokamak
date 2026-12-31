@@ -148,11 +148,50 @@ extern "C" int tkm_audit_compile_jobs(TkmCompileJob *jobs, int n, int spill, int
     return workers;
 }
 
+// Validate the optimized node before attributing a spill result to a
+// dimension. The generated entry name alone cannot distinguish two widths.
+static bool matches_hook(const TkmNode &n, TkmAuditPart part, int dim) {
+    if (n.dead || n.head_dim != dim) return false;
+    if (part == PART_L1_25_JITWINDOW)
+        return n.op == OP_GQA_ATTN && n.causal && n.sliding_window == 17;
+    if (part == PART_L1_25_JITNONCAUSAL)
+        return n.op == OP_GQA_ATTN && !n.causal && n.sliding_window == 0;
+    return false;
+}
+
+/* A part can reuse a dimension from another part, but every module key
+   must identify one exact source. This also runs without a JSON report. */
+static bool can_add_module(const TkmCompileJob *jobs, int n, TkmAuditPart part, int dim, int bf16) {
+    if (n < 0 || n >= TKM_AUDIT_MODULE_LIMIT || dim <= 0 || (bf16 != 0 && bf16 != 1)) return false;
+    for (int i = 0; i < n; ++i)
+        if (jobs[i].part == part && jobs[i].channels == dim && jobs[i].is_bf16 == bf16) return false;
+    return true;
+}
+
 static void mock_compile(TkmCompileJob *j) {
     j->ok = j->channels != 7;
 }
 
 extern "C" int tkm_audit_scheduler_checks(void) {
+    TkmNode node = {};
+    node.op = OP_GQA_ATTN;
+    node.head_dim = 96;
+    node.causal = 1;
+    node.sliding_window = 17;
+    if (!matches_hook(node, PART_L1_25_JITWINDOW, 96) ||
+        matches_hook(node, PART_L1_25_JITWINDOW, 128)) return 0;
+    node.sliding_window = 0;
+    if (matches_hook(node, PART_L1_25_JITWINDOW, 96)) return 0;
+    TkmCompileJob matrix[TKM_AUDIT_MODULE_LIMIT] = {};
+    for (int i = 0; i < TKM_AUDIT_MODULE_LIMIT; ++i) {
+        if (!can_add_module(matrix, i, PART_L1_25_JITWINDOW, i + 1, 0)) return 0;
+        matrix[i].part = PART_L1_25_JITWINDOW;
+        matrix[i].channels = i + 1;
+    }
+    if (can_add_module(matrix, TKM_AUDIT_MODULE_LIMIT, PART_L1_25_JITWINDOW, 128, 0) ||
+        can_add_module(matrix, 1, PART_L1_25_JITWINDOW, 1, 0) ||
+        !can_add_module(matrix, 1, PART_L1_25_JITWINDOW, 1, 1) ||
+        !can_add_module(matrix, 1, PART_L1_25_TWINGLU, 1, 0)) return 0;
     for (int limit : {1, 4}) {
         TkmCompileJob jobs[17] = {};
         CompilePool pool;
@@ -171,7 +210,8 @@ extern "C" int tkm_audit_scheduler_checks(void) {
 /* =========================================================================
    L1.25  Multi-arch NVRTC SASS zero-spill matrix (Large-C x FP16/BF16)
    ========================================================================= */
-static char *guard_codegen_from_dsl(const char *dsl, int batch) {
+static char *guard_codegen_from_dsl(const char *dsl, int batch, TkmAuditPart hook = PART_ROOT,
+                                    int dim = 0, int bf16 = -1) {
     TkmGraph *g = (TkmGraph*)calloc(1, sizeof(TkmGraph));
     if (!g) return NULL;
     char err[256] = {0};
@@ -182,8 +222,36 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
         return NULL;
     }
     tkm_optimize_and_bind(g);
+    bool valid = bf16 < 0 || g->compute_dtype == (bf16 ? TKM_DTYPE_BF16 : TKM_DTYPE_FP16);
+    int node = -1;
+    if (hook != PART_ROOT) {
+        for (int i = 0; i < g->num_nodes; ++i) {
+            if (!matches_hook(g->nodes[i], hook, dim)) continue;
+            if (node >= 0) valid = false;
+            node = i;
+        }
+        valid = valid && node >= 0;
+    }
+    if (!valid) {
+        tkm_graph_free(g);
+        free(g);
+        return NULL;
+    }
     tkm_plan_memory_ex(g, 1);
     char *src = tkm_codegen_cuda_string(g);
+    if (src && (hook == PART_L1_25_JITWINDOW || hook == PART_L1_25_JITNONCAUSAL)) {
+        // Match all three signatures against the same node and ABI version.
+        const char *passes[] = {"fwd", "bwd_dq", "bwd_dkv"};
+        for (const char *pass : passes) {
+            char entry[80];
+            snprintf(entry, sizeof(entry), "void tkm_jit_attn_%s_n%d_v2(", pass, node);
+            if (!strstr(src, entry)) {
+                free(src);
+                src = NULL;
+                break;
+            }
+        }
+    }
     tkm_graph_free(g);
     free(g);
     return src;
@@ -192,10 +260,33 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch) {
 extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbose) {
     static const int Cs[] = { 24, 128, 512, 514, 1024, 2048, 4096, 8192 };
     enum { NUM_C = sizeof(Cs) / sizeof(Cs[0]), NUM_TPL = 5 };
-    TkmCompileJob jobs[NUM_C * NUM_TPL * 2];
-    char labels[NUM_C * NUM_TPL * 2][96];
+    TkmCompileJob jobs[TKM_AUDIT_MODULE_LIMIT] = {};
+    char labels[TKM_AUDIT_MODULE_LIMIT][96];
     int nj = 0, fails = 0;
     int all_archs = tkm_audit_all_archs();
+
+    auto add = [&](TkmAuditPart part, const char *name, const char *axis, int dim, int dt, const char *dsl) {
+        TKM_AUDIT_REQUIRE(can_add_module(jobs, nj, part, dim, dt));
+        snprintf(labels[nj], sizeof(labels[nj]), "%s %s=%d %s", name, axis, dim, dt ? "BF16" : "FP16");
+        bool hook = part == PART_L1_25_JITWINDOW || part == PART_L1_25_JITNONCAUSAL;
+        char *src = guard_codegen_from_dsl(dsl, 2, hook ? part : PART_ROOT, dim, dt);
+        if (!src) {
+            tkm_audit_replay_part(part);
+            tkm_audit_problem("Codegen failure: %s", labels[nj]);
+            printf("  [L1.25 Codegen FAIL] %s\n", labels[nj]);
+            ++fails;
+            return;
+        }
+        auto &job = jobs[nj];
+        job.label = labels[nj];
+        job.cuda_src = src;
+        job.part = part;
+        job.channels = dim;
+        job.is_bf16 = dt;
+        job.strict_ieee = strict_ieee;
+        job.all_archs = all_archs;
+        ++nj;
+    };
 
     for (int dt = 0; dt < 2; dt++) {
         const char *dtype = dt ? "bf16" : "fp16";
@@ -247,26 +338,30 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
                              C, dtype, C, C, C);
                     break;
                 }
-                char *src = guard_codegen_from_dsl(dsl, 2);
-                snprintf(labels[nj], sizeof(labels[nj]), "%s C=%d %s", tname, C, dt ? "BF16" : "FP16");
-                if (!src) {
-                    tkm_audit_replay_part(templates[tpl]);
-                    tkm_audit_problem("Codegen failure: %s", labels[nj]);
-                    printf("  [L1.25 Codegen FAIL] %s\n", labels[nj]);
-                    fails++;
-                    continue;
-                }
-                TkmCompileJob *j = &jobs[nj];
-                memset(j, 0, sizeof(*j));
-                j->label = labels[nj];
-                j->cuda_src = src;
-                j->part = templates[tpl];
-                j->channels = C;
-                j->is_bf16 = dt;
-                j->strict_ieee = strict_ieee;
-                j->all_archs = all_archs;
-                nj++;
+                add(templates[tpl], tname, "C", C, dt, dsl);
             }
+        }
+        // Use the real head dimension, never a proxy index from Cs.
+        static const struct { TkmAuditPart part; const char *name; int dim; } hooks[] = {
+            {PART_L1_25_JITWINDOW, "JitWindow", 64},
+            {PART_L1_25_JITWINDOW, "JitWindow", 80},
+            {PART_L1_25_JITWINDOW, "JitWindow", 96},
+            {PART_L1_25_JITWINDOW, "JitWindow", 128},
+            {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 128},
+            {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 160},
+            {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 256},
+        };
+        for (const auto &hook : hooks) {
+            if (!tkm_audit_part(hook.part)) continue;
+            int d = hook.dim;
+            char dsl[512];
+            snprintf(dsl, sizeof(dsl),
+                     "defop WindowScore(s) = s * 0.75\ninput: 1x131x%d\ndtype: %s\nflow:\n"
+                     "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
+                     " -> GQA(q=1, kv=1, d=%d, %s, score=WindowScore)\n",
+                     d, dtype, d, d, d, d,
+                     hook.part == PART_L1_25_JITWINDOW ? "causal=true, window=17" : "causal=false");
+            add(hook.part, hook.name, "d", d, dt, dsl);
         }
     }
 

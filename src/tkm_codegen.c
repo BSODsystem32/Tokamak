@@ -8,6 +8,7 @@
  */
 #include "tkm.h"
 #include "tkm_formula.h"
+#include "tkm_jit_attention.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -2215,7 +2216,9 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
         int s_pad  = (hd_p16 > 128) ? 16 : 24;
         int min_cta = (hd_p16 > 128) ? 1 : 2;
         int hd_tiles = hd_p16 / 16;
-        int acc_regs = hd_tiles * 8;
+        const int query_groups = tkm_jit_query_groups(hd);
+        const int query_tiles = (hd_tiles + query_groups - 1) / query_groups;
+        int acc_regs = query_tiles * 8;
         int can_db = (hd <= 128 && (hd % 16) == 0);
         int use_norm = (sp_norm != NULL);
         int score_has_w = (sp_score && (sp_score->res_flags & RES_PARAM_WEIGHT));
@@ -2233,8 +2236,8 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
 
         /* ---- Forward Kernel (Register-Tiled Accumulator, < 48 KB Static Shared Memory) ---- */
         sb_printf(sb,
-            "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
-            "void tkm_jit_attn_fwd_n%d(\n"
+            "extern \"C\" __global__ __launch_bounds__(%d, %d)\n"
+            "void tkm_jit_attn_fwd_n%d_v2(\n"
             "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
             "    __half * __restrict__ out, float * __restrict__ save_lse,\n"
             "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
@@ -2242,16 +2245,19 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
             "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
             "    int q_h = blockIdx.x %% Q_H; int b = blockIdx.x / Q_H; int q_blk = blockIdx.y;\n"
-            "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
-            "    int r_own = lane & 15; int c_half = lane >> 4;\n"
+            "    const int GROUPS = %d; const int TILES = %d;\n"
+            "    int warp_id = (threadIdx.x >> 5) & 1; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
             "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
             "    int out_stride = Q_H * HD;\n"
+            "    const int slice = (tid >> 6) * TILES * 16;\n"
+            /* Lanes 0..15 of each warp access adjacent floats in one row. */
+            "    __shared__ float s_scale[2][16];\n" /* smem-row-only */
             "    float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
             "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
-            "    __shared__ __half s_q[32][%d];\n"
+            "    alignas(16) __shared__ __half s_q[32][%d];\n"
             "%s"
             "    __shared__ float  s_scores[2][16][%d];\n"
-            "    __shared__ __half s_p[2][16][%d];\n"
+            "    alignas(16) __shared__ __half s_p[2][16][%d];\n"
             "    float acc_out[%d];\n"
             "    #pragma unroll\n"
             "    for (int i = 0; i < %d; i++) acc_out[i] = 0.0f;\n"
@@ -2260,7 +2266,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "    const __half *b_v = V_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
             "    __half *b_out = out + (size_t)b * Seq * out_stride;\n"
             "    __half hz = {0};\n"
-            "    for (int i = tid; i < 32 * HD16; i += 64) {\n"
+            "    for (int i = tid; i < 32 * HD16; i += 64 * GROUPS) {\n"
             "        int r = i / HD16, c = i %% HD16; int g_r = q_blk * 32 + r;\n"
             "        s_q[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
             "    }\n"
@@ -2268,10 +2274,11 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             "    float m_row = -1e30f, l_row = 0.0f;\n"
             "    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;\n"
             "    const int num_tiles = (kv_end + 15) >> 4;\n",
-            min_cta, nid, hd, hd_p16, hd_pad, s_pad, def_w_score, def_w_norm,
+            query_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, query_groups, query_tiles,
+            def_w_score, def_w_norm,
             hd_pad,
-            can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    __shared__ __half s_k[1][16][HPAD];\n    __shared__ __half s_v[1][16][HPAD];\n#endif\n"
-                   : "    __shared__ __half s_k[1][16][HPAD];\n    __shared__ __half s_v[1][16][HPAD];\n",
+            can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_k[1][16][HPAD];\n    alignas(16) __shared__ __half s_v[1][16][HPAD];\n#endif\n"
+                   : "    alignas(16) __shared__ __half s_k[1][16][HPAD];\n    alignas(16) __shared__ __half s_v[1][16][HPAD];\n",
             s_pad, s_pad, acc_regs, acc_regs);
 
         if (can_db) {
@@ -2282,7 +2289,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        if (use_cp) {\n"
                 "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, HD, tid);\n"
                 "        } else {\n"
-                "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                 "                int r = i / HD16, c = i %% HD16; int g_r = r;\n"
                 "                s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "                s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2300,7 +2307,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                tkm_cp_async_wait<1>();\n"
                 "            } else { tkm_cp_async_wait<0>(); }\n"
                 "        } else if (t_idx > 0) {\n"
-                "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                 "                int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                 "                s_k[cur][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "                s_v[cur][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2309,7 +2316,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        __syncthreads();\n"
                 "#else\n"
                 "        const int cur = 0;\n"
-                "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                 "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                 "            s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "            s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2320,7 +2327,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             sb_printf(sb,
                 "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
                 "        int kv_base = t_idx * 16; const int cur = 0;\n"
-                "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                 "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                 "            s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "            s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2328,12 +2335,13 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "        __syncthreads();\n");
         }
         sb_printf(sb,
-            "        for (int ks = 0; ks < HD16; ks += 16) {\n"
+            "        #pragma unroll (HD > 192 ? 4 : 0)\n"
+            "        for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
             "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_k[cur][0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
             "        }\n"
             "        __syncwarp();\n"
             "        float alpha_lane = 1.0f;\n"
-            "        if (lane < 16) {\n"
+            "        if (tid < 64 && lane < 16) {\n"
             "            int q_pos = q_base + lane;\n"
             "            float row_max = m_row;\n"
             "            for (int c = 0; c < 16; c++) {\n"
@@ -2367,7 +2375,8 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                }\n"
                 "                s_p[warp_id][lane][c] = __float2half(p_val);\n"
                 "            }\n"
-                "        }\n");
+                "        }\n"
+                "        if (GROUPS > 1) __syncthreads();\n");
         } else {
             sb_printf(sb,
                 "                float v = -1e30f;\n"
@@ -2394,72 +2403,88 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "            }\n"
                 "            l_row = l_row * alpha_lane + row_sum; m_row = row_max;\n"
                 "        }\n"
-                "        float alpha_r = __shfl_sync(0xffffffffu, alpha_lane, r_own);\n"
+                "        if (GROUPS > 1) {\n"
+                "            if (tid < 64 && lane < 16) s_scale[warp_id][lane] = alpha_lane;\n"
+                "            __syncthreads();\n"
+                "            if (lane < 16) alpha_lane = s_scale[warp_id][lane];\n"
+                "        }\n"
+                "        float alpha0 = __shfl_sync(0xffffffffu, alpha_lane, lane >> 2);\n"
+                "        float alpha1 = __shfl_sync(0xffffffffu, alpha_lane, (lane >> 2) + 8);\n"
                 "        #pragma unroll\n"
-                "        for (int i = 0; i < %d; i++) acc_out[i] *= alpha_r;\n", acc_regs);
+                "        for (int i = 0; i < %d; i++) acc_out[i] = __fmul_rn(acc_out[i], (i & 2) ? alpha1 : alpha0);\n", acc_regs);
         }
 
         sb_printf(sb,
             "        __syncwarp();\n"
+            "        #pragma unroll\n"
             "        for (int t = 0; t < %d; t++) {\n"
-            "            tkm_tc_gemm_16x16x16_nn(&s_p[warp_id][0][0], SPAD, &s_v[cur][0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n"
-            "            __syncwarp();\n"
-            "            #pragma unroll\n"
-            "            for (int j = 0; j < 8; j++) acc_out[t * 8 + j] += s_scores[warp_id][r_own][c_half * 8 + j];\n"
-            "            __syncwarp();\n"
+            "            if (slice + t * 16 >= HD16) break;\n"
+            "            tkm_tc_gemm_16x16x16_nn(&s_p[warp_id][0][0], SPAD, &s_v[cur][0][slice + t * 16], HPAD, nullptr, 0, 0, acc_out + t * 8);\n"
             "        }\n"
             "        __syncthreads();\n"
             "    }\n"
             "    float inv_l_lane = %s;\n"
-            "    if (lane < 16 && (q_base + lane) < Seq && save_lse) {\n"
+            "    if (tid < 64 && lane < 16 && (q_base + lane) < Seq && save_lse) {\n"
             "        save_lse[(b * Q_H + q_h) * Seq + q_base + lane] = %s;\n"
             "    }\n"
-            "    float inv_l = __shfl_sync(0xffffffffu, inv_l_lane, r_own);\n"
-            "    if ((q_base + r_own) < Seq) {\n"
-            "        __half *dst_row = b_out + (size_t)(q_base + r_own) * out_stride + q_h * HD;\n"
+            "    if (GROUPS > 1) {\n"
+            "        if (tid < 64 && lane < 16) s_scale[warp_id][lane] = inv_l_lane;\n"
+            "        __syncthreads();\n"
+            "        if (lane < 16) inv_l_lane = s_scale[warp_id][lane];\n"
+            "    }\n"
+            "    float inv0 = __shfl_sync(0xffffffffu, inv_l_lane, lane >> 2);\n"
+            "    float inv1 = __shfl_sync(0xffffffffu, inv_l_lane, (lane >> 2) + 8);\n"
+            "    #pragma unroll\n"
+            "    for (int t = 0; t < %d; t++) {\n"
             "        #pragma unroll\n"
-            "        for (int t = 0; t < %d; t++) {\n"
-            "            #pragma unroll\n"
-            "            for (int j = 0; j < 8; j++) {\n"
-            "                int col = t * 16 + c_half * 8 + j;\n"
-            "                if (col < HD) dst_row[col] = __float2half(acc_out[t * 8 + j] * inv_l);\n"
+            "        for (int j = 0; j < 8; j++) {\n"
+            "            int row = q_base + (lane >> 2) + ((j & 2) << 2);\n"
+            "            int col = slice + t * 16 + (lane & 3) * 2 + (j & 1) + ((j & 4) << 1);\n"
+            "            if (row < Seq && col < HD) {\n"
+            "                size_t pos = (size_t)row * out_stride + q_h * HD + col;\n"
+            "                b_out[pos] = __float2half(acc_out[t * 8 + j] * ((j & 2) ? inv1 : inv0));\n"
             "            }\n"
             "        }\n"
             "    }\n"
             "}\n\n",
-            hd_tiles,
+            query_tiles,
             use_norm ? "1.0f" : "(1.0f / fmaxf(l_row, 1e-20f))",
             use_norm ? "0.0f" : "(m_row + logf(fmaxf(l_row, 1e-20f)))",
-            hd_tiles);
+            query_tiles);
 
         if (include_backward) {
             sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
 
+            // With wide heads, keep dQ resident by distributing columns
+            // over an extra pair of warps. Only the first pair computes dS,
+            // delta and any per-head hook gradients.
             /* ---- Backward dQ (+ optional hook_dw / hook_dw2) Kernel (Register-Tiled, < 48 KB Static Shmem) ---- */
             sb_printf(sb,
-                "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
-                "void tkm_jit_attn_bwd_dq_n%d(\n"
+                "extern \"C\" __global__ __launch_bounds__(%d, %d)\n"
+                "void tkm_jit_attn_bwd_dq_n%d_v2(\n"
                 "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
                 "    const __half * __restrict__ Out_ptr, const __half * __restrict__ dOut_ptr,\n"
                 "    const float * __restrict__ save_lse,\n"
                 "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
                 "    __half * __restrict__ dQ_ptr, float * __restrict__ hook_dw, float * __restrict__ hook_dw2,\n"
                 "    int B, int Seq, int Q_H, int KV_H, int q_row_stride, int kv_row_stride,\n"
-                "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
+                "    float scale, int causal, float softcap, int window, int win_2d, int grid_w,\n"
+                "    float * __restrict__ delta) {\n"
                 "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
                 "    int q_h = blockIdx.x %% Q_H; int b = blockIdx.x / Q_H; int q_blk = blockIdx.y;\n"
-                "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
-                "    int r_own = lane & 15; int c_half = lane >> 4;\n"
+                "    int warp_id = (threadIdx.x >> 5) & 1; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
                 "    int kv_h = q_h / (Q_H / KV_H); int q_base = q_blk * 32 + warp_id * 16;\n"
                 "    int out_stride = Q_H * HD;\n"
+                "    const int GROUPS = %d; const int TILES = %d;\n"
+                "    const int slice = (tid >> 6) * TILES * 16;\n"
                 "    float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
                 "    float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
-                "    __shared__ __half s_q[32][%d];\n"
-                "    __shared__ __half s_do[32][%d];\n"
+                "    alignas(16) __shared__ __half s_q[32][%d];\n"
+                "    alignas(16) __shared__ __half s_do[32][%d];\n"
                 "%s"
                 "    __shared__ float  s_scores[2][16][%d];\n"
                 "    __shared__ float  s_dp[2][16][%d];\n"
-                "    __shared__ __half s_ds[2][16][%d];\n"
+                "    alignas(16) __shared__ __half s_ds[2][16][%d];\n"
                 "    float acc_dq[%d];\n"
                 "    #pragma unroll\n"
                 "    for (int i = 0; i < %d; i++) acc_dq[i] = 0.0f;\n"
@@ -2470,7 +2495,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    const __half *b_do = dOut_ptr + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "    __half *b_dq = dQ_ptr + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
                 "    __half hz = {0};\n"
-                "    for (int i = tid; i < 32 * HD16; i += 64) {\n"
+                "    for (int i = tid; i < 32 * HD16; i += 64 * GROUPS) {\n"
                 "        int r = i / HD16, c = i %% HD16; int g_r = q_blk * 32 + r;\n"
                 "        s_q[r][c]  = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                 "        s_do[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
@@ -2478,19 +2503,20 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    __syncthreads();\n"
                 "    float D_row = 0.0f, lse_row = 0.0f, dw_score_acc = 0.0f, dw_norm_acc = 0.0f;\n"
                 "    (void)dw_score_acc; (void)dw_norm_acc;\n"
-                "    if (lane < 16 && (q_base + lane) < Seq) {\n"
+                "    if (tid < 64 && lane < 16 && (q_base + lane) < Seq) {\n"
                 "        int q_pos = q_base + lane;\n"
                 "        lse_row = save_lse ? save_lse[(b * Q_H + q_h) * Seq + q_pos] : 0.0f;\n"
                 "        for (int d = 0; d < HD; d++) {\n"
                 "            D_row = fmaf(__half2float(b_o[(size_t)q_pos * out_stride + d]), __half2float(s_do[warp_id * 16 + lane][d]), D_row);\n"
                 "        }\n"
+                "        delta[((size_t)b * Q_H + q_h) * Seq + q_pos] = D_row;\n"
                 "    }\n"
                 "    const int kv_end = causal ? (((q_blk + 1) * 32 < Seq) ? ((q_blk + 1) * 32) : Seq) : Seq;\n"
                 "    const int num_tiles = (kv_end + 15) >> 4;\n",
-                min_cta, nid, hd, hd_p16, hd_pad, s_pad, def_w_score, def_w_norm,
+                query_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, query_groups, query_tiles, def_w_score, def_w_norm,
                 hd_pad, hd_pad,
-                can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    __shared__ __half s_kv[16][HPAD];\n#endif\n"
-                       : "    __shared__ __half s_kv[16][HPAD];\n",
+                can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_k[2][16][HPAD];\n    alignas(16) __shared__ __half s_v[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_kv[16][HPAD];\n#endif\n"
+                       : "    alignas(16) __shared__ __half s_kv[16][HPAD];\n",
                 s_pad, s_pad, s_pad, acc_regs, acc_regs);
 
             if (can_db) {
@@ -2501,7 +2527,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "        if (use_cp) {\n"
                     "            tkm_jit_load_pair_16_async(&s_k[0][0][0], &s_v[0][0][0], HPAD, b_k, kv_row_stride, b_v, kv_row_stride, 0, Seq, HD, tid);\n"
                     "        } else {\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = r;\n"
                     "                s_k[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "                s_v[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2519,7 +2545,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "                tkm_cp_async_wait<1>();\n"
                     "            } else { tkm_cp_async_wait<0>(); }\n"
                     "        } else if (t_idx > 0) {\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "                s_k[cur][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "                s_v[cur][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
@@ -2531,7 +2557,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_k[cur][0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
                     "        }\n"
                     "#else\n"
-                    "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "        }\n"
@@ -2540,7 +2566,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "            tkm_tc_gemm_16x16x16_tn(&s_do[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_dp[warp_id][0][0], SPAD, ks > 0);\n"
                     "        }\n"
                     "        __syncthreads();\n"
-                    "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "        }\n"
@@ -2553,27 +2579,29 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 sb_printf(sb,
                     "    for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
                     "        int kv_base = t_idx * 16;\n"
-                    "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "        }\n"
                     "        __syncthreads();\n"
-                    "        for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "        #pragma unroll 1\n"
+                    "        for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
                     "            tkm_tc_gemm_16x16x16_tn(&s_do[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_dp[warp_id][0][0], SPAD, ks > 0);\n"
                     "        }\n"
                     "        __syncthreads();\n"
-                    "        for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "        for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "            int r = i / HD16, c = i %% HD16; int g_r = kv_base + r;\n"
                     "            s_kv[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                     "        }\n"
                     "        __syncthreads();\n"
-                    "        for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "        #pragma unroll 1\n"
+                    "        for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
                     "            tkm_tc_gemm_16x16x16_tn(&s_q[warp_id * 16][ks], HPAD, &s_kv[0][ks], HPAD, &s_scores[warp_id][0][0], SPAD, ks > 0);\n"
                     "        }\n");
             }
             sb_printf(sb,
                 "        __syncwarp();\n"
-                "        if (lane < 16) {\n"
+                "        if (tid < 64 && lane < 16) {\n"
                 "            int q_pos = q_base + lane;\n"
                 "            for (int c = 0; c < 16; c++) {\n"
                 "                int key_pos = kv_base + c;\n"
@@ -2638,34 +2666,33 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                s_ds[warp_id][lane][c] = __float2half(ds_val);\n"
                 "            }\n"
                 "        }\n"
-                "        __syncwarp();\n"
+                "        if (GROUPS > 1) __syncthreads(); else __syncwarp();\n"
+                "        #pragma unroll\n"
                 "        for (int t = 0; t < %d; t++) {\n"
+                "            if (slice + t * 16 >= HD16) break;\n"
                 "%s"
-                "            __syncwarp();\n"
-                "            #pragma unroll\n"
-                "            for (int j = 0; j < 8; j++) acc_dq[t * 8 + j] += s_scores[warp_id][r_own][c_half * 8 + j];\n"
-                "            __syncwarp();\n"
                 "        }\n"
                 "        __syncthreads();\n"
                 "    }\n"
-                "    if ((q_base + r_own) < Seq) {\n"
-                "        __half *dst_row = b_dq + (size_t)(q_base + r_own) * q_row_stride;\n"
+                "    #pragma unroll\n"
+                "    for (int t = 0; t < %d; t++) {\n"
                 "        #pragma unroll\n"
-                "        for (int t = 0; t < %d; t++) {\n"
-                "            #pragma unroll\n"
-                "            for (int j = 0; j < 8; j++) {\n"
-                "                int col = t * 16 + c_half * 8 + j;\n"
-                "                if (col < HD) dst_row[col] = __float2half(__half2float(dst_row[col]) + acc_dq[t * 8 + j]);\n"
+                "        for (int j = 0; j < 8; j++) {\n"
+                "            int row = q_base + (lane >> 2) + ((j & 2) << 2);\n"
+                "            int col = slice + t * 16 + (lane & 3) * 2 + (j & 1) + ((j & 4) << 1);\n"
+                "            if (row < Seq && col < HD) {\n"
+                "                size_t pos = (size_t)row * q_row_stride + col;\n"
+                "                b_dq[pos] = __float2half(__half2float(b_dq[pos]) + acc_dq[t * 8 + j]);\n"
                 "            }\n"
                 "        }\n"
                 "    }\n",
-                hd_tiles,
-                can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_k[cur][0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n#else\n            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_kv[0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n#endif\n"
-                       : "            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_kv[0][t * 16], HPAD, &s_scores[warp_id][0][0], SPAD, 0);\n",
-                hd_tiles);
+                query_tiles,
+                can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_k[cur][0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dq + t * 8);\n#else\n            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_kv[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dq + t * 8);\n#endif\n"
+                       : "            tkm_tc_gemm_16x16x16_nn(&s_ds[warp_id][0][0], SPAD, &s_kv[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dq + t * 8);\n",
+                query_tiles);
             if (score_has_w) {
                 sb_printf(sb,
-                    "    if (hook_dw) {\n"
+                    "    if (tid < 64 && hook_dw) {\n"
                     "        if (lane >= 16) dw_score_acc = 0.0f;\n"
                     "        for (int sh = 16; sh >= 1; sh >>= 1) dw_score_acc += __shfl_xor_sync(0xffffffffu, dw_score_acc, sh);\n"
                     "        if (lane == 0) atomicAdd(&hook_dw[q_h], dw_score_acc);\n"
@@ -2673,7 +2700,7 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             }
             if (norm_has_w) {
                 sb_printf(sb,
-                    "    if (hook_dw2) {\n"
+                    "    if (tid < 64 && hook_dw2) {\n"
                     "        if (lane >= 16) dw_norm_acc = 0.0f;\n"
                     "        for (int sh = 16; sh >= 1; sh >>= 1) dw_norm_acc += __shfl_xor_sync(0xffffffffu, dw_norm_acc, sh);\n"
                     "        if (lane == 0) atomicAdd(&hook_dw2[q_h], dw_norm_acc);\n"
@@ -2681,12 +2708,19 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
             }
             sb_printf(sb, "}\n\n");
 
+            /* Two warps produce each 32 x 16 score tile exactly once. Above
+               D80 extra pairs of warps handle disjoint gradient columns,
+               sharing scores through a CTA barrier. Keep gradient tiles
+               in the warp's native accumulator layout until final stores. */
+            const int dkv_groups = tkm_jit_dkv_groups(hd);
+            const int dkv_db = can_db && dkv_groups == 1;
+            const int dkv_tiles = (hd_tiles + dkv_groups - 1) / dkv_groups;
             /* ---- Backward dKV Kernel (Register-Tiled, < 48 KB Static Shmem for HD <= 256) ---- */
             sb_printf(sb,
-                "extern \"C\" __global__ __launch_bounds__(64, %d)\n"
-                "void tkm_jit_attn_bwd_dkv_n%d(\n"
+                "extern \"C\" __global__ __launch_bounds__(%d, %d)\n"
+                "void tkm_jit_attn_bwd_dkv_n%d_v2(\n"
                 "    const __half * __restrict__ Q_ptr, const __half * __restrict__ K_ptr, const __half * __restrict__ V_ptr,\n"
-                "    const __half * __restrict__ Out_ptr, const __half * __restrict__ dOut_ptr,\n"
+                "    const float * __restrict__ delta, const __half * __restrict__ dOut_ptr,\n"
                 "    const float * __restrict__ save_lse,\n"
                 "    const float * __restrict__ hook_w, const float * __restrict__ hook_w2,\n"
                 "    __half * __restrict__ dK_ptr, __half * __restrict__ dV_ptr,\n"
@@ -2694,59 +2728,59 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "    float scale, int causal, float softcap, int window, int win_2d, int grid_w) {\n"
                 "    const int HD = %d; const int HD16 = %d; const int HPAD = %d; const int SPAD = %d;\n"
                 "    int kv_h = blockIdx.x %% KV_H; int b = blockIdx.x / KV_H; int kv_blk = blockIdx.y;\n"
-                "    int warp_id = threadIdx.x >> 5; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
-                "    int r_own = lane & 15; int c_half = lane >> 4;\n"
+                "    int warp_id = (threadIdx.x >> 5) & 1; int lane = threadIdx.x & 31; int tid = threadIdx.x;\n"
+                "    const int GROUPS = %d; const int TILES = %d;\n"
                 "    int group_g = Q_H / KV_H; int kv_base = kv_blk * 32 + warp_id * 16;\n"
                 "    int out_stride = Q_H * HD;\n"
-                "    __shared__ __half s_k[32][%d];\n"
-                "    __shared__ __half s_v[32][%d];\n"
+                "    alignas(16) __shared__ __half s_k[32][%d];\n"
+                "    alignas(16) __shared__ __half s_v[32][%d];\n"
                 "%s"
                 "    __shared__ float  s_D[16];\n"
                 "    __shared__ float  s_lse[16];\n"
                 "    __shared__ float  s_st[2][16][%d];\n"
                 "    __shared__ float  s_dpt[2][16][%d];\n"
-                "    __shared__ __half s_pt[2][16][%d];\n"
-                "    __shared__ __half s_dst[2][16][%d];\n"
+                "    alignas(16) __shared__ __half s_pt[2][16][%d];\n"
+                "    alignas(16) __shared__ __half s_dst[2][16][%d];\n"
                 "    float acc_dk[%d];\n"
                 "    float acc_dv[%d];\n"
-                "    #pragma unroll\n"
-                "    for (int i = 0; i < %d; i++) { acc_dk[i] = 0.0f; acc_dv[i] = 0.0f; }\n"
                 "    const __half *b_k  = K_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    const __half *b_v  = V_ptr  + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    __half *b_dk = dK_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    __half *b_dv = dV_ptr + (size_t)b * Seq * kv_row_stride + kv_h * HD;\n"
                 "    __half hz = {0};\n"
-                "    for (int i = tid; i < 32 * HD16; i += 64) {\n"
+                "    for (int i = tid; i < 32 * HD16; i += 64 * GROUPS) {\n"
                 "        int r = i / HD16, c = i %% HD16; int g_r = kv_blk * 32 + r;\n"
                 "        s_k[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_k[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "        s_v[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_v[(size_t)g_r * kv_row_stride + c]) : hz;\n"
                 "    }\n"
                 "    __syncthreads();\n"
+                "    const int slice = (tid >> 6) * TILES * 16;\n"
+                "    #pragma unroll\n"
+                "    for (int i = 0; i < %d; i++) { acc_dk[i] = 0.0f; acc_dv[i] = 0.0f; }\n"
                 "    for (int g = 0; g < group_g; g++) {\n"
                 "        int q_h = kv_h * group_g + g;\n"
                 "        float w_score = hook_w  ? hook_w[q_h]  : %.9ef; (void)w_score;\n"
                 "        float w_norm  = hook_w2 ? hook_w2[q_h] : %.9ef; (void)w_norm;\n"
                 "        const __half *b_q  = Q_ptr    + (size_t)b * Seq * q_row_stride + q_h * HD;\n"
-                "        const __half *b_o  = Out_ptr  + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "        const __half *b_do = dOut_ptr + (size_t)b * Seq * out_stride + q_h * HD;\n"
                 "        const int q_start = causal ? (kv_blk * 32) : 0;\n"
                 "        if (q_start >= Seq) continue;\n"
                 "        const int num_tiles = (Seq - q_start + 15) >> 4;\n",
-                min_cta, nid, hd, hd_p16, hd_pad, s_pad,
+                dkv_groups * 64, min_cta, nid, hd, hd_p16, hd_pad, s_pad, dkv_groups, dkv_tiles,
                 hd_pad, hd_pad,
-                can_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_q[2][16][HPAD];\n    alignas(16) __shared__ __half s_do[2][16][HPAD];\n#else\n    __shared__ __half s_qdo[16][HPAD];\n#endif\n"
-                       : "    __shared__ __half s_qdo[16][HPAD];\n",
-                s_pad, s_pad, s_pad, s_pad, acc_regs, acc_regs, acc_regs,
+                dkv_db ? "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n    alignas(16) __shared__ __half s_q[2][16][HPAD];\n    alignas(16) __shared__ __half s_do[2][16][HPAD];\n#else\n    alignas(16) __shared__ __half s_qdo[16][HPAD];\n#endif\n"
+                       : "    alignas(16) __shared__ __half s_qdo[16][HPAD];\n",
+                s_pad, s_pad, s_pad, s_pad, dkv_tiles * 8, dkv_tiles * 8, dkv_tiles * 8,
                 def_w_score, def_w_norm);
 
-            if (can_db) {
+            if (dkv_db) {
                 sb_printf(sb,
                     "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
                     "        const int use_cp = ((((unsigned long long)b_q | (unsigned long long)b_do) & 15ULL) == 0ULL) && ((q_row_stride & 7) == 0) && ((out_stride & 7) == 0);\n"
                     "        if (use_cp) {\n"
                     "            tkm_jit_load_pair_16_async(&s_q[0][0][0], &s_do[0][0][0], HPAD, b_q, q_row_stride, b_do, out_stride, q_start, Seq, HD, tid);\n"
                     "        } else {\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_start + r;\n"
                     "                s_q[0][r][c]  = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "                s_do[0][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
@@ -2760,56 +2794,46 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                     "            if (use_cp && (t_idx + 1 < num_tiles)) {\n"
                     "                tkm_jit_load_pair_16_async(&s_q[cur ^ 1][0][0], &s_do[cur ^ 1][0][0], HPAD, b_q, q_row_stride, b_do, out_stride, q_base + 16, Seq, HD, tid);\n"
                     "            } else if (!use_cp && t_idx > 0) {\n"
-                    "                for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "                for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                    int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                    s_q[cur][r][c]  = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "                    s_do[cur][r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
                     "                }\n"
                     "            }\n"
                     "            if (tid < 16) {\n"
-                    "                int q_pos = q_base + tid; float dv = 0.0f;\n"
-                    "                if (q_pos < Seq) {\n"
-                    "                    s_lse[tid] = save_lse ? save_lse[(b * Q_H + q_h) * Seq + q_pos] : 0.0f;\n"
-                    "                    for (int d = 0; d < HD; d++) {\n"
-                    "                        dv = fmaf(__half2float(__ldg(&b_o[(size_t)q_pos * out_stride + d])),\n"
-                    "                                  __half2float(__ldg(&b_do[(size_t)q_pos * out_stride + d])), dv);\n"
-                    "                    }\n"
-                    "                } else { s_lse[tid] = 0.0f; }\n"
-                    "                s_D[tid] = dv;\n"
+                    "                int q_pos = q_base + tid;\n"
+                    "                size_t row = ((size_t)b * Q_H + q_h) * Seq + q_pos;\n"
+                    "                s_lse[tid] = (q_pos < Seq && save_lse) ? save_lse[row] : 0.0f;\n"
+                    "                s_D[tid] = q_pos < Seq ? delta[row] : 0.0f;\n"
                     "            }\n"
                     "            if (use_cp) { if (t_idx + 1 < num_tiles) tkm_cp_async_wait<1>(); else tkm_cp_async_wait<0>(); }\n"
                     "            __syncthreads();\n"
-                    "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "            #pragma unroll 1\n            for (int ks = 0; ks < HD16; ks += 16) {\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_k[warp_id * 16][ks], HPAD, &s_q[cur][0][ks], HPAD, &s_st[warp_id][0][0], SPAD, ks > 0);\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_v[warp_id * 16][ks], HPAD, &s_do[cur][0][ks], HPAD, &s_dpt[warp_id][0][0], SPAD, ks > 0);\n"
                     "            }\n"
                     "#else\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "            }\n"
                     "            if (tid < 16) {\n"
-                    "                int q_pos = q_base + tid; float dv = 0.0f;\n"
-                    "                if (q_pos < Seq) {\n"
-                    "                    s_lse[tid] = save_lse ? save_lse[(b * Q_H + q_h) * Seq + q_pos] : 0.0f;\n"
-                    "                    for (int d = 0; d < HD; d++) {\n"
-                    "                        dv = fmaf(__half2float(__ldg(&b_o[(size_t)q_pos * out_stride + d])),\n"
-                    "                                  __half2float(__ldg(&b_do[(size_t)q_pos * out_stride + d])), dv);\n"
-                    "                    }\n"
-                    "                } else { s_lse[tid] = 0.0f; }\n"
-                    "                s_D[tid] = dv;\n"
+                    "                int q_pos = q_base + tid;\n"
+                    "                size_t row = ((size_t)b * Q_H + q_h) * Seq + q_pos;\n"
+                    "                s_lse[tid] = (q_pos < Seq && save_lse) ? save_lse[row] : 0.0f;\n"
+                    "                s_D[tid] = q_pos < Seq ? delta[row] : 0.0f;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "            #pragma unroll 1\n            for (int ks = 0; ks < HD16; ks += 16) {\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_k[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_st[warp_id][0][0], SPAD, ks > 0);\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "            #pragma unroll 1\n            for (int ks = 0; ks < HD16; ks += 16) {\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_v[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_dpt[warp_id][0][0], SPAD, ks > 0);\n"
                     "            }\n"
                     "#endif\n");
@@ -2817,38 +2841,33 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 sb_printf(sb,
                     "        for (int t_idx = 0; t_idx < num_tiles; t_idx++) {\n"
                     "            int q_base = q_start + t_idx * 16;\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "            }\n"
                     "            if (tid < 16) {\n"
-                    "                int q_pos = q_base + tid; float dv = 0.0f;\n"
-                    "                if (q_pos < Seq) {\n"
-                    "                    s_lse[tid] = save_lse ? save_lse[(b * Q_H + q_h) * Seq + q_pos] : 0.0f;\n"
-                    "                    for (int d = 0; d < HD; d++) {\n"
-                    "                        dv = fmaf(__half2float(__ldg(&b_o[(size_t)q_pos * out_stride + d])),\n"
-                    "                                  __half2float(__ldg(&b_do[(size_t)q_pos * out_stride + d])), dv);\n"
-                    "                    }\n"
-                    "                } else { s_lse[tid] = 0.0f; }\n"
-                    "                s_D[tid] = dv;\n"
+                    "                int q_pos = q_base + tid;\n"
+                    "                size_t row = ((size_t)b * Q_H + q_h) * Seq + q_pos;\n"
+                    "                s_lse[tid] = (q_pos < Seq && save_lse) ? save_lse[row] : 0.0f;\n"
+                    "                s_D[tid] = q_pos < Seq ? delta[row] : 0.0f;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "            #pragma unroll 1\n            for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_k[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_st[warp_id][0][0], SPAD, ks > 0);\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_do[(size_t)g_r * out_stride + c]) : hz;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int ks = 0; ks < HD16; ks += 16) {\n"
+                    "            #pragma unroll 1\n            for (int ks = 0; ks < HD16 && (GROUPS == 1 || tid < 64); ks += 16) {\n"
                     "                tkm_tc_gemm_16x16x16_tn(&s_v[warp_id * 16][ks], HPAD, &s_qdo[0][ks], HPAD, &s_dpt[warp_id][0][0], SPAD, ks > 0);\n"
                     "            }\n");
             }
             sb_printf(sb,
                 "            __syncwarp();\n"
-                "            if (lane < 16) {\n"
+                "            if ((GROUPS == 1 || tid < 64) && lane < 16) {\n"
                 "                int key_pos = kv_base + lane;\n"
                 "                for (int c = 0; c < 16; c++) {\n"
                 "                    int q_pos = q_base + c;\n"
@@ -2904,91 +2923,64 @@ static void emit_jit_attention_hooks(const TkmGraph *g, StrBuf *sb, int include_
                 "                    s_dst[warp_id][lane][c] = __float2half(ds_val);\n"
                 "                }\n"
                 "            }\n"
-                "            __syncwarp();\n");
-            if (can_db) {
+                "            if (GROUPS > 1) __syncthreads(); else __syncwarp();\n");
+            if (dkv_db) {
                 sb_printf(sb,
                     "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)\n"
-                    "            for (int t = 0; t < %d; t++) {\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_do[cur][0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dv[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_q[cur][0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dk[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
+                    "            #pragma unroll\n            for (int t = 0; t < %d; t++) {\n                if (slice + t*16 >= HD16) break;\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_do[cur][0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dv + t * 8);\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_q[cur][0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dk + t * 8);\n"
                     "            }\n"
                     "#else\n"
-                    "            for (int t = 0; t < %d; t++) {\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dv[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
+                    "            #pragma unroll\n            for (int t = 0; t < %d; t++) {\n                if (slice + t*16 >= HD16) break;\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_qdo[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dv + t * 8);\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int t = 0; t < %d; t++) {\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dk[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
+                    "            #pragma unroll\n            for (int t = 0; t < %d; t++) {\n                if (slice + t*16 >= HD16) break;\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_qdo[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dk + t * 8);\n"
                     "            }\n"
                     "#endif\n"
                     "            __syncthreads();\n"
                     "        }\n"
-                    "    }\n", hd_tiles, hd_tiles, hd_tiles);
+                    "    }\n", dkv_tiles, dkv_tiles, dkv_tiles);
             } else {
                 sb_printf(sb,
-                    "            for (int t = 0; t < %d; t++) {\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dv[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
+                    "            #pragma unroll\n            for (int t = 0; t < %d; t++) {\n                if (slice + t*16 >= HD16) break;\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_pt[warp_id][0][0], SPAD, &s_qdo[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dv + t * 8);\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int i = tid; i < 16 * HD16; i += 64) {\n"
+                    "            for (int i = tid; i < 16 * HD16; i += 64 * GROUPS) {\n"
                     "                int r = i / HD16, c = i %% HD16; int g_r = q_base + r;\n"
                     "                s_qdo[r][c] = (g_r < Seq && c < HD) ? __ldg(&b_q[(size_t)g_r * q_row_stride + c]) : hz;\n"
                     "            }\n"
                     "            __syncthreads();\n"
-                    "            for (int t = 0; t < %d; t++) {\n"
-                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_qdo[0][t * 16], HPAD, &s_st[warp_id][0][0], SPAD, 0);\n"
-                    "                __syncwarp();\n"
-                    "                #pragma unroll\n"
-                    "                for (int j = 0; j < 8; j++) acc_dk[t * 8 + j] += s_st[warp_id][r_own][c_half * 8 + j];\n"
-                    "                __syncwarp();\n"
+                    "            #pragma unroll\n            for (int t = 0; t < %d; t++) {\n                if (slice + t*16 >= HD16) break;\n"
+                    "                tkm_tc_gemm_16x16x16_nn(&s_dst[warp_id][0][0], SPAD, &s_qdo[0][slice + t * 16], HPAD, nullptr, 0, 0, acc_dk + t * 8);\n"
                     "            }\n"
                     "            __syncthreads();\n"
                     "        }\n"
-                    "    }\n", hd_tiles, hd_tiles);
+                    "    }\n", dkv_tiles, dkv_tiles);
             }
             sb_printf(sb,
-                "    if ((kv_base + r_own) < Seq) {\n"
-                "        __half *dst_k = b_dk + (size_t)(kv_base + r_own) * kv_row_stride;\n"
-                "        __half *dst_v = b_dv + (size_t)(kv_base + r_own) * kv_row_stride;\n"
+                "    #pragma unroll\n"
+                "    for (int t = 0; t < %d; t++) {\n"
                 "        #pragma unroll\n"
-                "        for (int t = 0; t < %d; t++) {\n"
-                "            #pragma unroll\n"
-                "            for (int j = 0; j < 8; j++) {\n"
-                "                int col = t * 16 + c_half * 8 + j;\n"
-                "                if (col < HD) {\n"
-                "                    dst_k[col] = __float2half(__half2float(dst_k[col]) + acc_dk[t * 8 + j]);\n"
-                "                    dst_v[col] = __float2half(__half2float(dst_v[col]) + acc_dv[t * 8 + j]);\n"
-                "                }\n"
+                "        for (int j = 0; j < 8; j++) {\n"
+                "            int row = kv_base + (lane >> 2) + ((j & 2) << 2);\n"
+                "            int col = slice + t * 16 + (lane & 3) * 2 + (j & 1) + ((j & 4) << 1);\n"
+                "            if (row < Seq && col < HD) {\n"
+                "                size_t pos = (size_t)row * kv_row_stride + col;\n"
+                "                b_dk[pos] = __float2half(__half2float(b_dk[pos]) + acc_dk[t * 8 + j]);\n"
+                "                b_dv[pos] = __float2half(__half2float(b_dv[pos]) + acc_dv[t * 8 + j]);\n"
                 "            }\n"
                 "        }\n"
                 "    }\n"
-                "}\n"
-                "#endif\n\n", hd_tiles);
+                "}\n#endif\n\n", dkv_tiles);
         }
 
         free(dscore_ds); free(dscore_dw); free(dnorm_ds); free(dnorm_dw);

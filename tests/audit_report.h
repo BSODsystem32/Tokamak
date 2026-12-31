@@ -176,7 +176,7 @@ static struct {
     TkmAuditPart part;
     int channels, bf16;
     int sms[TKM_AUDIT_TARGET_LIMIT];
-} matrix[80]; /* 8 channel counts x 5 templates x 2 dtypes */
+} matrix[TKM_AUDIT_MODULE_LIMIT];
 static int nvrtc_major, nvrtc_minor;
 
 void tkm_audit_record_targets(const TkmCompileJob *jobs, int count, int major, int minor) {

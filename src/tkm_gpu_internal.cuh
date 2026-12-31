@@ -334,6 +334,7 @@ struct NodeGpuState {
     CUfunction jit_hook_fwd;
     CUfunction jit_hook_bwd;
     CUfunction jit_hook_bwd2;
+    bool jit_attn_legacy;
     CUfunction jit_gdn_gate_fwd;
     CUfunction jit_gdn_gate_bwd;
     float    *d_hook_w,  *d_vhook_w,  *d_v2hook_w,  *d_dhook_w;
@@ -563,6 +564,8 @@ struct TkmRuntime {
     int             use_i32_labels;
     __half         *d_col_ws;
     __half         *d_w4_dequant_ws;
+    float          *jit_attn_delta;
+    size_t          jit_attn_delta_bytes;
     size_t          w4_dequant_ws_elems;
     __half         *d_lora_tmp_ws;
     __half         *d_lora_dtmp_ws;

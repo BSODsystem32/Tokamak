@@ -107,6 +107,8 @@ AUDIT_CASE("L1.46", "Paged KV publication and rollback (paged_publish)", "paged_
            "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "Paged_KV_publication_and_rollback", test_paged_publish)
 AUDIT_CASE("L1.48", "GPU sampling rank and nucleus boundaries (sampling_candidates)", "sampling_candidates,sampler", LATEST,
            "gpu", "runtime", "medium", "cpu,gpu", "default,strict", "GPU_sampling_rank_and_nucleus_boundaries", test_sampling_candidates)
+AUDIT_CASE("L1.50", "JIT attention dKV gradient tiles (jit_dkv)", "jit_dkv,attention,gradient", LATEST,
+           "gpu,nvrtc", "numerical", "medium", "cpu,gpu,nvrtc", "default,strict", "JIT_attention_dKV_gradient_tiles", test_jit_dkv_slices)
 AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST | BENCH,
            "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
 AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,

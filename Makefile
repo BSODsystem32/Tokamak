@@ -45,7 +45,8 @@ LIB_CU_SRCS := src/tkm_nvrtc.cu \
                src/tkm_multigpu.cu
 
 LIB_C_HDRS := include/tkm.h \
-              src/tkm_formula.h
+              src/tkm_formula.h \
+              src/tkm_jit_attention.h
 
 LIB_CU_HDRS := $(LIB_C_HDRS) \
                src/tkm_gpu_internal.cuh \

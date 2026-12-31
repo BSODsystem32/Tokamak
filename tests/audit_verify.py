@@ -57,6 +57,10 @@ def modules():
                 if (kind == "FusedCtaNormAct" and channels > 4096) or (kind == "QKNorm" and channels > 512):
                     continue
                 yield "L1.25." + kind, channels, dtype
+        for kind, dims in (("JitWindow", (64, 80, 96, 128)),
+                           ("JitNonCausal", (128, 160, 256))):
+            for dim in dims:
+                yield "L1.25." + kind, dim, dtype
 
 
 def check_spill(cases, log, cuda, full):

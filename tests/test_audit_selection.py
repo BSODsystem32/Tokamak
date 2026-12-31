@@ -38,7 +38,8 @@ def check(exe, gpu):
     if "0 failures across 1 case(s)" not in result or "[PASS]" not in result:
         raise AssertionError("selected host case did not execute")
     check_list(exe, {"L1.25." + name for name in
-                     ("StandaloneNorm", "FusedCtaNormAct", "AdaLN", "QKNorm", "TwinGLU")},
+                     ("StandaloneNorm", "FusedCtaNormAct", "AdaLN", "QKNorm", "TwinGLU",
+                      "JitWindow", "JitNonCausal")},
                "--headless", "--subcases", "--case", "L1.25")
     check_list(exe, {"L2.Host.FD64", "L2.Host.MRoPE", "L2.Host.Norm", "L2.Host.Pool", "L2.Controls"},
                "--headless", "--subcases", "--case", "L2.math")
