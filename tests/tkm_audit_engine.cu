@@ -7682,6 +7682,49 @@ extern "C" int test_1_18_v13_0_bf16_fp8_and_multigpu(int strict_ieee, int verbos
     return fails;
 }
 
+/* A parameter may shadow the kernel's tid or have no CUDA declaration.
+   Check both components of each float2 and the full parameter reduction. */
+static int check_named_defop_input(int strict, int bf16, int weighted) {
+    constexpr int C = 64, rows = 7, n = rows * C;
+    char dsl[256];
+    snprintf(dsl, sizeof(dsl), "%sdtype: %s\ninput: 1x7x64\nflow:\n  a: TinyStep\n",
+             weighted ? "defop TinyStep(t,w=1.0) = t * t + t * w\n"
+                      : "defop TinyStep(tid) = tid * tid + tid * 0.5\n",
+             bf16 ? "bf16" : "fp16");
+    TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict);
+    if (!rt) return 0;
+    float x[n], y[n], dy[n], dx[n], w[C], dw[C], ref_dw[C] = {};
+    for (int c = 0; c < C; ++c) {
+        w[c] = weighted ? (c % 5 - 2) * 0.25f : 0.5f;
+        dw[c] = -9999.0f;
+    }
+    for (int i = 0; i < n; ++i) {
+        x[i] = (i % 9 - 4) * 0.25f;
+        dy[i] = (i % 7 - 3) * 0.5f;
+        ref_dw[i % C] += x[i] * dy[i];
+    }
+    int ok = (!weighted || tkm_audit_write_node_weights(rt, 1, NULL, NULL, w, NULL)) &&
+             tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1, NULL) &&
+             tkm_audit_read_arena_f32(rt, 1, 0, y, n) &&
+             tkm_audit_read_arena_f32(rt, 0, 1, dx, n) &&
+             (!weighted || tkm_audit_read_node_grads(rt, 1, NULL, NULL, dw, NULL));
+    // All inputs, intermediate values and sums are exact in both formats.
+    for (int i = 0; ok && i < n; ++i) {
+        float wi = w[i % C];
+        float ref_y = x[i] * x[i] + x[i] * wi;
+        float ref_dx = dy[i] * (2.0f * x[i] + wi);
+        ok = y[i] == ref_y && dx[i] == ref_dx;
+        if (!ok) fprintf(stderr, "  [defop] i=%d y=%g expected=%g dx=%g expected=%g\n",
+                         i, y[i], ref_y, dx[i], ref_dx);
+    }
+    for (int c = 0; ok && weighted && c < C; ++c) {
+        ok = dw[c] == ref_dw[c];
+        if (!ok) fprintf(stderr, "  [defop] c=%d dw=%g expected=%g\n", c, dw[c], ref_dw[c]);
+    }
+    tkm_runtime_free(rt);
+    return ok;
+}
+
 extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbose) {
     int fails = 0;
     (void)strict_ieee;
@@ -7740,6 +7783,16 @@ extern "C" int test_1_19_v13_2_custom_ops_and_jit_opt(int strict_ieee, int verbo
     /* 2. Graph-Scoped DSL defop isolation + GPU training + Twin-Branch fusion + where()/sigmoid() */
     if (tkm_audit_part(PART_L1_19_DEFOP)) {
         int defop_ok = 1;
+        int has_bf16 = tkm_audit_supports_bf16();
+        for (int bf16 = 0; bf16 <= has_bf16; ++bf16) {
+            for (int weighted = 0; weighted < 2; ++weighted) {
+                if (!check_named_defop_input(strict_ieee, bf16, weighted)) {
+                    fprintf(stderr, "  [FAIL] Named defop input (%s, weighted=%d)\n",
+                            bf16 ? "bf16" : "fp16", weighted);
+                    defop_ok = 0;
+                }
+            }
+        }
         const char *dsl_a =
             "defop MyAct(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
             "defop MyParamAct(x, w) = x * tanh(log1p(exp(w * x)))\n"

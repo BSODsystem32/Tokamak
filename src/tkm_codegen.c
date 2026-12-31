@@ -617,6 +617,14 @@ static void emit_qkv_prep_plasma_group(const TkmGraph *g, const PlasmaGroup *pg,
     sb_printf(sb, "    }\n}\n#endif\n\n");
 }
 
+/* The shorthand formula emitter only binds x and w. Other declared
+   input names must be resolved before entering the CUDA scope, where
+   names such as tid already refer to kernel locals. */
+static int needs_named_input(const TkmOpSpec *spec) {
+    return spec->op == OP_USER_FLUID && spec->num_inputs == 1 &&
+           spec->num_params > 0 && strcmp(spec->param_names[0], "x") != 0;
+}
+
 static void emit_multivar_pair_fwd(StrBuf *sb, const TkmOpSpec *spec,
                                    const char *out_var, const char *in0_var,
                                    const char *in1_var, const char *in2_var,
@@ -653,6 +661,7 @@ static void emit_multivar_pair_fwd(StrBuf *sb, const TkmOpSpec *spec,
     char *cx = tkm_formula_emit_cuda_vars_cse(exprs, dx_arr, asgns, 1, vnames, cnames_x, nv, indent);
     char *cy = tkm_formula_emit_cuda_vars_cse(exprs, dy_arr, asgns, 1, vnames, cnames_y, nv, indent);
     if (cx && cy) sb_printf(sb, "%s\n%s\n", cx, cy);
+    else sb->oom = 1;  /* Never silently drop a formula. */
     free(cx); free(cy);
 }
 
@@ -733,6 +742,7 @@ static void emit_multivar_pair_bwd(StrBuf *sb, const TkmOpSpec *spec,
         char *cx = tkm_formula_emit_cuda_vars_cse(exprs, dstx, asgx, ns, vnames, cnames_x, nv, indent);
         char *cy = tkm_formula_emit_cuda_vars_cse(exprs, dsty, asgy, ns, vnames, cnames_y, nv, indent);
         if (cx && cy) sb_printf(sb, "%s\n%s\n", cx, cy);
+        else sb->oom = 1;  /* Never silently drop a formula. */
         free(cx); free(cy);
     }
 }
@@ -812,6 +822,9 @@ static void emit_node_fwd_pointwise_or_subwarp(const TkmGraph *g, StrBuf *sb, co
             }
             emit_multivar_pair_fwd(sb, spec, "v", "v", "sk1",
                                    (spec->num_inputs >= 3 && n->in2 >= 0) ? "sk2" : NULL,
+                                   (f & RES_PARAM_WEIGHT) ? "w" : NULL, "                ");
+        } else if (needs_named_input(spec)) {
+            emit_multivar_pair_fwd(sb, spec, "v", "v", NULL, NULL,
                                    (f & RES_PARAM_WEIGHT) ? "w" : NULL, "                ");
         } else {
             const char *wx = (f & RES_PARAM_WEIGHT) ? "w.x" : NULL;
@@ -1013,6 +1026,12 @@ static void emit_node_bwd_pointwise_or_subwarp(const TkmGraph *g, StrBuf *sb, co
                 sb_printf(sb, "                float2 p_br2 = __half22float2(dbranch2_out[idx2]);\n"
                               "                dbranch2_out[idx2] = __floats2half2_rn(p_br2.x + db2.x, p_br2.y + db2.y);\n");
             }
+        } else if (needs_named_input(spec)) {
+            int weighted = (f & RES_PARAM_WEIGHT) != 0;
+            if (weighted) sb_printf(sb, "                float2 w = w_vec[tid];\n");
+            emit_multivar_pair_bwd(sb, spec, "dy", "pre", NULL, NULL,
+                                   "dy", NULL, NULL, weighted ? "w" : NULL,
+                                   weighted ? "acc_dw" : NULL, "                ");
         } else if (f & RES_PARAM_WEIGHT) {
             sb_printf(sb, "                float2 w = w_vec[tid];\n");
             char *cx = tkm_formula_emit_cuda_joint_cse(
