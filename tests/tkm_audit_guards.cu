@@ -860,8 +860,8 @@ extern "C" int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
     /* 2. Custom defop AST + graph-scoped isolation + Arena JSON export + NVRTC zero-spill */
     {
         const char *defop_dsl =
-            "defop MySwish(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
-            "defop MyParam(x, w) = x * tanh(log1p(exp(w * x)))\n"
+            "defop MySwish(u) = where(u, u * sigmoid(fval * u), 0.1 * u)\n"
+            "defop MyParam(t, w) = t * tanh(log1p(exp(w * t)))\n"
             "input: 1x8x128\n"
             "flow:\n"
             "  a: RMSNorm(1e-6) -> { g: FC(256)->MySwish(1.5), u: FC(256)->MyParam(1.0) } -> Mul -> FC(128)\n";
@@ -885,6 +885,28 @@ extern "C" int test_1_28_headless_v13_v14_guards(int strict_ieee, int verbose) {
                 printf("  [L1.28 defop Zero-Spill FAIL] %s\n", err);
                 fails++;
             }
+            // The original x spelling must produce the same forward and
+            // backward source, including both operands of the fused pair.
+            const char *canonical =
+                "defop MySwish(x) = where(x, x * sigmoid(fval * x), 0.1 * x)\n"
+                "defop MyParam(x, w) = x * tanh(log1p(exp(w * x)))\n"
+                "input: 1x8x128\n"
+                "flow:\n"
+                "  a: RMSNorm(1e-6) -> { g: FC(256)->MySwish(1.5), u: FC(256)->MyParam(1.0) } -> Mul -> FC(128)\n";
+            TkmGraph *base = (TkmGraph*)calloc(1, sizeof(TkmGraph));
+            char *expected = NULL;
+            if (base && tkm_parse_dsl_safe(base, canonical, 2, err, sizeof(err)) &&
+                tkm_optimize_and_bind_safe(base, err, sizeof(err))) {
+                tkm_plan_memory_ex(base, 1);
+                expected = tkm_codegen_cuda_string(base);
+            }
+            if (!expected || !src || strcmp(expected, src)) {
+                printf("  [L1.28 defop input binding FAIL] generated CUDA differs\n");
+                fails++;
+            }
+            if (expected) tkm_free_string(expected);
+            if (base) tkm_graph_free(base);
+            free(base);
             if (src) tkm_free_string(src);
         }
         tkm_graph_free(g);
