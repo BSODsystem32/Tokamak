@@ -106,7 +106,7 @@ class Verification(unittest.TestCase):
                 with self.subTest(profile=profile, cuda=cuda):
                     result = check_audit(profile, *fixture(profile, cuda), cuda)
                     if profile == "ci":
-                        self.assertEqual(result["jit"]["checks"], 533 if cuda == "13.3" else 369)
+                        self.assertEqual(result["jit"]["checks"], 559 if cuda == "13.3" else 387)
                     if profile in ("ci-strict", "release-strict"):
                         self.assertEqual(len(result["case_ids"]), len(HOST) if profile == "ci-strict" else len(HOST | MATH))
         with self.assertRaises(ValueError):
@@ -195,10 +195,10 @@ class Verification(unittest.TestCase):
 
     def test_jit_module_keys(self):
         keys = list(modules())
-        self.assertEqual(len(keys), 82)
+        self.assertEqual(len(keys), 86)
         self.assertEqual(len(set(keys)), len(keys))
         for dtype in ("fp16", "bf16"):
-            for part in ("JitWindow", "JitNonCausal"):
+            for part in ("JitWindow", "JitNonCausal", "JitGdnTile"):
                 self.assertIn(("L1.25." + part, 128, dtype), keys)
         for fault in ("wrong_dim", "wrong_part", "truncated", "extra"):
             with self.subTest(fault=fault), self.assertRaises(ValueError):

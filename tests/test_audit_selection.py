@@ -39,7 +39,7 @@ def check(exe, gpu):
         raise AssertionError("selected host case did not execute")
     check_list(exe, {"L1.25." + name for name in
                      ("StandaloneNorm", "FusedCtaNormAct", "AdaLN", "QKNorm", "TwinGLU",
-                      "JitWindow", "JitNonCausal")},
+                      "JitWindow", "JitNonCausal", "JitGdnTile")},
                "--headless", "--subcases", "--case", "L1.25")
     check_list(exe, {"L2.Host.FD64", "L2.Host.MRoPE", "L2.Host.Norm", "L2.Host.Pool", "L2.Controls"},
                "--headless", "--subcases", "--case", "L2.math")

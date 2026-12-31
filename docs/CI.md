@@ -121,14 +121,15 @@ compiled kernel entries from a separate check.
 
 | Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
 | --- | ---: | ---: | --- |
-| Linux CUDA 12.6 | 369 | 287 | 1,345 entries |
-| Linux CUDA 13.3 | 533 | 369 | 1,883 entries |
-| Windows CUDA 12.6 | 369 | 287 | Shared-memory lint only |
+| Linux CUDA 12.6 | 387 | 301 | 1,345 entries |
+| Linux CUDA 13.3 | 559 | 387 | 1,883 entries |
+| Windows CUDA 12.6 | 387 | 301 | Shared-memory lint only |
 
-L1.25 covers 82 modules. The original 68 are joined by causal window
-attention (D64/80/96/128) and noncausal attention (D128/160/256) in FP16 and BF16.
-For these hooks, `channels` records the actual head dimension.
-The producer and report share a 96-module bound,
+L1.25 covers 86 modules. The original 68 are joined by causal window
+attention (D64/80/96/128), noncausal attention (D128/160/256) and GDN
+state hooks (D120/128) in FP16 and BF16. For these hooks, `channels`
+records the actual head dimension. The subcase ID distinguishes the
+three D128 inputs. The producer and report share a 96-module bound,
 and duplicate keys or a truncated matrix fail verification.
 
 L1.27 must separately detect

@@ -77,3 +77,4 @@ AUDIT_PART(PART_L1_25_QKNORM, "L1.25.QKNorm", "L1.25", PART_ROOT, "QKNorm spill 
 AUDIT_PART(PART_L1_25_TWINGLU, "L1.25.TwinGLU", "L1.25", PART_ROOT, "TwinGLU spill matrix", EITHER)
 AUDIT_PART(PART_L1_25_JITWINDOW, "L1.25.JitWindow", "L1.25", PART_ROOT, "Causal JIT window spill matrix", EITHER)
 AUDIT_PART(PART_L1_25_JITNONCAUSAL, "L1.25.JitNonCausal", "L1.25", PART_ROOT, "Noncausal JIT attention spill matrix", EITHER)
+AUDIT_PART(PART_L1_25_JITGDNTILE, "L1.25.JitGdnTile", "L1.25", PART_ROOT, "JIT GDN state hook spill matrix", EITHER)
