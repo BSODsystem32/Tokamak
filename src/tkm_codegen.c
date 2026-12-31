@@ -331,14 +331,81 @@ static void emit_coord_plasma_group(const TkmGraph *g, const PlasmaGroup *pg, St
     sb_printf(sb, "        din_img[off] = __float2half(__half2float(din_img[off]) + __half2float(dout_img[off]));\n    }\n}\n#endif\n\n");
 }
 
-/* One whole warp per (row, head). All lanes participate, including lanes
-   without a pair in the last iteration. Keep the existing 256-thread ABI. */
+/* A 256-thread CTA processes 16 rows per tile. Groups have a stable
+   (head, channel-pair) assignment so dX and dGamma can share the
+   normalized input and incoming gradient. For a single head the
+   group is a full warp. Otherwise both halves of a warp always see
+   the same row, including at the tail. */
+static void emit_qknorm_folded_bwd(StrBuf *sb, int hd, int heads, int rows) {
+    const int width = hd < 32 && heads > 1 ? 16 : 32;
+    const int groups = 256 / width;
+    sb_printf(sb,
+        "    const int width = %d, groups = %d;\n"
+        "    const int pairs = %d, heads = %d;\n"
+        "    const size_t rows = %d, tile = %d;\n"
+        "    int group = threadIdx.x / width, col = threadIdx.x %% width;\n"
+        "    int head = group %% heads;\n"
+        "    int k = head*pairs + col;\n"
+        "    float2 dw = make_float2(0.f, 0.f);\n"
+        "    float2 w = make_float2(0.f, 0.f);\n"
+        "    if (col < pairs) w = w_vec_s0[k];\n"
+        "    for (size_t first = blockIdx.x*tile; first < rows; first += gridDim.x*tile) {\n"
+        "        #pragma unroll\n"
+        "        for (int r = 0; r < (int)tile; r += groups/heads) {\n"
+        "            size_t row = first + r + group/heads;\n"
+        "            if (row >= rows) continue;\n"
+        "            size_t stat = row * heads + head;\n"
+        "            size_t i = stat * pairs + col;\n"
+        "            float2 x = make_float2(0.f, 0.f), dy = x;\n"
+        "            if (col < pairs) {\n"
+        "                x = __half22float2(save_xhat_s0[i]);\n"
+        "                dy = __half22float2(dout_0[i]);\n"
+        "                dw.x += dy.x*x.x; dw.y += dy.y*x.y;\n"
+        "            }\n"
+        "            float sum = dy.x*w.x*x.x + dy.y*w.y*x.y;\n"
+        "            float m = subwarp_reduce_sum(sum, width/2) / %d.0f;\n"
+        "            if (col < pairs) {\n"
+        "                float inv = save_istd_s0[stat];\n"
+        "                float2 prev = __half22float2(din_0[i]);\n"
+        "                din_0[i] = __floats2half2_rn(prev.x+inv*(dy.x*w.x-x.x*m), prev.y+inv*(dy.y*w.y-x.y*m));\n"
+        "            }\n"
+        "        }\n"
+        "    }\n", width, groups, hd / 2, heads, rows, TKM_ROWS_PER_CTA, hd);
+    if (heads < groups) {
+        sb_printf(sb,
+            "    __shared__ float2 partial[256];\n"
+            "    partial[threadIdx.x] = dw;\n"
+            "    __syncthreads();\n"
+            "    if (group < heads && col < pairs) {\n"
+            "        #pragma unroll\n"
+            "        for (int w = heads; w < groups; w += heads) {\n"
+            "            float2 v = partial[width*(group+w)+col];\n"
+            "            dw.x += v.x; dw.y += v.y;\n"
+            "        }\n");
+    } else {
+        sb_printf(sb, "    if (col < pairs) {\n");
+    }
+    sb_printf(sb,
+        "        atomicAdd(&dw_vec_s0[2*k], dw.x);\n"
+        "        atomicAdd(&dw_vec_s0[2*k+1], dw.y);\n"
+        "    }\n");
+}
+
+/* The general path uses one warp per (row, head), including lanes
+   without a pair in the last iteration. Both paths use 256 threads. */
 static void emit_qknorm_generic(const PlasmaGroup *pg, StrBuf *sb, int backward,
                                 int rows, int hd, float eps) {
     const int heads = pg->C / hd;
     for (int bwd = 0; bwd <= (backward != 0); ++bwd) {
         if (bwd) sb_printf(sb, "#ifndef TKM_INFER_ONLY\n");
         emit_sig(sb, bwd ? &pg->bwd_sig : &pg->fwd_sig);
+        // A single tile may expose the latency of a full warp per head.
+        const int short_wide = hd > 32 && heads >= 4 && rows <= TKM_ROWS_PER_CTA;
+        if (bwd && !short_wide && heads > 0 && 8 % heads == 0 && hd > 16 && hd < 64) {
+            emit_qknorm_folded_bwd(sb, hd, heads, rows);
+            sb_printf(sb, "}\n#endif\n\n");
+            continue;
+        }
         sb_printf(sb,
             "    const int pairs = %d, heads = %d;\n"
             "    int lane = threadIdx.x & 31;\n"

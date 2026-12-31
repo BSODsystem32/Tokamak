@@ -1062,8 +1062,9 @@ extern "C" int test_qknorm_layout(int strict_ieee, int verbose) {
              tkm_optimize_and_bind_safe(g, err, sizeof(err));
     int fails = 0;
     if (!ok || g->num_groups != 2 || !g->groups[1].is_qkv_prep ||
-        g->groups[1].count != 1 || g->nodes[g->groups[1].node_ids[0]].op != OP_QKNORM) {
-        printf("  [QKNorm FAIL] missing dedicated reduction after SiLU: %s\n", err);
+        g->groups[1].count != 1 || g->nodes[g->groups[1].node_ids[0]].op != OP_QKNORM ||
+        g->groups[1].bwd_sig.block_x != 256) {
+        printf("  [QKNorm FAIL] expected a dedicated eight-warp reduction after SiLU: %s\n", err);
         ++fails;
     }
     tkm_graph_free(g);
@@ -1078,6 +1079,21 @@ extern "C" int test_qknorm_layout(int strict_ieee, int verbose) {
         ++fails;
     }
     if (src) tkm_free_string(src);
+    // Exercise 16/32-lane groups, direct and shared additions, and
+    // a head count that needs a separate scan.
+    const int cases[][2] = {{24, 4}, {48, 2}, {48, 3}, {48, 8}};
+    for (const auto &c : cases) {
+        int hd = c[0], heads = c[1];
+        char shape[128];
+        snprintf(shape, sizeof(shape), "input: 1x513x%d\nflow:\n  x: QKNorm(d=%d)", heads * hd, hd);
+        char *code = guard_codegen_from_dsl(shape, 1);
+        err[0] = 0;
+        if (!code || !tkm_audit_nvrtc_verify_zero_spill_ex(code, 0, strict_ieee, 0, err, sizeof(err))) {
+            printf("  [QKNorm FAIL] %d heads, D%d: %s\n", heads, hd, err);
+            ++fails;
+        }
+        if (code) tkm_free_string(code);
+    }
     if (verbose && !fails) printf("  [QKNorm] isolated reduction and wide tile verified\n");
     return fails;
 }

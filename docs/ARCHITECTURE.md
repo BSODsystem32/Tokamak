@@ -54,6 +54,8 @@ Examples of supported merges:
 ### 2.2 Vertical Plasma Confinement & Topological Launch
 Kernel reuse distinguishes linear and 2D RoPE even when tensor dimensions match. An activation followed by standalone QKNorm ends its group before the normalization.
 
+For standalone QKNorm, generic backward kernels for even non-power-of-two head widths from 18 to 62 can reuse the saved normalized values and incoming gradients when accumulating the scale gradient. With 1, 2, 4 or 8 heads each group of threads handles one head across 16-row tiles. Multiple heads of width 18–30 use two 16-lane groups per warp. The other eligible shapes use a whole warp per group. When several groups contribute to a scale gradient, the block combines their partials before issuing FP32 atomic additions. Inactive groups contribute zero. For four or eight heads wider than 32 elements, a single 16-row tile keeps the separate scan for the scale gradient. Other head counts outside 1, 2, 4 and 8 also keep the separate scan. Fused QKV and power-of-two specializations are unchanged.
+
 Fluid pointwise and normalization operators following an anchor are grouped into a `PlasmaGroup`. A group can contain:
 $$\text{Input} \to [\text{Pointwise Pre-Norm}] \to [\le 1\text{ Normalization Barrier}] \to [\text{Pointwise Post-Norm}] \to \text{Output}$$
 Intermediate values are kept strictly inside GPU 32-bit registers (`float2 v`), completely bypassing Global Memory. To preserve SSA dataflow dependencies across multi-branch residual merges (`Add` / `Mul`), each `PlasmaGroup` is scheduled at its terminal `out_node_id`, guaranteeing all sibling input branches have materialized before the fused kernel executes.

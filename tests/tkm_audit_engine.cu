@@ -910,7 +910,21 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
     // Periodic dY can nearly cancel in X^T dQ and X^T dK for sliding
     // windows. Use reproducible, decorrelated signs without touching rand().
     uint32_t state = 0x91e10da5u;
+    // In the extra tail cases an oscillating dY nearly cancels the
+    // gradient of some channels. Mix independent signs with a small
+    // component along X so a missing contribution remains measurable.
+    const bool qk_tail = replay == PART_L1_31_QKNORM_TAIL && g->nodes[last].op == OP_QKNORM;
+    uint32_t qk_seed = 0x1d70c5b9u;
     for (size_t i = 0; i < n; ++i) {
+        if (qk_tail) {
+            qk_seed = qk_seed * 1664525u + 1013904223u;
+            float v = ((int)(qk_seed >> 22) - 512) / 512.0f;
+            qk_seed = qk_seed * 1664525u + 1013904223u;
+            float e = ((int)(qk_seed >> 22) - 512) / 1024.0f;
+            xd[i] = x[i] = round_input(v);
+            dyd[i] = dy[i] = round_input(e + v * 0.25f);
+            continue;
+        }
         // In BF16, periodic X also correlates rounding errors across the
         // reduction in dW. Match the variance of the sine with uniform X.
         float signal = bf_window ? (sample(bits) - 511.5f) * (sqrtf(1.5f) / 512.0f)
@@ -981,6 +995,35 @@ extern "C" int test_qknorm_dimensions(int strict_ieee, int verbose) {
         fails += attention_compare_ref("input: 1x65x60\nflow:\n  x: QKNorm(c=60, d=30)", strict_ieee, verbose, 2);
         // Also retain the large input under the production launch policy.
         fails += attention_compare_ref("input: 1x4097x60\nflow:\n  x: QKNorm(d=30)", strict_ieee, verbose);
+        // Cover tails shorter than a warp and longer than 256 tiles. The
+        // reference computes dW from independent FP64 normalization.
+        for (int heads : {1, 2, 3, 4, 8}) {
+            for (int n : {1, 17, 513}) {
+                snprintf(dsl, sizeof(dsl), "input: 1x%dx%d\nflow:\n  x: QKNorm(d=48)", n, 48 * heads);
+                fails += attention_compare_ref(dsl, strict_ieee, verbose, 0, false, PART_L1_31_QKNORM_TAIL);
+            }
+        }
+        // Two independent 16-lane groups in a single warp, including a
+        // partial final tile with both groups inactive.
+        for (int heads : {2, 4, 8}) {
+            snprintf(dsl, sizeof(dsl), "input: 1x129x%d\nflow:\n  x: QKNorm(d=24)", 24 * heads);
+            fails += attention_compare_ref(dsl, strict_ieee, verbose, 2, false, PART_L1_31_QKNORM_TAIL);
+        }
+        for (int d : {24, 48, 62, 64, 128}) {
+            snprintf(dsl, sizeof(dsl), "input: 1x4101x%d\nflow:\n  x: QKNorm(d=%d)", d, d);
+            fails += attention_compare_ref(dsl, strict_ieee, verbose, 0, false, PART_L1_31_QKNORM_TAIL);
+        }
+        int has_bf16 = tkm_audit_supports_bf16();
+        if (has_bf16 < 0) return 1;
+        if (has_bf16) {
+            // Exercise multiple grid-stride iterations and a partial last CTA.
+            for (int heads : {1, 2, 4, 8}) {
+                snprintf(dsl, sizeof(dsl), "dtype: bf16\ninput: 1x129x%d\nflow:\n  x: QKNorm(d=48)", 48 * heads);
+                fails += attention_compare_ref(dsl, strict_ieee, verbose, 2, false, PART_L1_31_QKNORM_TAIL);
+            }
+            fails += attention_compare_ref("dtype: bf16\ninput: 1x129x192\nflow:\n  x: QKNorm(d=24)",
+                                           strict_ieee, verbose, 2, false, PART_L1_31_QKNORM_TAIL);
+        }
     }
     return fails;
 }
