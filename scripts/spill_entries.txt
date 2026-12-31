@@ -282,3 +282,5 @@ src/tkm_diffusion.cu _Z24k_v12_diff_inpaint_blendPfPKfS1_S1_iiiiifff
 src/tkm_diffusion.cu _Z25k_v12_diff_stage_model_inPKfP6__halfiiifi
 
 src/tkm_multigpu.cu _Z21k_tp_accum_act_to_f32PK6__halfPfii
+src/tkm_multigpu.cu k_tp_local_concat
+src/tkm_multigpu.cu k_tp_local_sum

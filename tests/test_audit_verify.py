@@ -152,7 +152,7 @@ class Verification(unittest.TestCase):
             check_audit("ci", log, doc, "13.3")
 
     def test_static_entries(self):
-        for cuda, count in (("12.6", 1345), ("13.3", 1883)):
+        for cuda, count in (("12.6", 1355), ("13.3", 1897)):
             for linux, workers in ((True, 4), (True, 1), (False, 1)):
                 log = static_fixture(linux, cuda, workers)
                 scan = check_static(log, cuda)

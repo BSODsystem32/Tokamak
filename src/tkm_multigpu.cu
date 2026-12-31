@@ -15,6 +15,61 @@
         }                                                                                          \
     } while (0)
 
+/* Called only after validating every shard. Do not borrow
+   storage for mixed-device calls or for aliased gather destinations. */
+static bool local_runtimes(TkmRuntime *const *r, int count) {
+    if (count < 2) return false;
+    for (int i = 1; i < count; ++i) {
+        if (r[i]->device_id != r[0]->device_id) return false;
+        for (int j = 0; j < i; ++j) if (r[i] == r[j]) return false;
+    }
+    return true;
+}
+
+/* The owning device is current. Publish new capacity only after allocation
+   succeeds. A failed growth must leave the previous allocation usable. */
+static cudaError_t reserve_local_output(TkmRuntime *rt, size_t elems, float **out) {
+    if (!elems || elems > (size_t)INT_MAX) return cudaErrorInvalidValue;
+    if (elems > rt->local_capacity) {
+        float *next = NULL;
+        cudaError_t status = cudaMalloc(&next, elems * sizeof(float));
+        if (status != cudaSuccess) return status;
+        if (rt->local_output) {
+            status = cudaFree(rt->local_output);
+            if (status != cudaSuccess) {
+                (void)cudaFree(next);
+                return status;
+            }
+        }
+        rt->local_output = next;
+        rt->local_capacity = elems;
+    }
+    *out = rt->local_output;
+    return cudaSuccess;
+}
+
+static void drain_local_streams(TkmRuntime *const *r, int count) {
+    (void)cudaSetDevice(r[0]->device_id);
+    for (int i = 0; i < count; ++i) (void)cudaStreamSynchronize(r[i]->stream);
+}
+
+/* Internal audit seam. Exercise the actual reserve path without exposing
+   the runtime layout or a mutable graph to the audit executable. */
+extern "C" int tkm_audit_local_buffers(TkmRuntime *rt, int seed, size_t n,
+                                        const void **buffer, const void **ready) {
+    if (!rt || !buffer || !ready) return 0;
+    if (seed) {
+        if (rt->local_output || rt->local_capacity || rt->local_ready) return 0;
+        float *small = NULL;
+        if (reserve_local_output(rt, n, &small) != cudaSuccess || !small ||
+            reserve_local_output(rt, (size_t)INT_MAX + 1, &small) != cudaErrorInvalidValue ||
+            rt->local_output != small) return 0;
+    }
+    *buffer = rt->local_output;
+    *ready = rt->local_ready;
+    return rt->local_capacity == n && (rt->local_output != NULL) == (n != 0);
+}
+
 static int find_last_live_node(const TkmGraph *g) {
     if (!g || g->num_nodes <= 0) return -1;
     for (int i = g->num_nodes - 1; i >= 0; i--) {
@@ -29,6 +84,17 @@ __global__ void k_tp_accum_act_to_f32(const __half * __restrict__ src_act,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         dst_f32[i] += tkm_ld_act(&src_act[i], is_bf16);
+    }
+}
+
+/* Each shard covers its own columns of a shared row-major result. */
+extern "C" __global__ void k_tp_local_concat(const __half * __restrict__ src,
+                                            float * __restrict__ dst,
+                                            int n, int width, int stride, int bf16) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int row = i / width;
+        dst[row * stride + (i - row * width)] = tkm_ld_act(src + i, bf16);
     }
 }
 
@@ -279,6 +345,112 @@ extern "C" void tkm_pipeline_free(TkmPipelineEngine *pipe) {
     free(pipe);
 }
 
+struct LocalSum {
+    const __half *src[4];
+    int bf16[4];
+};
+
+/* Keep the original FP32 accumulation order, including the initial zero. */
+extern "C" __global__ void k_tp_local_sum(LocalSum in, int count, float *dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s)
+            if (s < count) total = __fadd_rn(total, tkm_ld_act(in.src[s] + i, in.bf16[s]));
+        dst[i] = total;
+    }
+}
+
+/* Only share the host upload when every graph consumes the same
+   number of floats. Keep the general path for other shapes. */
+static size_t local_tp_input(TkmRuntime **shards, int count, int rows,
+                                 const int *widths, int total_cols) {
+    if (!local_runtimes(shards, count) || (size_t)rows * total_cols > INT_MAX) return 0;
+    size_t elems = 0;
+    int remaining = widths ? total_cols : 0;
+    for (int i = 0; i < count; ++i) {
+        const TkmGraph *g = &shards[i]->graph;
+        const TkmNode *in = g->nodes;
+        size_t n = (size_t)g->batch_size * in->H * in->W * in->C;
+        if (!n || n > INT_MAX || (i && n != elems)) return 0;
+        if (widths) {
+            if (widths[i] > remaining) return 0;
+            remaining -= widths[i];
+        }
+        elems = n;
+    }
+    return remaining ? 0 : elems;
+}
+
+/* Gather receives one input. Sum may also share an upload when every
+   input pointer matches, or upload different contents on each stream. */
+static int run_local_tp(TkmRuntime **shards, int count, const int *out_nids,
+                        const float *input, const float *const *inputs, size_t n,
+                        float *output, int rows,
+                        const int *widths, int total_cols) {
+    TkmRuntime *owner = shards[0];
+    size_t total = (size_t)rows * total_cols;
+    float *dst = NULL;
+    int col = 0;
+    bool shared = inputs == NULL;
+    LocalSum sum = {};
+    MG_CUDA_OK(cudaSetDevice(owner->device_id));
+    MG_CUDA_OK(reserve_local_output(owner, total, &dst));
+    for (int s = 0; s < count; ++s) {
+        if (!shards[s]->local_ready) {
+            cudaEvent_t ready = NULL;
+            MG_CUDA_OK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+            shards[s]->local_ready = ready;
+        }
+    }
+    if (shared) {
+        MG_CUDA_OK(cudaMemcpyAsync(owner->d_input_f32, input, n * sizeof(float),
+                                   cudaMemcpyHostToDevice, owner->stream));
+        MG_CUDA_OK(cudaEventRecord(owner->local_ready, owner->stream));
+    }
+    for (int s = 0; s < count; ++s) {
+        TkmRuntime *rt = shards[s];
+        int bf16 = rt->compute_dtype == TKM_DTYPE_BF16;
+        if (!shared) {
+            MG_CUDA_OK(cudaMemcpyAsync(rt->d_input_f32, inputs[s], n * sizeof(float),
+                                       cudaMemcpyHostToDevice, rt->stream));
+        } else if (s) {
+            MG_CUDA_OK(cudaStreamWaitEvent(rt->stream, owner->local_ready, 0));
+        }
+        k_f32_to_f16<<<(int)((n + 255) / 256), 256, 0, rt->stream>>>(
+            shared ? owner->d_input_f32 : rt->d_input_f32,
+            (__half*)(rt->d_arena + rt->graph.nodes[0].out_offset), (int)n, bf16);
+        MG_CUDA_OK(cudaPeekAtLastError());
+        tkm_gpu_execute_forward_pass(rt, 1, rt->graph.batch_size);
+        const __half *src = (const __half*)(rt->d_arena + rt->graph.nodes[out_nids[s]].out_offset);
+        if (widths) {
+            size_t len = (size_t)rows * widths[s];
+            k_tp_local_concat<<<(int)((len + 255) / 256), 256, 0, rt->stream>>>(
+                src, dst + col, (int)len, widths[s], total_cols, bf16);
+            MG_CUDA_OK(cudaPeekAtLastError());
+            col += widths[s];
+        } else {
+            sum.src[s] = src;
+            sum.bf16[s] = bf16;
+        }
+        if (s) MG_CUDA_OK(cudaEventRecord(rt->local_ready, rt->stream));
+    }
+    for (int s = 1; s < count; ++s)
+        MG_CUDA_OK(cudaStreamWaitEvent(owner->stream, shards[s]->local_ready, 0));
+    if (!widths) {
+        k_tp_local_sum<<<(int)((total + 255) / 256), 256, 0, owner->stream>>>(sum, count, dst, (int)total);
+        MG_CUDA_OK(cudaPeekAtLastError());
+    }
+    MG_CUDA_OK(cudaMemcpyAsync(output, dst, total * sizeof(float),
+                               cudaMemcpyDeviceToHost, owner->stream));
+    MG_CUDA_OK(cudaStreamSynchronize(owner->stream));
+    return 1;
+cleanup:
+    drain_local_streams(shards, count);
+    return 0;
+}
+
 /* Row-Parallel Tensor Parallelism: run each shard concurrently on its device/stream,
    then reduce-sum all shard outputs onto shard[0] via P2P / pinned staging + GPU reduction. */
 extern "C" int tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
@@ -310,6 +482,21 @@ extern "C" int tkm_tp_allreduce_sum_f32(TkmRuntime **shards, int num_shards,
             goto cleanup;
         }
         out_nids[s] = oid;
+    }
+
+    if (num_shards <= 4 && elems <= INT_MAX) {
+        size_t n = local_tp_input(shards, num_shards, 1, NULL, (int)elems);
+        bool shared = true;
+        for (int s = 1; s < num_shards; ++s)
+            if (h_inputs[s] != h_inputs[0]) shared = false;
+        // Larger independent uploads can outweigh the saved launches.
+        // Bound both sides of that path to 128 KiB per shard in FP32.
+        const size_t limit = 32768;
+        if (n && (shared || (n <= limit && elems <= limit))) {
+            ok = run_local_tp(shards, num_shards, out_nids, h_inputs[0],
+                              shared ? NULL : h_inputs, n, h_out_sum, 1, NULL, (int)elems);
+            goto cleanup;
+        }
     }
 
     /* 1. Launch all shards concurrently on their respective devices & non-blocking streams */
@@ -439,6 +626,15 @@ extern "C" int tkm_tp_gather_concat_f32(TkmRuntime **shards, int num_shards,
         col_sum += shard_cols[s];
     }
     if (col_sum != total_cols) goto cleanup;
+
+    {
+        size_t n = local_tp_input(shards, num_shards, rows, shard_cols, total_cols);
+        if (n) {
+            ok = run_local_tp(shards, num_shards, out_nids, h_input, NULL, n,
+                              h_out_concat, rows, shard_cols, total_cols);
+            goto cleanup;
+        }
+    }
 
     tmp = (float*)malloc(max_shard_elems * sizeof(float));
     if (!tmp) goto cleanup;
