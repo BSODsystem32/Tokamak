@@ -265,8 +265,8 @@ checks the actual ID set even if the count matches.
 | `release` / `release-strict` | 16 headless each, both layers, default / strict, fast JIT targets |
 | `asan` | 16 headless on the separately instrumented Linux build |
 | `lint` / `static` | Shared-memory lint alone / lint plus the full static PTXAS sweep |
-| `gate` | 64 GPU cases, registry, lint, static sweep and four tools on two cases each |
-| `gpu-strict` | 58 GPU Layer 1 cases with strict NVRTC math |
+| `gate` | 65 GPU cases, registry, lint, static sweep and four tools on two cases each |
+| `gpu-strict` | 59 GPU Layer 1 cases with strict NVRTC math |
 | `gpu-fast` | L1.24 and L1.24b without instrumentation |
 | `gpu-qknorm` | Strict L1.31 on hardware |
 | `gpu-spill` | L1.25 and L1.27 in GPU mode, all project JIT targets |
@@ -276,7 +276,7 @@ and disables leak detection. The profile itself cannot certify build flags.
 The named `--sanitizer-profile` suites are independent of these profiles.
 
 The 16 headless cases include 10 Layer 1 IDs and six Layer 2 IDs. The
-64 GPU cases include 58 Layer 1 IDs and the same six Layer 2 IDs. L1.40h
+65 GPU cases include 59 Layer 1 IDs and the same six Layer 2 IDs. L1.40h
 checks target selection on the host. L1.40 exercises native and lower
 NVRTC targets on hardware. The verifier rejects partial L1.40 coverage.
 L1.41 verifies CUDA launch diagnostics and graph replay. Run
@@ -314,11 +314,11 @@ tools.
    Standalone profiles reject output from `--verify-round`.
 3. For Zero-Spill, separate static, JIT and control results. The static
    sweep covers 12 translation units on SM 75, 80, 86, 89 and 90 with
-   CUDA 12.x, adding 100 and 120 with CUDA 13.x. L1.25 checks 82 modules.
+   CUDA 12.x, adding 100 and 120 with CUDA 13.x. L1.25 checks 86 modules.
    Full JIT uses the five listed targets on 12.6, adding 100 and 120 on
    13.3. Fast JIT omits 89 and 100. BF16 excludes 75. The full matrices
-   therefore contain 369 and 533 module-target pairs respectively.
-   The fast matrices contain 287 and 369. Verify the SM list in each
+   therefore contain 387 and 559 module-target pairs respectively.
+   The fast matrices contain 301 and 387. Verify the SM list in each
    module of `zero_spill` as well as the total.
    L1.27 must observe an actual spill in its negative probe.
 4. In Actions, open the job summary and download the matching run attempt's

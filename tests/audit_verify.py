@@ -58,7 +58,7 @@ def modules():
                     continue
                 yield "L1.25." + kind, channels, dtype
         for kind, dims in (("JitWindow", (64, 80, 96, 128)),
-                           ("JitNonCausal", (128, 160, 256))):
+                           ("JitNonCausal", (128, 160, 256)), ("JitGdnTile", (120, 128))):
             for dim in dims:
                 yield "L1.25." + kind, dim, dtype
 

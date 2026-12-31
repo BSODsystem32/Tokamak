@@ -3178,6 +3178,18 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
         const char *and_tid   = full_nt ? "" : " && tid < D";
         const char *ds_at     = use_smem_ds ? "s_ds[i][tid]" : "ds_col[i]";
 
+        if (include_backward && D == 128 && TKM_HAS_HOOK(n->ssm_state_spec_id) &&
+            !(emitted_helpers & 8u)) {
+            emitted_helpers |= 8u;
+            // Each lane keeps one of two columns and exchanges the other
+            // with the partner holding the complementary lane bit.
+            sb_printf(sb,
+                "__device__ __forceinline__ float tkm_jit_gdn_pair(float a, float b, int lane, int bit) {\n"
+                "    float send = (lane & bit) ? a : b;\n"
+                "    float keep = (lane & bit) ? b : a;\n"
+                "    return keep + __shfl_xor_sync(0xffffffffu, send, bit);\n"
+                "}\n\n");
+        }
         if (NW == 1 && !(emitted_helpers & 1u)) {
             emitted_helpers |= 1u;
             sb_printf(sb,
@@ -3343,13 +3355,24 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
             sb_printf(sb, "        float gamma = tkm_sigmoidf(raw_a);\n");
         }
 
-        sb_printf(sb, "        %s{\n", if_tid);
-        if (state_uses_u_fwd) {
+        if (D > 114 && state_uses_u_fwd) {
+            // Reuse shared K across passes without keeping the entire
+            // vector live together with the state. All lanes participate,
+            // including the idle lanes at non-power-of-two widths.
             sb_printf(sb,
-                "            float u_raw = 0.0f;\n"
-                "            for (int i = 0; i < D; i++) u_raw = fmaf(s_col[i], s_k[i], u_raw);\n");
+                "        float u_raw = 0.0f;\n"
+                "        %sfor (int i = 0; i < D; i++) u_raw = fmaf(s_col[i], s_k[i], u_raw);\n"
+                "        __syncthreads();\n"
+                "        %s{\n", if_tid, if_tid);
         } else {
-            sb_printf(sb, "            float u_raw = 0.0f; (void)u_raw;\n");
+            sb_printf(sb, "        %s{\n", if_tid);
+            if (state_uses_u_fwd) {
+                sb_printf(sb,
+                    "            float u_raw = 0.0f;\n"
+                    "            for (int i = 0; i < D; i++) u_raw = fmaf(s_col[i], s_k[i], u_raw);\n");
+            } else {
+                sb_printf(sb, "            float u_raw = 0.0f; (void)u_raw;\n");
+            }
         }
         sb_printf(sb, "            float o_val = 0.0f;\n");
         if (sp_state) {
@@ -3667,32 +3690,50 @@ static void emit_jit_gdn_hooks(const TkmGraph *g, StrBuf *sb, int include_backwa
                         }
                         sb_printf(sb, "                }\n");
                     }
-                    sb_printf(sb,
-                        "                #pragma unroll\n"
-                        "                for (int sh = 16; sh >= 1; sh >>= 1) {\n"
-                        "                    dq_p0 += __shfl_xor_sync(0xffffffffu, dq_p0, sh);\n"
-                        "                    dk_p0 += __shfl_xor_sync(0xffffffffu, dk_p0, sh);\n"
-                        "                    dq_p1 += __shfl_xor_sync(0xffffffffu, dq_p1, sh);\n"
-                        "                    dk_p1 += __shfl_xor_sync(0xffffffffu, dk_p1, sh);\n"
-                        "                    dq_p2 += __shfl_xor_sync(0xffffffffu, dq_p2, sh);\n"
-                        "                    dk_p2 += __shfl_xor_sync(0xffffffffu, dk_p2, sh);\n"
-                        "                    dq_p3 += __shfl_xor_sync(0xffffffffu, dq_p3, sh);\n"
-                        "                    dk_p3 += __shfl_xor_sync(0xffffffffu, dk_p3, sh);\n"
-                        "                }\n");
-                    if (NW == 1) {
+                    if (D == 128) {
+                        // Lane bits 4:3 select one of the four rows. Bit 2
+                        // selects dQ or dK. Finish the same XOR tree within
+                        // each quartet. All lanes execute all shuffles.
                         sb_printf(sb,
-                            "                if (tid == i + 0) { dq_hat = dq_p0; dk_hat = dk_p0; }\n"
-                            "                if (tid == i + 1) { dq_hat = dq_p1; dk_hat = dk_p1; }\n"
-                            "                if (tid == i + 2) { dq_hat = dq_p2; dk_hat = dk_p2; }\n"
-                            "                if (tid == i + 3) { dq_hat = dq_p3; dk_hat = dk_p3; }\n");
+                            "                float q0 = tkm_jit_gdn_pair(dq_p0, dq_p2, lane, 16);\n"
+                            "                float q1 = tkm_jit_gdn_pair(dq_p1, dq_p3, lane, 16);\n"
+                            "                float k0 = tkm_jit_gdn_pair(dk_p0, dk_p2, lane, 16);\n"
+                            "                float k1 = tkm_jit_gdn_pair(dk_p1, dk_p3, lane, 16);\n"
+                            "                float q = tkm_jit_gdn_pair(q0, q1, lane, 8);\n"
+                            "                float k = tkm_jit_gdn_pair(k0, k1, lane, 8);\n"
+                            "                float part = tkm_jit_gdn_pair(q, k, lane, 4);\n"
+                            "                part += __shfl_xor_sync(0xffffffffu, part, 2);\n"
+                            "                part += __shfl_xor_sync(0xffffffffu, part, 1);\n"
+                            "                if ((lane & 7) == 0) s_dq[wid][i+(lane>>3)] = part;\n"
+                            "                if ((lane & 7) == 4) s_dk[wid][i+(lane>>3)] = part;\n");
                     } else {
                         sb_printf(sb,
-                            "                if (lane == 0) {\n"
-                            "                    s_dq[wid][i+0] = dq_p0; s_dk[wid][i+0] = dk_p0;\n"
-                            "                    s_dq[wid][i+1] = dq_p1; s_dk[wid][i+1] = dk_p1;\n"
-                            "                    s_dq[wid][i+2] = dq_p2; s_dk[wid][i+2] = dk_p2;\n"
-                            "                    s_dq[wid][i+3] = dq_p3; s_dk[wid][i+3] = dk_p3;\n"
+                            "                #pragma unroll\n"
+                            "                for (int sh = 16; sh >= 1; sh >>= 1) {\n"
+                            "                    dq_p0 += __shfl_xor_sync(0xffffffffu, dq_p0, sh);\n"
+                            "                    dk_p0 += __shfl_xor_sync(0xffffffffu, dk_p0, sh);\n"
+                            "                    dq_p1 += __shfl_xor_sync(0xffffffffu, dq_p1, sh);\n"
+                            "                    dk_p1 += __shfl_xor_sync(0xffffffffu, dk_p1, sh);\n"
+                            "                    dq_p2 += __shfl_xor_sync(0xffffffffu, dq_p2, sh);\n"
+                            "                    dk_p2 += __shfl_xor_sync(0xffffffffu, dk_p2, sh);\n"
+                            "                    dq_p3 += __shfl_xor_sync(0xffffffffu, dq_p3, sh);\n"
+                            "                    dk_p3 += __shfl_xor_sync(0xffffffffu, dk_p3, sh);\n"
                             "                }\n");
+                        if (NW == 1) {
+                            sb_printf(sb,
+                                "                if (tid == i + 0) { dq_hat = dq_p0; dk_hat = dk_p0; }\n"
+                                "                if (tid == i + 1) { dq_hat = dq_p1; dk_hat = dk_p1; }\n"
+                                "                if (tid == i + 2) { dq_hat = dq_p2; dk_hat = dk_p2; }\n"
+                                "                if (tid == i + 3) { dq_hat = dq_p3; dk_hat = dk_p3; }\n");
+                        } else {
+                            sb_printf(sb,
+                                "                if (lane == 0) {\n"
+                                "                    s_dq[wid][i+0] = dq_p0; s_dk[wid][i+0] = dk_p0;\n"
+                                "                    s_dq[wid][i+1] = dq_p1; s_dk[wid][i+1] = dk_p1;\n"
+                                "                    s_dq[wid][i+2] = dq_p2; s_dk[wid][i+2] = dk_p2;\n"
+                                "                    s_dq[wid][i+3] = dq_p3; s_dk[wid][i+3] = dk_p3;\n"
+                                "                }\n");
+                        }
                     }
                     sb_printf(sb, "            } }\n");
                 } else {

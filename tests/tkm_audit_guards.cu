@@ -156,6 +156,8 @@ static bool matches_hook(const TkmNode &n, TkmAuditPart part, int dim) {
         return n.op == OP_GQA_ATTN && n.causal && n.sliding_window == 17;
     if (part == PART_L1_25_JITNONCAUSAL)
         return n.op == OP_GQA_ATTN && !n.causal && n.sliding_window == 0;
+    if (part == PART_L1_25_JITGDNTILE)
+        return n.op == OP_GATED_DELTANET && TKM_HAS_HOOK(n.ssm_state_spec_id);
     return false;
 }
 
@@ -182,6 +184,14 @@ extern "C" int tkm_audit_scheduler_checks(void) {
         matches_hook(node, PART_L1_25_JITWINDOW, 128)) return 0;
     node.sliding_window = 0;
     if (matches_hook(node, PART_L1_25_JITWINDOW, 96)) return 0;
+    // A decay-only GDN can also emit recurrent symbols.
+    node.op = OP_GATED_DELTANET;
+    node.head_dim = 120;
+    node.ssm_state_spec_id = TKM_HOOK_NONE;
+    if (matches_hook(node, PART_L1_25_JITGDNTILE, 120)) return 0;
+    node.ssm_state_spec_id = -1;
+    if (!matches_hook(node, PART_L1_25_JITGDNTILE, 120) ||
+        matches_hook(node, PART_L1_25_JITGDNTILE, 128)) return 0;
     TkmCompileJob matrix[TKM_AUDIT_MODULE_LIMIT] = {};
     for (int i = 0; i < TKM_AUDIT_MODULE_LIMIT; ++i) {
         if (!can_add_module(matrix, i, PART_L1_25_JITWINDOW, i + 1, 0)) return 0;
@@ -191,7 +201,7 @@ extern "C" int tkm_audit_scheduler_checks(void) {
     if (can_add_module(matrix, TKM_AUDIT_MODULE_LIMIT, PART_L1_25_JITWINDOW, 128, 0) ||
         can_add_module(matrix, 1, PART_L1_25_JITWINDOW, 1, 0) ||
         !can_add_module(matrix, 1, PART_L1_25_JITWINDOW, 1, 1) ||
-        !can_add_module(matrix, 1, PART_L1_25_TWINGLU, 1, 0)) return 0;
+        !can_add_module(matrix, 1, PART_L1_25_JITNONCAUSAL, 1, 0)) return 0;
     for (int limit : {1, 4}) {
         TkmCompileJob jobs[17] = {};
         CompilePool pool;
@@ -252,6 +262,15 @@ static char *guard_codegen_from_dsl(const char *dsl, int batch, TkmAuditPart hoo
             }
         }
     }
+    if (src && hook == PART_L1_25_JITGDNTILE) {
+        char fwd[64], bwd[64];
+        snprintf(fwd, sizeof(fwd), "void tkm_jit_gdn_fwd_n%d(", node);
+        snprintf(bwd, sizeof(bwd), "void tkm_jit_gdn_bwd_n%d(", node);
+        if (!strstr(src, fwd) || !strstr(src, bwd)) {
+            free(src);
+            src = NULL;
+        }
+    }
     tkm_graph_free(g);
     free(g);
     return src;
@@ -268,7 +287,7 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
     auto add = [&](TkmAuditPart part, const char *name, const char *axis, int dim, int dt, const char *dsl) {
         TKM_AUDIT_REQUIRE(can_add_module(jobs, nj, part, dim, dt));
         snprintf(labels[nj], sizeof(labels[nj]), "%s %s=%d %s", name, axis, dim, dt ? "BF16" : "FP16");
-        bool hook = part == PART_L1_25_JITWINDOW || part == PART_L1_25_JITNONCAUSAL;
+        bool hook = part == PART_L1_25_JITWINDOW || part == PART_L1_25_JITNONCAUSAL || part == PART_L1_25_JITGDNTILE;
         char *src = guard_codegen_from_dsl(dsl, 2, hook ? part : PART_ROOT, dim, dt);
         if (!src) {
             tkm_audit_replay_part(part);
@@ -350,17 +369,26 @@ extern "C" int test_1_25_nvrtc_multi_arch_zero_spill(int strict_ieee, int verbos
             {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 128},
             {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 160},
             {PART_L1_25_JITNONCAUSAL, "JitNonCausal", 256},
+            {PART_L1_25_JITGDNTILE, "JitGdnTile", 120},
+            {PART_L1_25_JITGDNTILE, "JitGdnTile", 128}
         };
         for (const auto &hook : hooks) {
             if (!tkm_audit_part(hook.part)) continue;
             int d = hook.dim;
             char dsl[512];
-            snprintf(dsl, sizeof(dsl),
-                     "defop WindowScore(s) = s * 0.75\ninput: 1x131x%d\ndtype: %s\nflow:\n"
-                     "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
-                     " -> GQA(q=1, kv=1, d=%d, %s, score=WindowScore)\n",
-                     d, dtype, d, d, d, d,
-                     hook.part == PART_L1_25_JITWINDOW ? "causal=true, window=17" : "causal=false");
+            if (hook.part == PART_L1_25_JITGDNTILE) {
+                snprintf(dsl, sizeof(dsl),
+                         "defop StateRule(s,k,v,u,g,b) = g*s+b*k*(v-g*u)\n"
+                         "input: 1x19x%d\ndtype: %s\nflow:\n"
+                         "  a: GatedDeltaNet(heads=1, d=%d, state_update=StateRule)\n", d, dtype, d);
+            } else {
+                snprintf(dsl, sizeof(dsl),
+                         "defop WindowScore(s) = s * 0.75\ninput: 1x131x%d\ndtype: %s\nflow:\n"
+                         "  a: { q: FC(%d), k: FC(%d), v: FC(%d) }"
+                         " -> GQA(q=1, kv=1, d=%d, %s, score=WindowScore)\n",
+                         d, dtype, d, d, d, d,
+                         hook.part == PART_L1_25_JITWINDOW ? "causal=true, window=17" : "causal=false");
+            }
             add(hook.part, hook.name, "d", d, dt, dsl);
         }
     }

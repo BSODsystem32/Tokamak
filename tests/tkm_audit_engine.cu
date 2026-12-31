@@ -799,6 +799,62 @@ static int check_gqa_grads(TkmRuntime *rt, TkmCpuRef &ref, int last, const doubl
 }
 
 /* Compare equal-sized inputs and outputs, plus standalone QKNorm weights. */
+// GDN packs three matrices. Compare each gate and each projection separately
+// so the output projection cannot hide a broken replay gradient.
+static int check_gdn_grads(TkmRuntime *rt, TkmCpuRef &ref, int last, int verbose) {
+    const TkmGraph *g = tkm_runtime_get_graph(rt);
+    const TkmNode &a = g->nodes[last];
+    const int h = a.q_heads, inner = h * a.head_dim, c = a.C;
+    int in = 0, out = 0;
+    if (!tkm_audit_get_node_dims(rt, last, &in, &out) || in != c ||
+        out != 2*h + 4*inner || tkm_audit_get_node_bias_elems(rt, last) != 2*h ||
+        !ref.params[last].dW || !ref.params[last].dbias) {
+        tkm_audit_problem("Invalid GDN parameter gradient layout");
+        return 1;
+    }
+    std::vector<double> dw((size_t)in * out), db(2*h);
+    if (!tkm_audit_pull_node_grads(rt, last, dw.data(), db.data(), NULL, NULL)) {
+        tkm_audit_problem("GDN parameter gradient readback failed");
+        return 1;
+    }
+    const bool bf = g->compute_dtype == TKM_DTYPE_BF16;
+    int fails = 0;
+    auto check = [&](const char *name, const double *got, const double *want,
+                     int rows, int width, int stride) {
+        double norm2 = 0, diff2 = 0, err = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < width; ++j) {
+                size_t i = (size_t)r * stride + j;
+                double delta = got[i] - want[i];
+                norm2 += want[i] * want[i];
+                diff2 += delta * delta;
+                err = fmax(err, fabs(delta));
+            }
+        }
+        double rel = sqrt(diff2 / fmax(norm2, 1e-24));
+        bool ok = isfinite(rel) && isfinite(norm2) && err <= (bf ? 0.02 : 0.01) &&
+                  (rel <= (bf ? 0.06 : 0.02) || err <= 1e-5);
+        if (verbose || !ok)
+            printf("  [GDN %s] %s d=%d t=%d %s abs=%.4g rel=%.4g\n",
+                   ok ? "FP64" : "FAIL", bf ? "bf16" : "fp16", a.head_dim, a.H*a.W, name, err, rel);
+        fails += !ok;
+    };
+    const double *w = ref.params[last].dW, *b = ref.params[last].dbias;
+    check("dWb", dw.data(), w, c, h, 2*h);
+    check("dWa", dw.data()+h, w+h, c, h, 2*h);
+    check("db", db.data(), b, 1, h, 2*h);
+    check("da", db.data()+h, b+h, 1, h, 2*h);
+    size_t off = (size_t)c * 2*h;
+    const char *names[] = {"dWq", "dWk", "dWv"};
+    for (int j = 0; j < 3; ++j) {
+        size_t start = off + j*inner;
+        check(names[j], dw.data()+start, w+start, c, inner, 3*inner);
+    }
+    off += (size_t)c * 3*inner;
+    check("dWo", dw.data()+off, w+off, inner, c, c);
+    return fails;
+}
+
 static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, int test_grid = 0, bool check_bias = false,
                                  TkmAuditPart replay = PART_ROOT, bool window_inputs = false) {
     TkmRuntime *rt = tkm_audit_compile_dsl(dsl, 1, 1, 1, 1, strict_ieee);
@@ -889,23 +945,26 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
             TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, i, &param));
         }
     }
-    if (bf_window) {
-        // Keep the BF16 projection independent of rand() calls in earlier
-        // cases. Match the initial weight variance (2 / fan-in) and give
-        // both implementations exactly the same rounded weights.
-        const int packed = g->nodes[last].in0;
-        TKM_AUDIT_REQUIRE(packed >= 0);
-        const auto &p = g->nodes[packed];
-        const int fc = p.op == OP_QKNORM ? p.in0 : packed;
-        TKM_AUDIT_REQUIRE(fc >= 0 && g->nodes[fc].op == OP_FC_QKV_FUSED);
-        auto &param = ref.params[fc];
+    const bool gdn = g->nodes[last].op == OP_GATED_DELTANET;
+    if (bf_window || gdn) {
+        // Match the initial weight variance (2 / fan-in) without depending
+        // on rand() calls in earlier cases. Round before the FP64 reference.
+        int projection = last;
+        if (bf_window) {
+            const int packed = g->nodes[last].in0;
+            TKM_AUDIT_REQUIRE(packed >= 0);
+            const auto &p = g->nodes[packed];
+            projection = p.op == OP_QKNORM ? p.in0 : packed;
+            TKM_AUDIT_REQUIRE(projection >= 0 && g->nodes[projection].op == OP_FC_QKV_FUSED);
+        }
+        auto &param = ref.params[projection];
         TKM_AUDIT_REQUIRE(param.W && param.in_dim > 0 && param.out_dim > 0);
         const float bound = sqrtf(6.0f / param.in_dim);
         for (int j = 0; j < param.in_dim * param.out_dim; ++j) {
             float value = (sample(bits) - 511.5f) / 512.0f;
             param.W[j] = round_input(value * bound);
         }
-        TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, fc, &param));
+        TKM_AUDIT_REQUIRE(tkm_audit_push_node_params(rt, projection, &param));
     }
     // Periodic dY can nearly cancel in X^T dQ and X^T dK for sliding
     // windows. Use reproducible, decorrelated signs without touching rand().
@@ -927,10 +986,10 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
         }
         // In BF16, periodic X also correlates rounding errors across the
         // reduction in dW. Match the variance of the sine with uniform X.
-        float signal = bf_window ? (sample(bits) - 511.5f) * (sqrtf(1.5f) / 512.0f)
-                                 : sinf(0.071f*i);
+        float signal = (bf_window || gdn) ? (sample(bits) - 511.5f) * (sqrtf(1.5f) / 512.0f)
+                                          : sinf(0.071f*i);
         xd[i] = x[i] = round_input(signal + 0.3f);
-        float grad = window_inputs ? (sample(state) - 512) / 1024.0f : 0.5f*cosf(0.123f*i);
+        float grad = (window_inputs || gdn) ? (sample(state) - 512) / 1024.0f : 0.5f*cosf(0.123f*i);
         dyd[i] = dy[i] = round_input(grad);
     }
     int fails = !tkm_audit_exec_fwd_bwd_only(rt, x, NULL, dy, 1, 1u, NULL);
@@ -969,6 +1028,8 @@ static int attention_compare_ref(const char *dsl, int strict_ieee, int verbose, 
         int grad_fails = check_gqa_grads(rt, ref, last, dyd, verbose);
         if (grad_fails) printf("  [GQA gradient FAIL] %s\n", dsl);
         fails += grad_fails;
+    } else if (g->nodes[last].op == OP_GATED_DELTANET) {
+        fails += check_gdn_grads(rt, ref, last, verbose);
     }
     tkm_cpu_ref_free(&ref);
     tkm_runtime_free(rt);
@@ -1882,6 +1943,39 @@ extern "C" int test_jit_window(int strict, int verbose) {
             "  a: { q: FC(192), k: FC(96), v: FC(96) }"
             " -> GQA(q=2, kv=1, d=96, causal=false, window=17, score=IdentityScore)\n",
             strict, verbose);
+    return fails;
+}
+
+extern "C" int test_gdn_storage(int strict, int verbose) {
+    // Check complete chunks, one-token tails, partial warps and
+    // distinct head workspaces. Test both sides of the wide-head path.
+    struct Case { int dim, steps, heads; bool decay, bf16; };
+    const Case cases[] = {
+        {64, 19, 1, false, false}, {80, 19, 1, false, false},
+        {96, 19, 1, true, false},  {96, 16, 1, false, false},
+        {98, 19, 2, false, false}, {104, 17, 2, false, false},
+        {112, 17, 2, false, false}, {114, 17, 2, false, false},
+        {116, 17, 2, false, false}, {118, 17, 2, false, false},
+        {120, 17, 2, false, false}, {126, 19, 2, false, false},
+        {128, 1, 1, false, false}, {128, 19, 1, false, false},
+        {128, 32, 2, false, false}, {128, 17, 1, true, false},
+        {128, 33, 2, false, true},
+    };
+    int has_bf16 = tkm_audit_supports_bf16();
+    if (has_bf16 < 0) return 1;
+    int fails = 0;
+    for (const auto &c : cases) {
+        if (c.bf16 && !has_bf16) continue;
+        char dsl[640];
+        snprintf(dsl, sizeof(dsl),
+                 "defop SameDecay(a) = sigmoid(a)\n"
+                 "defop SameState(s,k,v,u,g,b) = g*s + b*k*(v-g*u)\n"
+                 "dtype: %s\ninput: 1x%dx%d\nflow:\n"
+                 "  s: GatedDeltaNet(heads=%d, d=%d, %s)\n",
+                 c.bf16 ? "bf16" : "fp16", c.steps, c.heads * c.dim, c.heads, c.dim,
+                 c.decay ? "decay=SameDecay" : "state_update=SameState");
+        fails += attention_compare_ref(dsl, strict, verbose);
+    }
     return fails;
 }
 

@@ -115,7 +115,7 @@ def check(exe, directory, gpu):
         spill, = report("json", "jit.json", "--headless", "--case", "L1.25.QKNorm", "--all-archs")
         assert "--all-archs" in spill["reproduce"] and spill["stage_wall_ms"]["compile"] > 0
         for kind, dims in (("JitWindow", (64, 80, 96, 128)),
-                           ("JitNonCausal", (128, 160, 256))):
+                           ("JitNonCausal", (128, 160, 256)), ("JitGdnTile", (120, 128))):
             key = "L1.25." + kind
             detail, = report("json", kind + ".json", "--headless", "--case", key)
             records = detail["zero_spill"]["modules"]

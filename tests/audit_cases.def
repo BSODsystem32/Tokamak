@@ -111,6 +111,8 @@ AUDIT_CASE("L1.50", "JIT attention dKV gradient tiles (jit_dkv)", "jit_dkv,atten
            "gpu,nvrtc", "numerical", "medium", "cpu,gpu,nvrtc", "default,strict", "JIT_attention_dKV_gradient_tiles", test_jit_dkv_slices)
 AUDIT_CASE("L1.43", "JIT attention window gradients (jit_window)", "jit_window,attention,window", LATEST,
            "gpu,nvrtc", "numerical", "medium", "cpu,gpu,nvrtc", "default,strict", "JIT_attention_window_gradients", test_jit_window)
+AUDIT_CASE("L1.49", "GDN state and replay tiles (gdn_storage)", "gdn_storage,ssm,nvrtc", LATEST,
+           "gpu,nvrtc", "numerical", "medium", "cpu,gpu,nvrtc", "default,strict", "GDN_state_and_replay_tiles", test_gdn_storage)
 AUDIT_CASE("L1.23c", "v14.3 FA2 mma64 + ldmatrix (fa2, mma)", "fa2,mma", LATEST | BENCH,
            "gpu,sm80+", "runtime", "medium", "cpu,gpu", "default,strict", "v14.3_FA2_mma64_+_ldmatrix", test_1_23c_v14_3_fa2_mma64)
 AUDIT_CASE("L1.24", "Simulated sm_count dispatch sweep (conv1d, sm)", "conv1d,sm", LATEST | SAN,
