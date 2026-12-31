@@ -1979,6 +1979,151 @@ extern "C" int test_gdn_storage(int strict, int verbose) {
     return fails;
 }
 
+extern "C" int tkm_audit_local_buffers(TkmRuntime *rt, int seed, size_t n,
+                                        const void **buffer, const void **ready);
+
+static bool check_local_concat(TkmRuntime **shards, int count, const int *widths, int run) {
+    constexpr int rows = 7, max_cols = 128;
+    float x[rows * 64], ref[rows * max_cols], out[rows * max_cols + 2];
+    int total = 0;
+    for (int s = 0; s < count; ++s) total += widths[s];
+    if (total > max_cols) return false;
+    for (int i = 0; i < rows * 64; ++i) x[i] = cosf(i * 0.15f + run);
+    out[0] = out[rows * total + 1] = -12345.0f;
+    // The shared input can be overwritten only after all consumers read it.
+    const float *input = x;
+    if (run == 6) {
+        memcpy(out + 1, x, rows * 32 * sizeof(float));
+        input = out + 1;
+    }
+    if (!tkm_tp_gather_concat_f32(shards, count, input, out + 1, rows, widths, total) ||
+        out[0] != -12345.0f || out[rows * total + 1] != -12345.0f) return false;
+    int off = 0;
+    for (int s = 0; s < count; ++s) {
+        size_t n = (size_t)rows * widths[s];
+        if (tkm_runtime_forward(shards[s], x, ref, n) != n) return false;
+        for (int col = 0; col < widths[s]; ++col) {
+            for (int r = 0; r < rows; ++r) {
+                float want = ref[r * widths[s] + col];
+                if (!isfinite(want) || out[1 + r * total + off + col] != want) return false;
+            }
+        }
+        off += widths[s];
+    }
+    return true;
+}
+
+static bool check_local_sum(TkmRuntime **r, int count, bool shared, int round) {
+    constexpr int n = 7 * 32;
+    float x[4][n], y[n], ref[n] = {}, out[n];
+    const float *in[4] = {};
+    for (int s = 0; s < count; ++s) {
+        for (int i = 0; i < n; ++i)
+            x[s][i] = cosf(i * 0.15f + round + s) * (s == 1 ? 32.0f : 0.25f);
+        in[s] = x[shared ? 0 : s];
+        if (tkm_runtime_forward(r[s], in[s], y, n) != n) return false;
+        for (int i = 0; i < n; ++i) ref[i] += y[i];
+    }
+    if (!tkm_tp_allreduce_sum_f32(r, count, in, out, n)) return false;
+    for (int i = 0; i < n; ++i) if (!isfinite(out[i]) || out[i] != ref[i]) return false;
+    return true;
+}
+
+static bool check_local_sum_limit(int strict, int rows, int in_cols, int out_cols, bool fast) {
+    char dsl[128];
+    snprintf(dsl, sizeof(dsl), "input: 1x%dx%d\nflow:\n  a: FC(%d, bias=false)\n",
+             rows, in_cols, out_cols);
+    TkmRuntime *r[] = {tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(dsl, 1, 1, 1, 0, strict)};
+    size_t n = (size_t)rows * in_cols, m = (size_t)rows * out_cols;
+    std::vector<float> x(n), z(n), left(m), right(m), out(m);
+    for (size_t j = 0; j < n; ++j) {
+        x[j] = (int(j % 5) - 2) * 0.125f;
+        z[j] = (int(j % 7) - 3) * 0.25f;
+    }
+    const float *parts[] = {x.data(), z.data()};
+    const void *buf = NULL, *event = NULL;
+    bool ok = r[0] && r[1] &&
+              tkm_runtime_forward(r[0], parts[0], left.data(), m) == m &&
+              tkm_runtime_forward(r[1], parts[1], right.data(), m) == m &&
+              tkm_tp_allreduce_sum_f32(r, 2, parts, out.data(), m) &&
+              tkm_audit_local_buffers(r[0], 0, fast ? m : 0, &buf, &event) &&
+              (event != NULL) == fast;
+    for (size_t j = 0; ok && j < m; ++j) ok = out[j] == left[j] + right[j];
+    parts[1] = x.data();
+    ok = ok && tkm_runtime_forward(r[1], parts[1], right.data(), m) == m &&
+         tkm_tp_allreduce_sum_f32(r, 2, parts, out.data(), m) &&
+         tkm_audit_local_buffers(r[0], 0, m, &buf, &event) && event;
+    for (size_t j = 0; ok && j < m; ++j) ok = out[j] == left[j] + right[j];
+    for (TkmRuntime *rt : r) if (rt) tkm_runtime_free(rt);
+    return ok;
+}
+
+extern "C" int test_parallel_buffers(int strict, int verbose) {
+    const int cols[] = {32, 64, 32};
+    const char *a = "input: 1x7x32\nflow:\n  f: FC(32, bias=false)\n";
+    const char *b = "input: 1x7x32\nflow:\n  f: FC(64, bias=false)\n";
+    const char *c = "input: 1x7x64\nflow:\n  f: FC(64, bias=false)\n";
+    bool bf = tkm_audit_supports_bf16();
+    const char *d = bf ? "dtype: bf16\ninput: 1x7x32\nflow:\n  f: FC(32, bias=false)\n" : a;
+    TkmRuntime *r[] = {tkm_audit_compile_dsl(a, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(b, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(d, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(c, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(a, 1, 1, 1, 0, strict),
+                       tkm_audit_compile_dsl(d, 1, 1, 1, 0, strict)};
+    TkmRuntime *alias[] = {r[0], r[1], r[0]};
+    TkmRuntime *unequal[] = {r[0], r[3]};
+    TkmRuntime *swapped[] = {r[2], r[1], r[0]};
+    int device = -1;
+    const void *buf = NULL, *event = NULL;
+    TkmRuntime *same[] = {r[0], r[0]};
+    bool ok = r[0] && r[1] && r[2] && r[3] && r[4] && r[5] &&
+              cudaGetDevice(&device) == cudaSuccess && check_local_sum(same, 2, true, 0) &&
+              check_local_concat(r, 1, cols, 1) && check_local_concat(alias, 3, cols, 2) &&
+              check_local_concat(unequal, 2, cols, 3);
+    // A single shard, alias, or unequal input size must not use shared storage.
+    for (int i = 0; ok && i < 4; ++i)
+        ok = tkm_audit_local_buffers(r[i], 0, 0, &buf, &event) && !buf && !event;
+    const void *first = NULL, *ready[3] = {};
+    ok = ok && tkm_audit_local_buffers(r[0], 1, 8, &first, &event) &&
+         check_local_concat(r, 2, cols, 4) &&
+         tkm_audit_local_buffers(r[0], 0, 7 * 96, &buf, &ready[0]) && ready[0] && buf != first &&
+         tkm_audit_local_buffers(r[1], 0, 0, &first, &ready[1]) && ready[1] && !first;
+    // Grow once, swap owners, then reuse across different widths and inputs.
+    const void *grown = NULL;
+    float x[7 * 32] = {}, y[7 * 128];
+    for (int run = 0; ok && run < 4; ++run) {
+        if (run == 1) ok = !tkm_tp_gather_concat_f32(r, 3, x, y, 7, cols, 127);
+        ok = ok && check_local_concat(run % 2 ? swapped : r, 3, cols, run + 5);
+        for (int s = 0; ok && s < 3; ++s) {
+            size_t capacity = (s == 0 || (s == 2 && run)) ? 7 * 128 : 0;
+            ok = tkm_audit_local_buffers(r[s], 0, capacity, &first, &event) && event &&
+                 (!ready[s] || event == ready[s]);
+            ready[s] = event;
+            if (s == 0) {
+                ok = ok && (run ? first == grown : first != buf);
+                grown = first;
+            }
+        }
+        int current = -1;
+        ok = ok && cudaGetDevice(&current) == cudaSuccess && current == device;
+    }
+    TkmRuntime *sum[] = {r[0], r[2], r[4], r[5]};
+    for (int count = 2; ok && count <= 4; ++count) {
+        ok = check_local_sum(sum, count, false, count) &&
+             check_local_sum(sum, count, true, count + 4) &&
+             tkm_audit_local_buffers(r[0], 0, 7 * 128, &first, &event) &&
+             first == grown && event == ready[0];
+    }
+    for (TkmRuntime *rt : r) if (rt) tkm_runtime_free(rt);
+    ok = ok && check_local_sum_limit(strict, 1024, 32, 32, true) &&
+         check_local_sum_limit(strict, 513, 64, 32, false) &&
+         check_local_sum_limit(strict, 513, 32, 64, false);
+    if (verbose) printf("  [local TP] mixed BF16=%d, reuse=%s\n", (int)bf, ok ? "ok" : "failed");
+    return !ok;
+}
+
 extern "C" int test_1_2_compiler_fusion_equivalence(int strict_ieee, int verbose) {
     int fails = 0;
     /* Case 1: Post-Add Nonlinearity Micro-Replay (`{ ... } -> Add -> SiLU -> DyT`) */

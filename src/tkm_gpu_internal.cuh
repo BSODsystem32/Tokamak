@@ -557,6 +557,10 @@ struct TkmRuntime {
     uint8_t        *d_ckpt_aux_arena;
     size_t          ckpt_aux_arena_bytes;
     float          *d_input_f32;
+    /* Synchronous, same-device TP calls only. */
+    float          *local_output;
+    size_t          local_capacity;
+    cudaEvent_t     local_ready;
     int32_t        *d_tokens_i32;
     uint8_t        *d_labels;
     int32_t        *d_labels_i32;

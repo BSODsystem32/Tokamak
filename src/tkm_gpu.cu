@@ -6404,6 +6404,8 @@ void tkm_runtime_free(TkmRuntime *rt) {
     if (rt->d_grad_arena)     cudaFree(rt->d_grad_arena);
     if (rt->d_ckpt_aux_arena) cudaFree(rt->d_ckpt_aux_arena);
     if (rt->d_input_f32)     cudaFree(rt->d_input_f32);
+    if (rt->local_output)    cudaFree(rt->local_output);
+    if (rt->local_ready)     cudaEventDestroy(rt->local_ready);
     if (rt->d_tokens_i32)    cudaFree(rt->d_tokens_i32);
     if (rt->d_labels)        cudaFree(rt->d_labels);
     if (rt->d_labels_i32)    cudaFree(rt->d_labels_i32);
