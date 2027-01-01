@@ -397,3 +397,64 @@ SSE does not carry usage, so the client checks IDs, text and terminal
 frames, and reconciles the server's token traces against its metric deltas.
 Nonstreaming HTTP responses include their own usage fields and expose
 only complete-response latency to the client.
+
+## Audio, vision and diffusion
+
+Build the core and example objects, then build `media`. Keep raw text,
+images and exact input files in the private evidence directory. An input
+must match its explicit reference after case and punctuation normalization.
+
+```sh
+python scripts/bench/native.py media --engine . --sm 86 --out artifacts/media
+python scripts/bench/media.py artifacts/asr --mode speech --exe artifacts/media/media.exe --assets assets --input inputs/jfk.wav --reference inputs/jfk.txt --gpu-mel
+python scripts/bench/media.py artifacts/vlm --mode vision --exe artifacts/media/media.exe --assets assets --input inputs/red.ppm --reference inputs/red.txt
+python scripts/bench/media.py artifacts/flow --mode tiny --exe artifacts/media/media.exe --arch dit --updates 300
+python scripts/bench/media.py artifacts/sd --mode sd --exe artifacts/media/media.exe --assets assets --staged --width 768 --tile 512
+python scripts/bench/media.py artifacts/asr
+```
+
+* Run `train.py` with `--case dit32` or `--case unet32` for the
+  B32 versions of the B16 regression training workloads. Both use
+  100 updates after two warmups. This tests the repository graphs and
+  synthetic targets, separately from conditional image sampling.
+* Speech uses Whisper Tiny on one English mono PCM16 segment at 16 kHz
+  (up to 30 seconds). The explicit CPU and GPU Mel paths are separate.
+  An unavailable GPU frontend invalidates a GPU trial. The timed interval
+  includes Mel, encoder, cross context, and greedy decoding through EOS.
+  RTF divides that interval by actual audio duration. The
+  [upstream test clip](https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/tests/jfk.flac)
+  can be converted with `ffmpeg -i jfk.flac -ar 16000 -ac 1 -c:a pcm_s16le -map_metadata -1 -bitexact jfk.wav`.
+  Pin the reference transcript independently of model output. Record word
+  edits over case-folded word sequences, with reference length as the WER
+  denominator. A nonzero edit count rejects the run. The single-clip result
+  has no corpus-wide accuracy interpretation.
+* SmolVLM asks for the dominant color in one word. A red raster pairs
+  with a reference file containing `red`. Add `--split` to require actual
+  extra crops. Vision, formatting, prefill and decode share a wall clock.
+  The first decision belongs to prefill. Text rendering is outside it.
+* The tiny DiT and UNet fixtures use the example's 16x16 RGB graphs
+  with deterministic class stripes, one warmup and B8 conditional
+  flow training. Sampling generates four 25-step CFG 2.5 images together.
+  Use `--arch unet` to select the second graph.
+* SD 1.5 uses 20 DPM-Solver++ steps, CFG 7.5 and seed 7777. Separate
+  resident from `--staged`, 512 from 768, and whole-frame from tiled
+  decoding. Validate each PNG by decoding back to exact pixel values.
+  Divide the batch count by one generation interval. PNG checks and
+  loading are separate. A valid file does not establish perceptual quality.
+* `--warm` executes one additional untimed pass on the same loaded
+  external model. Record process startup and cold or reused JIT caches
+  independently. An absent reference, changed output or partial decode
+  invalidates the sample. These compact checks do not replace a corpus.
+
+### Compare saved images
+
+Run `python scripts/bench/pixels.py artifacts/sd-fp16 artifacts/sd-w4`
+after collecting matching SD runs. Both folders must use the same driver,
+model revision, input assets, geometry, seed and denoising schedule. The
+reference must use FP16. Choose whether to vary staging, tiling, warmup
+or storage. The reader also supports repeated runs of the same tiny graph.
+For each image it returns the maximum absolute difference, the sum of
+absolute differences, the sum of squared differences and the RGB channel
+count. Divide each sum by that count for MAE or MSE in 8-bit channel
+units. These are consistency measurements. They cannot certify perceptual
+quality or the cause of a difference.
