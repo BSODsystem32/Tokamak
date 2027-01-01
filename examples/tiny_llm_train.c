@@ -162,6 +162,7 @@ static void print_usage(const char *prog) {
            "  --warmup <N>              LR warmup steps (default: 10)\n"
            "  --save <out.safetensors>  Save trained checkpoint as .safetensors\n"
            "  --resume <in.safetensors> Load existing .safetensors checkpoint before training/eval\n"
+           "  --bench-train            Time byte training with explicit --tkm and skip generation\n"
            "  --eval-only               Skip training and jump straight to KV-Cache generation\n"
            "  --prompt <text>           Generation seed prompt (default: \"TOKAMAK \")\n"
            "  --max-tokens <N>          Tokens to generate after training (default: 120)\n"
@@ -169,6 +170,55 @@ static void print_usage(const char *prog) {
            "  --top-k <int>             Top-k sampling cutoff (default: 16)\n"
            "  --top-p <float>           Top-p nucleus cutoff (default: 0.9)\n"
            "  --seed <uint64>           Sampler RNG seed (default: 42)\n", prog);
+}
+
+/* Validate both host buffer sizes before the new benchmark path stages
+   byte windows. A matching input size alone says nothing about label count. */
+static TkmRuntime *load_byte_benchmark(const char *path, int batch_size) {
+    size_t size = 0;
+    char *text = load_corpus_file(path, &size);
+    if (!text) return NULL;
+    TkmGraph *graph = (TkmGraph *)calloc(1, sizeof(TkmGraph));
+    char error[512] = {0};
+    if (!graph || strlen(text) != size ||
+        !tkm_parse_dsl_safe(graph, text, batch_size, error, sizeof(error))) {
+        free(graph);
+        free(text);
+        return NULL;
+    }
+    free(text);
+    int valid = graph->num_nodes > 2 && graph->nodes[0].is_token_input &&
+                graph->nodes[0].H == 1 && graph->nodes[0].W == 64 && graph->nodes[0].C == 1 &&
+                graph->nodes[1].op == OP_EMBEDDING && graph->nodes[1].vocab_size == 256 &&
+                tkm_optimize_and_bind_safe(graph, error, sizeof(error));
+    int loss = -1, last = 0;
+    for (int i = 1; valid && i < graph->num_nodes; ++i) {
+        const TkmNode *node = &graph->nodes[i];
+        if (node->dead) continue;
+        last = i;
+        if (node->op == OP_SOFTMAX_CE) {
+            if (loss >= 0 || node->in0 < 0 || node->in0 >= i) {
+                valid = 0;
+                break;
+            }
+            const TkmNode *head = &graph->nodes[node->in0];
+            valid = head->H == 1 && head->W == 64 && head->C == 256;
+            loss = i;
+        } else if (node->op == OP_SOFTMAX_FOCAL || node->op == OP_SOFTMAX_MSE ||
+                   node->op == OP_MSE_LOSS) {
+            valid = 0;
+        }
+    }
+    TkmRuntime *rt = NULL;
+    if (valid && loss == last) {
+        tkm_plan_memory_ex(graph, 1);
+        char *code = tkm_codegen_cuda_string(graph);
+        if (code) rt = tkm_runtime_ignite(graph, code);
+        tkm_free_string(code);
+    }
+    tkm_graph_free(graph);
+    free(graph);
+    return rt;
 }
 
 int main(int argc, char **argv) {
@@ -187,6 +237,7 @@ int main(int argc, char **argv) {
     int steps               = 100;
     int warmup              = 10;
     int eval_only           = 0;
+    int bench_train         = 0;
     int max_gen_tokens      = 120;
     float peak_lr           = 3e-3f;
 
@@ -209,6 +260,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--save") && i + 1 < argc)   save_path = argv[++i];
         else if (!strcmp(argv[i], "--resume") && i + 1 < argc) resume_path = argv[++i];
         else if (!strcmp(argv[i], "--eval-only"))              eval_only = 1;
+        else if (!strcmp(argv[i], "--bench-train"))             bench_train = 1;
         else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt_str = argv[++i];
         else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_gen_tokens = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc)   scfg.temperature = strtof(argv[++i], NULL);
@@ -219,6 +271,13 @@ int main(int argc, char **argv) {
             print_usage(argv[0]);
             return 0;
         }
+    }
+
+    if (bench_train && (!tkm_path || tok_path || eval_only || seq_len != 64 || dim != 256 ||
+                        layers != 4 || steps < 2 || steps > 1000000 || batch_size < 1 ||
+                        batch_size > 4096 || warmup < 0 || !isfinite(peak_lr) || peak_lr <= 0)) {
+        fprintf(stderr, "[Error] --bench-train requires --tkm, 64-token byte windows and at least two steps.\n");
+        return 1;
     }
 
     TkmTokenizer *tok = NULL;
@@ -259,9 +318,11 @@ int main(int argc, char **argv) {
         corpus_len = single * rep;
     } else {
         size_t rep = 1;
+        if (bench_train && (!raw_text_len || raw_text_len > UINT32_MAX)) { free(owned_text); return 1; }
         while (raw_text_len * rep < (size_t)(seq_len * 4 + 64)) rep++;
         corpus_len = raw_text_len * rep;
         corpus_ids = (int32_t*)malloc(corpus_len * sizeof(int32_t));
+        if (!corpus_ids) { free(owned_text); return 1; }
         for (size_t r = 0; r < rep; r++) {
             for (size_t k = 0; k < raw_text_len; k++) {
                 corpus_ids[r * raw_text_len + k] = (int32_t)(uint8_t)src_text[k];
@@ -276,7 +337,7 @@ int main(int argc, char **argv) {
 
     TkmRuntime *rt = NULL;
     if (tkm_path && !tok && seq_len == 64 && dim == 256 && layers == 4) {
-        rt = tkm_load_file(tkm_path, batch_size);
+        rt = bench_train ? load_byte_benchmark(tkm_path, batch_size) : tkm_load_file(tkm_path, batch_size);
     } else if (!tok && !tkm_path && seq_len == 64 && dim == 256 && layers == 4) {
         /* Try default models/tiny_llama_lm.tkm if running from repo root, else synthesize */
         FILE *probe = fopen("models/tiny_llama_lm.tkm", "rb");
@@ -285,10 +346,14 @@ int main(int argc, char **argv) {
             rt = tkm_load_file("models/tiny_llama_lm.tkm", batch_size);
         }
     }
-    if (!rt) {
+    if (!rt && !bench_train) {
         char *dsl = build_tiny_llama_dsl(seq_len, vocab_size, dim, layers);
         rt = tkm_load_string(dsl, batch_size);
         free(dsl);
+    }
+    if (bench_train && rt && tkm_runtime_input_elements(rt) != (size_t)batch_size * seq_len) {
+        tkm_runtime_free(rt);
+        rt = NULL;
     }
     if (!rt) {
         fprintf(stderr, "[Error] Failed to compile Tiny-Llama runtime.\n");
@@ -310,9 +375,18 @@ int main(int argc, char **argv) {
     if (!eval_only && steps > 0) {
         int32_t *h_in  = (int32_t*)malloc((size_t)batch_size * seq_len * sizeof(int32_t));
         int32_t *h_lbl = (int32_t*)malloc((size_t)batch_size * seq_len * sizeof(int32_t));
+        if (!h_in || !h_lbl) {
+            free(h_in);
+            free(h_lbl);
+            tkm_runtime_free(rt);
+            free(corpus_ids);
+            tkm_tokenizer_free(tok);
+            return 1;
+        }
         uint32_t rng   = 0xC0FFEE11u;
         size_t max_off = corpus_len - (size_t)seq_len - 1;
 
+        double first_end = 0.0;
         double t_start = tl_now_ms();
         float first_loss = 0.0f, last_loss = 0.0f;
         int log_every = (steps >= 10) ? (steps / 10) : 1;
@@ -325,10 +399,21 @@ int main(int argc, char **argv) {
             }
             float lr = cosine_lr(s, steps, warmup, peak_lr, peak_lr * 0.1f);
             float loss = tkm_runtime_step_tokens(rt, h_in, h_lbl, lr);
+            if (bench_train) {
+                if (!isfinite(loss) || loss < 0.0f) {
+                    fprintf(stderr, "[Error] Invalid training loss at step %d.\n", s + 1);
+                    free(h_in);
+                    free(h_lbl);
+                    tkm_runtime_free(rt);
+                    free(corpus_ids);
+                    return 1;
+                }
+                if (s == 0) first_end = tl_now_ms();
+            }
             if (s == 0) first_loss = loss;
             last_loss = loss;
 
-            if (s == 0 || (s + 1) % log_every == 0 || s + 1 == steps) {
+            if (!bench_train && (s == 0 || (s + 1) % log_every == 0 || s + 1 == steps)) {
                 double elapsed = tl_now_ms() - t_start;
                 double tok_sec = (elapsed > 0.0)
                     ? ((double)(s + 1) * batch_size * seq_len * 1000.0 / elapsed)
@@ -337,6 +422,7 @@ int main(int argc, char **argv) {
                        s + 1, steps, loss, lr, tkm_runtime_get_loss_scale(rt), tok_sec);
             }
         }
+        const double train_end = tl_now_ms();
         printf("  [Train Summary] Loss %.4f -> %.4f across %d steps\n", first_loss, last_loss, steps);
         free(h_in);
         free(h_lbl);
@@ -349,6 +435,19 @@ int main(int argc, char **argv) {
                 tkm_tokenizer_free(tok);
                 return 1;
             }
+        }
+        if (bench_train) {
+            const double elapsed = train_end - t_start;
+            const double steady = train_end - first_end;
+            tkm_runtime_free(rt);
+            free(corpus_ids);
+            if (!(elapsed > steady && steady > 0.0)) return 1;
+            printf("TKM_WORK {\"schema\":1,\"batch\":%d,\"steps\":%d,\"tokens\":%lld,"
+                   "\"train_ms\":%.12g,\"steady_ms\":%.12g,\"steady_tokens\":%lld,"
+                   "\"first_loss\":%.9g,\"last_loss\":%.9g,\"lr_warmup\":%d}\n",
+                   batch_size, steps, (long long)steps * batch_size * seq_len, elapsed, steady,
+                   (long long)(steps - 1) * batch_size * seq_len, first_loss, last_loss, warmup);
+            return fflush(stdout) ? 1 : 0;
         }
     }
 
