@@ -101,7 +101,7 @@ build/tkm_studio.c.o: src/tkm_studio.c $(LIB_C_HDRS) src/tkm_studio.h src/tkm_st
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
-build/main.c.o: src/main.c include/tkm.h src/tkm_studio.h
+build/main.c.o: src/main.c include/tkm.h src/tkm_studio.h src/tkm_measure.h
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 

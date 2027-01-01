@@ -367,6 +367,10 @@ TKM_STUDIO_TOKEN="change-me" tkm studio --host 0.0.0.0 --port 8080
 tkm.exe inspect models/exotic_llama.tkm --batch 32 --emit generated_llama.cu --emit-arena arena_map.json
 tkm.exe inspect models/llama3_style.tkm --batch 1 --inference --emit-arena -
 
+# Timing JSON requires a fresh path. The human-readable table remains available.
+tkm.exe bench --timing-json suite.json
+tkm.exe run models/llama3_style.tkm --batch 1 --steps 3 --inference --timing-json run.json
+
 # Run training or inference (defaults: --batch 64, --steps 100, --lr 1e-3; mode auto-detects from loss sink)
 tkm.exe run models/llama3_style.tkm --batch 1 --steps 1 --inference
 tkm.exe run models/resnet_mnist.tkm --batch 64 --steps 100 --train --lr 1e-3 --save weights.bin
