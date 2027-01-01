@@ -98,6 +98,9 @@ int   tkm_audit_inspect_kv_decode_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_inspect_kv_spec_graph(TkmRuntime *rt, int *out_num_nodes);
 int   tkm_audit_has_gpu(void);
 int   tkm_audit_benchmark(void);
+void  tkm_audit_bench_row(const char *id, const char *shape, const char *input,
+                          int warmup, int iters, double max_error,
+                          const double *ms, int count);
 int   tkm_audit_runtime_strict(const TkmRuntime *rt);
 TkmRuntime *tkm_audit_ignite(const TkmGraph *graph, const char *src, int training, int strict_ieee);
 int   tkm_audit_control_checks(void);

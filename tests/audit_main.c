@@ -3,6 +3,7 @@
 
 #include "tkm_audit.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,33 @@ static int g_gpu, g_plan;
 static int g_benchmark, g_strict, g_checked_training, g_checked_inference;
 
 int tkm_audit_benchmark(void) { return g_benchmark; }
+
+/* The audit process runs one case at a time. Rows are provisional until
+   the case and the whole command have both returned successfully. */
+static int bench_rows;
+
+void tkm_audit_bench_row(const char *id, const char *shape, const char *input,
+                         int warmup, int iters, double max_error,
+                         const double *ms, int count) {
+    TKM_AUDIT_REQUIRE(g_benchmark && warmup >= 0 && iters > 0 &&
+                      isfinite(max_error) && max_error >= 0 && count >= 1 && count <= 4);
+    for (int i = 0; i < count; ++i)
+        TKM_AUDIT_REQUIRE(isfinite(ms[i]) && ms[i] > 0);
+
+    /* Only constant in-tree labels and numeric dimensions enter this record. */
+    char numbers[160];
+    size_t used = 0;
+    for (int i = 0; i < count; ++i) {
+        int n = snprintf(numbers + used, sizeof(numbers) - used, "%s%.12g", i ? "," : "", ms[i]);
+        TKM_AUDIT_REQUIRE(n > 0 && (size_t)n < sizeof(numbers) - used);
+        used += (size_t)n;
+    }
+    TKM_AUDIT_REQUIRE(printf("TKM_BENCH {\"version\":1,\"case\":\"%s\",\"shape\":\"%s\","
+                             "\"input\":\"%s\",\"warmup\":%d,\"iterations\":%d,"
+                             "\"max_error\":%.12g,\"verified\":true,\"event_ms\":[%s]}\n",
+                             id, shape, input, warmup, iters, max_error, numbers) > 0);
+    ++bench_rows;
+}
 
 TkmRuntime *tkm_audit_ignite(const TkmGraph *graph, const char *src, int training, int strict_ieee) {
     TKM_AUDIT_REQUIRE(strict_ieee == g_strict);
@@ -332,7 +360,16 @@ static int run_case(const AuditCase *test, int strict_ieee, int verbose) {
     }
     int before = g_parts_skipped;
     begin_case(test);
+    bench_rows = 0;
     int fails = test->fn(strict_ieee, verbose);
+    if (g_benchmark && !fails) {
+        int expected = !strcmp(id, "L1.23") ? 1 : !strcmp(id, "L1.23b") ? 5
+                     : !strcmp(id, "L1.23c") ? 3 : -1;
+        if (bench_rows != expected) {
+            fprintf(stderr, "[Audit benchmark] %s expected %d rows, got %d\n", id, expected, bench_rows);
+            fails = TKM_AUDIT_ERROR;
+        }
+    }
     if (g_part && !g_entered && !fails) {
         fprintf(stderr, "[Audit Registry] Selected subcase %s was not reached\n", id);
         fails = TKM_AUDIT_ERROR;
@@ -736,8 +773,8 @@ static int run_pass(const char *suite, const SanProfile *profile, int verbose, i
     if (g_skipped || g_parts_skipped) {
         printf("[Coverage] partial=%d skipped_cases=%d skipped_parts=%d\n",
                g_partial, g_skipped, g_parts_skipped);
-        if (fail_on_skip) {
-            fprintf(stderr, "[Audit GPU] --fail-on-skip requires complete coverage\n");
+        if (fail_on_skip || g_benchmark) {
+            fprintf(stderr, "[Audit GPU] %s requires complete coverage\n", g_benchmark ? "--benchmark" : "--fail-on-skip");
             ++total_fails;
         }
     }
@@ -756,6 +793,7 @@ static int run_pass(const char *suite, const SanProfile *profile, int verbose, i
                g_strict, g_checked_training, g_checked_inference);
     }
     double total_ms = tkm_audit_now_ms() - t_total_0;
+    if (g_benchmark && (fflush(stdout) || ferror(stdout))) ++total_fails;
     if (!finish_report(total_fails == 0)) return 1;
     if (total_fails == 0) {
         printf(">>> [AUDIT RESULT: PASS] 0 failures across %d case(s) in %.2fs! <<<\n",
