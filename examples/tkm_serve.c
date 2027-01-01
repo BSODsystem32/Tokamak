@@ -354,6 +354,7 @@ typedef struct {
     size_t     body_len;
     char       content_type[256];
     int        job_kind;
+    double     queued_ms;
 } SrvJob;
 
 typedef struct {
@@ -438,6 +439,7 @@ typedef struct {
 
     SrvMetrics       metrics;
     SrvQueue         queue;
+    int                bench_trace;
 } SrvEngine;
 
 /* =========================================================================
@@ -2850,6 +2852,10 @@ typedef struct {
     int                in_tool_call;
     int                gen_cnt;
     const char        *finish_reason;
+    double             queued_ms;
+    double             dequeue_ms;
+    int                peak_batch;
+    int                sample_failed;
 } SrvPagedSlot;
 
 static void srv_mark_job_completed(SrvEngine *eng) {
@@ -2865,6 +2871,19 @@ static void srv_mark_job_completed(SrvEngine *eng) {
 /* finish_mode: 0 = completed normally, 1 = cancelled/disconnected, 2 = failed (e.g. 503 already counted) */
 static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl, int finish_mode) {
     if (!sl->active) return;
+    /* Local opt-in only. The generated ID matches the HTTP response.
+       Queue time ends just before parsing. First-token time includes prefill. */
+    if (eng->bench_trace) {
+        double end = hf_now_ms();
+        printf("TKM_SERVICE {\"id\":\"%s\",\"queue_ms\":%.9g,\"ttft_ms\":%.9g,"
+               "\"elapsed_ms\":%.9g,\"mode\":%d,\"sample_failed\":%d,\"batch\":%d,"
+               "\"prompt\":%zu,\"generated\":%d,\"cached\":%d}\n",
+               sl->req_id, sl->dequeue_ms - sl->queued_ms,
+               sl->first_tok_ms > 0 ? sl->first_tok_ms - sl->queued_ms : -1.0,
+               end - sl->queued_ms, finish_mode, sl->sample_failed, sl->peak_batch,
+               sl->n_prompt, sl->gen_cnt, sl->cached_tokens);
+        fflush(stdout);
+    }
     tkm_runtime_paged_free_seq(eng->rt, sl->seq_id);
 
     srv_mutex_lock(&eng->queue.mu);
@@ -2950,6 +2969,10 @@ static void srv_paged_finalize_slot(SrvEngine *eng, SrvPagedSlot *sl, int finish
 
 static int srv_paged_admit_chat(SrvEngine *eng, SrvPagedSlot *sl, SrvJob *job, int seq_counter) {
     memset(sl, 0, sizeof(*sl));
+    if (eng->bench_trace) {
+        sl->queued_ms = job->queued_ms;
+        sl->dequeue_ms = hf_now_ms();
+    }
     if (!parse_openai_chat_request(eng, job->body, &sl->req)) {
         send_http_json(job->sock, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON chat request\"}}");
         tkm_close_sock(job->sock);
@@ -3139,6 +3162,12 @@ static void *worker_thread_main(void *arg)
 
         for (;;) {
             srv_mutex_lock(&eng->queue.mu);
+            /* Finalizing the last decode can take us straight to the condition
+               wait. Publish the idle gauges under the same lock as /metrics. */
+            if (active_cnt == 0) {
+                eng->metrics.active_prefill_slots = 0;
+                eng->metrics.active_decode_slots  = 0;
+            }
             while (active_cnt == 0 && eng->queue.count == 0 && !eng->queue.shutdown && !g_srv_stop_requested) {
                 srv_cond_wait(&eng->queue.not_empty, &eng->queue.mu);
             }
@@ -3317,6 +3346,7 @@ static void *worker_thread_main(void *arg)
             if (!tkm_runtime_paged_sample_batch(eng->rt, b_sids, b_toks, b_cfgs, b_masks, nb, b_next)) {
                 for (int k = 0; k < nb; k++) {
                     SrvPagedSlot *sl = &batch_slots[b_slots[k]];
+                    sl->sample_failed = 1;
                     sl->finish_reason = "length";
                     srv_paged_finalize_slot(eng, sl, 0);
                     active_cnt--;
@@ -3327,6 +3357,7 @@ static void *worker_thread_main(void *arg)
             double step_now_ms = hf_now_ms();
             for (int k = 0; k < nb; k++) {
                 SrvPagedSlot *sl = &batch_slots[b_slots[k]];
+                if (eng->bench_trace && sl->peak_batch < nb) sl->peak_batch = nb;
                 if (sl->gen_cnt == 0) {
                     sl->first_tok_ms = step_now_ms;
                     sl->last_tok_ms  = step_now_ms;
@@ -3799,6 +3830,8 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[Error] Failed to initialize Paged KV-Cache pool.\n");
                 return 1;
             }
+            const char *trace = getenv("TKM_BENCH_TRACE");
+            eng->bench_trace = trace && strcmp(trace, "1") == 0;
             eng->paged_kv_enabled = 1;
             eng->max_batch        = max_batch;
             eng->kv_blocks        = kv_blocks;
@@ -4184,6 +4217,7 @@ int main(int argc, char **argv) {
             snprintf(eng->queue.items[eng->queue.tail].content_type,
                      sizeof(eng->queue.items[eng->queue.tail].content_type), "%s", content_type);
             eng->queue.items[eng->queue.tail].job_kind = jkind;
+            eng->queue.items[eng->queue.tail].queued_ms = eng->bench_trace ? hf_now_ms() : 0.0;
             eng->queue.tail = (eng->queue.tail + 1) % SRV_QUEUE_CAP;
             eng->queue.count++;
             srv_cond_signal(&eng->queue.not_empty);
