@@ -273,3 +273,44 @@ include optimizer state. Activation checkpointing is a different feature.
   `python scripts/bench/tiny.py --out ../tiny`.
   Run `python tests/test_bench_train.py --check-tiny ./tiny_llm_train_static`
   to verify missing files, byte vocabulary and label shapes fail before timing.
+
+## Language model runs
+
+Build the core and the example support objects first. Use a new output directory
+per binary and per trial. On Linux omit `.exe`. Select the actual SM on the
+machine. The asset root contains publisher model basenames as in `models.csv`.
+
+```sh
+python scripts/bench/native.py llm --engine . --sm 86 --out artifacts/lm
+python scripts/bench/llm.py artifacts/greedy --exe artifacts/lm/llm.exe --assets assets --model Qwen/Qwen2.5-0.5B-Instruct --mode natural --quant w4a16 --kv int4 --steps 48
+python scripts/bench/llm.py artifacts/lookup --exe artifacts/lm/llm.exe --assets assets --model Qwen/Qwen2.5-0.5B-Instruct --mode ngram --quant w4a16 --kv int4 --steps 48 --control artifacts/greedy
+python scripts/bench/llm.py artifacts/lookup --control artifacts/greedy
+```
+
+* For a fixed-length run use `--mode fixed --steps 128`. The first decision
+  is in prefill. Subsequent inputs replay a fixed 128-ID tape, independent of
+  predictions. Decode throughput uses `decisions - 1` including any terminal
+  decision in a natural run. Visible output excludes EOS. JSON runs include
+  mask construction and require a complete, parseable object. Text rendering
+  and saving fall outside the measured interval.
+* `natural` uses a repetitive English prefix for an explicit greedy control.
+  `ngram` and `draft` require actual proposals. Use `--draft Qwen/Qwen2.5-0.5B-Instruct`
+  with a vocabulary-compatible target for the latter. Draft prefill counts in
+  total prefill. Compare token IDs with `--control` before making lossless claims.
+* With a pinned HF or GGUF entry, use FP16, W8 or W4 storage as supported by
+  the actual asset. AWQ and GPTQ imports use `--quant w4a16`. The live weight
+  counts distinguish storage types, not instruction mix. Free memory before
+  and after initialization is a pair of global snapshots, not peak allocation.
+* `--model scale787 --mode fixed` uses 16 blocks (D=2048, 32/8 heads, FF=5632,
+  32K vocabulary). `--model scale91 --mode forward` uses 8 blocks (D=1024,
+  16/4 heads, FF=2688, vocabulary 4096). These are synthetic series with tied
+  embeddings. Full forward uses 128 input tokens and no KV cache (`kv=-1`),
+  copies the complete logits and includes two untimed warmups. Use
+  `--quant bf16` for BF16 or `fp8_e4m3` / `fp8_e5m2` to probe FP8 storage.
+  SM86 dequantizes FP8. A newer SM needs a separate dispatch trace.
+  With the **train** binary, scale91 also supports `--mode train` with FP16 or
+  BF16, B8 AdamW and two warmup updates.
+* The fixed 16-label mean negative log likelihood checks the actual logits
+  before sampling. It is a smoke check, not a corpus quality score. Keep
+  different cache formats, precisions, prompt IDs, model sources, and decoding
+  strategies separate. Do not infer equal quality from matching lengths.

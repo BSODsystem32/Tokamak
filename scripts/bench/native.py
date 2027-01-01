@@ -56,6 +56,13 @@ def build(name, engine, folder, sm):
     require(lib.is_file(), "build Tokamak core first")
     inputs = [driver, *sorted(SOURCE.glob("*.cuh")), Path(__file__), lib,
               engine / "include/tkm.h", engine / "src/tkm_gpu_internal.cuh"]
+    objects = []
+    if name == "llm":
+        inputs.append(engine / "examples/hf_common.h")
+        for extra in ("tkm_tokenizer", "tkm_grammar"):
+            objects.append(engine / (f"build/obj/extra/{extra}.obj" if os.name == "nt"
+                                     else f"build/{extra}.c.o"))
+        inputs.extend(objects)
     files = {str(p): digest(p) for p in inputs}
     sha = revision(engine)
     folder = folder.resolve()
@@ -65,7 +72,8 @@ def build(name, engine, folder, sm):
     nvcc = shutil.which("nvcc", path=env.get("PATH"))
     require(nvcc, "nvcc is required")
     cmd = [nvcc, "-std=c++17", "-O3", "-arch=sm_" + sm, "-I" + str(engine / "include"),
-           "-I" + str(engine / "src"), str(driver), str(lib), "-lnvrtc", "-lcuda", "-lcublas",
+           "-I" + str(engine / "src"), "-I" + str(engine / "examples"), str(driver),
+           *map(str, objects), str(lib), "-lnvrtc", "-lcuda", "-lcublas",
            "-lcublasLt", "-o", str(exe)]
     if os.name == "nt":
         cmd.extend(["-allow-unsupported-compiler", "-Xcompiler", "/O2,/utf-8,/wd4819,/wd4996",
