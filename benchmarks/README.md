@@ -77,3 +77,46 @@ group count. It is an estimate, not a count of executed kernels.
 
 For hardware regression tests set `TKM_TEST_BENCH_GPU=1` and run
 `python tests/test_bench_cli.py` after a core build.
+
+## Paired CLI runs
+
+Build both revisions in separate clean worktrees. Both executables must
+support the same timing protocol. Start with a self-comparison by passing
+one binary twice. The runner records the enclosing Git commit, installed
+binary and available static-library hashes, device, driver, NVRTC, interpreter,
+driver scripts, input hash, requested work and child process status. Retain
+the original build command and toolchain log with the run. Git HEAD alone
+cannot prove where a binary came from.
+
+```sh
+python scripts/bench/preflight.py /data/models --scratch-bytes 2147483648 --model Qwen/Qwen2.5-0.5B-Instruct
+python scripts/bench/pairs.py collect --a ../old/tkm --b ./tkm --out ../sample --scratch-bytes 2147483648
+python scripts/bench/pairs.py summary ../sample
+```
+
+Choose the additional disk estimate for your batch, in bytes. The sample
+value is illustrative. The offline preflight expects one directory per
+model basename under the supplied root. It exits 0 for ready, 2 when
+blocked and 1 on integrity errors. It cannot authorize or download assets.
+
+The default suite runs six pairs, alternating AB and BA. For a single DSL,
+add `--model models/resnet_mnist.tkm --batch 4 --steps 10 --mode train`
+or supply a tensor-output graph with `--mode infer`. Both use the same file.
+Each invocation starts a fresh process with private, empty Tokamak and
+driver cache directories. `--cache disabled` disables both. This controls
+the process cache namespace. It does not flush the OS file cache.
+
+The output path must be new. Each side records the command, UTC and
+monotonic boundaries, exit code, stdout, stderr and timing document.
+Only completed pairs with matching plan and file hashes can be imported
+by passing `--resume-from ../interrupted` with a new output directory.
+An incomplete pair restarts on both sides. Preserve the failed directory.
+Hashes detect accidental drift, not a malicious rewrite of every file.
+Use only your own trusted output directories.
+
+Summary percentages are medians of paired elapsed-time changes, with
+negative values indicating less time. The separate order medians expose
+order bias. These are descriptive observations. Check thermal conditions,
+output quality, version comparability and statistical uncertainty before
+claiming a speedup. A new timer applied only on one side invalidates the
+comparison. Keep private logs outside the repository.
