@@ -45,7 +45,7 @@ struct Batch {
             } else {
                 BENCH_CHECK(output.op == OP_SOFTMAX_CE);
                 if (kind == "tokens") {
-                    BENCH_CHECK(!other && labels == rows && pred.C == 256);
+                    BENCH_CHECK(!other && labels == rows && (pred.C == 256 || (!file && pred.C == 4096)));
                     tokens.resize(b * rows);
                     next.resize(b * rows);
                     if (file) {
