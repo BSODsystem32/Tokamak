@@ -120,3 +120,19 @@ order bias. These are descriptive observations. Check thermal conditions,
 output quality, version comparability and statistical uncertainty before
 claiming a speedup. A new timer applied only on one side invalidates the
 comparison. Keep private logs outside the repository.
+
+## Community reports
+
+After a core build, run `./scripts/bench_report.sh ./tkm` on Linux or
+`.\scripts\bench_report.ps1 -TkmPath .\tkm.exe` on Windows. Both wrappers
+use a shared Python 3.10+ standard-library reader. An explicit file must exist.
+With no path, both wrappers first check the local file and then PATH.
+A bare executable name can resolve on PATH. Choose the binary deliberately.
+
+For a private record, append `--evidence ../evidence` or
+`-Evidence ..\evidence` with a new directory. This keeps the resolved path,
+commands, exit codes, executable hash, doctor result, timing JSON and logs.
+Only share the Markdown output. The raw files contain machine-specific paths.
+The report uses isolated caches, defaults CUDA_CACHE_DISABLE to 1 when unset
+and leaves the caller's environment unchanged. A failure or missing case
+prevents the report from being printed.
