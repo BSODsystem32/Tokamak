@@ -81,7 +81,7 @@ For a verbose hardware log, pass `--gpu` to the profiler. Use `--layer1` for
 a Layer 1 run. Save the command, exit code, revision, toolkit, GPU and
 cache state beside the log. Compare like modes only. Verbose hardware runs
 emit diagnostics without extra timing loops. Run `./tkm_audit --benchmark`
-separately for CUDA event timings. The profile counts registered cases and
+separately for [CUDA event timings](benchmarks/README.md#audit-event-timings). The profile counts registered cases and
 sums their rounded timings. It rejects incomplete L1.40 target coverage
 even if the top-level callback passed. It cannot establish branch coverage
 or replace the process exit code. Run `python tests/test_audit_profile.py` to test the parser.

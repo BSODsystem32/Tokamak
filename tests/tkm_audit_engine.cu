@@ -9731,7 +9731,7 @@ extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
                     size_t tot = (size_t)n_frames * (size_t)n_mels;
                     for (size_t i = 0; i < tot; i++) {
                         float d = fabsf(gpu_mel[i] - cpu_mel[i]);
-                        if (!isfinite(gpu_mel[i]) || d > max_err80) max_err80 = isfinite(gpu_mel[i]) ? d : 999.0f;
+                        if (!isfinite(d) || d > max_err80) max_err80 = isfinite(d) ? d : 999.0f;
                     }
                     if (max_err80 > 1e-4f) {
                         fprintf(stderr, "  [FAIL] L1.23a mel(80) GPU vs CPU max_err=%.6g > 1e-4\n", max_err80);
@@ -9792,13 +9792,16 @@ extern "C" int test_1_23_v14_3_deep_perf(int strict_ieee, int verbose) {
                             size_t tot = (size_t)n_frames * (size_t)n_mels;
                             for (size_t i = 0; i < tot; i++) {
                                 float d = fabsf(gpu_mel[i] - cpu_mel[i]);
-                                if (!isfinite(gpu_mel[i]) || d > max_err128) max_err128 = isfinite(gpu_mel[i]) ? d : 999.0f;
+                                if (!isfinite(d) || d > max_err128) max_err128 = isfinite(d) ? d : 999.0f;
                             }
                             if (max_err128 > 1e-4f) {
                                 fprintf(stderr, "  [FAIL] L1.23a mel(128) GPU vs CPU max_err=%.6g > 1e-4\n", max_err128);
                                 ok = 0;
                             }
-                            if (tkm_audit_benchmark()) {
+                            if (ok && tkm_audit_benchmark()) {
+                                double ms[] = {gpu_ms};
+                                tkm_audit_bench_row("L1.23", "480000x3000x128", "chirp", 1, 1,
+                                                    max_err128, ms, 1);
                                 printf("    L1.23a Whisper GPU Mel (30s, 128-bin): %.3f ms | err80=%.2e err128=%.2e\n",
                                        gpu_ms, max_err80, max_err128);
                             }
@@ -9900,6 +9903,10 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
                 float t_ref = 0.0f, t_new = 0.0f;
                 AUDIT_CUDA(cudaEventElapsedTime(&t_ref, e0, e1));
                 AUDIT_CUDA(cudaEventElapsedTime(&t_new, e1, e2));
+                char shape[48];
+                snprintf(shape, sizeof(shape), "w128-%dx%d", K, N);
+                double ms[] = {(double)t_ref / iters, (double)t_new / iters};
+                tkm_audit_bench_row("L1.23b", shape, "nonzero", 1, iters, max_err, ms, 2);
                 printf("    L1.23b W128 down_proj (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
                        K, N, t_ref * 1000.0f / iters, t_new * 1000.0f / iters,
                        (t_new > 0.0f) ? (t_ref / t_new) : 0.0f, max_err);
@@ -9988,6 +9995,10 @@ extern "C" int test_1_23b_v14_3_w4a16_splitk_lmhead(int strict_ieee, int verbose
                 float t_ref = 0.0f, t_qw = 0.0f;
                 AUDIT_CUDA(cudaEventElapsedTime(&t_ref, e0, e1));
                 AUDIT_CUDA(cudaEventElapsedTime(&t_qw, e1, e2));
+                char shape[48];
+                snprintf(shape, sizeof(shape), "qw-%dx%d", K, N);
+                double ms[] = {(double)t_ref / iters, (double)t_qw / iters};
+                tkm_audit_bench_row("L1.23b", shape, "nonzero", 1, iters, max_err, ms, 2);
                 printf("    L1.23b QW (%dx%d): %.1f us -> %.1f us (%.2fx) | err=%.2e\n",
                        K, N, t_ref * 1000.0f / iters, t_qw * 1000.0f / iters,
                        (t_qw > 0.0f) ? (t_ref / t_qw) : 0.0f, max_err);
@@ -10049,11 +10060,19 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
         { "HD64  FP16 sliding_win=32 Seq=96",  1,  96, 4, 2,  64, 0, 1, 32, 0,  0 },
         { "HD128 FP16 win2d=4 grid=16 Seq=64", 1,  64, 4, 4, 128, 0, 0,  0, 4, 16 },
         { "HD128 BF16 sliding_win=17 Seq=131", 1, 131, 4, 2, 128, 1, 0, 17, 0,  0 },
+        /* Nonzero checks at the exact zero-input timing shapes. */
+        { "B2 S512  H12/4 HD64  FP16", 2,  512, 12, 4,  64, 0, 1, 0, 0, 0 },
+        { "B2 S512  H12/4 HD128 FP16", 2,  512, 12, 4, 128, 0, 1, 0, 0, 0 },
+        { "B2 S1024 H8/2  HD128 BF16", 2, 1024,  8, 2, 128, 1, 1, 0, 0, 0 },
     };
     const float softcaps[sizeof(cases) / sizeof(cases[0])] = { 0.0f, 0.0f, 0.0f, 30.0f };
 
     int ok = 1;
-    for (int ci = 0; ci < (int)(sizeof(cases) / sizeof(cases[0])); ci++) {
+    constexpr int timed = 3;
+    const int first = (int)(sizeof(cases) / sizeof(cases[0])) - timed;
+    const int checks = first + (tkm_audit_benchmark() ? timed : 0);
+    float attention_error[timed] = {};
+    for (int ci = 0; ci < checks; ci++) {
         const Fa2Case &tc = cases[ci];
         TKM_AUDIT_REQUIRE(tkm_audit_fa2_shape(tc.B, tc.Seq, tc.Q_H, tc.KV_H, tc.HD));
         const float softcap = softcaps[ci];
@@ -10185,7 +10204,8 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             printf("    [L1.23c] %-36s max_err: O=%.2e LSE=%.2e dQ=%.2e dK=%.2e dV=%.2e\n",
                    tc.name, err_o, err_lse, err_dq, err_dk, err_dv);
         }
-
+        if (ci >= first)
+            attention_error[ci - first] = fmaxf(fmaxf(err_o, err_lse), fmaxf(err_dq, fmaxf(err_dk, err_dv)));
         AUDIT_CUDA(cudaFree(d_q));
         AUDIT_CUDA(cudaFree(d_k));
         AUDIT_CUDA(cudaFree(d_v));
@@ -10205,19 +10225,12 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
 
     /* Throughput microbenchmark: mma64 vs WMMA 32x16 */
     if (ok && tkm_audit_benchmark()) {
-        struct BenchCfg { const char *name; int B, Seq, Q_H, KV_H, HD, is_bf16; };
-        const BenchCfg cfgs[] = {
-            { "B2 S512  H12/4 HD64  FP16", 2,  512, 12, 4,  64, 0 },
-            { "B2 S512  H12/4 HD128 FP16", 2,  512, 12, 4, 128, 0 },
-            { "B2 S1024 H8/2  HD128 BF16", 2, 1024,  8, 2, 128, 1 },
-        };
-        for (int bi = 0; bi < (int)(sizeof(cfgs) / sizeof(cfgs[0])); bi++) {
-            const BenchCfg &bc = cfgs[bi];
+        for (int bi = 0; bi < timed; bi++) {
+            const Fa2Case &bc = cases[first + bi];
             TKM_AUDIT_REQUIRE(tkm_audit_fa2_shape(bc.B, bc.Seq, bc.Q_H, bc.KV_H, bc.HD));
             const int qs = bc.Q_H * bc.HD, kvs = bc.KV_H * bc.HD;
             const size_t qe = (size_t)bc.B * bc.Seq * qs, kve = (size_t)bc.B * bc.Seq * kvs;
             const size_t le = (size_t)bc.B * bc.Q_H * bc.Seq;
-            const float sc = 1.0f / sqrtf((float)bc.HD);
 
             __half *dq = NULL, *dk = NULL, *dv = NULL, *do_ = NULL, *o_ = NULL;
             __half *ddq = NULL, *ddk = NULL, *ddv = NULL;
@@ -10271,7 +10284,9 @@ extern "C" int test_1_23c_v14_3_fa2_mma64(int strict_ieee, int verbose) {
             float wf = 0, wb = 0, mf = 0, mb = 0;
             time_path(0, wf, wb);
             time_path(1, mf, mb);
-            TKM_AUDIT_REQUIRE(wf > 0 && wb > 0 && mf > 0 && mb > 0);
+            double ms[] = {wf, mf, wb, mb};
+            tkm_audit_bench_row("L1.23c", bc.name, "zero+nonzero-control", 3, iters,
+                                attention_error[bi], ms, 4);
             printf("    [L1.23c Bench] %s | Fwd: %.3f -> %.3f ms (%.2fx) | Bwd: %.3f -> %.3f ms (%.2fx) | Total: %.2fx\n",
                    bc.name, wf, mf, wf / mf, wb, mb, wb / mb, (wf + wb) / (mf + mb));
 

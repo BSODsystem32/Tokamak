@@ -199,3 +199,27 @@ rate. Each new snapshot carries the binary digest, checkout revision, precision
 and cache policy. Use a fresh build in the checkout being recorded. The
 generator uses a private Tokamak cache and disables the CUDA driver cache.
 Old snapshots without timing metadata are historical examples only.
+
+## Audit event timings
+
+Run `python scripts/bench/audit.py new-directory --exe ./tkm_audit`
+(use `.\tkm_audit.exe` on Windows). Omit `--exe` to verify the saved
+receipt and replay the log. The driver requires three passing hardware
+cases and nine distinct `TKM_BENCH` rows. Run on SM 80 or newer.
+A filtered CLI run is useful for debugging and cannot supply the full set.
+
+Each version 1 row records CUDA event milliseconds per iteration, warmup
+count per path, timed iterations, inputs and maximum absolute control error.
+All rows are provisional until the process exits successfully. Column order
+in `event_ms` follows the actual comparisons.
+
+| Case | Shapes | Event columns | Correctness check |
+| --- | ---: | --- | --- |
+| L1.23 | 1 | Full GPU Mel call for a synthetic 30 s chirp | CPU reference, 128 bins |
+| L1.23b | 2 + 3 | Baseline and W128 or HW and quarter-warp GEMV | Nonzero activation and packed weights |
+| L1.23c | 3 | WMMA forward, MMA64 forward, WMMA backward, MMA64 backward | Nonzero O, LSE, dQ, dK and dV comparison at each timed shape |
+
+FA2 event loops retain zero input for continuity. The separate nonzero
+controls run outside those loops. Their LSE tolerance is 0.005 and tensor
+limits are 0.005 for FP16 and 0.025 for BF16. The Mel measurement includes
+the interval around the entire API. None of these timings is model throughput.
