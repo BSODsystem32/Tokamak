@@ -314,3 +314,39 @@ python scripts/bench/llm.py artifacts/lookup --control artifacts/greedy
   before sampling. It is a smoke check, not a corpus quality score. Keep
   different cache formats, precisions, prompt IDs, model sources, and decoding
   strategies separate. Do not infer equal quality from matching lengths.
+
+## Fine-tuning and alignment
+
+Build `align` with the same core, example objects and SM as the language
+runner. Use a new folder for every trial. For example, on Windows:
+
+```sh
+python scripts/bench/native.py align --engine . --sm 86 --out artifacts/fit
+python scripts/bench/align.py artifacts/small --exe artifacts/fit/align.exe --algo synthetic --model synthetic
+python scripts/bench/align.py artifacts/pref --exe artifacts/fit/align.exe --algo dpo --model Qwen/Qwen3-0.6B --assets assets --data benchmarks/preferences.tsv
+python scripts/bench/align.py artifacts/pref
+```
+
+The synthetic graph is an explicit B2, S16, W4A16 QLoRA control. The
+other modes require a pinned model and a UTF-8 file with prompt, chosen
+and rejected fields separated by tabs. They cycle through the specified
+rows. `qlora` runs rank 16, alpha 32, S64. `sft`, `dpo` and `simpo` use
+rank 8, alpha 16, S96 with either an HF asset or supported GGUF. For
+multimodal SFT and DPO use SmolVLM-256M-Instruct, an explicit `--image`
+matching the data, and S192. The separate encoder measurement prepares
+64 image embeddings once. `benchmarks/colors.tsv` expects a red image.
+The small examples exercise the code path and do not measure model quality.
+
+`grpo` takes `benchmarks/rollout.tsv` with the arithmetic reward, S128,
+four completions per update and a limit of 24 tokens each. Its rollout
+time extends through the last reward callback, inside the call time.
+The first call includes any lazy KV setup. Record EOS and length for each
+completion. DPO and SimPO record the reward margin. GRPO records the
+mean reward and surrogate objective.
+
+All modes exclude one real warmup update from the timed pipeline, run
+AdamW with LR 0.0002, count supervised labels separately from padded
+positions and require the expected optimizer advance. The untimed check
+saves the adapter, clears its FP32 master buffers, reloads from disk and
+compares every element. Preserve the file locally for checked replay.
+Never substitute demo data for missing model inputs.
