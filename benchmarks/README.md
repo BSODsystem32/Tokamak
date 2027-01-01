@@ -51,3 +51,29 @@ synthetic input, or a different device needs a separate recipe. In particular,
 a SmolLM2 safetensors run cannot reproduce the old Q8_0 GGUF result.
 
 Run `python -m unittest discover -s tests -p "test_bench*.py"` for offline checks.
+
+## Timing the CLI
+
+`bench` and `bench-all` select the same four cases. Each retains one unmeasured
+training warmup. `run` executes exactly the requested steps, including the first
+call, without an extra optimizer update. The GPU finishes outstanding work
+before the host clock starts and again before it stops. The inference time
+includes copies and conversions inside the public forward API.
+
+Pass `--timing-json FILE` with a fresh output path to either command.
+Check both the exit status and the complete `tokamak.timing.v1` document.
+A requested weight load or save failure is fatal in this mode. A plain
+`run` keeps its historical warning behavior for weight I/O. An incomplete
+forward result, initialization failure or synchronization error invalidates
+the timing. Ignore any partial output left by an I/O error.
+
+Each case reports its ID, mode, optimizer, batch, measured steps, warmup count,
+fusion groups, arena bytes and elapsed milliseconds. The rates derive only
+from `elapsed_ms`. The CLI lists host setup through ignition and allocation
+(`init_ms`), weight persistence (`save_ms`) and runtime teardown
+(`release_ms`) separately. These host intervals exclude the warmup and
+the pre-timing fence. The historical FusedK column is twice the fusion
+group count. It is an estimate, not a count of executed kernels.
+
+For hardware regression tests set `TKM_TEST_BENCH_GPU=1` and run
+`python tests/test_bench_cli.py` after a core build.

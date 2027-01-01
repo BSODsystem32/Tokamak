@@ -10,6 +10,9 @@
 #include <string.h>
 #include <math.h>
 #include <cuda_runtime.h>
+#include "tkm_measure.h"
+#include <errno.h>
+#include <limits.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -458,6 +461,7 @@ static int run_numerical_calculus_check(int force_headless) {
 }
 
 typedef struct {
+    const char *id;
     const char *name;
     int         batch;
     int         steps;
@@ -466,7 +470,7 @@ typedef struct {
 
 static const BenchCase BENCH_SUITE[] = {
     {
-        "ResNet-CNN + 7-Op Aug + SwiGLU", 512, 200,
+        "resnet", "ResNet-CNN + 7-Op Aug + SwiGLU", 512, 200,
         "input: 28x28x1\n"
         "prng : philox\n"
         "flow:\n"
@@ -477,7 +481,7 @@ static const BenchCase BENCH_SUITE[] = {
         "  hd : Flatten -> { g: FC(512) -> SiLU, u: FC(512) } -> Mul -> LN -> PReLU(0.2) -> Drop(0.2) -> FC(10) -> SoftmaxCE\n"
     },
     {
-        "ConvNeXt-Vision + DyT + xATLU", 256, 200,
+        "convnext", "ConvNeXt-Vision + DyT + xATLU", 256, 200,
         "input: 28x28x1\n"
         "prng : pcg32\n"
         "flow:\n"
@@ -491,7 +495,7 @@ static const BenchCase BENCH_SUITE[] = {
         "  head: MixPool(2) -> Flatten -> FC(512) -> L2Norm -> xATLU(0.5) -> FC(10) -> SoftmaxCE\n"
     },
     {
-        "SIREN-PINN Periodic Field Net", 1024, 300,
+        "siren", "SIREN-PINN Periodic Field Net", 1024, 300,
         "input: 1x1x128\n"
         "flow:\n"
         "  in_proj: FC(512) -> Sin(3.0)\n"
@@ -504,7 +508,7 @@ static const BenchCase BENCH_SUITE[] = {
         "  out: FC(512) -> L2Norm -> HardSigmoid -> Tanh -> FC(10) -> SoftmaxCE\n"
     },
     {
-        "Exotic-LLaMA (4L GQA+QKNorm+RoPE)", 32, 100,
+        "exotic-llama", "Exotic-LLaMA (4L GQA+QKNorm+RoPE)", 32, 100,
         "input: 1x256x512\n"
         "prng : pcg32\n"
         "flow:\n"
@@ -522,61 +526,101 @@ static const BenchCase BENCH_SUITE[] = {
     }
 };
 
-static void run_benchmark_suite(void) {
-    int n_cases = (int)(sizeof(BENCH_SUITE) / sizeof(BENCH_SUITE[0]));
-    double latencies[8], throughputs[8], saved_pct[8], arena_mbs[8];
-    int groups_cnt[8];
+typedef struct {
+    const char *id;
+    const char *optimizer;
+    int batch, steps, warmup, groups;
+    size_t arena_bytes;
+    double init_ms, elapsed_ms, save_ms, release_ms;
+} TimingRow;
+
+static int write_timings(const char *path, const TimingRow *rows, size_t count) {
+    if (!path) return 1;
+    /* Do not truncate another input or reuse a previous measurement. */
+    FILE *f = fopen(path, "wx");
+    if (!f) {
+        fprintf(stderr, "[Error] Cannot create new timing file '%s'.\n", path);
+        return 0;
+    }
+    int ok = fputs("{\"schema\":\"tokamak.timing.v1\",\"cases\":[", f) >= 0;
+    for (size_t i = 0; ok && i < count; i++) {
+        const TimingRow *r = &rows[i];
+        /* IDs and optimizer names come exclusively from fixed literals. */
+        ok = fprintf(f, "%s\n{\"id\":\"%s\",\"mode\":\"%s\",\"optimizer\":\"%s\","
+            "\"batch\":%d,\"steps\":%d,\"warmup\":%d,\"groups\":%d,"
+            "\"arena_bytes\":%zu,\"init_ms\":%.17g,\"elapsed_ms\":%.17g,"
+            "\"ms_per_step\":%.17g,\"samples_per_second\":%.17g,"
+            "\"save_ms\":%.17g,\"release_ms\":%.17g}",
+            i ? "," : "", r->id, r->optimizer ? "train" : "infer",
+            r->optimizer ? r->optimizer : "none", r->batch, r->steps, r->warmup,
+            r->groups, r->arena_bytes, r->init_ms, r->elapsed_ms,
+            r->elapsed_ms / r->steps, 1000.0 * r->batch * r->steps / r->elapsed_ms,
+            r->save_ms, r->release_ms) >= 0;
+    }
+    if (ok) ok = fputs("\n]}\n", f) >= 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) fprintf(stderr, "[Error] Failed to write timings to '%s'.\n", path);
+    return ok;
+}
+
+static int run_benchmark_suite(const char *timing_path) {
+    enum { CASES = sizeof(BENCH_SUITE) / sizeof(BENCH_SUITE[0]) };
+    TimingRow rows[CASES] = {0};
+    double saved_pct[CASES];
 
     printf("=========================================================================================\n");
     printf("                    TOKAMAK (tkm) MULTI-ARCHITECTURE BENCHMARK SUITE                     \n");
     printf("=========================================================================================\n");
 
-    for (int i = 0; i < n_cases; i++) {
+    for (int i = 0; i < CASES; i++) {
         const BenchCase *bc = &BENCH_SUITE[i];
+        TimingRow *r = &rows[i];
         printf("\n>>> [%d/%d] Compiling & Igniting: %s (Batch=%d, Steps=%d)\n",
-               i + 1, n_cases, bc->name, bc->batch, bc->steps);
+               i + 1, CASES, bc->name, bc->batch, bc->steps);
 
+        double start = tkm_time_ms();
         tkm_parse_dsl(&g_shared_graph, bc->dsl, bc->batch);
         tkm_optimize_and_bind(&g_shared_graph);
         tkm_plan_memory(&g_shared_graph);
-
-        double naive_mb = g_shared_graph.naive_arena_bytes / (1024.0 * 1024.0);
-        double peak_mb  = g_shared_graph.total_arena_bytes / (1024.0 * 1024.0);
-        arena_mbs[i]    = peak_mb;
-        saved_pct[i]    = 100.0 * (1.0 - peak_mb / (naive_mb > 0 ? naive_mb : 1.0));
-        groups_cnt[i]   = g_shared_graph.num_groups;
+        r->id = bc->id;
+        r->batch = bc->batch;
+        r->steps = bc->steps;
+        r->warmup = 1;
+        r->optimizer = g_shared_graph.opt.type == OPT_ADAMW ? "AdamW" : "SGD";
+        r->arena_bytes = g_shared_graph.total_arena_bytes;
+        r->groups = g_shared_graph.num_groups;
+        double naive = (double)g_shared_graph.naive_arena_bytes;
+        saved_pct[i] = naive > 0.0 ? 100.0 * (1.0 - r->arena_bytes / naive) : 0.0;
 
         char *cuda_src = tkm_codegen_cuda_string(&g_shared_graph);
         TkmRuntime *rt = cuda_src ? tkm_runtime_ignite(&g_shared_graph, cuda_src) : NULL;
-        if (!rt) {
-            fprintf(stderr, "  [Error] Failed to ignite benchmark runtime for '%s'.\n", bc->name);
-            free(cuda_src);
-            continue;
+        r->init_ms = tkm_time_ms() - start;
+        int ok = rt && tkm_measure_steps(rt, 1e-3f, NULL, NULL, 0, r->warmup,
+                                         r->steps, tkm_time_ms, &r->elapsed_ms);
+        double release = tkm_time_ms();
+        if (rt) tkm_runtime_free(rt);
+        tkm_free_string(cuda_src);
+        tkm_graph_free(&g_shared_graph);
+        r->release_ms = tkm_time_ms() - release;
+        if (!ok) {
+            fprintf(stderr, "  [Error] Benchmark failed for '%s'.\n", bc->name);
+            return 1;
         }
-
-        tkm_runtime_step(rt, NULL, NULL, 1e-3f);
-
-        double t0 = tkm_time_ms();
-        for (int s = 0; s < bc->steps; s++) {
-            tkm_runtime_step(rt, NULL, NULL, 1e-3f);
-        }
-        tkm_runtime_free(rt);
-        free(cuda_src);
-
-        double ms = tkm_time_ms() - t0;
-        latencies[i]   = ms / bc->steps;
-        throughputs[i] = (double)(bc->steps * bc->batch) / (ms / 1000.0);
     }
 
+    if (!write_timings(timing_path, rows, CASES)) return 1;
     printf("\n=========================================================================================\n");
     printf(" %-34s | Batch | FusedK | Arena MB (Saved) | ms/step | Samples/s\n", "Architecture");
     printf("------------------------------------+-------+--------+------------------+---------+----------\n");
-    for (int i = 0; i < n_cases; i++) {
+    for (int i = 0; i < CASES; i++) {
+        const TimingRow *r = &rows[i];
         printf(" %-34s | %5d | %6d | %6.2f MB (%4.1f%%) | %7.3f | %9.1f\n",
-               BENCH_SUITE[i].name, BENCH_SUITE[i].batch, groups_cnt[i] * 2,
-               arena_mbs[i], saved_pct[i], latencies[i], throughputs[i]);
+               BENCH_SUITE[i].name, r->batch, r->groups * 2,
+               r->arena_bytes / 1048576.0, saved_pct[i], r->elapsed_ms / r->steps,
+               1000.0 * r->steps * r->batch / r->elapsed_ms);
     }
     printf("=========================================================================================\n");
+    return 0;
 }
 
 static void run_working_demo(void) {
@@ -667,6 +711,14 @@ static void run_working_demo(void) {
     free(h_y);
 }
 
+static int positive_arg(const char *s) {
+    char *end;
+    errno = 0;
+    long value = strtol(s, &end, 10);
+    if (errno || end == s || *end || value < 1 || value > INT_MAX) return 0;
+    return (int)value;
+}
+
 static void print_usage(const char *prog) {
     printf("Tokamak (tkm) v%s -- Markup-to-CUDA Graph JIT Engine (Windows/Linux)\n\n", tkm_version());
     printf("Usage:\n");
@@ -677,11 +729,11 @@ static void print_usage(const char *prog) {
     printf("  %s list-ops [--cited]\n", prog);
     printf("  %s cache-clear [dir]\n", prog);
     printf("  %s numcheck\n", prog);
-    printf("  %s bench\n", prog);
+    printf("  %s bench | bench-all [--timing-json new-file.json]\n", prog);
     printf("  %s demo\n", prog);
     printf("  %s studio  [--host 127.0.0.1] [--port 8080] [--token SECRET] [--open]\n", prog);
     printf("  %s inspect <model.tkm> [--batch N] [--train|--inference] [--emit out.cu] [--emit-arena map.json|-]\n", prog);
-    printf("  %s run     <model.tkm> [--batch N] [--steps S] [--lr LR] [--train|--inference] [--save w.bin] [--load w.bin]\n", prog);
+    printf("  %s run     <model.tkm> [--batch N] [--steps S] [--lr LR] [--train|--inference] [--save w.bin] [--load w.bin] [--timing-json new-file.json]\n", prog);
     printf("                 Default mode: auto (training when a loss sink exists, otherwise inference).\n\n");
 }
 
@@ -761,8 +813,11 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && (!strcmp(argv[1], "bench") || !strcmp(argv[1], "bench-all"))) {
-        run_benchmark_suite();
-        return 0;
+        if (argc == 2) return run_benchmark_suite(NULL);
+        if (argc == 4 && !strcmp(argv[2], "--timing-json") && argv[3][0])
+            return run_benchmark_suite(argv[3]);
+        print_usage(argv[0]);
+        return 1;
     }
 
     if (argc >= 2 && !strcmp(argv[1], "demo")) {
@@ -809,15 +864,26 @@ int main(int argc, char **argv) {
     const char *load_bin = NULL;
     const char *save_st  = NULL;
     const char *load_st  = NULL;
+    const char *timing_path = NULL;
     int         batch_sz = 64;
     int         steps    = 100;
     int         requested_mode = -1; /* -1=auto, 0=train, 1=inference */
     float       lr       = 1e-3f;
 
     for (int i = 3; i < argc; i++) {
-        if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_sz = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = strtof(argv[++i], NULL);
+        if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch_sz = positive_arg(argv[++i]);
+        else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = positive_arg(argv[++i]);
+        else if (!strcmp(argv[i], "--timing-json") && !strcmp(mode, "run")
+                 && !timing_path && i + 1 < argc && argv[i+1][0]) timing_path = argv[++i];
+        else if (!strcmp(argv[i], "--lr") && i + 1 < argc) {
+            char *end;
+            const char *arg = argv[++i];
+            lr = strtof(arg, &end);
+            if (arg == end || *end || !isfinite(lr)) {
+                fprintf(stderr, "Error: invalid learning rate.\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--train")) requested_mode = 0;
         else if (!strcmp(argv[i], "--inference") || !strcmp(argv[i], "--infer")) requested_mode = 1;
         else if (!strcmp(argv[i], "--emit") && i + 1 < argc) emit_cu = argv[++i];
@@ -841,6 +907,7 @@ int main(int argc, char **argv) {
     int arena_to_stdout = (emit_arena && !strcmp(emit_arena, "-"));
     FILE *log_out = arena_to_stdout ? stderr : stdout;
 
+    double init_start = tkm_time_ms();
     fprintf(log_out, "=== [Tokamak JIT] Compiling '%s' (Batch=%d) ===\n", tkm_path, batch_sz);
     tkm_parse_dsl(&g_shared_graph, dsl_text, batch_sz);
     tkm_optimize_and_bind(&g_shared_graph);
@@ -906,46 +973,79 @@ int main(int argc, char **argv) {
             tkm_graph_free(&g_shared_graph);
             return 1;
         }
-        if (load_bin && !tkm_load_weights(rt, load_bin))
-            fprintf(stderr, "  [Warning] Failed to load weights from '%s'\n", load_bin);
-        if (load_st && !tkm_load_safetensors(rt, load_st, NULL, 0))
-            fprintf(stderr, "  [Warning] Failed to load safetensors from '%s'\n", load_st);
-
-        double t0 = tkm_time_ms();
-        if (inference_only) {
-            size_t input_n = tkm_runtime_input_elements(rt);
-            size_t output_n = tkm_runtime_output_elements(rt);
-            float *input = (float*)calloc(input_n, sizeof(float));
-            float *output = (float*)malloc(output_n * sizeof(float));
-            if (!input || !output) {
-                fprintf(stderr, "  [Error] Host allocation failed for inference buffers.\n");
-                free(input);
-                free(output);
-                tkm_runtime_free(rt);
-                tkm_free_string(cuda_src);
-                return 1;
-            }
-            fprintf(log_out, "  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
-            for (int s = 0; s < steps; s++)
-                tkm_runtime_forward(rt, input, output, output_n);
-            free(input);
-            free(output);
-        } else {
-            tkm_runtime_step(rt, NULL, NULL, lr);
-            fprintf(log_out, "  [Execution] Running %d Fwd+Bwd+SGD steps via CUDA Graph...\n", steps);
-            for (int s = 0; s < steps; s++)
-                tkm_runtime_step(rt, NULL, NULL, lr);
+        TimingRow row = {0};
+        row.id = "run";
+        row.optimizer = inference_only ? NULL :
+                        (g_shared_graph.opt.type == OPT_ADAMW ? "AdamW" : "SGD");
+        row.batch = batch_sz;
+        row.steps = steps;
+        row.groups = g_shared_graph.num_groups;
+        row.arena_bytes = g_shared_graph.total_arena_bytes;
+        float *input = NULL, *output = NULL;
+        size_t output_n = 0;
+        int ok = 1;
+        if (load_bin && !tkm_load_weights(rt, load_bin)) {
+            fprintf(stderr, "  [%s] Failed to load weights from '%s'\n",
+                    timing_path ? "Error" : "Warning", load_bin);
+            if (timing_path) ok = 0;
         }
-
-        if (save_bin && !tkm_save_weights(rt, save_bin))
-            fprintf(stderr, "  [Warning] Failed to save weights to '%s'\n", save_bin);
-        if (save_st && !tkm_save_safetensors(rt, save_st))
-            fprintf(stderr, "  [Warning] Failed to save safetensors to '%s'\n", save_st);
+        if (load_st && !tkm_load_safetensors(rt, load_st, NULL, 0)) {
+            fprintf(stderr, "  [%s] Failed to load safetensors from '%s'\n",
+                    timing_path ? "Error" : "Warning", load_st);
+            if (timing_path) ok = 0;
+        }
+        if (ok && inference_only) {
+            size_t input_n = tkm_runtime_input_elements(rt);
+            output_n = tkm_runtime_output_elements(rt);
+            if (input_n && output_n && input_n <= SIZE_MAX / sizeof(float)
+                && output_n <= SIZE_MAX / sizeof(float)) {
+                input = (float*)calloc(input_n, sizeof(float));
+                output = (float*)malloc(output_n * sizeof(float));
+            }
+            if (!input || !output) {
+                fprintf(stderr, "  [Error] Invalid inference shape or allocation failure.\n");
+                ok = 0;
+            }
+        }
+        row.init_ms = tkm_time_ms() - init_start;
+        if (ok) {
+            if (inference_only)
+                fprintf(log_out, "  [Execution] Running %d inference forward passes (training state disabled)...\n", steps);
+            else
+                fprintf(log_out, "  [Execution] Running %d Fwd+Bwd+%s steps via CUDA Graph...\n",
+                        steps, row.optimizer);
+            /* run is stateful: do not apply an extra optimizer update for warmup. */
+            ok = tkm_measure_steps(rt, lr, input, output, output_n, 0, steps,
+                                   tkm_time_ms, &row.elapsed_ms);
+        }
+        if (ok && (save_bin || save_st)) {
+            double save_start = tkm_time_ms();
+            if (save_bin && !tkm_save_weights(rt, save_bin)) {
+                fprintf(stderr, "  [%s] Failed to save weights to '%s'\n",
+                        timing_path ? "Error" : "Warning", save_bin);
+                if (timing_path) ok = 0;
+            }
+            if (save_st && !tkm_save_safetensors(rt, save_st)) {
+                fprintf(stderr, "  [%s] Failed to save safetensors to '%s'\n",
+                        timing_path ? "Error" : "Warning", save_st);
+                if (timing_path) ok = 0;
+            }
+            row.save_ms = tkm_time_ms() - save_start;
+        }
+        double release_start = tkm_time_ms();
+        free(input);
+        free(output);
         tkm_runtime_free(rt);
+        row.release_ms = tkm_time_ms() - release_start;
 
-        double ms = tkm_time_ms() - t0;
-        fprintf(log_out, "  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
-                steps, ms, ms / steps, (double)(steps * batch_sz) / (ms / 1000.0));
+        if (!ok || exit_code || !write_timings(timing_path, &row, 1)) {
+            fprintf(stderr, "  [Error] No valid run timing.\n");
+            exit_code = 1;
+        } else {
+            double ms = row.elapsed_ms;
+            fprintf(log_out, "  [Done] %d steps completed in %.2f ms (%.3f ms/step, %.1f samples/sec)\n",
+                    steps, ms, ms / steps, 1000.0 * steps * batch_sz / ms);
+        }
     }
 
     tkm_free_string(cuda_src);
