@@ -8370,7 +8370,9 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
             tkm_register_formula_op("StudioBenchLeakTestOp", "x * sigmoid(x)", NULL, NULL, 0, 1.0f, "Custom");
             const char *b_req = "{\"dsl\":\"input: 1x1x16\\nflow:\\n  h: FC(16) -> StudioBenchLeakTestOp\\n  out: FC(4) -> SoftmaxCE\\n\",\"batch\":8,\"steps\":3,\"warmup\":1,\"mode\":\"train\"}";
             st = tkm_studio_dispatch_api("POST", "/api/graph/bench", b_req, strlen(b_req), &ct, &body, &len);
-            if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"ms_per_step\"")) {
+            if (st != 200 || !body || !strstr(body, "\"ok\":true") || !strstr(body, "\"ms_per_step\"") ||
+                !strstr(body, "\"warmup\":1") || !strstr(body, "\"last_loss\":null") ||
+                !strstr(body, "\"source\":\"live\"") || !strstr(body, "\"codegen_ignite_ms\"")) {
                 fprintf(stderr, "  [FAIL] POST /api/graph/bench failed: status=%d body=%s\n", st, body ? body : "(null)");
                 ok = 0;
             }
@@ -8379,6 +8381,30 @@ extern "C" int test_1_20_v13_3_web_studio_and_safe_dsl(int strict_ieee, int verb
             if (tkm_find_spec_by_name("StudioBenchLeakTestOp") != NULL) {
                 fprintf(stderr, "  [FAIL] POST /api/graph/bench leaked global custom-op active owner refcount!\n");
                 ok = 0;
+            }
+        }
+
+        {
+            const char *requests[] = {
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4)\\n\",\"mode\":\"infer\",\"batch\":2,\"steps\":1,\"warmup\":0}",
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4) -> SoftmaxCE\\n\",\"mode\":\"infer\"}",
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4)\\n\",\"mode\":\"train\"}",
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4)\\n\",\"steps\":0}",
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4)\\n\",\"steps\":1.5}",
+                "{\"dsl\":\"input: 1x1x8\\nflow:\\n  out: FC(4)\\n\",\"lr\":2e}"
+            };
+            for (int i = 0; i < (int)(sizeof(requests) / sizeof(requests[0])); ++i) {
+                const char *request = requests[i];
+                st = tkm_studio_dispatch_api("POST", "/api/graph/bench", request, strlen(request), &ct, &body, &len);
+                if (!body || (i == 0 ? (st != 200 || !strstr(body, "\"ok\":true") ||
+                                        !strstr(body, "\"warmup\":0") || !strstr(body, "\"mode\":\"inference\""))
+                                    : (st != (i <= 2 ? 200 : 400) || !strstr(body, "\"ok\":false") ||
+                                       strstr(body, "\"ms_per_step\"")))) {
+                    fprintf(stderr, "  [FAIL] Studio timing case %d returned %d: %s\n",
+                            i, st, body ? body : "(null)");
+                    ok = 0;
+                }
+                free(body); body = NULL;
             }
         }
 

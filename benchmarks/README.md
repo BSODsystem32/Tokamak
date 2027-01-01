@@ -178,3 +178,24 @@ Use identical warmup and cache policy. Check sampling cost on the measured
 interval rather than including reader initialization. If the conservative
 upper bound exceeds 1%, try a longer period once. If the cost is still
 uncertain, keep high-rate diagnostics separate from formal results.
+
+## Studio timing
+
+POST to `/api/graph/bench` with a DSL string, batch (1–512), steps
+(1–200), warmup (0–20), and mode (`train`, `infer`, or `auto`).
+The API defaults are 32, 20, 3 and auto. The UI and static generator request
+25 steps by default. Inference needs a tensor output. Training requires a
+loss sink. Auto chooses according to the graph. Training updates resident weights during warmup.
+
+Version 1 times completed steps, including host calls and the final device
+fence. Each inference call includes its input and output copies. The inputs
+are synthetic. A null loss means the benchmark did not read a scalar loss.
+`codegen_ignite_ms` includes source generation and runtime initialization.
+`compile_ms` remains an alias. Failed runs have no timing fields.
+
+Live responses use `source=live`. The static site requires an exact recorded
+recipe, including mode, normalized DSL, batch, steps, warmup and learning
+rate. Each new snapshot carries the binary digest, checkout revision, precision
+and cache policy. Use a fresh build in the checkout being recorded. The
+generator uses a private Tokamak cache and disables the CUDA driver cache.
+Old snapshots without timing metadata are historical examples only.

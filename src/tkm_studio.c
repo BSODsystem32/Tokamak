@@ -43,6 +43,8 @@ typedef int tkm_sock_t;
 #include "tkm_studio_ui.h"
 
 #include <cuda_runtime.h>
+#include "tkm_measure.h"
+#include <float.h>
 #include <ctype.h>
 #include <math.h>
 #include <signal.h>
@@ -357,7 +359,9 @@ static int json_get_double(const char *json, size_t len, const char *key, double
     tmp[i] = '\0';
     char *ep = NULL;
     double val = strtod(tmp, &ep);
-    if (!ep || ep == tmp || !isfinite(val)) return 0;
+    const char *tail = json_skip_ws(v + i, end);
+    if (!ep || ep == tmp || *ep || !isfinite(val) ||
+        tail == end || (*tail != ',' && *tail != '}')) return 0;
     *out = val;
     return 1;
 }
@@ -1109,23 +1113,34 @@ static int handle_api_graph_bench(const char *body, size_t len,
 
     int batch = 32, steps = 20, warmup = 3;
     double lr = 1e-3;
-    json_get_int(body, len, "batch", &batch);
-    json_get_int(body, len, "steps", &steps);
-    json_get_int(body, len, "warmup", &warmup);
-    json_get_double(body, len, "lr", &lr);
-    if (batch < 1) batch = 1;
-    if (batch > 512) batch = 512;
-    if (steps < 1) steps = 1;
-    if (steps > 200) steps = 200;
-    if (warmup < 0) warmup = 0;
-    if (warmup > 20) warmup = 20;
-
+    const char *keys[] = {"batch", "steps", "warmup"};
+    int *values[] = {&batch, &steps, &warmup};
+    const int limits[] = {512, 200, 20};
+    int valid = 1;
+    for (int field = 0; field < 3; ++field) {
+        if (!json_find_key(body, len, keys[field])) continue;
+        double x;
+        if (!json_get_double(body, len, keys[field], &x) || x < (field == 2 ? 0 : 1)
+            || x > limits[field] || x != floor(x)) {
+            valid = 0;
+            break;
+        }
+        *values[field] = (int)x;
+    }
+    if (json_find_key(body, len, "lr") &&
+        (!json_get_double(body, len, "lr", &lr) || fabs(lr) > FLT_MAX)) valid = 0;
     char *mode_str = json_get_string_alloc(body, len, "mode");
     int req_mode = -1;
     if (mode_str) {
-        if (strcmp(mode_str, "train") == 0) req_mode = 0;
-        else if (strcmp(mode_str, "infer") == 0 || strcmp(mode_str, "inference") == 0) req_mode = 1;
+        if (!strcmp(mode_str, "train")) req_mode = 0;
+        else if (!strcmp(mode_str, "infer") || !strcmp(mode_str, "inference")) req_mode = 1;
+        else if (strcmp(mode_str, "auto")) valid = 0;
         free(mode_str);
+    } else if (json_find_key(body, len, "mode")) valid = 0;
+    if (!valid) {
+        free(dsl);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Invalid benchmark parameters.\"}");
+        return studio_return_json(&sb, 400, out_ct, out_body, out_len);
     }
 
     TkmGraph g;
@@ -1150,75 +1165,69 @@ static int handle_api_graph_bench(const char *body, size_t len,
 
     int has_loss = graph_has_loss_sink(&g);
     int train_mode = (req_mode == 1) ? 0 : ((req_mode == 0) ? 1 : has_loss);
+    if (train_mode && !has_loss) {
+        tkm_graph_free(&g);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Training benchmarks require a loss sink.\"}");
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    if (req_mode == 1 && has_loss) {
+        tkm_graph_free(&g);
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Inference requires a tensor output without a loss sink.\"}");
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
     tkm_plan_memory_ex(&g, train_mode);
-
     double t_c0 = studio_time_ms();
     char *cuda_src = tkm_codegen_cuda_string_ex(&g, train_mode);
-    TkmRuntime *rt = train_mode
+    TkmRuntime *rt = !cuda_src ? NULL : train_mode
         ? tkm_runtime_ignite(&g, cuda_src)
         : tkm_runtime_ignite_inference(&g, cuda_src);
     double compile_ms = studio_time_ms() - t_c0;
-    free(cuda_src);
-
+    tkm_free_string(cuda_src);
     if (!rt) {
         tkm_graph_free(&g);
-        sb_append(&sb, "{\"ok\":false,\"error\":\"NVRTC compilation or GPU runtime ignite failed (check server console).\"}");
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Code generation or runtime initialization failed.\"}");
         return studio_return_json(&sb, 200, out_ct, out_body, out_len);
     }
 
-    float last_loss = 0.0f;
-    double exec_ms = 0.0;
+    float *input = NULL, *output = NULL;
+    size_t count = 0;
     if (!train_mode) {
-        size_t in_n = tkm_runtime_input_elements(rt);
-        size_t out_n = tkm_runtime_output_elements(rt);
-        float *h_in = (float *)calloc(in_n > 0 ? in_n : 1, sizeof(float));
-        float *h_out = (float *)malloc((out_n > 0 ? out_n : 1) * sizeof(float));
-        if (!h_in || !h_out) {
-            free(h_in);
-            free(h_out);
-            tkm_runtime_free(rt);
-            tkm_graph_free(&g);
-            sb_append(&sb, "{\"ok\":false,\"error\":\"Host buffer allocation failed.\"}");
-            return studio_return_json(&sb, 500, out_ct, out_body, out_len);
+        size_t inputs = tkm_runtime_input_elements(rt);
+        count = tkm_runtime_output_elements(rt);
+        if (inputs && count && inputs <= SIZE_MAX / sizeof(float) && count <= SIZE_MAX / sizeof(float)) {
+            input = (float*)calloc(inputs, sizeof(float));
+            output = (float*)malloc(count * sizeof(float));
         }
-        for (int s = 0; s < warmup; s++) tkm_runtime_forward(rt, h_in, h_out, out_n);
-        cudaDeviceSynchronize();
-        double t0 = studio_time_ms();
-        for (int s = 0; s < steps; s++) tkm_runtime_forward(rt, h_in, h_out, out_n);
-        cudaDeviceSynchronize();
-        exec_ms = studio_time_ms() - t0;
-        free(h_in);
-        free(h_out);
-    } else {
-        for (int s = 0; s < (warmup > 0 ? warmup : 1); s++)
-            last_loss = tkm_runtime_step(rt, NULL, NULL, (float)lr);
-        cudaDeviceSynchronize();
-        double t0 = studio_time_ms();
-        for (int s = 0; s < steps; s++)
-            last_loss = tkm_runtime_step(rt, NULL, NULL, (float)lr);
-        cudaDeviceSynchronize();
-        exec_ms = studio_time_ms() - t0;
     }
-
-    size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
-
+    double exec_ms = 0.0;
+    int ok = (train_mode || (input && output)) && isfinite(compile_ms) && compile_ms >= 0.0
+        && tkm_measure_steps(rt, (float)lr, input, output, count,
+                             warmup, steps, studio_time_ms, &exec_ms);
+    size_t free_b, total_b;
+    int has_memory = ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+    const char *precision = g.compute_dtype == TKM_DTYPE_BF16 ? "bf16" : "fp16";
+    free(input);
+    free(output);
     tkm_runtime_free(rt);
     tkm_graph_free(&g);
-
-    double ms_per_step = exec_ms / (double)steps;
-    double samples_per_sec = (exec_ms > 0.0) ? ((double)steps * (double)batch / (exec_ms / 1000.0)) : 0.0;
-
-    sb_append(&sb, "{\"ok\":true,\"mode\":");
+    if (!ok) {
+        sb_append(&sb, "{\"ok\":false,\"error\":\"Could not complete the requested benchmark.\"}");
+        return studio_return_json(&sb, 200, out_ct, out_body, out_len);
+    }
+    /* compile_ms remains for clients that used the original aggregate field. */
+    sb_append(&sb, "{\"ok\":true,\"source\":\"live\",\"timing_version\":1,\"mode\":");
     sb_json_str(&sb, train_mode ? "train" : "inference");
-    sb_printf(&sb, ",\"batch\":%d,\"steps\":%d,\"compile_ms\":%.2f,\"exec_ms\":%.2f",
-              batch, steps, compile_ms, exec_ms);
-    sb_printf(&sb, ",\"ms_per_step\":%.3f,\"samples_per_sec\":%.1f,\"last_loss\":",
-              ms_per_step, samples_per_sec);
-    if (train_mode && isfinite(last_loss)) sb_json_num(&sb, (double)last_loss);
-    else                                   sb_append(&sb, "null");
-    sb_printf(&sb, ",\"vram_free_mb\":%.1f}", (double)free_b / (1024.0 * 1024.0));
-
+    sb_printf(&sb, ",\"batch\":%d,\"steps\":%d,\"warmup\":%d,\"precision\":\"%s\"",
+              batch, steps, warmup, precision);
+    sb_printf(&sb, ",\"compile_ms\":%.12g,\"codegen_ignite_ms\":%.12g,\"exec_ms\":%.12g",
+              compile_ms, compile_ms, exec_ms);
+    sb_printf(&sb, ",\"ms_per_step\":%.12g,\"samples_per_sec\":%.12g",
+              exec_ms / steps, 1000.0 * steps * batch / exec_ms);
+    /* Resident training enqueues work without copying loss back to the host. */
+    sb_append(&sb, ",\"last_loss\":null,\"vram_free_mb\":");
+    if (has_memory) sb_json_num(&sb, (double)free_b / (1024.0 * 1024.0));
+    else sb_append(&sb, "null");
+    sb_append_char(&sb, '}');
     return studio_return_json(&sb, 200, out_ct, out_body, out_len);
 }
 

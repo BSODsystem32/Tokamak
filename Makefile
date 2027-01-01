@@ -97,7 +97,7 @@ build/tkm_audio.c.o: src/tkm_audio.c include/tkm.h include/tkm_audio.h
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 
-build/tkm_studio.c.o: src/tkm_studio.c $(LIB_C_HDRS) src/tkm_studio.h src/tkm_studio_ui.h
+build/tkm_studio.c.o: src/tkm_studio.c $(LIB_C_HDRS) src/tkm_studio.h src/tkm_studio_ui.h src/tkm_measure.h
 	@mkdir -p $(dir $@)
 	$(CC_LAUNCHER) $(CC) $(CFLAGS) -fPIC -c $< -o $@
 

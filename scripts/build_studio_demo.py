@@ -14,6 +14,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
+import tempfile
 import json
 import os
 import re
@@ -138,12 +141,26 @@ def build_shim_js(snapshot: dict, extra_tpls: list[dict]) -> str:
     }}
     if(u === '/api/graph/bench'){{
       const d = normDsl(body.dsl);
-      const mode = body.mode || 'train';
-      const hit = SNAP.bench[d + '|' + mode] || SNAP.bench[d + '|train'] || SNAP.bench[d + '|infer'];
-      if(hit) return jsonResp(hit);
+      const requested = body.mode === 'inference' ? 'infer' : (body.mode ?? 'auto');
+      const mode = requested === 'auto'
+        ? (SNAP.compile[d + '|train']?.summary?.has_loss_sink === true ? 'train' : 'infer')
+        : requested;
+      const hit = SNAP.bench[d + '|' + mode];
+      if(hit && hit.ok === true && hit.source === 'snapshot' && hit.timing_version === 1 &&
+         hit.mode === (mode === 'train' ? 'train' : 'inference') &&
+         hit.batch === (body.batch ?? 32) && hit.steps === (body.steps ?? 20) &&
+         hit.warmup === (body.warmup ?? 3) && hit.lr === (body.lr ?? 0.001) &&
+         (body.precision === undefined || body.precision === hit.precision) &&
+         (body.cache === undefined || body.cache === hit.cache) &&
+         /^[a-f0-9]{{64}}$/.test(hit.binary_sha256) && /^[a-f0-9]{{40}}$/.test(hit.revision) &&
+         ['fp16', 'bf16'].includes(hit.precision) && hit.cache === 'private' &&
+         hit.last_loss === null && hit.cuda_cache_disable === 1 &&
+         [hit.codegen_ignite_ms, hit.exec_ms, hit.ms_per_step, hit.samples_per_sec]
+           .every(x => Number.isFinite(x) && x > 0))
+        return jsonResp(hit);
       return jsonResp({{
         ok: false,
-        error: 'Live GPU benchmarking requires a local CUDA GPU. Run `tkm studio --open` locally to benchmark custom DSL graphs.'
+        error: 'No matching recorded timing for this recipe. Run `tkm studio --open` locally to benchmark custom DSL graphs.'
       }});
     }}
     if(u === '/api/formula/analyze'){{
@@ -206,12 +223,28 @@ DEMO_BANNER_HTML = """<div id="tkm-demo-banner" style="background:linear-gradien
 </div>"""
 
 
+def valid_snapshot(result: dict, payload: dict) -> bool:
+    if (result.get("ok") is not True or result.get("source") != "live"
+            or result.get("timing_version") != 1 or result.get("last_loss", 0) is not None
+            or result.get("precision") not in ("fp16", "bf16")
+            or result.get("mode") != ("train" if payload["mode"] == "train" else "inference")
+            or any(result.get(k) != payload[k] for k in ("batch", "steps", "warmup"))):
+        return False
+    for key in ("ms_per_step", "exec_ms", "samples_per_sec", "codegen_ignite_ms"):
+        value = result.get(key)
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            return False
+    return (math.isclose(result["ms_per_step"] * result["steps"], result["exec_ms"])
+            and math.isclose(result["ms_per_step"] * result["samples_per_sec"],
+                             1000 * result["batch"]))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     default_tkm = "./tkm.exe" if os.name == "nt" else "./tkm"
     parser.add_argument("--tkm", default=default_tkm, help="Path to tkm executable")
     parser.add_argument("--out", default="docs/studio/index.html", help="Output static HTML path")
-    parser.add_argument("--bench-steps", type=int, default=15, help="Benchmark steps per template")
+    parser.add_argument("--bench-steps", type=int, default=25, help="Benchmark steps per template")
     args = parser.parse_args()
 
     tkm_path = Path(args.tkm).resolve()
@@ -219,16 +252,31 @@ def main() -> int:
         print(f"ERROR: tkm binary not found at {tkm_path}", file=sys.stderr)
         return 1
 
+    if not 1 <= args.bench_steps <= 200:
+        parser.error("--bench-steps must be between 1 and 200")
+    with tkm_path.open("rb") as stream:
+        binary_hash = hashlib.sha256(stream.read()).hexdigest()
+    try:
+        revision = subprocess.check_output(
+            ["git", "-C", str(tkm_path.parent), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        revision = None
+        print("[demo] No build revision available. Omitting timing snapshots.")
+
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
     env = os.environ.copy()
     env["CUDA_CACHE_DISABLE"] = "1"
+    cache = tempfile.TemporaryDirectory()
+    env["TKM_CACHE_DIR"] = cache.name
+    env["TKM_NO_CACHE"] = "0"
 
     proc = subprocess.Popen(
         [str(tkm_path), "studio", "--host", "127.0.0.1", "--port", str(port)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
     try:
@@ -269,24 +317,22 @@ def main() -> int:
                     ).decode("utf-8")
                 )
                 compile_map[f"{nd}|{mode}"] = res
-                if mode == "train" and res.get("ok"):
+                if revision and res.get("ok") and res["summary"]["has_loss_sink"] == (mode == "train"):
                     try:
-                        bres = json.loads(
-                            http_req(
-                                base,
-                                "/api/graph/bench",
-                                {"dsl": dsl, "batch": batch, "mode": mode, "steps": args.bench_steps},
-                                timeout=180.0,
-                            ).decode("utf-8")
-                        )
-                        bench_map[f"{nd}|{mode}"] = bres
-                        print(
-                            f"  [graph] {name:18s} ok={res['ok']} groups={res['summary']['num_groups']} "
-                            f"arena={res['summary']['arena_bytes']}B bench={bres.get('ms_per_step', -1):.3f}ms/step"
-                        )
+                        payload = {"dsl": dsl, "batch": batch, "mode": mode, "steps": args.bench_steps,
+                                   "warmup": 3, "lr": 0.001}
+                        bres = json.loads(http_req(base, "/api/graph/bench", payload,
+                                                  timeout=180.0).decode("utf-8"))
+                        if not valid_snapshot(bres, payload):
+                            raise ValueError("incomplete or mismatched benchmark response")
+                        bench_map[f"{nd}|{mode}"] = dict(
+                            bres, source="snapshot", lr=payload["lr"], revision=revision,
+                            binary_sha256=binary_hash, dsl_sha256=hashlib.sha256(nd.encode()).hexdigest(),
+                            cache="private", cuda_cache_disable=1)
+                        print(f"  [graph] {name:18s} {mode} {bres['ms_per_step']:.3f} ms/step")
                     except Exception as exc:
-                        print(f"  [graph] {name:18s} bench skipped: {exc}")
-                elif mode == "train":
+                        print(f"  [graph] {name:18s} bench unavailable: {exc}")
+                elif not res.get("ok"):
                     print(f"  [graph] {name:18s} compile err: {res.get('error')}")
 
         formula_map: dict[str, dict] = {}
@@ -369,6 +415,8 @@ def main() -> int:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
+        cache.cleanup()
 
 
 if __name__ == "__main__":
