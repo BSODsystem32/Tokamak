@@ -1,0 +1,46 @@
+group,first,last,requirement,owners
+builtin-sgd,19,22,entry,BM02 BM06
+llama-787m,35,39,recipe,BM08
+transformer-91m,49,54,recipe,BM06 BM08
+checkpoint-diffusion,62,65,recipe,BM06 BM10
+qwen25-small,77,84,external,BM08
+qwen-family,85,93,external,BM08
+speculative,101,103,external,BM08
+whisper,109,113,external,BM10
+sd-staged,121,123,external,BM10 BM14
+quantization,135,143,external,BM07 BM08
+serving-json,144,146,external,BM08 BM09
+preferences,147,149,external,BM07
+multimodal-constraints,150,153,external,BM08 BM09 BM10
+routing,154,154,functional,BM09
+gguf-q4,155,156,external,BM07 BM08
+gguf-q8,157,157,functional,BM08
+vlm-tuning,158,158,external,BM07 BM10
+sparse-moe,159,159,entry,BM06
+paged-service,160,160,external,BM09
+moe-offload,161,162,recipe,BM08 BM13
+asr,163,163,external,BM10
+hybrid-dit-unet,164,166,entry,BM06
+diffusion-sampling,167,167,entry,BM10
+sd-resident,168,168,external,BM10
+training-models,180,183,entry,BM06
+defop,191,193,recipe,BM06 BM12
+attention-gdn,199,207,recipe,BM12 BM13
+build-graph,213,216,historical,BM14
+gdn-wy,224,230,recipe,BM13
+dit-epilogue,238,238,entry,BM06
+mlp-fa2,239,244,recipe,BM06 BM12
+mel-lm-head,250,252,entry,BM11
+qwen-reprise,253,254,external,BM08
+fa2-variants,255,257,entry,BM11
+gqa,258,259,recipe,BM12
+exotic-llama,260,260,entry,BM02
+softmax-mel-kernels,268,269,historical,BM13
+mel,270,270,entry,BM11
+grad-fa2,271,273,historical,BM12 BM13
+attention,274,274,entry,BM11
+gdn-prefill,275,280,historical,BM12 BM13 BM14
+qwen-whisper,281,282,external,BM08 BM10
+end-to-end-adamw,290,295,entry,BM06
+profiler,301,307,historical,BM13
+convnext,308,308,entry,BM02 BM17
