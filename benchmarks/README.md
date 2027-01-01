@@ -136,3 +136,45 @@ Only share the Markdown output. The raw files contain machine-specific paths.
 The report uses isolated caches, defaults CUDA_CACHE_DISABLE to 1 when unset
 and leaves the caller's environment unchanged. A failure or missing case
 prevents the report from being printed.
+
+## Optional sensor trace
+
+Run `python scripts/bench/telemetry.py --out ../trace --gpu-index 0 -- ./tkm bench`
+from a trusted worktree. Use `tkm.exe` on Windows. Select the **physical
+NVML index**, which can differ from a remapped CUDA ordinal. Keep the trace
+private. It includes the command line and processor mask.
+
+The sampler uses the installed NVIDIA driver and standard-library bindings.
+It does not change the power mode, clocks, affinity or fan curve. It labels
+missing values explicitly. On Windows, it reads available PDH counters and
+an existing HWiNFO v2 sensor mapping. No mapping or elevated privileges
+are required. On Linux, it reads accessible package sensors, RAPL energy
+and CPU0 scaling frequency. Scaling frequency is not an effective core
+clock. Check the actual SMT topology before associating P-core labels with
+logical processors. An allowed processor mask does not establish residency.
+
+* `telemetry.json` holds the process exit status, UTC and monotonic
+  boundaries, sampling period, reader CPU time and trace hash.
+* `samples.jsonl` contains NVML samples, read duration and optional CPU
+  values. A hardware poll is usable once. Repeated, stale (>4 s), invalid or
+  backward HWiNFO samples have no attributable temperature. Sub-poll work
+  can only be interpreted over time windows.
+* Compare changes of cumulative throttle counters within the same device
+  session. A missing or decreasing counter has no valid delta. Report CPU
+  thermal flags separately from PL1/PL2 and GPU thermal slowdown separately
+  from a power cap. Align power-mode observations to UTC independently of
+  dynamic power limits. Exclude mixed and unknown modes from formal pairs.
+
+Use `python scripts/bench/overhead.py ../cost --exe ./tkm --period 0.25`
+to collect six paired trials of the four built-ins. The control runs with
+sampling off. The suite comparison uses the sum of completed timed windows.
+Omit `--exe` for offline replay. On Windows the receipt records CPU groups
+and physical core masks. Power-mode classification needs direct observations
+bracketing the entire interval with no gap longer than eight seconds.
+
+First run the same executable and workload in alternating order with and
+without `--control`. That switch disables sampling but keeps the wrapper.
+Use identical warmup and cache policy. Check sampling cost on the measured
+interval rather than including reader initialization. If the conservative
+upper bound exceeds 1%, try a longer period once. If the cost is still
+uncertain, keep high-rate diagnostics separate from formal results.
