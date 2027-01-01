@@ -7,7 +7,7 @@
  * Features:
  *   - Full runtime i18n (Traditional Chinese / English / Japanese)
  *   - Bidirectional Visual Node-Graph Builder <-> .tkm DSL Converter
- *   - GPU PlasmaGroup / VEC4 / DEDUP Fusion Overlay & Live GPU Benchmark
+ *   - GPU PlasmaGroup / VEC4 / DEDUP Fusion Overlay & GPU Benchmark
  *   - Interactive Formula Lab (f(x), f'(x), df/dw curves + Richardson GradCheck + defop export)
  *   - Searchable Operator Registry with Paper Credits
  *
@@ -243,7 +243,7 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "      </div>\n"
 "      <div class=\"stats\" id=\"g-stats\"></div>\n"
 "      <div class=\"card\" id=\"g-bench-card\" style=\"display:none;\">\n"
-"        <h3 data-i18n=\"bench_title\">Live GPU Benchmark</h3>\n"
+"        <h3 data-i18n=\"bench_title\">GPU Benchmark</h3>\n"
 "        <div class=\"stats\" id=\"g-bench-stats\"></div>\n"
 "      </div>\n"
 "      <div class=\"card\">\n"
@@ -416,7 +416,7 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "    pal_title:'Block Palette',pal_hint:'Click a block to append after selected node.',pal_custom:'Custom defop Blocks',\n"
 "    presets_title:'Quick Templates',canvas_title:'Interactive Visual DAG Canvas',mode_edit:'Edit Blocks',mode_fuse:'GPU Fusion View',\n"
 "    btn_layout:'Auto Layout',dag_hint:'Drag blank canvas to box-select (Shift+Click toggles); Space/Middle/Right-drag to pan; wheel to zoom. Ctrl+C/V/D copy/paste/dup, Ctrl+A select all, Ctrl+Z/Y undo, Del removes.',\n"
-"    bench_title:'Live GPU Benchmark',cuda_title:'Generated NVRTC CUDA C++',btn_copy:'Copy',insp_title:'Node Properties',\n"
+"    bench_title:'GPU Benchmark',cuda_title:'Generated NVRTC CUDA C++',btn_copy:'Copy',insp_title:'Node Properties',\n"
 "    dsl_title:'.tkm DSL (Bidirectional)',btn_tkm2vis:'.tkm -> Visual',lbl_batch:'Batch',lbl_mode:'Mode',lbl_steps:'Steps',\n"
 "    btn_compile:'Compile',btn_bench:'Run GPU Bench',pg_title:'GPU PlasmaGroups',fl_editor:'Custom Formula Editor',\n"
 "    fl_name:'Operator Name',fl_expr:'Forward Formula f(x) (vars: x, w, fval, pi)',fl_hasw:'Learnable weight w',\n"
@@ -436,7 +436,7 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "    pal_title:'積木工具箱',pal_hint:'點一下積木即可自動接到目前選中節點後面。',pal_custom:'自訂公式 defop 積木',\n"
 "    presets_title:'快速範本',canvas_title:'互動式視覺化網路畫布',mode_edit:'編輯積木',mode_fuse:'GPU 融合檢視',\n"
 "    btn_layout:'自動排版',dag_hint:'空白處拖曳框選多節點（Shift/Ctrl+點擊增減選取）；空白鍵/中鍵/右鍵拖曳平移、滾輪縮放；Ctrl+C/V/D 複製貼上、Ctrl+A 全選、Ctrl+Z/Y 復原、Del 刪除。',\n"
-"    bench_title:'即時 GPU 效能實測',cuda_title:'自動生成的 NVRTC CUDA C++',btn_copy:'複製',insp_title:'節點屬性設定',\n"
+"    bench_title:'GPU 效能測試',cuda_title:'自動生成的 NVRTC CUDA C++',btn_copy:'複製',insp_title:'節點屬性設定',\n"
 "    dsl_title:'.tkm 程式碼（雙向同步）',btn_tkm2vis:'.tkm -> 轉成積木圖',lbl_batch:'批次 Batch',lbl_mode:'模式',lbl_steps:'步數',\n"
 "    btn_compile:'編譯檢查',btn_bench:'GPU 實測速度',pg_title:'GPU 融合群組 (PlasmaGroups)',fl_editor:'自訂公式編輯器',\n"
 "    fl_name:'算子名稱',fl_expr:'前向公式 f(x)（變數：x, w, fval, pi）',fl_hasw:'含可學習權重 w',\n"
@@ -456,7 +456,7 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "    pal_title:'ブロック一覧',pal_hint:'ブロックをクリックすると選択中ノードの後に自動接続されます。',pal_custom:'カスタム defop ブロック',\n"
 "    presets_title:'テンプレート',canvas_title:'インタラクティブ DAG キャンバス',mode_edit:'ブロック編集',mode_fuse:'GPU 融合表示',\n"
 "    btn_layout:'自動整列',dag_hint:'空白ドラッグで範囲選択（Shift+クリックで追加/解除）、Space/中/右ドラッグでパン、ホイールで拡縮。Ctrl+C/V/D コピー・複製、Ctrl+A 全選択、Ctrl+Z/Y・Del対応。',\n"
-"    bench_title:'GPU ライブベンチマーク',cuda_title:'生成 NVRTC CUDA C++',btn_copy:'コピー',insp_title:'ノード設定',\n"
+"    bench_title:'GPU ベンチマーク',cuda_title:'生成 NVRTC CUDA C++',btn_copy:'コピー',insp_title:'ノード設定',\n"
 "    dsl_title:'.tkm DSL（双方向同期）',btn_tkm2vis:'.tkm -> 図に変換',lbl_batch:'バッチ',lbl_mode:'モード',lbl_steps:'ステップ',\n"
 "    btn_compile:'コンパイル',btn_bench:'GPU 実測',pg_title:'GPU 融合グループ',fl_editor:'カスタム数式エディタ',\n"
 "    fl_name:'演算子名',fl_expr:'順伝播数式 f(x)（変数: x, w, fval, pi）',fl_hasw:'学習可能重み w あり',\n"
@@ -1197,14 +1197,15 @@ static const char *const TKM_STUDIO_UI_CHUNKS[] = {
 "}\n"
 "function syncVisualToDslAndCompile(skipHist){if(!skipHist)pushHist(); $('g-dsl').value=visualToTkm(); renderCanvas(); renderInspector(); runCompile(false);}\n"
 "async function runBench(){\n"
+"  $('g-bench-card').style.display='none';\n"
 "  $('g-err').style.display='none'; $('btn-bench').disabled=true; $('btn-bench').textContent=T('running');\n"
 "  try{\n"
 "    const res=await api('/api/graph/bench',{dsl:$('g-dsl').value,batch:parseInt($('g-batch').value)||32,mode:$('g-mode').value,steps:parseInt($('g-steps').value)||25});\n"
 "    if(!res.ok){$('g-err').textContent=res.error||'Benchmark failed'; $('g-err').style.display='block'; return;}\n"
 "    $('g-bench-card').style.display='block';\n"
 "    $('g-bench-stats').innerHTML=[\n"
-"      ['NVRTC',res.compile_ms.toFixed(1)+' ms'],['Latency',res.ms_per_step.toFixed(3)+' ms/step'],\n"
-"      ['Throughput',Math.round(res.samples_per_sec).toLocaleString()+' /s'],['Loss',res.last_loss!==null?res.last_loss.toFixed(4):res.mode]\n"
+"      ['Source',res.source==='snapshot'?'Recorded snapshot':'Live GPU'],['Codegen + ignite',res.codegen_ignite_ms.toFixed(1)+' ms'],['Latency',res.ms_per_step.toFixed(3)+' ms/step'],\n"
+"      ['Throughput',Math.round(res.samples_per_sec).toLocaleString()+' /s'],['Loss',res.last_loss!==null?res.last_loss.toFixed(4):'N/A']\n"
 "    ].map(([k,v])=>`<div class='stat'><div class='k'>${k}</div><div class='v'>${esc(v)}</div></div>`).join('');\n"
 "  }finally{$('btn-bench').disabled=false; $('btn-bench').textContent=T('btn_bench');}\n"
 "}\n"
