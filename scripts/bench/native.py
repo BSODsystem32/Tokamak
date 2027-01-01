@@ -57,9 +57,12 @@ def build(name, engine, folder, sm):
     inputs = [driver, *sorted(SOURCE.glob("*.cuh")), Path(__file__), lib,
               engine / "include/tkm.h", engine / "src/tkm_gpu_internal.cuh"]
     objects = []
-    if name == "llm":
+    if name in ("llm", "align"):
         inputs.append(engine / "examples/hf_common.h")
-        for extra in ("tkm_tokenizer", "tkm_grammar"):
+        if name == "align":
+            inputs.append(engine / "examples/hf_vlm_common.h")
+        extras = ("tkm_tokenizer", "tkm_image") if name == "align" else ("tkm_tokenizer", "tkm_grammar")
+        for extra in extras:
             objects.append(engine / (f"build/obj/extra/{extra}.obj" if os.name == "nt"
                                      else f"build/{extra}.c.o"))
         inputs.extend(objects)
