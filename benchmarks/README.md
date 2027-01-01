@@ -350,3 +350,50 @@ positions and require the expected optimizer advance. The untimed check
 saves the adapter, clears its FP32 master buffers, reloads from disk and
 compares every element. Preserve the file locally for checked replay.
 Never substitute demo data for missing model inputs.
+
+## Paged KV and loopback serving
+
+Use the synchronous microbenchmark to time the public API on a small
+one-layer, 64-channel graph. It checks the output capacity, sequence,
+context and page limits before the trial, then compares greedy results
+against full logits on identical input IDs outside the measured window.
+The four warmup calls extend the starting history. Run batches 1, 4 and
+8. Options include `--cap`, `--history`, `--pages`, `--int8`, `--prefix`
+for shared blocks and `--sample` for decoding with sampling.
+
+```sh
+python scripts/bench/native.py paged --engine . --sm 86 --out artifacts/kv
+python scripts/bench/paged.py artifacts/kv8 --exe artifacts/kv/paged.exe --batch 8 --sample --prefix
+python scripts/bench/service.py artifacts/serve4 --exe ./tkm_serve_static.exe --assets assets --batch 4 --clients 4 --requests 24 --shared
+python scripts/bench/service.py artifacts/serve4
+```
+
+The service test uses a fresh loopback server, a generated process-local
+API key, one new connection per request and closed-loop clients. Use
+`--model` to select another pinned HF or GGUF asset. The default is
+SmolLM2-135M with W8A16 storage, INT8 KV, 256 sixteen-token pages, a
+512-token context, prefill chunk 64, and four prompt repetitions.
+`--shared` repeats the same prompt. Distinct prompts may still share
+template tokens. Inspect actual prompt lengths, cached tokens and peak
+decode batch before comparing. Concurrency is separate from batch size.
+
+The local opt-in `TKM_BENCH_TRACE=1` prints a server-generated response ID,
+queue delay, time from enqueue to first sampled token, batch and token
+counts, and completion status for paged chat requests. It leaves the HTTP
+schema unchanged. The benchmark records client wall time through the
+response body, reconciles traces with usage and counter deltas, and checks
+a stream cancellation outside the timed group. The worker clears the
+active-slot gauges under the queue lock before it sleeps after the last
+decode. The client requires a drained queue and both gauges at zero before
+and after the workload. The server's cumulative
+TTFT gauge has a different origin. Recompute throughput from the whole
+client interval. Display nearest-rank p95 from 20 successful requests and
+p99 from 100. The paired unit is a complete request group.
+
+Add `--stream` for a separate SSE series. Client times run from before the
+HTTP call to the first and last nonempty content lines and to `[DONE]`.
+The initial role frame carries no text. UTF-8 buffering can group tokens.
+SSE does not carry usage, so the client checks IDs, text and terminal
+frames, and reconciles the server's token traces against its metric deltas.
+Nonstreaming HTTP responses include their own usage fields and expose
+only complete-response latency to the client.
