@@ -223,3 +223,53 @@ FA2 event loops retain zero input for continuity. The separate nonzero
 controls run outside those loops. Their LSE tolerance is 0.005 and tensor
 limits are 0.005 for FP16 and 0.025 for BF16. The Mel measurement includes
 the interval around the entire API. None of these timings is model throughput.
+
+## Full steps and tensor inference
+
+After building core in a clean checkout, build the host driver once per
+engine. Use the same driver source for both engines. Record the actual core
+build flags as well as the linked program's build receipt. Use fresh output
+directories and a supported SM. Windows executables have an `.exe` suffix.
+
+```sh
+python scripts/bench/native.py train --engine . --sm 86 --out ../link-a
+python scripts/bench/train.py ../moe-a --exe ../link-a/train --case moe16
+python scripts/bench/train.py ../moe-a
+python scripts/bench/train.py --help
+```
+
+The case list covers the four CLI DSL strings and all eleven shipped models.
+The CLI names refer to the same graph definitions, with a separate workload
+that supplies data and reads back loss. Add `--smoke` for three timed steps.
+Each recipe calls two warmups first. Warmups advance the optimizer. The
+training protocol checks those updates separately from the timed updates,
+the loss series, final scaled gradient sum of squares, absolute weight
+change, and exact weight-buffer restoration. These weight buffers do not
+include optimizer state. Activation checkpointing is a different feature.
+
+* The call timer includes a forward pass, backward pass, optimizer and loss
+  readback for training. The pipeline timer adds batch preparation and final
+  synchronization. Initialization, warmup, weight save and reload are separate.
+* The language recipes time every input and next-byte label. `llama-corpus`
+  reads the embedded corpus from the example. Other token rows use synthetic
+  data. DiT and UNet use synthetic regression targets. Their step timings
+  do not measure full image generation.
+* The built-in, CIFAR and MNIST synthetic cases use fixed nonzero inputs.
+  Real `cifar` needs `--data data_batch_1.bin`. Real `mnist` needs
+  `--data train-images-idx3-ubyte --data train-labels-idx1-ubyte`.
+  Both use sequential full batches, convert pixels to floats in [0,1],
+  and report unused rows. No dataset files are downloaded by this driver.
+* `encoder` and `llama3-8b` return full tensors. The 32-layer graph's
+  main FP16 matrices alone require 15,009,316,864 bytes. Pass the measured
+  `--free-vram-bytes` only with room for the model and its workspace.
+* Build examples and use `python scripts/bench/tiny.py --exe
+  ./tiny_llm_train_static --out ../tiny` for the actual byte trainer. Its
+  opt-in `--bench-train` omits generation, reports the full loop and the
+  loop after step one, and times neither checkpoint I/O nor console output.
+  Learning-rate warmup stays in the timed workload. The adapter also starts
+  a second process to load the trained safetensors. Add `--data corpus.txt`
+  to use a private byte corpus. Treat all checkpoints and raw logs as private.
+  Replay the two processes and verify the saved checkpoint with
+  `python scripts/bench/tiny.py --out ../tiny`.
+  Run `python tests/test_bench_train.py --check-tiny ./tiny_llm_train_static`
+  to verify missing files, byte vocabulary and label shapes fail before timing.
