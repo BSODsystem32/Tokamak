@@ -529,3 +529,60 @@ The training and audit commands provide current controls for MoE, Plasma,
 convolution, AdaLN, gradient norm, softmax cross-entropy and offload when
 supported. Historical kernels without an independently recoverable source
 and recipe stay unpaired. Do not infer a model gain from those controls.
+
+## Startup and build timing
+
+Build `startup` with the native builder. This diagnostic includes the
+engine's NVRTC translation unit with two host-side API timers. Regular
+Tokamak binaries have no added instrumentation. Use a clean trusted
+checkout, a new output path and the device's SM.
+
+```sh
+python scripts/bench/native.py startup --engine . --sm 86 --out ../start-driver
+python scripts/bench/startup.py ../starts --exe ../start-driver/startup --program gdn
+python scripts/bench/startup.py ../starts
+python scripts/bench/build_time.py ../build-study --source . --jobs 4
+python scripts/bench/build_time.py ../build-study
+```
+
+On Windows use `startup.exe`. Each program runs ten processes covering
+a cold start, unchanged restart, expression edit, edited restart, disabled
+Tokamak cache with and without CUDA cache reuse, both disabled, and
+Tokamak-only cold/restart. The tenth process performs eleven consecutive
+ignitions in one process. Program choices include GDN, score, mixed and
+simple graphs. The first two resident ignitions use different expressions.
+
+`ready_ms` spans parsing through synchronized ignition. The calls to
+`nvrtcCompileProgram` and `cuModuleLoadDataEx` are **inside** ignition.
+Do not add them to the total. Driver loading can defer work. Record the
+first synchronized forward separately and divide steady time by completed
+forwards. Each version needs identical output and input-gradient bytes
+across cache states. Every worker checks Tokamak hit and miss deltas
+against the compile and load calls. The CUDA cache path or disable flag
+is a policy, never evidence of a CUDA cache hit. See the
+[NVRTC guide](https://docs.nvidia.com/cuda/archive/13.3.0/nvrtc/index.html)
+and [module API](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-driver-api/group__CUDA__MODULE.html).
+
+Build timing makes a fresh copy of tracked files outside the checkout and
+runs the platform build (Windows core or Linux all) four times. Check
+object times, lengths and digests after a clean build, an unchanged build,
+a C edit and a CUDA edit. Only the scratch copy receives the edits.
+Archive logs and receipts separately from CI job durations, which also
+include runner setup, cache extraction, scan and audit steps.
+
+For a CI snapshot, save the GitHub Actions run object and the jobs pages
+for that run attempt. Use the API responses for `actions/runs/{run_id}`
+and `actions/runs/{run_id}/attempts/{attempt}/jobs`, without dropping
+pagination fields. Then run the offline report once for each workflow.
+
+```sh
+python scripts/bench/ci_time.py run.json jobs-1.json jobs-2.json --out cost.json
+```
+
+Use only the actual pages. The report checks for missing jobs, duplicates
+and mixed SHAs or attempts. It preserves conclusions, excludes skipped
+jobs from the sum, and reports elapsed time from run creation to the last
+active job's end. Reruns use the attempt start. Sum job seconds to compare
+runner usage. Concurrent durations overlap and do not measure billed
+minutes or total PR latency. Keep event, runner, cache state and workflow
+configuration with each comparison.
