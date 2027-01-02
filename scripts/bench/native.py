@@ -57,6 +57,8 @@ def build(name, engine, folder, sm):
     inputs = [driver, *sorted(SOURCE.glob("*.cuh")), Path(__file__), lib,
               engine / "include/tkm.h", engine / "src/tkm_gpu_internal.cuh"]
     objects = []
+    if name == "startup":
+        inputs.append(engine / "src/tkm_nvrtc.cu")
     if name in ("llm", "align", "media"):
         inputs.append(engine / "examples/hf_common.h")
         if name in ("align", "media"):
