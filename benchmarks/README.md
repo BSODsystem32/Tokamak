@@ -586,3 +586,90 @@ active job's end. Reruns use the attempt start. Sum job seconds to compare
 runner usage. Concurrent durations overlap and do not measure billed
 minutes or total PR latency. Keep event, runner, cache state and workflow
 configuration with each comparison.
+
+## Decide what the evidence supports
+
+```sh
+python scripts/bench/decision.py ../ab --control ../control --modes ../modes.csv --telemetry ../ab-sensors --out ../report.json
+python scripts/bench/legacy.py ../private-archive --out ../integration.json
+```
+
+The first command replays CLI, full or resident pairs, checks all available
+process receipts and compares the exact workload with an earlier A/A
+series. Use the same equipment, adapter, baseline executable, environment
+and cache policy. The optional direct-mode CSV has ascending UTC
+nanoseconds and a `mode` of `balanced`, `performance` or `unknown` in
+columns `utc_ns,mode`. Each pair needs bracketing observations with no
+gap over eight seconds. Mixed modes are never pooled. An unknown mode,
+unstable control, invalid data or missing evidence cannot authorize a
+performance claim. Read the per-workload decision, even when replay
+succeeds.
+
+Use separately timestamped `telemetry.py` captures for diagnostic windows
+after qualifying sampling overhead on the same machine. Blank fields
+stay null. An HWiNFO poll must be new, within four seconds and inside the
+window. Short calls may have no sensor observation. Frequency, package
+limits and throttling flags are distinct evidence. CPU frequency and
+utilization from Windows PDH are machine-wide. Its optional RAPL package
+reading is in milliwatts and stays separate from HWiNFO watts. Unavailable
+temperature or throttling data remains unknown. GPU limit counters require
+two observations inside the window and no missing value or reset in between.
+Associations alone
+cannot identify a cause. Raw traces, absolute paths and device identities
+belong in the private archive.
+
+Compute median paired time change as `100 * (B/A - 1)` and report the
+absolute difference, median of A/B, MAD in percentage points and both
+orders. Use six alternating pairs by default. The two-sided sign interval
+uses the narrowest symmetric order statistic with nominal coverage of at
+least 95% (full range for six). Its upper end must be at most -3% for a
+target or +2% for a protected workload. A lower end above +2% is over the
+limit. An A/A control must be entirely inside ±2%. Three pairs are only
+descriptive. A preselected unresolved point can have one independent
+12-pair confirmation. Publish both rounds and keep conflicting decisions
+unresolved. These are per-point checks. No independence across the entire
+matrix is assumed.
+
+### Whole-workload pairs
+
+Build a train or llm driver per engine with the same checkout of these
+tools. Use the same probe executable on the same machine for both series.
+It supplies device metadata. Each linked driver has its own build receipt
+and each measured process gets a fresh cache.
+
+```sh
+python scripts/bench/full.py ../control --doctor ./tkm --case hybrid16 --a ../link-a/train
+python scripts/bench/full.py ../ab --doctor ./tkm --case hybrid16 --a ../link-a/train --b ../link-b/train
+python scripts/bench/full.py ../ab
+```
+
+Use `--model Qwen/Qwen2.5-0.5B-Instruct --quant w4a16 --kv fp16
+--assets assets --steps 128` with the llm binaries for fixed-token
+generation. Compare the resulting directory pair using `decision.py`.
+Training clocks are microseconds per step. Prefill and generation are
+microseconds per request. Decode is per decision after the first. The
+launcher records its allowed CPU set. It cannot certify core residency.
+
+Before comparing times require the same inputs, SM, math mode and
+precision. Each loss or fixed-input control NLL must differ from the
+first A result by at most 0.001. Require aggregate gradient sum of squares,
+parameter change or inference output sum of squares within 1% of the
+reference. Fixed prediction IDs, prompt, stop condition, model storage
+counts and vocabulary must agree exactly. These are local comparison
+checks. Continue to validate numerical accuracy with the hardware audit.
+Compare every run within its own series and against the first A of the
+control series. The report retains the maximum absolute loss difference,
+the first affected step (one-based) and any other failed checks. A failed
+comparison records `incomparable` and preserves the observations. A failure
+in the same-binary control prevents attribution to a change in code.
+
+### Decision rules
+
+`legacy.py` is specific to the original private PR09–19 archive. It
+verifies 51 receipt and raw file pairs, 9,368 paired intervals, 181 pairs
+of cached QKNorm images and the original coverage join. Historical
+binary64 division is preserved, including the upper endpoint just above
++2% at `QF2T16H1B`. Current comparisons form ratios from serialized
+decimal inputs before display rounding. An identical cubin payload alone
+does not prove the absence or cause of a timing regression. The archive
+is optional for the ordinary offline tests.
