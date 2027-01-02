@@ -458,3 +458,53 @@ absolute differences, the sum of squared differences and the RGB channel
 count. Divide each sum by that count for MAE or MSE in 8-bit channel
 units. These are consistency measurements. They cannot certify perceptual
 quality or the cause of a difference.
+
+## Attention coverage and resident pairs
+
+`attention.csv` maps 1,146 keys to the original per-group iteration counts
+and source identities in `attention-sources.csv`. Of these, 402 have an
+integrated baseline and 744 were missing. The archive digests identify the
+historical harnesses. The portable worker preserves the graph, dimensions,
+directions, input formulas, seed and timing units and adds checked controls.
+It is a new protocol. Do not pool observations with historical pairs.
+
+Build each core first and use **one copy** of the following driver for both.
+For example, run these commands from the newer checkout with Python 3.10+
+and set the SM to match the device. On Windows use the .exe suffix.
+
+```sh
+python scripts/bench/native.py kernel --engine ../base --sm 86 --out ../kernel-a
+python scripts/bench/native.py kernel --engine . --sm 86 --out ../kernel-b
+python scripts/bench/kernels.py ../control --a ../kernel-a/kernel --case PR10:D64T64W0
+python scripts/bench/kernels.py ../ab --a ../kernel-a/kernel --b ../kernel-b/kernel --case PR10:D64T64W0
+python scripts/bench/kernels.py ../ab
+```
+
+Use a new directory for each run. Specify `--family PR12 --gaps` for that
+family's missing points, or repeat `--case`. The combined score-hook family
+is named `PR19 + PR11b`. Workers retain distinct device contexts and cache
+directories, execute serially and can pin just their host caller with
+`--cpu N` (Windows group 0 or Linux). Record topology before using this.
+A/A runs use the same binary on both sides. There are six alternating pairs
+by default. One pair is a smoke check, and three pairs are descriptive.
+A single process executing nine timing groups is one observation per turn.
+
+- A bare PR10 name measures one CPU submission of forward plus backward,
+  including separate device-completion times. The six excluded warmups
+  precede 19 single submissions. Other network points report the median
+  of nine CUDA event intervals on the engine stream, in microseconds per
+  direction. Each graph replay performs **four** directions. Both launch
+  count and graph multiplier are recorded.
+- The driver checks the live operator, score hooks, dtype, window, capture
+  node count, nonzero input, output and input-gradient norms. Their squared
+  L2 norms must agree within 0.5% across workers and after the run. This
+  is a smoke check in addition to the separate numerical audit. Static
+  dispatch identifies a family. Establish the exact kernel with a separate
+  trace before attributing a change to an instruction or specialization.
+- Use the language driver and its FP16 controls for W4 prefill and decode.
+  The audit's projection rows and resident graphs have different scopes.
+
+Keep the two build receipts, process and cache records, both transcripts
+and every raw interval. Replay checks order, totals, denominators, controls
+and file digests. Timing quality, power-mode eligibility and release
+decisions require a separate analysis.
