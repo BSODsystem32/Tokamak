@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 """Host-only checks for the CI/Release evidence contract."""
+import csv
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
-from audit_contract import HOST, MATH, SAN
-from audit_verify import (PROFILES, SINGLE_GPU, static_inventory, TOOLS, check_audit, check_gate,
-                          check_static, modules, verify)
+from audit_contract import GPU, HOST, MATH, SAN
+from audit_verify import (PROFILES, SINGLE_GPU, TOOLS, architectures, check_audit, check_gate,
+                          check_static, modules, static_architectures, static_inventory, verify)
 import run_audit
 
 
@@ -99,7 +101,88 @@ def gate_fixture(linux=False):
     return text + f"[Gate PASS] All 4 compute-sanitizer tools{names} passed with 0 errors.\n"
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def table_rows(markdown, header):
+    lines = markdown.splitlines()
+    if lines.count(header) != 1:
+        raise ValueError(f"missing or duplicate table: {header}")
+    index = lines.index(header)
+    if index + 1 == len(lines) or not re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+", lines[index + 1]):
+        raise ValueError(f"missing table separator: {header}")
+    rows = []
+    for line in lines[index + 2:]:
+        if not line.strip().startswith("|"):
+            break
+        rows.append(tuple(cell.strip() for cell in line.strip().strip("|").split("|")))
+    return rows
+
+
 class Verification(unittest.TestCase):
+    def test_documented_coverage(self):
+        cli = (ROOT / "docs/CLI_GUIDE.md").read_text(encoding="utf-8")
+        ci = (ROOT / "docs/CI.md").read_text(encoding="utf-8")
+        cases = {}
+        with (ROOT / "tests/audit_cases.def").open(encoding="utf-8") as source:
+            for line in source:
+                if line.startswith("AUDIT_CASE("):
+                    key, _, _, flags, *_ = next(csv.reader([line.partition("(")[2]], skipinitialspace=True))
+                    self.assertNotIn(key, cases)
+                    cases[key] = flags.replace("|", " ").split()
+        self.assertEqual(set(cases), GPU | MATH)
+        latest = sum("LATEST" in flags for flags in cases.values())
+        self.assertEqual(re.findall(r"`--latest` selects (\d+) cases", cli), [str(latest)])
+        self.check_tables(ci)
+
+    def check_tables(self, ci):
+        inventory = static_inventory()
+        entries = sum(map(len, inventory.values()))
+        self.assertEqual(re.findall(r"Each target has (\d+) entries", ci), [str(entries)])
+        sweeps, builds = [], []
+        for cuda in ("12.6", "13.3"):
+            sms = static_architectures(cuda)
+            total = entries * len(sms)
+            targets = ", ".join(map(str, sms))
+            sweeps.append((cuda, targets, str(len(inventory) * len(sms)), f"{total:,}"))
+            pairs = [str(sum(sm >= 80 or dtype == "fp16" for _, _, dtype in modules()
+                             for sm in architectures(cuda, full))) for full in (True, False)]
+            builds.append((f"Linux CUDA {cuda}", *pairs, f"{total:,} entries"))
+            if cuda == "12.6":
+                builds.append((f"Windows CUDA {cuda}", *pairs, "Shared-memory lint only"))
+        self.assertCountEqual(table_rows(ci, "| CUDA | Targets | File / SM pairs | Entry reports |"), sweeps)
+        header = "| Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |"
+        self.assertCountEqual(table_rows(ci, header), builds)
+
+    def test_coverage_rejects_drift(self):
+        ci = (ROOT / "docs/CI.md").read_text(encoding="utf-8")
+        windows = next(line for line in ci.splitlines() if line.startswith("| Windows CUDA "))
+        linux = next(line for line in ci.splitlines() if line.startswith("| Linux CUDA "))
+        sweep = next(line for line in ci.splitlines() if line.startswith("| 12.6 |"))
+        for row, damaged in (
+                (windows, re.sub(r"\| \d+ \|", "| 0 |", windows, count=1)),
+                (windows, re.sub(r"\d+ \| Shared", "0 | Shared", windows)),
+                (windows, windows.replace("Shared-memory lint only", "1,355 entries")),
+                (windows, ""), (linux, linux + "\n" + linux),
+                (sweep, sweep + "\n" + re.sub(r"[\d,]+ \|$", "0 |", sweep))):
+            with self.subTest(row=damaged), self.assertRaises(AssertionError):
+                self.check_tables(ci.replace(row, damaged, 1))
+
+    def test_cuda_12_8_static_and_jit_targets_differ(self):
+        self.assertEqual(static_architectures("12.8"), [75, 80, 86, 89, 90])
+        self.assertEqual(architectures("12.8"), [75, 80, 86, 89, 90, 100, 120])
+        self.assertEqual(check_static(static_fixture(True, "12.8"), "12.8")["entries"], 1355)
+
+    def test_source_build_examples(self):
+        cli = (ROOT / "docs/CLI_GUIDE.md").read_text(encoding="utf-8")
+        readme = (ROOT / "README.MD").read_text(encoding="utf-8")
+        self.assertIn("./tkm_audit --verbose", readme.splitlines())
+        for command in ("make ARCH=-arch=sm_80", "$env:ARCH = '-arch=sm_80'",
+                        r".\build.bat core", "./tkm_audit --require-gpu", r".\tkm_audit.exe --require-gpu"):
+            self.assertIn(command, cli.splitlines())
+        self.assertIn("`-arch=sm_86`", cli)
+        self.assertIn("`--all-archs` selects NVRTC compilation targets only", cli)
+
     def test_profiles(self):
         for profile in PROFILES:
             for cuda in ("12.6", "13.3"):

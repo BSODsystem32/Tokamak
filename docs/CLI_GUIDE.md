@@ -17,6 +17,33 @@ tkm doctor --json        # Machine-readable JSON output for CI & cluster health 
 ```
 
 ### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
+
+Build `tkm_audit` from source with `make` or `.\build.bat core`. It is omitted
+from the runtime and SDK archives and from `make install`. Both builds default to
+`-arch=sm_86`. That image cannot run on an older GPU such as SM 75 or 80.
+Use the GPU's compute capability (reported by `tkm doctor`) to choose
+`ARCH`. The examples below target SM 80. On Linux, start from a fresh
+source checkout or rebuild the objects when changing `ARCH`, since Make
+does not track compiler flag changes.
+
+```bash
+make ARCH=-arch=sm_80
+./tkm_audit --require-gpu
+```
+
+In a new PowerShell session, the override applies to subsequent builds
+in that session.
+
+```powershell
+$env:ARCH = '-arch=sm_80'
+.\build.bat core
+.\tkm_audit.exe --require-gpu
+```
+
+`--all-archs` selects NVRTC compilation targets only. It cannot change the
+static kernels in the executable. `--require-gpu` requires a visible device.
+Add `--fail-on-skip` to reject skipped cases and partial hardware checks.
+
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
 The following examples use the Windows executable name. Use
@@ -240,7 +267,7 @@ Use `--headless` explicitly in CPU-only jobs. It includes host checks,
 in-memory NVRTC compilation and Layer 2 CPU tests. It supplies no GPU
 execution evidence.
 
-On this revision `--latest` selects 33 cases. Both `--latest` and
+On this revision `--latest` selects 42 cases. Both `--latest` and
 `--sanitizer-fast` require a visible CUDA GPU even with
 `--list`. They fail with `--headless` or when no GPU is available.
 
@@ -327,8 +354,8 @@ tools.
    module of `zero_spill` as well as the total.
    L1.27 must observe an actual spill in its negative probe.
 4. In Actions, open the job summary and download the matching run attempt's
-   `audit-*` or `gpu-gate-*` artifact. The release publishes only the four
-   named packages. For diagnosis, use the same revision and settings,
+   `audit-*` or `gpu-gate-*` artifact. The release publishes four named
+   packages and `SHA256SUMS.txt`. For diagnosis, use the same revision and settings,
    inspect the failing case's `reproduce` command and repeat the original
    profile in a fresh directory. A successful subset proves only that subset.
    For a missing matrix entry, compare `nvcc --version` to `zero_spill.nvrtc`
@@ -557,10 +584,28 @@ curl http://127.0.0.1:18093/v1/images/edits -F image=@input.png -F mask=@mask.pn
 # Install binaries, libtkm.so/libtkm.a, include/tkm.h, tokamak.pc, and TokamakConfig.cmake (Linux)
 sudo make install PREFIX=/usr/local
 
-# Link external Pure-C caller via pkg-config (or use CMake find_package(Tokamak REQUIRED))
+# Use pkg-config from the Linux make install prefix
 cc examples/sdk_minimal.c $(pkg-config --cflags --libs tokamak) -o sdk_minimal
 ./sdk_minimal models/tiny_llama_lm.tkm --batch 2 --infer --out-cu out.cu --out-json arena.json
 ```
+
+For an unpacked static SDK, follow the [platform link examples](C_API.md#linking-a-host-application).
+For CMake, set `Tokamak_DIR` to the extracted `cmake` directory and point
+`CUDAToolkit_ROOT` at the matching installed Toolkit. After defining your
+`app` target, select the static library **before** the first package lookup.
+This keeps the CUDA and host link dependencies on Linux even when the
+package's shared library search also finds `libtkm.a`.
+
+```cmake
+set(TOKAMAK_USE_STATIC_LIBS ON)
+find_package(Tokamak CONFIG REQUIRED)
+target_link_libraries(app PRIVATE Tokamak::tokamak)
+```
+
+You can also link `Tokamak::tokamak_static` explicitly. Static Tokamak
+still needs its CUDA shared libraries at runtime. Keep the SDK's `bin`
+on `PATH` on Windows or its `lib` on `LD_LIBRARY_PATH` on Linux. The
+installed NVIDIA driver supplies the actual driver library.
 
 `examples/mnist_idx.c` is a standalone host application that includes only `include/tkm.h` (no CUDA headers) and trains `models/resnet_mnist.tkm` on uncompressed MNIST IDX files:
 
