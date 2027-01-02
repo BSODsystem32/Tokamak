@@ -1,0 +1,22 @@
+source,first,last,subject,archive,version,scope
+README.MD,105,105,787M decode,39,unversioned,Original weights and graph unavailable. New synthetic recipe only.
+README.MD,106,106,Qwen2.5 0.5B,79-80,v14.3.1,Do not mix earlier FP16 or W8 rows into the new baseline.
+README.MD,107,107,Qwen3 1.7B,102,unversioned,Original 64-token refactoring input unavailable.
+README.MD,108,108,SmolLM2 paged,160,v11.0.0,Q8_0 GGUF and B8. Distinct from the HTTP and micrograph tests.
+README.MD,109,109,Whisper total,111,v14.3.0,104.26 ms is from v14.3.0. The v14.3.1 Mel breakdown is separate.
+README.MD,110,110,FA2 versus WMMA,274,v14.3.1,Performance ratios against old WMMA code cannot be inferred from the nine audit rows.
+README.MD,111,111,SoftmaxCE and GradNorm,268-271,v14.3.1,Kernel times and one-call estimates have different denominators.
+README.MD,112,112,MoE Plasma DiT UNet,301-307,v14.4.0,The 20-step MoE observation is distinct from the 100-step training suite.
+README.MD,113,113,MoE and convolution,changelog,v14.4.1,Review the change log rows below for the original K tile and convolution experiments.
+README.MD,114,114,Programmable hooks,195-205,v14.0/v14.1.1,SGD training versus built-in implementations. Not a cache comparison.
+README.MD,115,115,Checkpointed BF16 transformer,63,unversioned,The 16-layer B16 S256 model is unavailable.
+README.MD,116,116,Stable Diffusion,168,v12.0.0,512 square FP16 resident and 20 solver steps. Tiled VAE is a separate configuration.
+CHANGELOG.md,52,52,Conv1D weight gradient,changelog,v14.4.1,1.12 to 79.3 times. Original shapes and comparison executables unavailable.
+CHANGELOG.md,54,54,Im2Col,changelog,v14.4.1,1.26 to 3.95 times. No original kernel samples.
+CHANGELOG.md,59,60,MoE K tile,changelog,v14.4.1,2.22 to 2.62 times per kernel and 1.80 times end to end. No original paired data.
+docs/CASE_STUDY_RESEARCH_TO_PROD.md,40,54,Custom attention,case,unversioned,0.212 ms per step without the original run record.
+docs/CASE_STUDY_RESEARCH_TO_PROD.md,40,54,Hybrid throughput,case,unversioned,0.650 ms per step and 6151 samples per second imply about four samples per step. Batch is unconfirmed.
+docs/BENCHMARKS.md,95,95,1.5B INT4 KV,95,unversioned,126.5 tokens per second and a qualitative warning. No quantitative quality reference.
+docs/BENCHMARKS.md,125,125,Stable Diffusion memory,125,unversioned,Retain the staged loading note. Do not substitute it for the resident run.
+docs/BENCHMARKS.md,174,174,Section 7 version,174,multiple,The v14.1.2 introduction does not override the versions in later tables.
+docs/BENCHMARKS.md,232,232,GDN baselines,232,v14.1.2,The reported ratios refer to NT 64 and NT 128. Do not infer them from the NT 32 row.

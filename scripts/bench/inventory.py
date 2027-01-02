@@ -118,7 +118,7 @@ def models(path):
 
 
 def inventory():
-    source = ROOT / "docs" / "BENCHMARKS.md"
+    source = ROOT / "docs" / "BENCHMARKS-14.4.md"
     return {"schema": VERSION, "reference": BASE, "candidate": HEAD,
             "history": history(DATA / "history.csv", source),
             "points": list(coverage(DATA / "coverage.csv").values()),

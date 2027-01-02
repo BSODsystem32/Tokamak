@@ -673,3 +673,132 @@ binary64 division is preserved, including the upper endpoint just above
 decimal inputs before display rounding. An identical cubin payload alone
 does not prove the absence or cause of a timing regression. The archive
 is optional for the ordinary offline tests.
+
+## Reproduce a published measurement
+
+Start with [the report](../docs/BENCHMARKS.md) and [the detailed tables](RESULTS.md).
+Run these commands from
+the checkout containing the report to verify it without a GPU. The final
+command retrieves the older observations for one particular shape.
+
+```sh
+python -B scripts/bench/publish.py
+python -B scripts/bench/publish.py --list
+python -B scripts/bench/publish.py --job train-1-moe16
+python -B scripts/bench/publish.py --job fAB-hybrid16 --key hybrid16:pipeline
+python -B scripts/bench/publish.py --job legacy --key PR16:QF64T8192H1B
+```
+
+### Inputs
+
+Use a private scratch directory outside Git. In the following example,
+`/scratch` is a placeholder for that directory. The
+[public Whisper test clip](https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/tests/jfk.flac)
+has SHA-256 `63a4b1e4c1dc655ac70961ffbf518acd249df237e5a0152faae9a4a836949715`.
+Supply that file yourself. The optional external decoder is only needed
+to reconstruct the ASR fixture.
+
+```sh
+ffmpeg -v error -n -i /scratch/jfk.flac -ar 16000 -ac 1 -f s16le /scratch/jfk.pcm
+python -B scripts/bench/fixtures.py /scratch/inputs --create --pcm /scratch/jfk.pcm
+```
+
+Creation requires a new folder. Omitting `--pcm` still creates two
+deterministic red-dominant PPM images, a color label and the 22-word
+reference transcript. The transcript is also the short repeated training
+sample for the text variant of `tiny`. That variant tests the byte
+reader and training loop. It cannot measure generalization.
+
+Place the following **uncompressed** files under `/scratch/inputs/vision`.
+The last column identifies the downloaded archive before extraction.
+
+| Source | File to keep | Archive MD5 |
+| --- | --- | --- |
+| [MNIST training images](https://ossci-datasets.s3.amazonaws.com/mnist/train-images-idx3-ubyte.gz) | `train-images-idx3-ubyte` | `f68b3c2dcbeaaa9fbdd348bbdeb94873` |
+| [MNIST training labels](https://ossci-datasets.s3.amazonaws.com/mnist/train-labels-idx1-ubyte.gz) | `train-labels-idx1-ubyte` | `d53e105ee54ea40749a09fcbcd1e9432` |
+| [CIFAR-10 binary training batch](https://www.cs.toronto.edu/~kriz/cifar.html) | `data_batch_1.bin` | `c32a1d4ab5d03f1284b67883e8d87530` |
+
+Run `python -B scripts/bench/fixtures.py /scratch/inputs` to check each
+of the eight SHA-256 digests in the manifest. This command fails on a
+missing file even if other fixtures match. A single recipe needs only its
+own inputs. Model assets are separate. Use the [pinned model list](models.csv)
+and the asset instructions above. Keep weights out of the repository.
+
+### Interpret a saved recipe
+
+1. Read `benchmarks/baseline.json` and the manifest under
+   `benchmarks/runs/<first 12 characters of sha>/`. Check out each listed
+   source revision in its own directory. Build core for each required engine
+   and the examples for C. Use C's `native.py` to build the same benchmark
+   driver against each matching `--engine` with `--sm 86` and a fresh
+   `--out`. Compare the environment and binary hashes before reusing results.
+   Different compilers or paths can produce different binaries.
+2. Inspect a job with `python -B scripts/bench/publish.py --job NAME`. For
+   collected jobs, `commands` gives collection and replay argument arrays.
+   Treat them as data and review the paths. Use a new directory for `@out`.
+   Resolve `@work` and `@code` to C's checkout and `@bm` to your
+   private scratch root. Resolve each `@prior:NAME` to the corresponding
+   output directory, after running the declared dependencies in order.
+   Use the first letter of `@exe:KEY` to select engine A, B or C. The
+   remaining letters are the native driver name, except for `cli` (`tkm`),
+   `audit` (`tkm_audit`), `serve` (`tkm_serve_static`) and
+   `tiny` (`tiny_llm_train_static`) on the measured Windows build.
+3. Run the named adapter in C's checkout with a fresh output directory,
+   once per job. For example, for `train-1-moe16` use the train executable
+   from C. Set separate empty `TKM_CACHE_DIR` and `CUDA_CACHE_PATH`
+   directories for the job. Cache-sensitive adapters also manage their own
+   inner directories. Retain the exact arguments, status, stdout and stderr.
+
+   ```sh
+   python -B scripts/bench/train.py /scratch/run1 --exe /scratch/Ctrain/train.exe --case moe16
+   python -B scripts/bench/train.py /scratch/run1
+   ```
+
+4. For other adapters the pattern is `python -B scripts/bench/SCRIPT.py OUT ARGS...`.
+   Use `pairs.py collect --out OUT` or `tiny.py --out OUT` as appropriate.
+   Replay with the same script and output path but no executable or workload
+   arguments. Use `pairs.py summary OUT` for pairs and retain `--control`
+   for language jobs that depend on a greedy reference. Offline replay checks
+   the saved evidence. It does not issue a second GPU measurement.
+5. To compare runs, keep device, power mode, affinity, precision, cache policy,
+   observer period and validation checks consistent. This study used Windows
+   logical processor 4 for the workload process and its children. Build jobs
+   and the observer calibration have separate policies. Run controls before
+   comparisons and keep alternating pair order. A failed replay, missing
+   control, inadequate measurement stability or quality mismatch cannot
+   substantiate a performance claim.
+
+### Evidence boundaries
+
+`series.jsonl` records one row per declared job, including exclusions and
+failed runs. Each timing array stores **milliseconds, denominator, unit**.
+Divide only by that denominator. A stored percentile already represents
+one point in the distribution and uses a denominator of one. Auxiliary numbers in `values`
+are counts, diagnostics and quality results. `pairs.jsonl` preserves the
+order and the two values for each pair in its own clock units. The
+historical observations in `legacy.jsonl` use their original protocol.
+All four data files can be verified without downloading checkpoints.
+
+For GRPO, `values` also contains one `rollout.I.length` and
+`rollout.I.eos` pair per completion. Indices start at zero in step and
+group order. Four completions make one update. Sum lengths for
+`generated` and EOS flags for `ended_eos`. Length excludes the prompt
+and includes a sampled EOS. A zero flag requires all 24 decisions.
+The warmup is excluded. Token identities and model outputs stay private.
+
+Each `requests.jsonl` row identifies a timed HTTP request by job and
+zero-based index. Client nanosecond timestamps are offsets from the
+start of that job's measured window. The client latency ends when the
+body has been read. The first and last nonempty SSE content have separate
+offsets. The server records queue, first token and elapsed times in
+milliseconds. `cached` counts matched tokens. The aggregate generation
+rate uses `window_ns` in the job, including concurrent requests only once.
+Percentiles select the nearest rank within each job. p95 requires 20
+completed requests and p99 requires 100. The warmup, cancellation check
+and shutdown request are outside the timed population.
+
+The catalog and receipt hashes identify private records. The public copy
+omits host paths, full logs, weights, sensor traces and request bodies.
+It supports recalculating the reported numbers and checking coverage.
+It does not independently attest to the machine, authenticate the operator
+or recover the private artifacts.
