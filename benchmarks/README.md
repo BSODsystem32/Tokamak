@@ -802,3 +802,18 @@ omits host paths, full logs, weights, sensor traces and request bodies.
 It supports recalculating the reported numbers and checking coverage.
 It does not independently attest to the machine, authenticate the operator
 or recover the private artifacts.
+
+## Static Studio examples
+
+The [demo](../docs/studio/index.html) serves seven saved measurements
+from the revision in [baseline.json](baseline.json). Each includes its
+binary and graph hashes. Six examples train and one runs inference. They
+share neither the CLI warmup nor its timing contract. Running the static
+page does not perform a CUDA measurement. Launch the local Studio with
+`tkm studio` for a live device.
+
+To regenerate a private preview, build at the desired clean revision,
+use a fresh cache directory, and run
+`python scripts/build_studio_demo.py --tkm ./tkm --out ../preview.html`
+(on Windows use `./tkm.exe`). Verify that all graph hashes, the binary
+and measured commit agree, then review the data before updating the demo.

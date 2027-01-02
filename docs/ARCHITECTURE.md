@@ -353,7 +353,7 @@ tkm/
 ├── models/                     # Reference .tkm graphs (ResNet, LLaMA, MoE, Hybrid SSM, VLM, DiT, UNet)
 ├── docs/
 │   ├── ARCHITECTURE.md         # Compiler passes, Paged KV, MoE, Whisper, SSM, Hooks & Two-Tier Audit
-│   ├── BENCHMARKS.md           # Full RTX 3060 hardware benchmark tables (LLM, VLM, ASR, Diffusion)
+│   ├── BENCHMARKS.md           # Measured revision, comparisons, coverage and limitations
 │   ├── CLI_GUIDE.md            # Complete CLI & zero-Python application reference
 │   ├── C_API.md                # Host-side C ABI, SDK linking & deployment guide
 │   ├── CONTRIBUTING_OP.md      # Formula-only & learnable w operator authoring guide
