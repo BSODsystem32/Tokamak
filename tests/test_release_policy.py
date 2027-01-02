@@ -14,13 +14,14 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
 import preflight
+import repair
 
 SHA = "a" * 40
 TAG = "v1.2.3"
 REF = f"refs/tags/{TAG}"
 EVENT = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=REF, GITHUB_SHA=SHA)
 COMMIT = dict(type="commit", sha=SHA)
-RELEASE = dict(tag_name=TAG, draft=False, prerelease=False)
+RELEASE = dict(id=42, tag_name=TAG, draft=False, prerelease=False, immutable=False)
 HEADER = """#define TKM_VERSION_MAJOR 1
 #define TKM_VERSION_MINOR 2
 #define TKM_VERSION_PATCH 3
@@ -80,14 +81,62 @@ class ReleasePolicy(unittest.TestCase):
         def reader(result):
             return Mock(side_effect=[dict(ref=REF, object=COMMIT), result])
         preflight.check_remote(TAG, SHA, "publish", reader([[]]))
-        preflight.check_remote(TAG, SHA, "repair", reader([[], [RELEASE]]))
+        self.assertEqual(preflight.check_remote(TAG, SHA, "repair", reader([[], [RELEASE]])), 42)
+        self.assertRaises(ValueError, preflight.check_remote, TAG, SHA, "repair",
+                          reader([[RELEASE]]), expected=41)
         for pages in ([], [[RELEASE]], [[], [RELEASE]], [[dict(RELEASE, draft=True)]]):
             self.assertRaises(ValueError, preflight.check_remote, TAG, SHA, "publish", reader(pages))
-        for rows in ([], [RELEASE, RELEASE], [dict(RELEASE, immutable=True)],
-                     [dict(RELEASE, draft=True)], [dict(RELEASE, prerelease=True)]):
+        for rows in ([], [RELEASE, RELEASE]):
             self.assertRaises(ValueError, preflight.check_remote, TAG, SHA, "repair", reader([rows]))
+        for flag in ("immutable", "draft", "prerelease"):
+            missing = RELEASE.copy()
+            del missing[flag]
+            for row in [missing] + [dict(RELEASE, **{flag: v}) for v in (True, None, 0, "", "false")]:
+                with self.subTest(row=row), self.assertRaises(ValueError):
+                    preflight.check_remote(TAG, SHA, "repair", reader([[row]]))
+        for value in (0, -1, None, "42", True):
+            self.assertRaises(ValueError, preflight.check_remote, TAG, SHA, "repair",
+                              reader([[dict(RELEASE, id=value)]]))
         self.assertRaises(subprocess.CalledProcessError, preflight.check_remote, TAG, SHA, "publish",
                           reader(subprocess.CalledProcessError(1, "gh")))
+
+    def test_guard_rejects_legacy_dispatch_without_running_the_ref(self):
+        legacy = b"on:\n  workflow_dispatch:\n    inputs:\n      release_tag:\n        required: false\n"
+        source = [(ROOT / file).read_bytes() for file in preflight.PUBLISHER]
+        advertised = f"{'b' * 40}\t{REF}\n"  # annotated tag, peeled to the commit below
+        self.assertRaises(ValueError, preflight.check_dispatch_ref, TAG)
+        with patch("preflight.subprocess.check_output", side_effect=[advertised, SHA, legacy]) as read:
+            with self.assertRaisesRegex(ValueError, "do not dispatch"):
+                preflight.check_dispatch_ref(REF)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(read.call_args.args[0], ["git", "cat-file", "blob",
+                                                      f"{SHA}:.github/workflows/release.yml"])
+        with patch("preflight.subprocess.check_output", side_effect=[advertised, SHA, *source]):
+            preflight.check_dispatch_ref(REF)
+        with patch("preflight.subprocess.check_output", side_effect=[advertised, SHA, *source[:-1], b""]):
+            self.assertRaises(ValueError, preflight.check_dispatch_ref, REF)
+        guide = (ROOT / "docs/RELEASING.md").read_text(encoding="utf-8")
+        self.assertLess(guide.index("v14.6.0"), guide.index("| Event |"))
+        self.assertIn("--check-ref refs/heads/main", guide)
+
+    def test_pin_survives_job_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "outputs"
+            # Restoring an empty native environment value can unset it on Windows.
+            with patch.object(os, "environ", dict(EVENT, GITHUB_OUTPUT=str(output))), \
+                    patch("preflight.context", return_value=("repair", TAG, SHA)), \
+                    patch("preflight.check_remote", return_value=42) as check, \
+                    patch.object(sys, "argv", ["preflight.py"]):
+                preflight.main()
+                self.assertIn("release_id=42", output.read_text().splitlines())
+                sys.argv.append("--recheck")
+                for bad in ("", "0", "42\n", "42.0", "-42", " 42"):
+                    os.environ["PINNED_RELEASE_ID"] = bad
+                    self.assertRaises(ValueError, preflight.main)
+                os.environ["PINNED_RELEASE_ID"] = "42"
+                preflight.main()
+                check.assert_called_with(TAG, SHA, "repair", expected=42)
+                self.assertEqual(output.read_text().count("release_id="), 1)
 
     def test_local_preview_uses_the_checked_out_commit(self):
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -149,11 +198,21 @@ class ReleasePolicy(unittest.TestCase):
         self.assertEqual(wf.count("preflight.py --cli"), 2)
         self.assertLess(write.index("preflight.py"), write.index("attest-build-provenance"))
         self.assertIn('gh release create "$TARGET_TAG" --verify-tag', write)
-        self.assertNotIn("--clobber", write.split("repair)")[0])
+        self.assertIn("release_id: ${{ steps.check.outputs.release_id }}", read)
+        self.assertIn("PINNED_RELEASE_ID: ${{ needs.preflight.outputs.release_id }}", write)
+        self.assertEqual(write.count("preflight.py --recheck"), 2)
+        self.assertLess(write.index("preflight.py --recheck"), write.index("attest-build-provenance"))
+        self.assertLess(write.index("attest-build-provenance"), write.rindex("preflight.py --recheck"))
+        self.assertLess(write.rindex("preflight.py --recheck"), write.index("case \"$MODE\""))
+        self.assertIn("python3 -B ../scripts/release/repair.py", write.split("repair)")[1])
+        self.assertNotIn("gh release upload", write)
+        self.assertNotIn("--clobber", write)
         action = (ROOT / ".github/actions/collect-release/action.yml").read_text(encoding="utf-8")
         names = set(re.findall(r"(?m)^ +name: (tkm-.*)$", action))
         self.assertEqual(names, {f"tkm-{kind}{os_name}" for kind in ("", "sdk-")
                                  for os_name in ("linux-x64.tar.gz", "windows-x64.zip")})
+        self.assertCountEqual(repair.FILES[:-1], names)
+        self.assertEqual(repair.FILES[-1], "SHA256SUMS.txt")
         self.assertIn("sha256sum --check --strict", action)
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertEqual(ci.count("test_release*.py"), 2)

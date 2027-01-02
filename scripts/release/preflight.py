@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 SHA = re.compile("[0-9a-f]{40}")
+PUBLISHER = (".github/workflows/release.yml", ".github/actions/collect-release/action.yml",
+             "scripts/release/preflight.py", "scripts/release/repair.py")
 
 
 def require(ok, message):
@@ -60,7 +62,26 @@ def api(route, *, pages=False):
     return json.loads(subprocess.check_output(cmd))
 
 
-def check_remote(tag, head, mode, get=api):
+def check_dispatch_ref(ref):
+    """Inspect the remote ref from a trusted checkout without executing its workflow."""
+    require(ref.startswith(("refs/heads/", "refs/tags/")), "use a full branch or tag ref")
+    subprocess.run(["git", "check-ref-format", ref], cwd=ROOT, check=True)
+    remote = subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", "--refs", "origin", ref], cwd=ROOT, text=True)
+    oid, name = remote.strip().split("\t")
+    require(name == ref and SHA.fullmatch(oid), "ambiguous remote ref")
+    # Peel the exact object advertised by origin. Missing local history is a hard stop.
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", oid + "^{commit}"], cwd=ROOT, text=True).strip()
+    require(SHA.fullmatch(commit), "invalid dispatch commit")
+    for path in PUBLISHER:
+        blob = subprocess.check_output(["git", "cat-file", "blob", f"{commit}:{path}"], cwd=ROOT)
+        require(blob.replace(b"\r\n", b"\n") == (ROOT / path).read_bytes().replace(b"\r\n", b"\n"),
+                f"do not dispatch {ref}: different publisher at {path}")
+    print(f"Publisher matches the local checkout at {ref} ({commit}). No workflow started.")
+
+
+def check_tag(tag, head, get):
     # Query an exact ref. The tag may be lightweight or point to tag objects.
     ref = get(f"git/ref/tags/{tag}")
     require(ref["ref"] == f"refs/tags/{tag}", "wrong remote tag")
@@ -72,6 +93,26 @@ def check_remote(tag, head, mode, get=api):
         seen.add(sha)
         obj = get("git/tags/" + sha)["object"]
     require(obj["type"] == "commit" and obj["sha"] == head, "tag no longer points to this build")
+
+
+def repair_id(release, tag, expected=None):
+    identifier = release.get("id")
+    require(type(identifier) is int and identifier > 0 and release.get("tag_name") == tag,
+            "invalid release identity")
+    require(expected is None or identifier == expected, "release was replaced")
+    require(all(release.get(key) is False for key in ("draft", "prerelease", "immutable")),
+            "repair requires a published, mutable, stable release")
+    return identifier
+
+
+def pinned_id(env):
+    raw = env.get("PINNED_RELEASE_ID", "")
+    require(re.fullmatch("[1-9][0-9]*", raw), "missing or invalid preflight release ID")
+    return int(raw)
+
+
+def check_remote(tag, head, mode, get=api, *, expected=None):
+    check_tag(tag, head, get)
     if mode == "verify":
         return
     # A failed request is never evidence that a release does not exist.
@@ -81,10 +122,9 @@ def check_remote(tag, head, mode, get=api):
     found = [r for page in pages for r in page if r["tag_name"] == tag]
     if mode == "publish":
         require(not found, "release already exists, inspect it before considering repair")
-    else:
-        require(mode == "repair" and len(found) == 1 and not found[0]["draft"]
-                and not found[0]["prerelease"] and not found[0].get("immutable"),
-                "repair requires a published, mutable, stable release")
+        return
+    require(mode == "repair" and len(found) == 1, "repair requires one existing release")
+    return repair_id(found[0], tag, expected)
 
 
 def check_cli(binary, tag):
@@ -92,20 +132,39 @@ def check_cli(binary, tag):
     require(actual == "Tokamak " + tag, "built CLI does not match the release version")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cli", type=Path)
-    args = parser.parse_args()
+def context():
     tag = version((ROOT / "include/tkm.h").read_text(encoding="utf-8"))
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    mode = target(os.environ, head, tag)
+    return target(os.environ, head, tag), tag, head
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--cli", type=Path)
+    operation.add_argument("--check-ref", help="compare a remote ref with this trusted publisher")
+    operation.add_argument("--recheck", action="store_true", help="enforce the initial repair ID")
+    args = parser.parse_args()
+    if args.check_ref is not None:
+        try:
+            return check_dispatch_ref(args.check_ref)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(f"stop before dispatch: {exc}")
+    mode, tag, head = context()
     if args.cli:
         check_cli(args.cli, tag)
+    elif args.recheck:
+        require(mode in ("publish", "repair"), "only a writing job may recheck")
+        expected = pinned_id(os.environ) if mode == "repair" else None
+        check_remote(tag, head, mode, expected=expected)
     else:
+        identifier = None
         if os.environ["GITHUB_REF"].startswith("refs/tags/"):
-            check_remote(tag, head, mode)
+            identifier = check_remote(tag, head, mode)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"mode={mode}\ntag={tag}\nsha={head}", file=output)
+            if mode == "repair":
+                print(f"release_id={identifier}", file=output)
     print(f"{mode} {tag} at {head}")
 
 

@@ -37,6 +37,7 @@ jobs:
       sha: ${{ steps.check.outputs.sha }}
       tag: ${{ steps.check.outputs.tag }}
       mode: ${{ steps.check.outputs.mode }}
+      release_id: ${{ steps.check.outputs.release_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -301,6 +302,7 @@ jobs:
       attestations: write
     env:
       TARGET_TAG: ${{ needs.preflight.outputs.tag }}
+      PINNED_RELEASE_ID: ${{ needs.preflight.outputs.release_id }}
     steps:
       - name: Check out exact source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -311,7 +313,7 @@ jobs:
       - name: Recheck the remote tag and release before attestation
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/release/preflight.py
+        run: python3 -B scripts/release/preflight.py --recheck
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -343,7 +345,7 @@ jobs:
           MODE: ${{ needs.preflight.outputs.mode }}
         run: |
           set -euo pipefail
-          python3 -B scripts/release/preflight.py
+          python3 -B scripts/release/preflight.py --recheck
           cd release-assets
           sha256sum --check --strict SHA256SUMS.txt
           packages=(tkm-windows-x64.zip tkm-linux-x64.tar.gz tkm-sdk-windows-x64.zip tkm-sdk-linux-x64.tar.gz)
@@ -353,8 +355,7 @@ jobs:
                 --generate-notes --notes-file ../release-body.md "${packages[@]}" SHA256SUMS.txt
               ;;
             repair)
-              gh release upload "$TARGET_TAG" --clobber "${packages[@]}"
-              gh release upload "$TARGET_TAG" --clobber SHA256SUMS.txt
+              python3 -B ../scripts/release/repair.py
               ;;
             *) exit 1 ;;
           esac
