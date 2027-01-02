@@ -306,6 +306,10 @@ jobs:
           overwrite_files: true
           generate_release_notes: true
           body: |
+            ### Performance evidence
+
+            See the [benchmark report](https://github.com/${{ github.repository }}/blob/${{ github.event.inputs.release_tag || github.ref_name }}/docs/BENCHMARKS.md) for the tested revision, hardware, inputs and limits. The numbers apply to that measurement revision. A new release tag does not refresh the baseline.
+
             ### Third-Party Binary Notice (NVIDIA CUDA Toolkit Redistributables)
 
             The prebuilt Windows release archives (`tkm-windows-x64.zip`, `tkm-sdk-windows-x64.zip`) and Linux SDK archive (`tkm-sdk-linux-x64.tar.gz`) bundle NVIDIA CUDA Toolkit redistributable binaries (`cudart*`, `nvrtc*`, `nvrtc-builtins*`, `cublas*`, `cublasLt*`, and `cuda` import/stub libraries).
