@@ -6,19 +6,51 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      mode:
+        description: Verify only, publish a new release, or replace existing assets
+        type: choice
+        options: [verify, publish, repair]
+        default: verify
+        required: true
       release_tag:
-        description: Tag whose release assets should be published or replaced
+        description: For publish or repair only, repeat the exact tag selected as the workflow ref
         required: false
         type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.mode == 'verify' && github.run_id || 'write' }}
+  cancel-in-progress: false
+
 env:
   AUDIT_ROOT: tokamak-audit-${{ github.run_id }}-${{ github.run_attempt }}
+  RELEASE_MODE: ${{ inputs.mode || 'verify' }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  TAG_DELETED: ${{ toJSON(github.event.deleted) }}
 
 jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
+      mode: ${{ steps.check.outputs.mode }}
+      release_id: ${{ steps.check.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate event, version, remote tag and release state
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release/preflight.py
+
   build-release-artifacts:
+    needs: preflight
     name: Build & Verify Release Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -44,6 +76,9 @@ jobs:
     steps:
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
 
       - name: Install CUDA 12.6 on Linux
         if: runner.os == 'Linux'
@@ -68,6 +103,7 @@ jobs:
           make -j
           make mnist_idx_static cifar10_bin_static hf_llm_chat hf_llm_chat_static hf_vlm_chat hf_vlm_chat_static hf_whisper_asr hf_whisper_asr_static hf_diffusion hf_diffusion_static tiny_diffusion_train tiny_diffusion_train_static tkm_serve tkm_serve_static tiny_llm_train tiny_llm_train_static qlora_finetune qlora_finetune_static align_finetune align_finetune_static
           test -f tkm
+          python3 -B scripts/release/preflight.py --cli ./tkm
           test -f libtkm.a
           test -f tkm_audit
           ./tkm verify-registry
@@ -124,6 +160,8 @@ jobs:
           call build.bat
           if %ERRORLEVEL% neq 0 exit /b 1
           if not exist tkm.exe exit /b 1
+          python -B scripts\release\preflight.py --cli tkm.exe
+          if %ERRORLEVEL% neq 0 exit /b 1
           if not exist tkm_static.lib exit /b 1
           if not exist tkm_audit.exe exit /b 1
           tkm.exe verify-registry
@@ -225,55 +263,57 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
+          if-no-files-found: error
 
       - name: Upload Static SDK Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.sdk_artifact_name }}
           path: ${{ matrix.sdk_artifact_name }}
+          if-no-files-found: error
+
+  verify-release:
+    name: Verify release assets without publishing
+    needs: [preflight, build-release-artifacts]
+    if: needs.preflight.outputs.mode == 'verify'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/collect-release
+      - name: Keep preview checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums-${{ github.run_attempt }}
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
 
   publish-github-release:
     name: Publish Release on GitHub
-    needs: build-release-artifacts
+    needs: [preflight, build-release-artifacts]
+    if: github.ref_type == 'tag' && (needs.preflight.outputs.mode == 'publish' || needs.preflight.outputs.mode == 'repair')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
       id-token: write
       attestations: write
+    env:
+      TARGET_TAG: ${{ needs.preflight.outputs.tag }}
+      PINNED_RELEASE_ID: ${{ needs.preflight.outputs.release_id }}
     steps:
-      - name: Download Windows Package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Check out exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: tkm-windows-x64.zip
-          path: release-assets
-
-      - name: Download Linux Package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tkm-linux-x64.tar.gz
-          path: release-assets
-
-      - name: Download Windows Static SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tkm-sdk-windows-x64.zip
-          path: release-assets
-
-      - name: Download Linux Static SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tkm-sdk-linux-x64.tar.gz
-          path: release-assets
-
-      - name: Generate SHA256SUMS
-        working-directory: release-assets
-        run: |
-          sha256sum \
-            tkm-windows-x64.zip \
-            tkm-linux-x64.tar.gz \
-            tkm-sdk-windows-x64.zip \
-            tkm-sdk-linux-x64.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/collect-release
+      - name: Recheck the remote tag and release before attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release/preflight.py --recheck
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -284,36 +324,38 @@ jobs:
             release-assets/tkm-sdk-windows-x64.zip
             release-assets/tkm-sdk-linux-x64.tar.gz
 
-      - name: Validate Release Tag
-        shell: bash
+      - name: Prepare the release body
         run: |
-          TAG="${{ github.event.inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}"
-          if [[ -z "$TAG" ]]; then
-            echo "[Error] workflow_dispatch requires a non-empty release_tag input." >&2
-            exit 1
-          fi
+          cat > release-body.md <<'BODY'
+          ### Performance evidence
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
-        with:
-          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          files: |
-            release-assets/tkm-windows-x64.zip
-            release-assets/tkm-linux-x64.tar.gz
-            release-assets/tkm-sdk-windows-x64.zip
-            release-assets/tkm-sdk-linux-x64.tar.gz
-            release-assets/SHA256SUMS.txt
-          overwrite_files: true
-          generate_release_notes: true
-          body: |
-            ### Performance evidence
+          See the [benchmark report](https://github.com/${{ github.repository }}/blob/${{ needs.preflight.outputs.sha }}/docs/BENCHMARKS.md) for the tested revision, hardware, inputs and limits. The numbers apply to that measurement revision. A new release tag does not refresh the baseline.
 
-            See the [benchmark report](https://github.com/${{ github.repository }}/blob/${{ github.event.inputs.release_tag || github.ref_name }}/docs/BENCHMARKS.md) for the tested revision, hardware, inputs and limits. The numbers apply to that measurement revision. A new release tag does not refresh the baseline.
+          ### Third-Party Binary Notice (NVIDIA CUDA Toolkit Redistributables)
 
-            ### Third-Party Binary Notice (NVIDIA CUDA Toolkit Redistributables)
+          The prebuilt Windows release archives (`tkm-windows-x64.zip`, `tkm-sdk-windows-x64.zip`) and Linux SDK archive (`tkm-sdk-linux-x64.tar.gz`) bundle NVIDIA CUDA Toolkit redistributable binaries (`cudart*`, `nvrtc*`, `nvrtc-builtins*`, `cublas*`, `cublasLt*`, and `cuda` import/stub libraries).
 
-            The prebuilt Windows release archives (`tkm-windows-x64.zip`, `tkm-sdk-windows-x64.zip`) and Linux SDK archive (`tkm-sdk-linux-x64.tar.gz`) bundle NVIDIA CUDA Toolkit redistributable binaries (`cudart*`, `nvrtc*`, `nvrtc-builtins*`, `cublas*`, `cublasLt*`, and `cuda` import/stub libraries).
+          These third-party NVIDIA binaries are redistributed under the **NVIDIA CUDA Toolkit End User License Agreement (EULA)** (https://docs.nvidia.com/cuda/eula/index.html) and are **not** governed by Tokamak's Mozilla Public License 2.0 (MPL-2.0). See `THIRD_PARTY_NOTICES.txt` included in each archive for full details.
+          BODY
 
-            These third-party NVIDIA binaries are redistributed under the **NVIDIA CUDA Toolkit End User License Agreement (EULA)** (https://docs.nvidia.com/cuda/eula/index.html) and are **not** governed by Tokamak's Mozilla Public License 2.0 (MPL-2.0). See `THIRD_PARTY_NOTICES.txt` included in each archive for full details.
-          draft: false
-          prerelease: false
+      - name: Publish new assets or explicitly repair this tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.preflight.outputs.mode }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/preflight.py --recheck
+          cd release-assets
+          sha256sum --check --strict SHA256SUMS.txt
+          packages=(tkm-windows-x64.zip tkm-linux-x64.tar.gz tkm-sdk-windows-x64.zip tkm-sdk-linux-x64.tar.gz)
+          case "$MODE" in
+            publish)
+              gh release create "$TARGET_TAG" --verify-tag --title "$TARGET_TAG" \
+                --generate-notes --notes-file ../release-body.md "${packages[@]}" SHA256SUMS.txt
+              ;;
+            repair)
+              python3 -B ../scripts/release/repair.py
+              ;;
+            *) exit 1 ;;
+          esac
