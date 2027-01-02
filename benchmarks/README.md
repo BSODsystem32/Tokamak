@@ -817,3 +817,27 @@ use a fresh cache directory, and run
 `python scripts/build_studio_demo.py --tkm ./tkm --out ../preview.html`
 (on Windows use `./tkm.exe`). Verify that all graph hashes, the binary
 and measured commit agree, then review the data before updating the demo.
+
+## Checking and proposing a baseline
+
+1. Run `python -B -m unittest discover -s tests -p "test_bench*.py"` and
+   `python -B scripts/bench/publish.py`. Hosted CI validates the archived
+   evidence and negative controls. Linux also links the drivers with the
+   selected CUDA toolkit. None of those steps certifies GPU performance.
+2. For an optional hardware sample dispatch **Trusted benchmark sample**
+   on main from the upstream repository with a trusted, isolated Linux GPU
+   runner. Never run a PR or an artifact from a fork on this machine. Use
+   a fresh checkout and a supported architecture. Local equivalent after
+   building is `python scripts/bench/hardware.py ../sample --tkm ./tkm
+   --exe ./tkm_audit`. On Windows add the executable suffixes.
+3. The resulting sample records a build, hardware identity and all nine
+   timing rows. No speed threshold is applied. Each rerun gets a new
+   attempt path. Only the allowlisted JSON and Markdown summary are sent
+   as the workflow artifact. Keep local logs private.
+4. To propose a change, freeze a candidate revision in a **new** directory.
+   Collect the same workloads and controls again, documenting exclusions
+   and input or protocol changes. Replay the recorded commands offline,
+   inspect checksums, units, counts, power-mode coverage, measurement
+   costs and per-case decisions. Bring the new dataset, regenerated tables
+   and limitations to review in a PR. Retain the old evidence unmodified.
+   Neither this workflow nor the release workflow replaces a baseline.

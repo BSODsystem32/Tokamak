@@ -122,6 +122,17 @@ jobs:
           ./tkm verify-registry
           ./tkm numcheck
           python3 -B -m unittest discover -s tests -p 'test_ci_*.py'
+          python3 -B -m unittest discover -s tests -p 'test_bench*.py'
+          python3 -B scripts/bench/publish.py
+          cuda_dir="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
+          for bench in train llm align paged media kernel startup; do
+            log_root="$RUNNER_TEMP/bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/$bench"
+            LIBRARY_PATH="$cuda_dir/lib64/stubs:$cuda_dir/targets/x86_64-linux/lib/stubs:${LIBRARY_PATH:-}" \
+              python3 -B scripts/bench/native.py "$bench" --engine . --out "$log_root" --sm 86 || {
+                tail -n 40 "$log_root/build.log"
+                exit 1
+              }
+          done
           python3 tests/test_audit_contract.py
           python3 tests/test_audit_modes.py
           python3 tests/test_audit_controls.py
@@ -191,6 +202,10 @@ jobs:
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
           python -B -m unittest discover -s tests -p "test_ci_*.py"
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python -B -m unittest discover -s tests -p "test_bench*.py"
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python -B scripts/bench/publish.py
           if %ERRORLEVEL% neq 0 exit /b 1
           python tests\test_audit_contract.py
           if %ERRORLEVEL% neq 0 exit /b 1
@@ -326,7 +341,7 @@ jobs:
 
   gpu-sanitizer-audit:
     name: Hardware GPU & Compute-Sanitizer Audit
-    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_sanitizer == true
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_gpu_sanitizer == true
     runs-on: [ self-hosted, linux, gpu ]
     timeout-minutes: 30
     steps:

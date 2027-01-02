@@ -1,0 +1,52 @@
+name: Trusted benchmark sample
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tokamak-trusted-benchmark
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'BSODsystem32/Tokamak'
+    runs-on: [ self-hosted, linux, gpu ]
+    timeout-minutes: 30
+    steps:
+      - name: Check out the dispatched main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Compile in the trusted checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          make -j"$(nproc)"
+          python3 -B scripts/bench/inventory.py
+
+      - name: Capture three cases and verify every shape
+        shell: bash
+        run: |
+          set -euo pipefail
+          sample="$RUNNER_TEMP/bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export TKM_CACHE_DIR="$sample-tkm" CUDA_CACHE_PATH="$sample-cuda"
+          mkdir "$TKM_CACHE_DIR" "$CUDA_CACHE_PATH"
+          python3 -B scripts/bench/hardware.py "$sample" --tkm ./tkm --exe ./tkm_audit
+          cat "$sample/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve only the shareable sample
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bench-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bench-${{ github.run_id }}-${{ github.run_attempt }}/sample.json
+            ${{ runner.temp }}/bench-${{ github.run_id }}-${{ github.run_attempt }}/summary.md
+          if-no-files-found: warn
+          retention-days: 14
