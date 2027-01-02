@@ -1,0 +1,15 @@
+input: 16x16x3
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01, grad_clip=1.0, init_scale=1.0)
+flow:
+  t_raw: @input -> TimeEmbed(32, 10000) -> FC(64) -> SiLU -> FC(64)
+  c_raw: @input -> CondInput(16) -> FC(64) -> SiLU -> FC(64)
+  temb:  { a: @t_raw, b: @c_raw } -> Add
+  cin:   @input -> Conv(c=64, k=3, s=1, p=1)
+  d0:    { h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=64, k=3, s=1, p=1), t: @temb -> SiLU -> FC(64) } -> Add
+  ds:    Conv(c=128, k=3, s=2, p=1)
+  mid:   { h: GroupNorm(8, 1e-5) -> SiLU -> Conv(c=128, k=3, s=1, p=1), t: @temb -> SiLU -> FC(128) } -> Add
+  matt:  { b: GroupNorm(8, 1e-5) -> { q: FC(128), k: FC(128), v: FC(128) } -> GQA(q=2, kv=2, d=64, causal=false) -> FC(128), s: Identity } -> Add
+  up:    Upsample2D(2, mode=nearest) -> Conv(c=64, k=3, s=1, p=1)
+  u0:    { cur: Identity, skip: @d0 } -> Concat -> Conv(c=64, k=3, s=1, p=1)
+  out:   GroupNorm(8, 1e-5) -> SiLU -> Conv(c=3, k=3, s=1, p=1) -> MSELoss

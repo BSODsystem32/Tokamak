@@ -1,0 +1,16 @@
+input: 16x16x3
+prng: pcg32
+optimizer: AdamW(beta1=0.9, beta2=0.99, wd=0.01, grad_clip=1.0, init_scale=1.0)
+flow:
+  t_raw: @input -> TimeEmbed(32, 10000) -> FC(64) -> SiLU -> FC(64)
+  c_raw: @input -> CondInput(16) -> FC(64) -> SiLU -> FC(64)
+  temb:  { a: @t_raw, b: @c_raw } -> Add
+  patch: @input -> Conv(c=64, k=2, s=2, p=0) -> PosEmbed2D(grid=8, mode=bilinear)
+  blk x 3: {
+    cur_x: Identity
+    msa_g: { sub: { x: Identity, mod: @temb -> SiLU -> FC(128) } -> AdaLN(1e-6) -> { q: FC(64)->RoPE(d=64, mode=2d), k: FC(64)->RoPE(d=64, mode=2d), v: FC(64) } -> GQA(q=1, kv=1, d=64, causal=false) -> FC(64), g: @temb -> SiLU -> FC(64) } -> Mul
+    p_a:   { a: @cur_x, b: Identity } -> Add
+    mlp_g: { sub: { x: Identity, mod: @temb -> SiLU -> FC(128) } -> AdaLN(1e-6) -> { gate: FC(128, bias=false)->SiLU, up: FC(128, bias=false) } -> Mul -> FC(64), g: @temb -> SiLU -> FC(64) } -> Mul
+    p_m:   { a: @p_a, b: Identity } -> Add
+  }
+  head: { x: Identity, mod: @temb -> SiLU -> FC(128) } -> AdaLN(1e-6) -> FC(12) -> Unpatchify(2) -> MSELoss
