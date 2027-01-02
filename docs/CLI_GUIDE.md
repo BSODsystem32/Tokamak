@@ -17,6 +17,11 @@ tkm doctor --json        # Machine-readable JSON output for CI & cluster health 
 ```
 
 ### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
+
+Build this executable from source with `make` or `build.bat core`. The runtime
+and SDK downloads omit it. To require a device, use `--require-gpu`. To also
+reject any skipped case or partial hardware check, add `--fail-on-skip`.
+
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
 The following examples use the Windows executable name. Use
@@ -240,7 +245,7 @@ Use `--headless` explicitly in CPU-only jobs. It includes host checks,
 in-memory NVRTC compilation and Layer 2 CPU tests. It supplies no GPU
 execution evidence.
 
-On this revision `--latest` selects 33 cases. Both `--latest` and
+On this revision `--latest` selects 42 cases. Both `--latest` and
 `--sanitizer-fast` require a visible CUDA GPU even with
 `--list`. They fail with `--headless` or when no GPU is available.
 
@@ -327,8 +332,8 @@ tools.
    module of `zero_spill` as well as the total.
    L1.27 must observe an actual spill in its negative probe.
 4. In Actions, open the job summary and download the matching run attempt's
-   `audit-*` or `gpu-gate-*` artifact. The release publishes only the four
-   named packages. For diagnosis, use the same revision and settings,
+   `audit-*` or `gpu-gate-*` artifact. The release publishes four named
+   packages and `SHA256SUMS.txt`. For diagnosis, use the same revision and settings,
    inspect the failing case's `reproduce` command and repeat the original
    profile in a fresh directory. A successful subset proves only that subset.
    For a missing matrix entry, compare `nvcc --version` to `zero_spill.nvrtc`
@@ -557,10 +562,16 @@ curl http://127.0.0.1:18093/v1/images/edits -F image=@input.png -F mask=@mask.pn
 # Install binaries, libtkm.so/libtkm.a, include/tkm.h, tokamak.pc, and TokamakConfig.cmake (Linux)
 sudo make install PREFIX=/usr/local
 
-# Link external Pure-C caller via pkg-config (or use CMake find_package(Tokamak REQUIRED))
+# Use pkg-config from the Linux make install prefix
 cc examples/sdk_minimal.c $(pkg-config --cflags --libs tokamak) -o sdk_minimal
 ./sdk_minimal models/tiny_llama_lm.tkm --batch 2 --infer --out-cu out.cu --out-json arena.json
 ```
+
+For an unpacked static SDK, follow the [platform link examples](C_API.md#linking-a-host-application).
+When using CMake, set `Tokamak_DIR` to the extracted `cmake` directory and
+use `find_package(Tokamak CONFIG REQUIRED)` with `Tokamak::tokamak`. The
+package resolves CUDA targets with `find_dependency(CUDAToolkit)`, so make
+the installed Toolkit discoverable (for example, via `CUDAToolkit_ROOT`).
 
 `examples/mnist_idx.c` is a standalone host application that includes only `include/tkm.h` (no CUDA headers) and trains `models/resnet_mnist.tkm` on uncompressed MNIST IDX files:
 

@@ -117,12 +117,14 @@ repeat the same audits.
 
 Compare the JIT module and SM pairs in `manifest.json` with the
 per-module `zero_spill` lists in `audit.json`. The static column counts
-compiled kernel entries from a separate check.
+compiled kernel entries from a separate check. Changing an inventory also
+requires updating these tables. Run `python tests/test_audit_verify.py`
+to compare the documented counts with the registered cases and targets.
 
 | Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
 | --- | ---: | ---: | --- |
-| Linux CUDA 12.6 | 387 | 301 | 1,345 entries |
-| Linux CUDA 13.3 | 559 | 387 | 1,883 entries |
+| Linux CUDA 12.6 | 387 | 301 | 1,355 entries |
+| Linux CUDA 13.3 | 559 | 387 | 1,897 entries |
 | Windows CUDA 12.6 | 387 | 301 | Shared-memory lint only |
 
 L1.25 covers 86 modules. The original 68 are joined by causal window
@@ -163,10 +165,10 @@ compiling. Each of the 12 files must contain the exact kernel set in
 
 | CUDA | Targets | File / SM pairs | Entry reports |
 | --- | --- | ---: | ---: |
-| 12.6 | 75, 80, 86, 89, 90 | 60 | 1,345 |
-| 13.3 | 75, 80, 86, 89, 90, 100, 120 | 84 | 1,883 |
+| 12.6 | 75, 80, 86, 89, 90 | 60 | 1,355 |
+| 13.3 | 75, 80, 86, 89, 90, 100, 120 | 84 | 1,897 |
 
-Each target has 269 entries across all files. An entry needs matching
+Each target has 271 entries across all files. An entry needs matching
 function properties, both spill counters and a register summary. A device
 helper can have spill counts of its own. Those counts must also be zero,
 and helpers cannot satisfy a missing entry. Stack frame bytes are separate

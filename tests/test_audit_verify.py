@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0-no-copyleft-exception
 """Host-only checks for the CI/Release evidence contract."""
+import csv
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from audit_contract import HOST, MATH, SAN
-from audit_verify import (PROFILES, SINGLE_GPU, static_inventory, TOOLS, check_audit, check_gate,
+from audit_contract import GPU, HOST, MATH, SAN
+from audit_verify import (PROFILES, SINGLE_GPU, architectures, static_inventory, TOOLS, check_audit, check_gate,
                           check_static, modules, verify)
 import run_audit
 
@@ -100,6 +101,35 @@ def gate_fixture(linux=False):
 
 
 class Verification(unittest.TestCase):
+    def test_documented_coverage(self):
+        root = Path(__file__).resolve().parents[1]
+        cli = (root / "docs/CLI_GUIDE.md").read_text(encoding="utf-8")
+        ci = (root / "docs/CI.md").read_text(encoding="utf-8")
+        cases = {}
+        with (root / "tests/audit_cases.def").open(encoding="utf-8") as source:
+            for line in source:
+                if line.startswith("AUDIT_CASE("):
+                    key, _, _, flags, *_ = next(csv.reader([line.partition("(")[2]], skipinitialspace=True))
+                    self.assertNotIn(key, cases)
+                    cases[key] = flags.replace("|", " ").split()
+        self.assertEqual(set(cases), GPU | MATH)
+        latest = sum("LATEST" in flags for flags in cases.values())
+        self.assertTrue(f"`--latest` selects {latest} cases" in cli, f"CLI guide needs {latest} latest cases")
+
+        inventory = static_inventory()
+        entries = sum(map(len, inventory.values()))
+        self.assertTrue(f"Each target has {entries} entries" in ci, f"CI guide needs {entries} entries")
+        for cuda in ("12.6", "13.3"):
+            sms = architectures(cuda)
+            total = entries * len(sms)
+            targets = ", ".join(map(str, sms))
+            sweep = f"| {cuda} | {targets} | {len(inventory) * len(sms)} | {total:,} |"
+            self.assertTrue(sweep in ci, f"CI guide needs {sweep}")
+            pairs = [sum(sm >= 80 or dtype == "fp16" for _, _, dtype in modules()
+                         for sm in architectures(cuda, full)) for full in (True, False)]
+            hosted = f"| Linux CUDA {cuda} | {pairs[0]} | {pairs[1]} | {total:,} entries |"
+            self.assertTrue(hosted in ci, f"CI guide needs {hosted}")
+
     def test_profiles(self):
         for profile in PROFILES:
             for cuda in ("12.6", "13.3"):

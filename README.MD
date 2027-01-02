@@ -179,7 +179,7 @@ tkm doctor
 # Open the local Web Studio (Visual Builder <-> .tkm, Formula Lab, Operator Registry)
 tkm studio --port 8080 --open
 
-# Run the decoupled two-tier engine & FP64 mathematical audit suite
+# From a source build only. Runtime and SDK archives omit tkm_audit.
 tkm_audit --verbose
 
 # Verify analytical CUDA gradients against finite-difference calculus
