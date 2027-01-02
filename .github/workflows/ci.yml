@@ -122,6 +122,7 @@ jobs:
           ./tkm verify-registry
           ./tkm numcheck
           python3 -B -m unittest discover -s tests -p 'test_ci_*.py'
+          python3 -B -m unittest discover -s tests -p 'test_release*.py'
           python3 -B -m unittest discover -s tests -p 'test_bench*.py'
           python3 -B scripts/bench/publish.py
           cuda_dir="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
@@ -202,6 +203,8 @@ jobs:
           tkm.exe numcheck
           if %ERRORLEVEL% neq 0 exit /b 1
           python -B -m unittest discover -s tests -p "test_ci_*.py"
+          if %ERRORLEVEL% neq 0 exit /b 1
+          python -B -m unittest discover -s tests -p "test_release*.py"
           if %ERRORLEVEL% neq 0 exit /b 1
           python -B -m unittest discover -s tests -p "test_bench*.py"
           if %ERRORLEVEL% neq 0 exit /b 1

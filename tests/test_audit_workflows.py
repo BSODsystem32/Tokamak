@@ -59,10 +59,16 @@ class Workflows(unittest.TestCase):
     def test_release(self):
         build = job("release.yml", "build-release-artifacts")
         self.profiles(build, ["release", "release-strict"] * 2)
-        publish = job("release.yml", "publish-github-release")
-        self.assertIn("needs: build-release-artifacts", publish)
-        self.assertNotIn("AUDIT_ROOT", publish)
-        self.assertEqual(publish.count("uses: actions/download-artifact@"), 4)
+        self.assertIn("needs: preflight", build)
+        for name in ("verify-release", "publish-github-release"):
+            collect = job("release.yml", name)
+            self.assertIn("needs: [preflight, build-release-artifacts]", collect)
+            self.assertNotIn("AUDIT_ROOT", collect)
+            self.assertIn("uses: ./.github/actions/collect-release", collect)
+        action = (WORKFLOWS.parent / "actions/collect-release/action.yml").read_text(encoding="utf-8")
+        self.assertEqual(action.count("uses: actions/download-artifact@"), 4)
+        self.assertNotIn("audit-release", action)
+        self.assertNotIn("AUDIT_ROOT", action)
 
     def simulate(self, exit_code=0, partial=False, corrupt=False, mismatch=False):
         profile = "gpu-strict" if partial else "ci"

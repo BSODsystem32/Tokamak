@@ -1,0 +1,42 @@
+name: Collect verified Tokamak packages
+description: Download only the four named archives and checksum their exact bytes.
+runs:
+  using: composite
+  steps:
+    - name: Download Windows Package
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: tkm-windows-x64.zip
+        path: release-assets
+
+    - name: Download Linux Package
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: tkm-linux-x64.tar.gz
+        path: release-assets
+
+    - name: Download Windows Static SDK
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: tkm-sdk-windows-x64.zip
+        path: release-assets
+
+    - name: Download Linux Static SDK
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: tkm-sdk-linux-x64.tar.gz
+        path: release-assets
+
+    - name: Check release inventory and generate SHA256SUMS
+      shell: bash
+      working-directory: release-assets
+      run: |
+        set -euo pipefail
+        files=(tkm-windows-x64.zip tkm-linux-x64.tar.gz tkm-sdk-windows-x64.zip tkm-sdk-linux-x64.tar.gz)
+        [[ $(find . -mindepth 1 -printf . | wc -c) == 4 ]]
+        for file in "${files[@]}"; do
+          [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+        done
+        sha256sum "${files[@]}" > SHA256SUMS.txt
+        sha256sum --check --strict SHA256SUMS.txt
+        cat SHA256SUMS.txt
