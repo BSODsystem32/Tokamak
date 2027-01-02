@@ -9,12 +9,28 @@ extern "C" int tkm_audit_exec_fwd_bwd_only(TkmRuntime *, const float *, const ui
                                            const float *, int, uint32_t, float *);
 extern "C" int tkm_audit_read_arena_f32(TkmRuntime *, int, int, float *, size_t);
 
+#include "kernel_ops.cuh"
+
 namespace {
 using namespace bench;
 
 const char *route(TkmRuntime *rt, int i, const std::string& requested) {
     const auto &node = rt->graph.nodes[i];
     const auto &state = rt->nstate[i];
+    if (node.op == OP_QKNORM) {
+        BENCH_CHECK(requested == "qknorm");
+        return "qknorm";
+    }
+    if (node.op == OP_GATED_DELTANET) {
+        BENCH_CHECK(!rt->kv.enabled && state.jit_hook_fwd && state.jit_hook_bwd);
+        bool custom = TKM_HAS_HOOK(node.ssm_state_spec_id);
+        bool wy = !custom && node.W >= 32 && node.head_dim > 0 &&
+                  node.head_dim <= 128 && state.d_gdn_wy_ws;
+        if (wy) BENCH_CHECK(state.jit_gdn_gate_fwd && state.jit_gdn_gate_bwd);
+        const char *used = custom ? "state" : (wy ? "wy" : "decay");
+        BENCH_CHECK(requested == used && (custom || TKM_HAS_HOOK(node.ssm_decay_spec_id)));
+        return used;
+    }
     if (node.op == OP_CROSS_ATTN) {
         BENCH_CHECK(requested == "cross");
         return "cross";
@@ -141,6 +157,9 @@ int main(int argc, char **argv) {
         std::istringstream spec(line);
         BENCH_CHECK(spec >> type);
         if (type == "net") runtime(spec);
+        else if (type == "tp") local_tp(spec);
+        else if (type == "sample") sample_logits(spec);
+        else if (type == "paged") paged(spec);
         else BENCH_CHECK(false);
         BENCH_CHECK(!fflush(stdout));
     }
