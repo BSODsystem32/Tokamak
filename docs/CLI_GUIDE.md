@@ -130,6 +130,11 @@ profiles and validate their reports. On older GPUs the test requires
 `--benchmark` requests CUDA event timings. This suite needs a GPU (sm_80+
 for L1.23c). Ordinary runs still check Whisper outputs, GEMV and FA2 parity,
 and exercise the Studio benchmark endpoint as an API contract.
+To capture and verify all nine shapes after a Windows build, run
+`python scripts/bench/audit.py ../measured --exe ./tkm_audit.exe`.
+Replay with `python scripts/bench/audit.py ../measured`. Keep a fresh
+directory per capture. The three cases use distinct input controls and
+denominators. See the [event table](../benchmarks/README.md#audit-event-timings).
 
 The legacy Strict IEEE-754 banner means audit-controlled NVRTC compilations
 omit `--use_fast_math`. Direct runtime checks include training, inference
@@ -379,9 +384,11 @@ tkm.exe run models/resnet_mnist.tkm --batch 64 --steps 100 --train --lr 1e-3 --s
 # End-to-end synthetic CNN+Twin-Branch training & checkpoint verification
 tkm.exe demo
 
-# Hardware benchmarks (single suite or full suite across reference models)
+# Two aliases for the same four built-in training cases
 tkm.exe bench
-tkm.exe bench-all
+tkm.exe bench-all --timing-json four-cases.json
+# One explicit model, without an extra optimizer warmup
+tkm.exe run models/resnet_mnist.tkm --train --batch 16 --steps 3 --timing-json mnist.json
 
 # Registry & persistent CUBIN/PTX cache utilities
 tkm.exe verify-registry
@@ -389,6 +396,19 @@ tkm.exe list-ops                 # List all registered operators (add --cited fo
 tkm.exe list-ops --cited
 tkm.exe cache-clear              # Clear default persistent NVRTC CUBIN cache (or pass [dir])
 ```
+
+Use a new output file for each timing request. Check exit status zero and
+parse the complete `tokamak.timing.v1` file before quoting the result.
+
+* `bench` and `bench-all` use one untimed training step, synchronize,
+  then time repeated submissions and the final wait. Training uses
+  resident input and label buffers. See [CUDA Graph Replay](BENCHMARKS.md#cuda-graph-replay).
+* `run` counts the first call in the requested number of steps. Its
+  inference mode uses a zero-filled input. A failed weight operation
+  invalidates a timing request, even if an ordinary run only warns.
+* To include input uploads and per-step loss readback, see
+  [End-to-End Training](BENCHMARKS.md#end-to-end-training). For MNIST
+  and CIFAR-10, follow the [dataset recipes](../benchmarks/README.md).
 
 > **LLaMA 3 8B-Style Decoder (`models/llama3_style.tkm`)**: Describes 32 layers, 4096 hidden width, 32Q/8KV heads (`d=128`), 14336 SwiGLU FFN, and 128256 logits. For token inputs, use `input: tokens 1xSeq` + `Embedding(vocab, dim)` + `FC(vocab, tie=emb, bias=false)`, load `.safetensors` with `TKM_ST_TRANSPOSE_2D` and `TKM_ST_PERMUTE_ROPE_SPLIT_HALF`, and enable KV-cache generation via `tkm_runtime_enable_kv_cache`, `tkm_runtime_prefill_tokens`, and `tkm_runtime_decode_step_token`.
 

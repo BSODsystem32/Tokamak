@@ -37,10 +37,17 @@ flow:
   ffn:  { gate: FC(128); up: FC(128) } -> SwiGLUMod -> FC(64) -> FC(10) -> SoftmaxCE
 ```
 
+> **Scope of both walkthroughs.** The examples below preserve the original
+> observations. The 0.212 ms custom-attention run has no complete receipt.
+> The hybrid rate of 6,151 samples/s at 0.650 ms implies about four samples
+> per step, but the original batch is unconfirmed. Keep each separate from
+> the [versioned B16 measurements](BENCHMARKS.md#paired-comparisons) and
+> the saved Studio examples.
+
 ### What Tokamak's Compiler Does Automatically
 - **Symbolic Differentiation & Gradcheck**: Automatically differentiates `AlibiSoftCap` with respect to `s` and `SwiGLUMod` with respect to `(g, u)`, applying DAG Common Subexpression Elimination (CSE). Verified against 4th-order Richardson numerical differentiation (`1.53e-12` max abs error on `AlibiSoftCap`).
 - **Horizontal & Vertical Fusion**: Merges `q/k/v` into a single `FC_QKV3x` GEMM and `gate/up` into a single `FC_Twin2x` GEMM, fusing `AlibiSoftCap` + `CausalWin` directly inside the FlashAttention-2 PTX `mma.sync` JIT kernel and `SwiGLUMod` directly into a Twin-FC epilogue `PlasmaGroup`.
-- **Static Arena & CUDA Graph**: Packs all activations into a deterministic **1.02 MB** Static Arena (0 runtime `cudaMalloc`, 0 allocator fragmentation) and executes full Forward + Backward + Optimizer in **0.212 ms/step** on an RTX 3060 Laptop GPU (`sm_86`).
+- **Historical arena and timing.** This example packed all activations into a deterministic **1.02 MB** Static Arena (0 runtime `cudaMalloc`, 0 allocator fragmentation) and ran forward, backward and the optimizer in **0.212 ms/step** on an RTX 3060 Laptop GPU (`sm_86`).
 
 ---
 
@@ -51,7 +58,7 @@ Combining **depthwise Causal Conv1D + GatedDeltaNet (Linear-time SSM) + Grouped-
 In Tokamak, [`models/tiny_hybrid_ssm.tkm`](../models/tiny_hybrid_ssm.tkm) declares the entire hybrid architecture in **36 lines**:
 - **Compiler output**: 22 live nodes collapsed into **10 `PlasmaGroups`** and **5 unique deduplicated kernels** (`-5` deduped).
 - **Static Arena**: **768.3 KB** deterministic activation arena.
-- **Measured Training Throughput (RTX 3060 Laptop `sm_86`, CUDA 13.3)**: **0.650 ms/step** (**6,151 samples/sec**) inside a single CUDA Graph—with **0 errors** across all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) and **0 register spills** across `sm_75` through `sm_120`.
+- **Historical training throughput (RTX 3060 Laptop `sm_86`, CUDA 13.3)**: **0.650 ms/step** (**6,151 samples/sec**) inside a single CUDA Graph—with **0 errors** across all 4 `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) and **0 register spills** across `sm_75` through `sm_120`.
 
 ---
 
@@ -67,7 +74,7 @@ In Tokamak, [`models/tiny_hybrid_ssm.tkm`](../models/tiny_hybrid_ssm.tkm) declar
    # Verify analytical CUDA gradients against finite-difference calculus
    tkm numcheck
 
-   # Run the built-in multi-architecture CUDA Graph training benchmark
+   # Run the built-in training suite with its own synthetic inputs
    tkm bench
    ```
 3. **Ship the same binary to production**:

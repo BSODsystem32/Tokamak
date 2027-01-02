@@ -98,26 +98,52 @@ A **zero-dependency pure-C HTTP Web Studio** embedded directly inside `tkm.exe` 
 
 ## 📊 Selected Benchmarks
 
-Measured on a single consumer **NVIDIA GeForce RTX 3060 Laptop GPU** (`sm_86`, 6 GB VRAM, CUDA 13.3, zero Python):
+On an RTX 3060 Laptop GPU, [revision `6344a85ec1a3`](docs/BENCHMARKS.md#selected-measurements)
+took **1.1522 ms/update** for MNIST training at batch 32, including input
+preparation. Qwen3 0.6B with FP16 weights and KV produced **134.32 tokens/s**
+on a fixed sequence, counting prefill and decode. Both are medians of
+three runs. The paired tests did not establish a whole-model speedup.
 
-| Workload | Configuration | Key Metric | VRAM / Notes |
-| :--- | :--- | :--- | :--- |
-| **1B-Scale LLaMA Decode** (787M) | `W4A16 + INT4 KV` (CUDA Graph) | **267.7 tok/s** (`2.21x` vs FP16) | **584 MB** VRAM (`-64%`), 4.16 MB Arena |
-| **Qwen2.5-0.5B-Instruct** (HF, `v14.3.1`) | `W4A16 + FP16 KV` / `W4A16 + INT8 KV` | **333.1** / **318.1 tok/s** decode | **`1.80x`** vs FP16 (`3.00 ms/tok`), **3,245 tok/s** Prefill (`+74%`) |
-| **Qwen3-1.7B** (HF, QK-Norm) | `W4A16 + INT8 KV` + `--spec-ngram 5` | **165.4 tok/s** (`1.48x` lossless) | **0 extra VRAM**, bit-exact output |
-| **SmolLM2-135M** (Paged KV) | `--paged-kv --max-batch 8` | **1,671.1 tok/s** (`5.62x` vs B=1) | CoW prefix sharing across 256 KV pages |
-| **Whisper-Tiny ASR** (`11s` WAV, `v14.3.1`) | `W4A16` Fused GPU Mel + FA2 `mma64` | **104.26 ms total (`105.5x` RT)** | **0.81 ms** 30s 128-bin GPU Mel (**~59x** vs CPU, 6.33x kernel) |
-| **FA2 `mma.sync` 64×64** (`v14.3.1`) | `HD64/128` FP16 & BF16 (`L1.23c`) | **2.91x–3.59x** Fwd+Bwd vs WMMA | **2.84x–3.16x** zero-`atomicAdd` Bwd (`<= 48.25 KB` SMEM) |
-| **Online SoftmaxCE & GradNorm** (`v14.3.1`) | `V=32000` Chunked Head + `37.2M` AdamW | **12.52x** (`51.4 us`) / **2.34x** (`503 us`) | 128-bit `uint4`/`float4`, **66.9% / 88.8%** DRAM, 0 spills |
-| **MoE / Plasma / DiT / UNet** (`v14.4.0`) | Grouped WMMA MoE + Warp Norm/AdaLN + `vec4` Conv | **13.0x** MoE / **2.9x–4.7x** Norm & DiT | CUDA-Graph-safe Tensor Core MoE (`473 -> 36.4 ms`), **92% DRAM** `col2im` |
-| **Cross-SM Zero-Spill & MoE `K=32`** (`v14.4.1`) | `K_TILE=32` `uint4` MoE + 2D Conv1D `dW` + Barrett Im2Col | **1.80x** MoE e2e / **1.1x–79x** Conv1D `dW` | Strict `0-spill` across `sm_75`–`sm_120` (`legacy=0`), **1.26x–3.95x** Im2Col |
-| **Programmable Hooks** | `GQA` (`SigmoidAttn`) / `Twin-FC` (`SwiGLUMod`) / `GDN` (`NT=32`) | **`+7.0%`** / **`-1.9%`** / **`+8.6%`** vs built-in | Full symbolic autograd + FlashAttention-2 / 1-warp JIT |
-| **16L BF16 Transformer Train** | `checkpoint: true` (`B=16, S=256`) | **25,296 tok/s** (`AdamW` Graph) | **164.1 MB** Arena (**`-86.5%`** vs 1.22 GB) |
-| **Stable Diffusion 1.5** (1.03B) | `512x512` FP16 Resident (`20` steps) | **25.08 s** end-to-end | Fits in **6 GB VRAM**; `768x768` via Tiled VAE |
+The [measurement report](docs/BENCHMARKS.md) identifies the tested revision,
+device, inputs and validation limits. Read the [paired results](docs/BENCHMARKS.md#paired-comparisons)
+for whole-model changes or [run a workload](benchmarks/README.md) to collect
+new observations. The [interactive demo](https://bsodsystem32.github.io/Tokamak/)
+plays saved Studio results and never measures your machine.
+The [Graph Replay](docs/BENCHMARKS.md#cuda-graph-replay) and
+[End-to-End Training](docs/BENCHMARKS.md#end-to-end-training) tables
+show how per-step input and loss handling changes what the timer covers.
 
-See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for the full multi-architecture training leaderboard, precision matrix, VLM/MoE/Diffusion tables, and methodology.
+<details>
+<summary>Where the twelve earlier README figures came from</summary>
 
-> **Have an RTX 4090 / A100 / H100 / B200 or cluster node?** Generate a paste-ready hardware & CUDA Graph benchmark report in one command (`./scripts/bench_report.sh` on Linux or `.\scripts\bench_report.ps1` on Windows) and share it in GitHub Discussions!
+The following are historical references. An entry without a release label
+has no verified version in its source row. The
+[original tables](docs/BENCHMARKS-14.4.md) and
+[scope notes](benchmarks/history-notes.csv) preserve configurations,
+units and known gaps.
+
+| Workload | Earlier observation | Source |
+| --- | --- | --- |
+| 787M LLaMA-style decode | W4A16 and INT4 KV, 267.7 tok/s | [No release label](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L39) |
+| Qwen2.5 0.5B | W4A16, 333.1 tok/s with FP16 KV and 318.1 with INT8 KV | [v14.3.1](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L79-L80) |
+| Qwen3 1.7B | N-gram lookup, 165.4 tok/s on the original refactoring prompt | [No release label](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L97-L103) |
+| SmolLM2 135M | GGUF and paged KV, 1,671.1 tok/s at B8 | [v11.0.0](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L160) |
+| Whisper Tiny | W4A16, 104.26 ms total for 11 seconds of audio | [v14.3.0](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L111) |
+| FA2 | Full forward and backward relative to WMMA, 2.91–3.59× | [v14.3.1](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L274) |
+| SoftmaxCE and GradNorm | 51.4 µs per SoftmaxCE call and 502.9 µs for GradNorm | [v14.3.1](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L268-L271) |
+| MoE, Plasma, DiT and UNet | 36.4 ms for the 20-step MoE test. Separate kernel timings for the others | [v14.4.0](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L301-L307) |
+| MoE K tile and convolution | 1.80× end-to-end MoE and shape-specific convolution ratios | [v14.4.1](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/CHANGELOG.md#L43-L60) |
+| Programmable hooks | GQA +7.0%, Twin-FC −1.9%, GDN NT32 +8.6% versus built-ins | [v14.0 and v14.1.1](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L195-L205) |
+| Activation checkpointing | 16-layer BF16, B16 S256, 25,296 tok/s | [No release label](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L63) |
+| Stable Diffusion 1.5 | FP16 resident at 512 × 512, 20 steps, 25.08 s | [v12.0.0](https://github.com/BSODsystem32/Tokamak/blob/dab739b175f1c22fd905a3c8d47b953eb1cfa974/docs/BENCHMARKS.md#L168) |
+
+</details>
+
+After a [core build](benchmarks/README.md#community-reports), use
+`./scripts/bench_report.sh ./tkm` on Linux or
+`.\scripts\bench_report.ps1 -TkmPath .\tkm.exe` on Windows. The reporting
+wrappers use Python 3.10+ with no third-party packages. Share only the
+Markdown report after checking its contents. Keep machine logs local.
 
 ---
 
@@ -189,7 +215,7 @@ int main(void) {
 | **📖 Wiki Cookbook** ([EN](https://github.com/BSODsystem32/Tokamak/wiki) / [繁體中文](https://github.com/BSODsystem32/Tokamak/wiki/Home-zh-TW) / [日本語](https://github.com/BSODsystem32/Tokamak/wiki/Home-ja)) | 5-minute quickstart, paper-formula-to-CUDA recipes, training/HF/GGUF guides, VRAM cheat sheet & FAQ |
 | **[docs/SPEC_DSL.md](docs/SPEC_DSL.md)** | Complete `.tkm` markup language, `defop` hooks & operator specification |
 | **[docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)** | Full CLI & zero-Python guide (LLM, GGUF, QLoRA, DPO/SimPO/GRPO, VLM, Whisper, Diffusion, `tkm_serve`) |
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Complete RTX 3060 benchmark suite across training, quantization, serving & real HF models |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Versioned GPU timings, historical results and limits on comparison |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Compiler pipeline, peephole fusion, liveness arena, GPU backends, audit design & project structure |
 | **[docs/C_API.md](docs/C_API.md)** | Public C/C++ ABI, static/shared SDK linking & deployment guide |
 | **[docs/OPERATORS.md](docs/OPERATORS.md)** | 98 registered operators & academic paper credits (`tkm list-ops --cited`) |

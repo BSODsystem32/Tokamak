@@ -176,3 +176,18 @@ Unverified, drive-by AI-generated PRs that do not build or pass tests may be clo
 ## Code of Conduct
 
 All contributors and participants are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Reporting a performance result
+
+Use the [workload instructions](benchmarks/README.md) and identify the
+tested commit, inputs, build, precision, SM, warmup, measured work, cache
+state and timing boundary. Preserve private process results and failures.
+Treat model quality, output checks, memory safety and timing stability as
+separate evidence. For a code comparison run a same-binary control first.
+Retain both execution orders and the interval for each measured workload.
+
+To check the [published baseline](docs/BENCHMARKS.md) locally, run
+`python -B scripts/bench/publish.py`. The check reads public data only.
+Keep older observations and the measured revision when updating a report.
+Exclude weights, raw prompts, device IDs, host paths and sensor traces
+from submissions. Review the numeric export before committing.

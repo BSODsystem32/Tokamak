@@ -236,3 +236,13 @@ order even when files finish out of order. A compiler failure, lost status
 or interrupted queue fails the sweep. Compare the effective schedule,
 exact entry records, complete workflow wall time and total runner time
 when evaluating changes.
+
+## Interpreting benchmark evidence
+
+The [public snapshot](BENCHMARKS.md) is pinned to the measured commit.
+Run `python -B scripts/bench/publish.py` for the evidence check and
+`python -B -m unittest discover -s tests -p "test_bench*.py"` for the
+offline contracts. They do not measure runner GPU speed. A skipped manual
+job supplies no device evidence. Keep workflow wait time separate from
+the sum of job durations. Use the [timing reader](../benchmarks/README.md#startup-and-build-timing)
+with a complete run attempt and all pages of job metadata.
