@@ -18,9 +18,31 @@ tkm doctor --json        # Machine-readable JSON output for CI & cluster health 
 
 ### Decoupled Two-Tier Audit (`tkm_audit`) & CR Safety Gate
 
-Build this executable from source with `make` or `build.bat core`. The runtime
-and SDK downloads omit it. To require a device, use `--require-gpu`. To also
-reject any skipped case or partial hardware check, add `--fail-on-skip`.
+Build `tkm_audit` from source with `make` or `.\build.bat core`. It is omitted
+from the runtime and SDK archives and from `make install`. Both builds default to
+`-arch=sm_86`. That image cannot run on an older GPU such as SM 75 or 80.
+Use the GPU's compute capability (reported by `tkm doctor`) to choose
+`ARCH`. The examples below target SM 80. On Linux, start from a fresh
+source checkout or rebuild the objects when changing `ARCH`, since Make
+does not track compiler flag changes.
+
+```bash
+make ARCH=-arch=sm_80
+./tkm_audit --require-gpu
+```
+
+In a new PowerShell session, the override applies to subsequent builds
+in that session.
+
+```powershell
+$env:ARCH = '-arch=sm_80'
+.\build.bat core
+.\tkm_audit.exe --require-gpu
+```
+
+`--all-archs` selects NVRTC compilation targets only. It cannot change the
+static kernels in the executable. `--require-gpu` requires a visible device.
+Add `--fail-on-skip` to reject skipped cases and partial hardware checks.
 
 Validates `.cu`/NVRTC kernel parallelization, shared-memory reductions, compiler fusion equivalence, `cuGraphKernelNodeGetParams` bindings, dynamic `sm_count` dispatch sweeps, multi-SM NVRTC SASS zero-spill, and KV/Paged-KV sub-graph parity independently of calculus (Layer 1), followed by GPU-vs-FP64 ground-truth comparisons, algebraic invariants, and extreme boundary stress tests (Layer 2):
 
@@ -568,10 +590,22 @@ cc examples/sdk_minimal.c $(pkg-config --cflags --libs tokamak) -o sdk_minimal
 ```
 
 For an unpacked static SDK, follow the [platform link examples](C_API.md#linking-a-host-application).
-When using CMake, set `Tokamak_DIR` to the extracted `cmake` directory and
-use `find_package(Tokamak CONFIG REQUIRED)` with `Tokamak::tokamak`. The
-package resolves CUDA targets with `find_dependency(CUDAToolkit)`, so make
-the installed Toolkit discoverable (for example, via `CUDAToolkit_ROOT`).
+For CMake, set `Tokamak_DIR` to the extracted `cmake` directory and point
+`CUDAToolkit_ROOT` at the matching installed Toolkit. After defining your
+`app` target, select the static library **before** the first package lookup.
+This keeps the CUDA and host link dependencies on Linux even when the
+package's shared library search also finds `libtkm.a`.
+
+```cmake
+set(TOKAMAK_USE_STATIC_LIBS ON)
+find_package(Tokamak CONFIG REQUIRED)
+target_link_libraries(app PRIVATE Tokamak::tokamak)
+```
+
+You can also link `Tokamak::tokamak_static` explicitly. Static Tokamak
+still needs its CUDA shared libraries at runtime. Keep the SDK's `bin`
+on `PATH` on Windows or its `lib` on `LD_LIBRARY_PATH` on Linux. The
+installed NVIDIA driver supplies the actual driver library.
 
 `examples/mnist_idx.c` is a standalone host application that includes only `include/tkm.h` (no CUDA headers) and trains `models/resnet_mnist.tkm` on uncompressed MNIST IDX files:
 

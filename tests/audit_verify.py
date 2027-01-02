@@ -50,6 +50,12 @@ def architectures(cuda, full=True):
     return sms
 
 
+def static_architectures(cuda):
+    # Both static scripts select by Toolkit major version, independently of NVRTC.
+    major, _ = map(int, cuda.split("."))
+    return [75, 80, 86, 89, 90] + ([100, 120] if major >= 13 else [])
+
+
 def modules():
     for dtype in ("fp16", "bf16"):
         for channels in (24, 128, 512, 514, 1024, 2048, 4096, 8192):
@@ -117,10 +123,8 @@ def check_static(log, cuda, lint_only=False):
         require(not re.search(r"\[(?:0-SPILL|ENTRY|Tokamak Zero-Spill)", log), "unexpected sweep in lint")
         return {"lint": True, "sweep": False}
 
-    # The static scripts target five architectures on CUDA 12.x even when
-    # the JIT compiler in a recent 12.x release can target more.
     major = int(cuda.split(".")[0])
-    sms = architectures(cuda) if major >= 13 else [75, 80, 86, 89, 90]
+    sms = static_architectures(cuda)
     archs = "sm_{" + ",".join(map(str, sms)) + "}"
     inventory = static_inventory()
     n = len(inventory)

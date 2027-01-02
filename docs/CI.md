@@ -119,7 +119,14 @@ Compare the JIT module and SM pairs in `manifest.json` with the
 per-module `zero_spill` lists in `audit.json`. The static column counts
 compiled kernel entries from a separate check. Changing an inventory also
 requires updating these tables. Run `python tests/test_audit_verify.py`
-to compare the documented counts with the registered cases and targets.
+to check the complete Linux and Windows rows, case counts and targets.
+The static scripts use five targets throughout CUDA 12.x. NVRTC can add
+SM 100 and 120 starting with CUDA 12.8, independently of the static sweep.
+After building the static library, `python tests/check_sdk_cmake.py` links
+the CLI guide's CMake example on both platforms. Run it with CMake and
+the matching CUDA Toolkit on the path, in an x64 MSVC prompt on Windows.
+This check requires the static target and links a GPU entry point without
+executing it.
 
 | Hosted build | `ci` JIT pairs | `ci-strict` JIT pairs | Static check |
 | --- | ---: | ---: | --- |
