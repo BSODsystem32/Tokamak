@@ -1,0 +1,80 @@
+{
+  "binaries": {
+    "Akernel": "08f2eb8e5480740245e02e39db893f522c182a40aade8eb7738b8d26d816b687",
+    "Allm": "8911856d656dc32f9cb28c4e95b0251a0919fe280f70cb4b0036b858fab75ac3",
+    "Atrain": "9c7bd9dbdb8707c224067b49e4eb91d3ee83a133e768b8d4be1da759479b0658",
+    "Bkernel": "bad4e0d1b05098c53d79c9ed7a7c53fa66d342584af081a5406953a8177a53c2",
+    "Bllm": "2a793f6da685f296454cfeec22b08b48939ecde9586ed3a315a04c23568cf457",
+    "Btrain": "06dd87788fd68600fd555cf82a52b6bf8b5d42ce246bc91cc231b5c2c5dde54e",
+    "Calign": "1943fb9a116a5e57aaf3cc8afede11cd8c5daf6ccb4ed2c855d817740ca20a28",
+    "Caudit": "04a3642740400abddb1620847aff5ac11e79ef6bfb1b8966bf9400d7abfd8b12",
+    "Ccli": "33d6e77d230bec4fd3f80f1194099dd7dc1104f2175a9fb3964e775530401864",
+    "Ckernel": "2ad50bb4dd9baabb35adcb7d52cb387e08f70a74c60e0e08ce886b94aea67626",
+    "Cllm": "b4e80ab4563bfc179afde1813b67c3040868131e20bc20575f70ae8d9bd41366",
+    "Cmedia": "813cb6dc0d4a6c5255f7d031199801203391c226a23c1fe1511ab1deb721aa0b",
+    "Cpaged": "188234249336705360845946e4da39a8dccda8bd2ffa16929dfb87368c6991d0",
+    "Cserve": "5ce42152348f5cbebbd4f599bba9acb5314db4e68cef2fb7751f973f92b47054",
+    "Cstartup": "587b1d8fe0ed93738ee711c37f6cc7fe11c2d8e7b57f670f1a8805e208dd0a86",
+    "Ctiny": "ebae41b7cfa7ce4c030f18673bd5f5dd8d8e3b00a30dab39c23a83b7a3d4699b",
+    "Ctrain": "30f71e5745b791d92267540798d74d789ae12bdf0c0532623c4612a6553a97b2"
+  },
+  "catalog": "70a060a57f1813bca1f3661bef931a2bd11e0b3b785ae31fa26aef9039a7399e",
+  "counts": {
+    "historical": 869,
+    "jobs": 608,
+    "pairs": 3654,
+    "registered": 1796
+  },
+  "files": {
+    "legacy.jsonl": "0637b91125f412c964ceff36a6171a5bd3c3c317a7fa6faf5e215ffe25d07221",
+    "pairs.jsonl": "2f72ddb077fead5b6d75f11865812813b47ca25be38258a513dadd209312a0e0",
+    "requests.jsonl": "3812c52cb4100408c1cff1f682c19a44dc77b41483ce5d2c2f4a99bf051a0f65",
+    "series.jsonl": "50df57bde929bc233348fd369225c5353442ac519af1ea4cd34ce4e4760c7b15"
+  },
+  "inputs": {
+    "data_batch_1.bin": "cee916563c9f80d84e3cc88e17fdc0941787f1244f00a67874d45b261883ada5",
+    "jfk.txt": "3a1e228c8e65588600354f43d2300febeb95643d0efa5701dc1cc18d6cbebcef",
+    "jfk.wav": "b9e1ae4e0837e7b99f05e4f61f70f5732320a56614ab4514d803fa85f9a563c4",
+    "red-wide.ppm": "f5701e7102969441fb491994e6ab3314aaf7c736862bccb01e25e001c106567d",
+    "red.ppm": "d915a37d3bfa4d82262aea6b0872766463800cb01a0d6ff690d97c60d7b0051c",
+    "red.txt": "200ae03ed0cfa0999a0718970ffa08c4d6d9e12830ac676be707a01ec5a53d93",
+    "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
+    "train-labels-idx1-ubyte": "65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5"
+  },
+  "refs": {
+    "A": "d86ed253ad5e088f4dcd7e2e25588a4ef6314b9f",
+    "B": "dab739b175f1c22fd905a3c8d47b953eb1cfa974",
+    "C": "6344a85ec1a3ebd65172c7b5c5202b5b7e3c84ae"
+  },
+  "schema": "tokamak.public.v1",
+  "summary": {
+    "comparisons": {
+      "clear": 421,
+      "incomparable": 14,
+      "ineligible": 6,
+      "uncertain": 87,
+      "unstable": 1297
+    },
+    "jobs": {
+      "blocked": 12,
+      "collected": 595,
+      "failed": 1
+    },
+    "kernels": {
+      "clear": 421,
+      "ineligible": 6,
+      "uncertain": 85,
+      "unstable": 1284
+    }
+  },
+  "system": {
+    "compiler": "MSVC 19.51.36246 x64",
+    "cpu": "Intel Core i5-12450H 12 logical processors",
+    "driver": "610.47",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU 6144 MiB",
+    "os": "Windows x64 build 10.0.26100",
+    "python": "3.11.9",
+    "sm": "86",
+    "toolkit": "CUDA 13.3 NVCC 13.3.33"
+  }
+}

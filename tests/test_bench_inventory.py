@@ -30,7 +30,7 @@ class InventoryTest(unittest.TestCase):
         for start in [18, 20, 22]:
             with self.subTest(start=start), self.assertRaises(ValueError):
                 inv.history(self.changed("history.csv", "19,22", f"{start},22"),
-                            inv.ROOT / "docs" / "BENCHMARKS.md")
+                            inv.ROOT / "docs" / "BENCHMARKS-14.4.md")
 
     def test_wrong_document(self):
         with self.assertRaisesRegex(ValueError, "revision"):
