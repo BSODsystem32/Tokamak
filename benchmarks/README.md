@@ -508,3 +508,24 @@ Keep the two build receipts, process and cache records, both transcripts
 and every raw interval. Replay checks order, totals, denominators, controls
 and file digests. Timing quality, power-mode eligibility and release
 decisions require a separate analysis.
+
+## Other operator controls
+
+The same worker and replay command support `operators.csv` and
+`operators-sources.csv` for 1,443 keys (467 integrated, 976 missing).
+Rebuild both workers from the same driver version. Examples include
+`--case PR16:QF2T16H1B`, `--case PR18:GF98T1H1F` and
+`--case PR15:M16decode4096B1`. Keep these scopes separate.
+
+| Family | Unit and checks |
+| --- | --- |
+| PR13 | Microseconds per synchronous local sum or concat API. Fresh buffers have their own first-call samples. Compare every element with per-shard forwards and check sentinels. This covers **one GPU** only. |
+| PR15 | Microseconds per completed API batch, five groups after reset and five warmups. Fixed tokens, vocabulary 64 and a small embedding plus GQA graph. M-prefixed IDs use default prefix policy, the others disable it. Validate sequence lengths and outputs. Use the service driver for end-to-end latency. |
+| PR16 | QKNorm forward or backward. Keep the historical over-limit point and compare actual cached image payloads when available. Identical images alone do not establish the cause of latency differences. |
+| PR17 | Single 256-thread sampling launch with recorded vocabulary, distribution, top-k and top-p. Pattern 1 is the deliberate flat control. Check token, RNG state and greedy maximum. The random input sequence depends on the platform C runtime. |
+| PR18 | GatedDeltaNet custom state, decay or chunked WY with generated gates. Verify live hook availability and dispatch conditions. |
+
+The training and audit commands provide current controls for MoE, Plasma,
+convolution, AdaLN, gradient norm, softmax cross-entropy and offload when
+supported. Historical kernels without an independently recoverable source
+and recipe stay unpaired. Do not infer a model gain from those controls.

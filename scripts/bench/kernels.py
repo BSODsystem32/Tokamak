@@ -12,12 +12,19 @@ import subprocess
 import threading
 import time
 
-from attention import catalog
+from attention import catalog as attention
+import operators
 from inventory import require
 from protocol import digest, finite, parse, read, write
 
 
+def catalog():
+    return {**attention(), **operators.operators()}
+
+
 def command(recipe):
+    if "dsl" not in recipe:
+        return operators.instruction(recipe)
     head = "net {route} {direction} {warmup} {iterations} {calls} {context}".format(**recipe)
     return head + "\n" + recipe["dsl"].replace("\n", "|")
 
@@ -29,6 +36,8 @@ def same_norm(a, b, field, rel=0.005):
 
 
 def controls(case, a, b, phase, initial=None):
+    if "dsl" not in case:
+        return operators.check(case, a, b, phase)
     for value in (a, b):
         require(value["kind"] == phase, "wrong worker state")
     for field in ("output_l2_sq", "dx_l2_sq"):
@@ -54,13 +63,15 @@ def microseconds(row, case):
     for field in ("iterations", "warmup", "calls"):
         require(type(row[field]) is int and row[field] == case[field], "wrong " + field)
     times = row["interval_us"]
-    size = {"event": 9, "wall": 5, "submit": 19}[case["clock"]]
+    size = {"event": 9, "wall": 5, "submit": 19, "first": case["iterations"]}[case["clock"]]
     require(isinstance(times, list) and len(times) == size
             and all(finite(x) and x > 0 for x in times), "invalid intervals")
     if case["clock"] == "submit":
         full = row["completed_us"]
         require(isinstance(full, list) and len(full) == size
                 and all(finite(x) and x >= y for x, y in zip(full, times)), "bad submit")
+    if case["clock"] == "first":
+        return statistics.median(times)
     return statistics.median(times) / (row["iterations"] * row["calls"])
 
 
